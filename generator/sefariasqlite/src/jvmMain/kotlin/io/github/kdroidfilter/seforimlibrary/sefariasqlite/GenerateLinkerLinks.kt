@@ -21,6 +21,12 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 
 /**
  * Phase-2 LINKER importer (stage 5): turns LinkerToOtzaria's ref-based artifacts into
@@ -65,6 +71,8 @@ fun main(args: Array<String>) = runBlocking {
     // The lineage gate below is opt-in, so its flag is parsed before any destructive work:
     // an unrecognized value must fail the build, never disable the gate in silence.
     val linkerStrict = parseStrictFlag("linkerStrict", prop("linkerStrict", null))
+    // Worker count only changes speed: ids and rows are written in artifact order.
+    val linkerThreads = parseThreadCount("linkerThreads", prop("linkerThreads", null))
 
     val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
     val repository = SeforimRepository(dbPath, driver)
@@ -282,116 +290,190 @@ fun main(args: Array<String>) = runBlocking {
             if (anchorBatch.isNotEmpty()) { repository.insertLinkAnchorsBatch(anchorBatch); anchorBatch.clear() }
         }
 
-        logger.i { "Processing ${artifactFiles.size} artifact files…" }
-        for (file in artifactFiles) {
-            file.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                for (line in lines) {
-                    if (line.isBlank()) continue
-                    val rec = json.decodeFromString<ArtifactRecord>(line)
-                    recordsParsed++
-                    check((rec.context_ref == null) == (rec.relative_direction == null)) {
-                        "Malformed contextual LINKER record in ${file.path}: context_ref and " +
-                            "relative_direction must be present together"
-                    }
-                    check(rec.relative_direction == null || rec.relative_direction in setOf("above", "below")) {
-                        "Malformed contextual LINKER record in ${file.path}: invalid relative_direction"
-                    }
-                    // Anchor offsets are a producer contract (artifact.schema.json): 0 <= start < end.
-                    check(rec.start >= 0 && rec.end > rec.start) {
-                        "Malformed LINKER record in ${file.path}: offsets [${rec.start}, ${rec.end}) " +
-                            "must satisfy 0 <= start < end"
-                    }
-                    // line_index is 0-based by contract (artifact.schema.json: line_index_base const 0).
-                    check(rec.line_index_base == 0) {
-                        "Malformed LINKER record in ${file.path}: line_index_base=${rec.line_index_base} " +
-                            "is unsupported; the contract requires 0"
-                    }
-                    // Contract check FIRST, before any skip path (unresolved target,
-                    // self-link) can hide a hash-less record from -PlinkerStrict.
-                    if (rec.source_hash == null) missingSourceHash++
-                    // target: resolveRefs → RefEntry → lineId (sidecar) → (bookId, 0-based idx) via lineMeta
-                    val targetCandidates = resolveRefs(rec.target_ref, refsByCanonical, refsByBase)
-                        .distinctBy { it.path to it.lineIndex }
-                    if (targetCandidates.size > 1) { ambiguousTarget++; continue }
-                    val tgtEntry = targetCandidates.singleOrNull()
-                    val tgtLineId = tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
-                    val tgtMeta = tgtLineId?.let { lineMeta[it] }
-                    if (tgtLineId == null || tgtMeta == null) { unresolvedTarget++; continue }
-                    val expectedTargetKey = stableBookKeyByPath[tgtEntry.path]
-                    val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
-                    if (!targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
-                        targetIdentityMismatch++
-                        continue
-                    }
-                    // source: BookKey → bookId → (bookId, line_index) → lineId
-                    val srcBookId = bookIdByKey[rec.book_key.source_name to rec.book_key.canonical_he_title]
-                    val srcLine = srcBookId?.let { sourceLineFor(it, rec.line_index) }
-                    val srcLineId = srcLine?.id
-                    if (srcBookId == null || srcLine == null || srcLineId == null) { unmappedSource++; continue }
-                    if (srcLineId == tgtLineId) continue
-
-                    // Source-drift guard: the offsets index the snapshot the linker ran on. If this
-                    // source line changed since (cross-cycle drift), the offsets are untrustworthy —
-                    // safe-drop the whole record (link + anchor); it recovers on the next re-link.
-                    // A record with NO hash bypasses the guard — already counted at decode,
-                    // fatal under -PlinkerStrict (every engine-produced record carries one).
-                    val content = srcLine.content
-                    if (isHeadingContent(content)) { headingSource++; continue }
-                    // The offsets index the text the linker was handed (LinkerInputView), not
-                    // necessarily the stored line; the hash says which of the two it was.
-                    val shift = linkerOffsetShift(rec.book_key.source_name, content, rec.source_hash)
-                    if (shift == null) { staleSource++; continue }
-                    if (rec.context_ref != null && srcLine.contextRef != rec.context_ref) { staleContext++; continue }
-                    val start = rec.start + shift
-                    val end = rec.end + shift
-                    // Content is now hash-verified, so the offsets must index it exactly.
-                    check(end <= content.length) {
-                        "Out-of-range LINKER offsets in ${file.path}: [${rec.start}, ${rec.end}) " +
-                            "+ $shift exceeds source line length ${content.length} for " +
-                            "${rec.book_key.canonical_he_title} line ${rec.line_index}"
-                    }
-
-                    // The allocator returns the same stable id for repeated (source,target,type)
-                    // citations; INSERT OR IGNORE performs the dedup without an unbounded map.
-                    val linkId = allocator.linkId(srcLineId, tgtLineId, linkerTypeId)
-                    linkBatch.add(Link(
-                        id = linkId, sourceBookId = srcBookId, targetBookId = tgtMeta.bookId,
-                        sourceLineId = srcLineId, targetLineId = tgtLineId,
-                        targetLineIndex = tgtMeta.lineIndex, connectionType = ConnectionType.LINKER,
-                    ))
-                    // A separate clickable anchor for EACH citation occurrence (same line may cite
-                    // the same ref twice at different offsets → one link, two anchors).
-                    val cs = countVisibleChars(content, start)
-                    val ce = countVisibleChars(content, end)
-                    if (ce > cs) {
-                        anchorBatch.add(LinkAnchor(linkId = linkId, side = 0, charStart = cs, charEnd = ce))
-                    }
-
-                    // Multi-line citation scope (whole amud/section or dashed range) →
-                    // remember its end for a link_range(side=1) row.
-                    val endEntry = resolveRefEnd(rec.target_ref, refsByCanonical, refsByBase, lastByBase)
-                    if (endEntry != null &&
-                        endEntry.path == tgtEntry.path &&
-                        endEntry.lineIndex > tgtEntry.lineIndex
+        // Order-free work (parse, contract checks, target side) runs on worker threads; source
+        // lookups, id allocation and every write stay on this thread, in artifact order.
+        fun prepare(path: String, line: String): PreparedLinkerRecord {
+            val rec = try {
+                json.decodeFromString<ArtifactRecord>(line)
+            } catch (t: Throwable) {
+                return PreparedLinkerRecord.Failed(t)
+            }
+            try {
+                check((rec.context_ref == null) == (rec.relative_direction == null)) {
+                    "Malformed contextual LINKER record in $path: context_ref and " +
+                        "relative_direction must be present together"
+                }
+                check(rec.relative_direction == null || rec.relative_direction in setOf("above", "below")) {
+                    "Malformed contextual LINKER record in $path: invalid relative_direction"
+                }
+                // Anchor offsets are a producer contract (artifact.schema.json): 0 <= start < end.
+                check(rec.start >= 0 && rec.end > rec.start) {
+                    "Malformed LINKER record in $path: offsets [${rec.start}, ${rec.end}) " +
+                        "must satisfy 0 <= start < end"
+                }
+                // line_index is 0-based by contract (artifact.schema.json: line_index_base const 0).
+                check(rec.line_index_base == 0) {
+                    "Malformed LINKER record in $path: line_index_base=${rec.line_index_base} " +
+                        "is unsupported; the contract requires 0"
+                }
+                // target: resolveRefs → RefEntry → lineId (sidecar) → (bookId, 0-based idx) via lineMeta
+                val targetCandidates = resolveRefs(rec.target_ref, refsByCanonical, refsByBase)
+                    .distinctBy { it.path to it.lineIndex }
+                if (targetCandidates.size > 1) {
+                    return PreparedLinkerRecord.TargetSkipped(rec, PreparedLinkerRecord.TargetSkip.AMBIGUOUS)
+                }
+                val tgtEntry = targetCandidates.singleOrNull()
+                val tgtLineId = tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+                val tgtMeta = tgtLineId?.let { lineMeta[it] }
+                if (tgtLineId == null || tgtMeta == null) {
+                    return PreparedLinkerRecord.TargetSkipped(rec, PreparedLinkerRecord.TargetSkip.UNRESOLVED)
+                }
+                val expectedTargetKey = stableBookKeyByPath[tgtEntry.path]
+                val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
+                if (!targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
+                    return PreparedLinkerRecord.TargetSkipped(rec, PreparedLinkerRecord.TargetSkip.MISMATCH)
+                }
+                // Multi-line citation scope (whole amud/section or dashed range); the writer
+                // applies it only once the record gets a link id.
+                var rangeEnd: Pair<Long, Int>? = null
+                var rangeEndMismatch = false
+                val endEntry = resolveRefEnd(rec.target_ref, refsByCanonical, refsByBase, lastByBase)
+                if (endEntry != null &&
+                    endEntry.path == tgtEntry.path &&
+                    endEntry.lineIndex > tgtEntry.lineIndex
+                ) {
+                    val endLineId = lineIdByRefKey[endEntry.path to endEntry.lineIndex]
+                    val endMeta = endLineId?.let { lineMeta[it] }
+                    val expectedEndKey = stableBookKeyByPath[endEntry.path]
+                    val expectedEndBookId = expectedEndKey?.let { bookIdByKey[it] }
+                    if (endLineId != null && endMeta != null &&
+                        targetIdentityMatches(endEntry, endMeta.bookId, endMeta.lineIndex, endMeta.heRef, expectedEndBookId)
                     ) {
-                        val endLineId = lineIdByRefKey[endEntry.path to endEntry.lineIndex]
-                        val endMeta = endLineId?.let { lineMeta[it] }
-                        val expectedEndKey = stableBookKeyByPath[endEntry.path]
-                        val expectedEndBookId = expectedEndKey?.let { bookIdByKey[it] }
-                        if (endLineId != null && endMeta != null &&
-                            targetIdentityMatches(endEntry, endMeta.bookId, endMeta.lineIndex, endMeta.heRef, expectedEndBookId)
-                        ) {
-                            val prev = rangeEndByLink[linkId]
-                            if (prev == null || endMeta.lineIndex > prev.second) {
-                                rangeEndByLink[linkId] = endLineId to endMeta.lineIndex
-                            }
-                        } else if (endLineId != null || endMeta != null) {
-                            targetIdentityMismatch++
+                        rangeEnd = endLineId to endMeta.lineIndex
+                    } else if (endLineId != null || endMeta != null) {
+                        rangeEndMismatch = true
+                    }
+                }
+                return PreparedLinkerRecord.Target(
+                    rec = rec,
+                    srcBookId = bookIdByKey[rec.book_key.source_name to rec.book_key.canonical_he_title],
+                    tgtLineId = tgtLineId,
+                    tgtBookId = tgtMeta.bookId,
+                    tgtLineIndex = tgtMeta.lineIndex,
+                    rangeEnd = rangeEnd,
+                    rangeEndMismatch = rangeEndMismatch,
+                )
+            } catch (t: Throwable) {
+                return PreparedLinkerRecord.Failed(t)
+            }
+        }
+
+        // Applies one prepared record exactly as the former sequential loop body did.
+        suspend fun apply(path: String, prepared: PreparedLinkerRecord) {
+            val parsed = when (prepared) {
+                is PreparedLinkerRecord.Failed -> throw prepared.error
+                is PreparedLinkerRecord.Parsed -> prepared
+            }
+            recordsParsed++
+            // Contract check FIRST, before any skip path (unresolved target,
+            // self-link) can hide a hash-less record from -PlinkerStrict.
+            if (parsed.rec.source_hash == null) missingSourceHash++
+            val target = when (parsed) {
+                is PreparedLinkerRecord.TargetSkipped -> {
+                    when (parsed.reason) {
+                        PreparedLinkerRecord.TargetSkip.AMBIGUOUS -> ambiguousTarget++
+                        PreparedLinkerRecord.TargetSkip.UNRESOLVED -> unresolvedTarget++
+                        PreparedLinkerRecord.TargetSkip.MISMATCH -> targetIdentityMismatch++
+                    }
+                    return
+                }
+                is PreparedLinkerRecord.Target -> parsed
+            }
+            val rec = target.rec
+            val tgtLineId = target.tgtLineId
+            // source: BookKey → bookId → (bookId, line_index) → lineId
+            val srcBookId = target.srcBookId
+            val srcLine = srcBookId?.let { sourceLineFor(it, rec.line_index) }
+            val srcLineId = srcLine?.id
+            if (srcBookId == null || srcLine == null || srcLineId == null) { unmappedSource++; return }
+            if (srcLineId == tgtLineId) return
+
+            // Source-drift guard: the offsets index the snapshot the linker ran on. If this
+            // source line changed since (cross-cycle drift), the offsets are untrustworthy —
+            // safe-drop the whole record (link + anchor); it recovers on the next re-link.
+            // A record with NO hash bypasses the guard — already counted at decode,
+            // fatal under -PlinkerStrict (every engine-produced record carries one).
+            val content = srcLine.content
+            if (isHeadingContent(content)) { headingSource++; return }
+            // The offsets index the text the linker was handed (LinkerInputView), not
+            // necessarily the stored line; the hash says which of the two it was.
+            val shift = linkerOffsetShift(rec.book_key.source_name, content, rec.source_hash)
+            if (shift == null) { staleSource++; return }
+            if (rec.context_ref != null && srcLine.contextRef != rec.context_ref) { staleContext++; return }
+            val start = rec.start + shift
+            val end = rec.end + shift
+            // Content is now hash-verified, so the offsets must index it exactly.
+            check(end <= content.length) {
+                "Out-of-range LINKER offsets in $path: [${rec.start}, ${rec.end}) " +
+                    "+ $shift exceeds source line length ${content.length} for " +
+                    "${rec.book_key.canonical_he_title} line ${rec.line_index}"
+            }
+
+            // The allocator returns the same stable id for repeated (source,target,type)
+            // citations; INSERT OR IGNORE performs the dedup without an unbounded map.
+            val linkId = allocator.linkId(srcLineId, tgtLineId, linkerTypeId)
+            linkBatch.add(Link(
+                id = linkId, sourceBookId = srcBookId, targetBookId = target.tgtBookId,
+                sourceLineId = srcLineId, targetLineId = tgtLineId,
+                targetLineIndex = target.tgtLineIndex, connectionType = ConnectionType.LINKER,
+            ))
+            // A separate clickable anchor for EACH citation occurrence (same line may cite
+            // the same ref twice at different offsets → one link, two anchors).
+            val cs = countVisibleChars(content, start)
+            val ce = countVisibleChars(content, end)
+            if (ce > cs) {
+                anchorBatch.add(LinkAnchor(linkId = linkId, side = 0, charStart = cs, charEnd = ce))
+            }
+
+            // Multi-line citation scope → remember its end for a link_range(side=1) row.
+            val rangeEnd = target.rangeEnd
+            if (rangeEnd != null) {
+                val prev = rangeEndByLink[linkId]
+                if (prev == null || rangeEnd.second > prev.second) rangeEndByLink[linkId] = rangeEnd
+            } else if (target.rangeEndMismatch) {
+                targetIdentityMismatch++
+            }
+            if (linkBatch.size >= 5000) flush()
+        }
+
+        logger.i { "Processing ${artifactFiles.size} artifact files on $linkerThreads worker threads…" }
+        OrderedParallelRunner<PreparedLinkerChunk>(
+            threads = linkerThreads,
+            maxInFlight = linkerThreads * 4,
+        ).use { runner ->
+            val applyChunk: suspend (PreparedLinkerChunk) -> Unit = { chunk ->
+                for (prepared in chunk.records) apply(chunk.path, prepared)
+            }
+            for (file in artifactFiles) {
+                val path = file.path
+                file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    var chunk = ArrayList<String>(LINKER_CHUNK_LINES)
+                    for (line in lines) {
+                        if (line.isBlank()) continue
+                        chunk.add(line)
+                        if (chunk.size == LINKER_CHUNK_LINES) {
+                            val batch = chunk
+                            runner.submit({ PreparedLinkerChunk(path, prepareChunk(batch) { prepare(path, it) }) }, applyChunk)
+                            chunk = ArrayList(LINKER_CHUNK_LINES)
                         }
                     }
-                    if (linkBatch.size >= 5000) flush()
+                    if (chunk.isNotEmpty()) {
+                        val batch = chunk
+                        runner.submit({ PreparedLinkerChunk(path, prepareChunk(batch) { prepare(path, it) }) }, applyChunk)
+                    }
                 }
             }
+            runner.drain(applyChunk)
         }
         flush()
         sourceLineDb.close()
@@ -465,6 +547,91 @@ fun main(args: Array<String>) = runBlocking {
         allocator.close()
         repository.close()
     }
+}
+
+private const val LINKER_CHUNK_LINES = 1000
+
+/** The order-free result for one artifact line; the writer applies these strictly in order. */
+private sealed interface PreparedLinkerRecord {
+    /** Decode or contract failure, rethrown by the writer at this record's position. */
+    class Failed(val error: Throwable) : PreparedLinkerRecord
+
+    enum class TargetSkip { AMBIGUOUS, UNRESOLVED, MISMATCH }
+
+    sealed interface Parsed : PreparedLinkerRecord { val rec: ArtifactRecord }
+
+    class TargetSkipped(override val rec: ArtifactRecord, val reason: TargetSkip) : Parsed
+
+    class Target(
+        override val rec: ArtifactRecord,
+        val srcBookId: Long?,
+        val tgtLineId: Long,
+        val tgtBookId: Long,
+        val tgtLineIndex: Int,
+        val rangeEnd: Pair<Long, Int>?,
+        val rangeEndMismatch: Boolean,
+    ) : Parsed
+}
+
+private class PreparedLinkerChunk(val path: String, val records: List<PreparedLinkerRecord>)
+
+/** Maps [lines] in order, stopping right after the first [PreparedLinkerRecord.Failed]. */
+private inline fun prepareChunk(lines: List<String>, prepare: (String) -> PreparedLinkerRecord): List<PreparedLinkerRecord> {
+    val out = ArrayList<PreparedLinkerRecord>(lines.size)
+    for (line in lines) {
+        val prepared = prepare(line)
+        out.add(prepared)
+        if (prepared is PreparedLinkerRecord.Failed) break
+    }
+    return out
+}
+
+/**
+ * Runs tasks on [threads] workers and hands their results back strictly in submission
+ * order, with at most [maxInFlight] tasks pending. A failed task fails the caller.
+ */
+internal class OrderedParallelRunner<T>(threads: Int, private val maxInFlight: Int) : AutoCloseable {
+    init {
+        require(threads >= 1) { "threads must be >= 1, got $threads" }
+        require(maxInFlight >= 1) { "maxInFlight must be >= 1, got $maxInFlight" }
+    }
+
+    private val pool: ExecutorService = Executors.newFixedThreadPool(threads) { task ->
+        Thread(task, "linker-prepare").apply { isDaemon = true }
+    }
+    private val pending = ArrayDeque<Future<T>>()
+
+    /** Queues [task]; while the window is full, first consumes the oldest result. */
+    suspend fun submit(task: () -> T, consume: suspend (T) -> Unit) {
+        while (pending.size >= maxInFlight) consume(next())
+        pending.addLast(pool.submit(Callable { task() }))
+    }
+
+    /** Consumes every pending result in submission order. */
+    suspend fun drain(consume: suspend (T) -> Unit) {
+        while (pending.isNotEmpty()) consume(next())
+    }
+
+    private fun next(): T = try {
+        pending.removeFirst().get()
+    } catch (e: ExecutionException) {
+        throw e.cause ?: e
+    }
+
+    override fun close() {
+        pending.forEach { it.cancel(true) }
+        pending.clear()
+        pool.shutdownNow()
+        pool.awaitTermination(1, TimeUnit.MINUTES)
+    }
+}
+
+// Worker count: unset means every available processor; anything but a positive integer fails.
+internal fun parseThreadCount(name: String, raw: String?): Int {
+    if (raw == null) return Runtime.getRuntime().availableProcessors()
+    val value = raw.trim().toIntOrNull()
+    require(value != null && value >= 1) { "$name: expected a positive integer, got \"$raw\"" }
+    return value
 }
 
 /**

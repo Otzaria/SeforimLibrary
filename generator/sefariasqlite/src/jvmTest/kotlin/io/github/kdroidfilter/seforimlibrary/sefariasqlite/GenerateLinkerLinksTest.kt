@@ -298,6 +298,7 @@ class GenerateLinkerLinksTest {
         strict: String?,
         splitLineContent: Boolean = false,
         storedSource: String = sourceContent,
+        threads: Int? = null,
     ): LinkerRun {
         val dir = Files.createTempDirectory("linkerMainFixture")
         val artifacts = Files.createDirectory(dir.resolve("artifacts"))
@@ -305,7 +306,7 @@ class GenerateLinkerLinksTest {
         val db = dir.resolve("seforim.db")
         val buildState = dir.resolve("seforim.db.buildstate")
         val sidecar = dir.resolve("sidecar.tsv")
-        val keys = listOf("seforimDb", "linkerArtifacts", "linkerSidecar", "linkerStrict", "buildStatePath")
+        val keys = listOf("seforimDb", "linkerArtifacts", "linkerSidecar", "linkerStrict", "buildStatePath", "linkerThreads")
         val saved = keys.associateWith { System.getProperty(it) }
         val severity = Logger.config.minSeverity
         try {
@@ -354,6 +355,7 @@ class GenerateLinkerLinksTest {
             System.setProperty("linkerSidecar", sidecar.toString())
             System.setProperty("buildStatePath", buildState.toString())
             if (strict == null) System.clearProperty("linkerStrict") else System.setProperty("linkerStrict", strict)
+            if (threads == null) System.clearProperty("linkerThreads") else System.setProperty("linkerThreads", threads.toString())
             val facade = "io.github.kdroidfilter.seforimlibrary.sefariasqlite.GenerateLinkerLinksKt"
             val main = Class.forName(facade).getMethod("main", Array<String>::class.java)
             val failure = runCatching { main.invoke(null, arrayOf<String>() as Any) }.exceptionOrNull()
@@ -493,6 +495,47 @@ class GenerateLinkerLinksTest {
         val tagged = "<b>(א)</b> <b>במג\"א</b> סק\"ו"
         assertEquals(11, linkerOffsetShift("DictaToOtzaria", tagged, linkerContentHash("<b>במג\"א</b> סק\"ו")))
         assertEquals(0, linkerOffsetShift("DictaToOtzaria", tagged, linkerContentHash(tagged)))
+    }
+
+    @Test
+    fun workerThreadCountDoesNotChangeTheWrittenRows() {
+        // Spans several 1000-line chunks, with blank lines and skipped records interleaved.
+        val body = buildString {
+            for (i in 0 until 2600) {
+                when (i % 5) {
+                    0 -> append(record(i % 26, 26 + i % 11, base = 0, target = "Nowhere 9:9"))
+                    1 -> append("   ")
+                    else -> append(record(i % 26, 26 + i % 11, base = 0))
+                }
+                append('\n')
+            }
+        }
+        val runs = listOf(1, 2, 8).map { runLinkerMain(body, strict = null, threads = it) }
+        runs.forEach { assertEquals(null, it.failure) }
+        assertEquals(1L, runs[0].links)
+        assertEquals(26L, runs[0].anchors)
+        runs.drop(1).forEach {
+            assertEquals(runs[0].links, it.links)
+            assertEquals(runs[0].anchorRanges, it.anchorRanges)
+        }
+    }
+
+    @Test
+    fun theFirstFailureInArtifactOrderWinsAcrossThreads() {
+        // A writer-side offset failure precedes a worker-side contract failure in the same chunk.
+        val body = record(4, 15, base = 0) + "\n" + record(4, 999, base = 0) + "\n" + record(4, 15, base = 1) + "\n"
+        for (threads in listOf(1, 4)) {
+            val cause = runLinkerMain(body, strict = null, threads = threads).failure
+            assertTrue(cause is IllegalStateException, "threads=$threads: unexpected failure: $cause")
+            assertTrue(cause.message.orEmpty().contains("Out-of-range LINKER offsets"), "threads=$threads: ${cause.message}")
+        }
+    }
+
+    @Test
+    fun anInvalidThreadCountFailsTheRun() {
+        val cause = runLinkerMain(record(4, 15, base = 0) + "\n", strict = null, threads = 0).failure
+        assertTrue(cause is IllegalArgumentException, "unexpected failure: $cause")
+        assertTrue(cause.message.orEmpty().contains("linkerThreads"))
     }
 
     @Test
