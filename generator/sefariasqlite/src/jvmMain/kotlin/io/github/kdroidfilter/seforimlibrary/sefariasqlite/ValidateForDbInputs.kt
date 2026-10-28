@@ -155,6 +155,7 @@ fun main(args: Array<String>) {
     if (libraryTrees == null) logger.w { "No library trees given: categories of removed library folders are not checked" }
     val checkRestoredQuoteTitles = forDbUsesRestoredQuoteTitles(logger)
     val bookNotices = loadBookNoticeRows(logger)
+    val collectiveTitles = loadCollectiveTitleRows(logger)
     val inlineMarkerRules = downloadOptionalForDbFile(INLINE_MARKER_ALT_TOC_FILE, logger)
         ?.let(::parseInlineMarkerRules).orEmpty()
     val gemaraDafRules = downloadOptionalForDbFile(GEMARA_DAF_ALT_TOC_FILE, logger)
@@ -233,6 +234,7 @@ fun main(args: Array<String>) {
             applyBookNotices(
                 conn, bookNotices, logger, strict = false, checkRestoredQuoteTitles = checkRestoredQuoteTitles,
             )
+            applyCollectiveTitles(conn, collectiveTitles, logger)
             conn.commit()
         }
         // Parsed above; a book this published DB lacks (a new one) only warns. Its line text is
@@ -260,7 +262,8 @@ fun main(args: Array<String>) {
                 "${bulkMetadata.size} bulk metadata rows, ${descriptionOverrides.size} description overrides, " +
                 "${categoryDescriptionOverrides.size} category-description overrides, " +
                 "${authorCanonicalNames.size} author renames, ${bookNotices.banners.size} banner rows, " +
-                "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
+                "${bookNotices.protections.size} protection rows, ${collectiveTitles.size} collective-title rows, " +
+                "$divineNameOverrides divine-name override rows, " +
                 "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules. " +
                 "Original DB/buildstate untouched."
         }
