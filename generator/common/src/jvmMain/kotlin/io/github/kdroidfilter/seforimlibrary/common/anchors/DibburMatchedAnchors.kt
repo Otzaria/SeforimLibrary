@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.common.anchors
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.common.db.LineContentShape
 import io.github.kdroidfilter.seforimlibrary.common.dh.DhExtractor
 import java.sql.Connection
 
@@ -24,9 +25,11 @@ data class DibburAnchorReport(
     val laterSegments: Int = 0,
     val noDibbur: Int = 0,
     val noLabel: Int = 0,
+    /** Links whose base line does not hold the dibbur (also the other lines of a comment placed elsewhere). */
     val notFound: Int = 0,
-    /** Links of comments whose dibbur matched in two or more linked base lines that order could not tell apart. */
+    /** Matches, per link, of comments found in several base lines that order could not tell apart. */
     val ambiguous: Int = 0,
+    /** Links already anchored, or in a chapter that already has anchors (a rerun leaves those chapters alone). */
     val alreadyAnchored: Int = 0,
     /** Of the written anchors: comments matched in several base lines, placed by their number. */
     val resolvedByOrder: Int = 0,
@@ -57,6 +60,7 @@ internal fun buildDibburMatchedAnchors(
     rules: List<DibburAnchorRule>,
     batchSize: Int = 5_000,
 ): DibburAnchorReport {
+    check(!LineContentShape.isSplit(conn)) { "buildDibburAnchors reads line.content: run it before splitLineContent" }
     var report = DibburAnchorReport()
     for (rule in rules) {
         val r = anchorRule(conn, rule, batchSize)
@@ -116,6 +120,10 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     var noLabel = 0
     var already = 0
     val byBaseLine = LinkedHashMap<Long, MutableList<Candidate>>()
+    // Neighbours a previous run anchored are not reloaded, so their chapters are not matched again.
+    val anchoredChapters = HashSet<Pair<Long, String>>()
+    // A second link between the same two lines takes the first one's anchor.
+    val duplicates = HashMap<Pair<Long, Long>, MutableList<Candidate>>()
 
     conn.prepareStatement(
         """
@@ -140,6 +148,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                 candidates++
                 if (rs.getInt(7) != 0) {
                     already++
+                    (commentLabel(rs.getString(4)) as? CommentLabel.Letter)
+                        ?.let { anchoredChapters += rs.getLong(6) to it.chapter }
                     continue
                 }
                 val label = when (val l = commentLabel(rs.getString(4))) {
@@ -154,8 +164,23 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                     continue
                 }
                 val c = Candidate(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(6), label, tokens)
-                byBaseLine.getOrPut(c.baseLineId) { ArrayList() } += c
+                val line = byBaseLine.getOrPut(c.baseLineId) { ArrayList() }
+                if (line.any { it.commentaryLineId == c.commentaryLineId }) {
+                    duplicates.getOrPut(c.commentaryLineId to c.baseLineId) { ArrayList() } += c
+                } else {
+                    line += c
+                }
             }
+        }
+    }
+    if (anchoredChapters.isNotEmpty()) {
+        for (list in byBaseLine.values) {
+            already += list.count { (it.commentaryBookId to it.label.chapter) in anchoredChapters }
+            list.removeAll { (it.commentaryBookId to it.label.chapter) in anchoredChapters }
+        }
+        for (list in duplicates.values) {
+            already += list.count { (it.commentaryBookId to it.label.chapter) in anchoredChapters }
+            list.removeAll { (it.commentaryBookId to it.label.chapter) in anchoredChapters }
         }
     }
 
@@ -206,6 +231,11 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     }
     val resolved = resolveByOrder(ambiguous, accepted)
     accepted += resolved
+    val placed = accepted.associateBy { it.candidate.commentaryLineId to it.candidate.baseLineId }
+    for ((key, extra) in duplicates) {
+        val f = placed[key]
+        if (f == null) notFound += extra.size else extra.forEach { accepted += f.copy(candidate = it) }
+    }
 
     val autoCommit = conn.autoCommit
     conn.autoCommit = false

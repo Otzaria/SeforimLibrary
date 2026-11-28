@@ -198,6 +198,7 @@ project(":generator-common").tasks.matching { it.name == "buildCommentarySideAnc
 // so it follows every line writer and precedes every stage that reads
 // the text or stores offsets into it (each of those orders itself after it below).
 project(":generator-common").tasks.matching { it.name == "buildLineNoteIndex" }.configureEach {
+    mustRunAfter(":generator-common:buildDibburAnchors")
     mustRunAfter(":generator-common:buildCommentarySideAnchors")
     mustRunAfter(":otzariasqlite:appendOtzaria")
     mustRunAfter(":otzariasqlite:generateHavroutaLinks")

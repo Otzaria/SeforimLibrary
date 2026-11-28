@@ -1,5 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.common.anchors
 
+import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
+import io.github.kdroidfilter.seforimlibrary.common.notes.InlineNotes
 import io.github.kdroidfilter.seforimlibrary.common.visibleUnits
 
 /**
@@ -7,8 +9,9 @@ import io.github.kdroidfilter.seforimlibrary.common.visibleUnits
  * quoted words (Tiferet Yisrael's letters in the Mishnah).
  *
  * Words are compared on their letters only (points, punctuation and tags ignored). A
- * plain word also matches across full/defective spelling (ו and י dropped, a final ם/ן
- * optional) and a leading ה or ו; an abbreviation (`רשב"ג`, `מק"ש`, `וחכ"א`) matches
+ * plain word also matches across full/defective spelling (only ו and י added, three letters
+ * or more), an optional final ם/ן and leading ה, and may drop the base's leading ו;
+ * an abbreviation (`רשב"ג`, `מק"ש`, `וחכ"א`) matches
  * consecutive words whose openings spell it; a truncated word (`ר'`) matches as a prefix.
  */
 internal object DibburMatcher {
@@ -21,7 +24,7 @@ internal object DibburMatcher {
     data class Match(val firstWord: Int, val lastWord: Int, val visEnd: Int, val quality: Quality)
 
     sealed interface Token {
-        /** An ordinary word, compared by [skeleton]. */
+        /** An ordinary word, compared by [sameSpelling]. */
         data class Plain(val letters: String) : Token
 
         /** `ר'`, `חכ'`: the start of one word. */
@@ -41,15 +44,27 @@ internal object DibburMatcher {
     private fun isMark(c: Char) =
         c in '֑'..'ׇ' && c != '־' && c != '׀' && c != '׃' && c != '׆'
 
-    private fun isQuote(c: Char) = c == '"' || c == '\'' || c == '״' || c == '׳' || c == '”' || c == '’'
+    private fun isQuote(c: Char) = c in "\"'״׳”’“‘"
 
     private fun fold(c: Char): Char = FINALS.indexOf(c).let { if (it >= 0) REGULAR[it] else c }
 
+    private val SUP = Regex("""<sup\b[^>]*>.*?</sup>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+
     /**
-     * The words of [html], skipping a leading "(X) " numbering marker. Offsets are visible
-     * chars ([visibleUnits]); a word's end follows its last letter's points.
+     * The words of [html], skipping a leading "(X) " numbering marker, footnote bodies and
+     * `<sup>` markers, whose chars still count. Offsets are visible chars ([visibleUnits]); a
+     * word's end follows its last letter's points.
      */
     fun words(html: String): List<Word> {
+        val hidden = buildList {
+            (InlineNotes.parse(html) as? InlineNotes.Parsed.Notes)?.notes?.forEach { add(it.start until it.end) }
+            if (html.contains("<sup", ignoreCase = true)) SUP.findAll(html).forEach { add(it.range) }
+        }.map { countVisibleChars(html, it.first) until countVisibleChars(html, it.last + 1) }
+        val all = allWords(html)
+        return if (hidden.isEmpty()) all else all.filter { w -> hidden.none { w.visStart in it } }
+    }
+
+    private fun allWords(html: String): List<Word> {
         val units = visibleUnits(html)
         var i = numberingMarkerEnd(units)
         val words = ArrayList<Word>()
@@ -97,7 +112,9 @@ internal object DibburMatcher {
      */
     fun tokens(dibbur: String): List<Token> {
         val tokens = ArrayList<Token>()
-        for (raw in dibbur.split(' ', '־', '׀', '-', '–', '—')) {
+        val text = dibbur.replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+            .replace("&nbsp;", " ").replace("&#160;", " ")
+        for (raw in text.split(' ', '־', '׀', '-', '–', '—')) {
             val word = raw.filter { isLetter(it) || isQuote(it) }.trimStart { isQuote(it) }
             val letters = word.filter(::isLetter).map(::fold).joinToString("")
             if (letters.isEmpty()) continue
@@ -118,29 +135,39 @@ internal object DibburMatcher {
     }
 
     /**
-     * Spelling-tolerant forms of a word: ו and י dropped, then optionally a word-final ם/ן
-     * (folded to מ/נ), and the same without a leading ה. Forms under two letters are dropped,
-     * so `או` and `אם` never meet.
+     * Spelling variants of a word: itself, without a word-final ם/ן (folded to מ/נ) and without
+     * a leading ה, each kept only with three letters or more.
      */
-    private val formsCache = HashMap<String, Set<String>>()
+    private val variantsCache = HashMap<String, List<String>>()
 
-    private fun forms(word: String): Set<String> = formsCache.getOrPut(word) { computeForms(word) }
-
-    private fun computeForms(word: String): Set<String> {
-        val result = HashSet<String>(4)
-        for (w in if (word.length > 2 && word[0] == 'ה') listOf(word, word.substring(1)) else listOf(word)) {
-            val s = w.filter { it != 'ו' && it != 'י' }
-            if (s.length >= 2) result += s
-            if (s.length >= 3 && (s.last() == 'מ' || s.last() == 'נ')) result += s.dropLast(1)
+    private fun variants(word: String): List<String> = variantsCache.getOrPut(word) {
+        buildList {
+            add(word)
+            if (word.length >= 4 && (word.last() == 'מ' || word.last() == 'נ')) add(word.dropLast(1))
+            if (word.length >= 4 && word[0] == 'ה') add(word.substring(1))
         }
-        return result
+    }
+
+    /**
+     * Full and defective spelling of the same word: the longer adds only ו and י to the shorter,
+     * which keeps three letters. `חייב`/`חיב` match; `הוא`/`היא`, `אין`/`אני`, `בין`/`בן` do not.
+     */
+    private fun sameSpelling(a: String, b: String): Boolean {
+        val (long, short) = if (a.length >= b.length) a to b else b to a
+        if (short.length < 3) return long == short
+        var j = 0
+        for (c in long) {
+            if (j < short.length && c == short[j]) j++ else if (c != 'ו' && c != 'י') return false
+        }
+        return j == short.length
     }
 
     /** A dibbur may drop the base's leading ו, never add one: `ועולות` is not `עולות`. */
     private fun plainMatches(token: String, word: String, near: Boolean = false): Boolean {
         if (token == word) return true
         if (token.length > 1 && token[0] == 'ו' && word[0] != 'ו') return false
-        return forms(token).any { it in forms(word) } || (near && nearMatch(token, word))
+        val wordVariants = variants(word)
+        return variants(token).any { t -> wordVariants.any { sameSpelling(t, it) } } || (near && nearMatch(token, word))
     }
 
     /** One letter added, dropped or changed in a skeleton of five or more letters (`ודישתמש`/`ודאשתמש`). */
@@ -236,6 +263,10 @@ internal object DibburMatcher {
         return best?.second
     }
 
+    private fun isLiteral(tokens: List<Token>, words: List<Word>, start: Int): Boolean =
+        start + tokens.size <= words.size &&
+            tokens.withIndex().all { (i, t) -> t is Token.Plain && t.letters == words[start + i].letters }
+
     /** Edits allowed to a dibbur of [n] tokens; short ones must match exactly. */
     private fun budgetFor(n: Int) = when {
         n < 3 -> 0
@@ -263,11 +294,20 @@ internal object DibburMatcher {
         }
     }
 
+    /**
+     * The first match from [fromWord] that ends at or after [minEnd]; a letter-for-letter match
+     * further on beats a spelling variant (`אלא תחתון` is not the earlier `אלא התחתון`).
+     */
     fun find(tokens: List<Token>, words: List<Word>, fromWord: Int = 0, minEnd: Int = 0): Match? {
+        var variant: Match? = null
         for (start in fromWord until words.size) {
             val end = exactAt(tokens, words, start) ?: continue
-            if (end > start && end >= minEnd) return Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
+            if (end <= start || end < minEnd) continue
+            val match = Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
+            if (isLiteral(tokens, words, start)) return match
+            if (variant == null) variant = match
         }
+        if (variant != null) return variant
         val budget = budgetFor(tokens.size)
         if (budget == 0) return null
         for (start in fromWord until words.size) {

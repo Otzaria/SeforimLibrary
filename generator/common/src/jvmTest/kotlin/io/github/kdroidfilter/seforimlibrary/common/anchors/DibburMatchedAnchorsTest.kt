@@ -59,6 +59,7 @@ class DibburMatchedAnchorsTest {
         assertEquals(after(line, "שְׁמַע"), anchorOf(line, "פטור מק\"ש"))
         assertEquals(after(line, "גַּמְלִיאֵל"), anchorOf(line, "רשב\"ג"))
         assertEquals(after(line, "אוֹמֵר"), anchorOf(line, "רשב\"ג אומר"))
+        assertEquals(after(line, "גַּמְלִיאֵל"), anchorOf(line, "רשב&quot;ג"))
         // The base prints the abbreviation too: it must not be split over the next word.
         val alphabet = "יְוָנִית כָּתוּב בָּהֶן אָלפ\"א בֵית\"א גָמל\"א. אֵין הַתּוֹרֵם"
         assertEquals(after(alphabet, "גָמל\"א"), anchorOf(alphabet, "יונית כתוב בהן אלפ\"א בית\"א גמל\"א"))
@@ -126,6 +127,22 @@ class DibburMatchedAnchorsTest {
     }
 
     @Test
+    fun `short words must be identical`() {
+        val line = "אָמַר רַבָּן שִׁמְעוֹן בֶּן גַּמְלִיאֵל, הִיא אֲנִי"
+        assertNull(anchorOf(line, "הוא"))
+        assertNull(anchorOf(line, "בין"))
+        assertNull(anchorOf(line, "אין"))
+        assertEquals(after(line, "הִיא"), anchorOf(line, "היא"))
+    }
+
+    @Test
+    fun `footnote bodies count but are never matched`() {
+        val line = "שָׁלוֹם<sup class=\"footnote-marker\">א</sup><i class=\"footnote\">מאימתי קורין</i> מֵאֵימָתַי קוֹרִין עוֹלָם"
+        assertEquals(after(line, "קוֹרִין"), anchorOf(line, "מאימתי קורין"))
+        assertNull(anchorOf(line, "שלום א"))
+    }
+
+    @Test
     fun `comment label is the comment number of a first segment`() {
         assertEquals(CommentLabel.Letter("יב", "א"), commentLabel("יכין ברכות, א, יב, א"))
         assertEquals(CommentLabel.LaterSegment, commentLabel("יכין ברכות, א, יב, ב"))
@@ -144,7 +161,7 @@ class DibburMatchedAnchorsTest {
                 "יכין ברכות, א, ג, א" to "<b>וחכ\"א עד חצות</b> – פירוש",
                 "יכין ברכות, א, ד, א" to "בלי דיבור",
                 "יכין ברכות, א, ה, א" to "<b>דבר שאינו</b> – פירוש",
-                "יכין ברכות, א, ו, א" to "<b>עד סוף האשמורה</b> – פירוש",
+                "יכין ברכות, ב, א, א" to "<b>עד סוף האשמורה</b> – פירוש",
             ),
             links = listOf(
                 // linkId, base line index, comment index
@@ -178,9 +195,10 @@ class DibburMatchedAnchorsTest {
             query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor WHERE side = 0 ORDER BY linkId"),
         )
 
+        // A rerun leaves every chapter that has anchors alone.
         val rerun = connect(db).use { buildDibburMatchedAnchors(it, logger) }
         assertEquals(0, rerun.written)
-        assertEquals(3, rerun.alreadyAnchored)
+        assertEquals(6, rerun.alreadyAnchored)
     }
 
     @Test
@@ -203,13 +221,30 @@ class DibburMatchedAnchorsTest {
         assertEquals(3, report.written)
         assertEquals(1, report.notFound)
         assertEquals(0, report.ambiguous)
+        val anchors = listOf(
+            listOf<Any?>(1, after(first, "הַדָּם"), "א"),
+            listOf<Any?>(2, after(first, "שֶׁנִּכְנַס"), "ב"),
+            listOf<Any?>(4, after(second, "הַשָּׂעִיר"), "ג"),
+        )
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
+
+        val rerun = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(0, rerun.written)
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
+    }
+
+    @Test
+    fun `a second link between the same lines takes the same anchor`() {
+        val db = db(
+            baseLines = listOf(berakhot),
+            comments = listOf("יכין ברכות, א, א, א" to "<b>מאימתי קורין</b> – פירוש"),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 0)),
+        )
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(2, report.written)
         assertEquals(
-            listOf(
-                listOf<Any?>(1, after(first, "הַדָּם"), "א"),
-                listOf<Any?>(2, after(first, "שֶׁנִּכְנַס"), "ב"),
-                listOf<Any?>(4, after(second, "הַשָּׂעִיר"), "ג"),
-            ),
-            query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"),
+            listOf(listOf<Any?>(1, after(berakhot, "קוֹרִין")), listOf<Any?>(2, after(berakhot, "קוֹרִין"))),
+            query(db, "SELECT linkId, charStart FROM link_anchor ORDER BY linkId"),
         )
     }
 
