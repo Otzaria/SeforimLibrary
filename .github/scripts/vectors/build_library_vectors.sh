@@ -296,8 +296,12 @@ if [ -n "$COMPLETE_NOTES" ] && [ -d "$WORK" ] \
 fi
 if [ -n "$RESUME" ]; then
   select_model_profile "${NAMES[0]}"
+  REPLAN=""
   recovery_helper=resume_compact.py; recovery_args=()
-  if [ "${NAMES[0]}" = berel-qa387-windows-onnx ]; then recovery_helper=resume_berel.py; fi
+  if [ "${NAMES[0]}" = berel-qa387-windows-onnx ]; then
+    recovery_helper=resume_berel.py; recovery_args=(--inputs-receipt-sha "${MODEL_INPUTS_RECEIPT_SHA256:-}")
+    [ -f "$WORK/${NAMES[0]}/plan/plan-manifest.json" ] || REPLAN=1
+  fi
   if [ -n "$COMPLETE_NOTES" ]; then recovery_helper=resume_complete_notes.py; recovery_args=(--cli "$CLI"); fi
   "$PY" "$HERE/$recovery_helper" --work "$WORK" --tag "$TAG" \
     --model "$STATE/bin/families/${NAMES[0]}/model.json" --package "$PASSAGE_PACKAGE_CHECKSUM" \
@@ -438,7 +442,7 @@ else
   CREATED=$(jq -r .published_at "$RELEASE_JSON")
   INDEX=$WORK/index/index; DB=$WORK/seforim.db
   [ -z "$COMPLETE_NOTES" ] || INDEX=$WORK/complete-notes-index
-  echo "resume: retained database, index and verified plan; no download or replanning"
+  echo "resume: retained database and index; no download. Replan only when no completed plan exists."
   endgroup
 fi
 
@@ -586,7 +590,7 @@ make_plan() {  # $FW/plan, split against the warehouse and, with one, against $P
   local split=(--warehouse "$WAREHOUSE")
   if [ -n "$FRESH" ]; then split=(); echo "no warehouse yet at $WAREHOUSE: every text is planned"; fi
   [ -z "$PREV" ] || split+=(--previous-ledger "$PREV")
-  if [ -z "$RESUME" ]; then
+  if [ -z "$RESUME" ] || [ -n "${REPLAN:-}" ]; then
     rm -rf "$FW/plan"
     "$EXPORT" --index "$INDEX" --seforim-db "$DB" --library-version "$VERSION" --release-tag "$TAG" \
       --model "$FAMILY" --passage-quantization "$PASSAGE_QUANTIZATION" \

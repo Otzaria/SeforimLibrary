@@ -1,7 +1,8 @@
-"""Validate an interrupted compact base build, retaining every completed shard.
+"""Validate retained BEREL inputs or an interrupted embedding build.
 
 Called while the driver holds STATE/.lock. Only the embedding phase before the
-first warehouse import is resumable. Any later-phase recovery needs reconciliation.
+first warehouse import is resumable. Inputs-only recovery additionally requires a
+manager-pinned receipt over the verified DB and index. Later phases need reconciliation.
 Uncommitted directories are moved intact outside shards, after all checks succeed.
 """
 from __future__ import annotations
@@ -19,7 +20,6 @@ import uuid
 import vector_shard as vs
 
 FAMILY = 'berel-qa387-windows-onnx'
-GRAPH_SHA = 'c0a9ca9d764ae40ebba313150305702fd82832312ae9e11a7eb449e5a388f090'
 
 
 def require(condition, message):
@@ -32,7 +32,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def validate(work: Path, tag: str, model: Path, package: str, window: int, warehouse: Path):
+def validate(work: Path, tag: str, model: Path, package: str, window: int, warehouse: Path, inputs_receipt_sha: str = ""):
     require(work.is_dir() and not work.is_symlink(), 'resume needs an existing work directory')
     # Refuse symlink aliases before reading or moving anything from retained work.
     require(not any(p.is_symlink() for p in work.rglob('*')), 'retained work contains a symlink')
@@ -49,6 +49,34 @@ def validate(work: Path, tag: str, model: Path, package: str, window: int, wareh
     require((work / 'index/index').is_dir() and any((work / 'index/index').iterdir()), 'retained index is missing')
     require((work / 'seforim.db').is_file() and (work / 'seforim.db').stat().st_size > 0, 'retained DB missing')
     plan_dir = fw / 'plan'
+    if not (plan_dir / 'plan-manifest.json').exists():
+        require(not plan_dir.exists() or not any(plan_dir.iterdir()), 'incomplete planning files retained; manual reconciliation required')
+        require(not (fw / 'shards').exists() or not any((fw / 'shards').iterdir()), 'shards exist without their committed plan; retained for inspection')
+        require(read(model).get('family_id') == 'otzaria/BEREL-QA387-native768', 'not the BEREL family')
+        receipt_path = work / 'retained-inputs.json'
+        require(re.fullmatch(r'[0-9a-f]{64}', inputs_receipt_sha) is not None,
+                'inputs-only recovery requires a manager-pinned receipt digest')
+        require(vs.sha256_file(receipt_path) == inputs_receipt_sha, 'retained input receipt differs from manager pin')
+        receipt = read(receipt_path)
+        require(receipt.get('format') == 'berel-retained-inputs-v1' and receipt.get('library_release_tag') == tag
+                and receipt.get('sqlite_quick_check') == 'ok', 'retained input certification differs')
+        paths = set()
+        for item in receipt['files']:
+            relative = Path(item['path'])
+            require(not relative.is_absolute() and '..' not in relative.parts, 'unsafe retained input path')
+            require(item['path'] not in paths, 'duplicate retained input path')
+            paths.add(item['path'])
+            p = work / relative
+            require(p.is_file() and not p.is_symlink() and p.stat().st_size == item['size']
+                    and vs.sha256_file(p) == item['sha256'], 'retained input changed: ' + str(relative))
+        required = {'library-release.json', 'seforim.db', 'index/index/meta.json',
+                    'dl/otzaria-library-index.provenance.json'}
+        require(required <= paths, 'input certification is incomplete')
+        require({str(p.relative_to(work)) for p in (work / 'index').rglob('*') if p.is_file()} <= paths,
+                'uncertified index files exist')
+        return {'status': 'VERIFIED_BEREL_INPUTS_RESUME', 'tag': tag, 'input_files': len(paths),
+                'input_receipt_sha256': inputs_receipt_sha, 'plan_required': True,
+                'verified_shards': 0, 'verified_records': 0}
     plan = read(plan_dir / 'plan-manifest.json')
     require(plan.get('format') == 'otzaria-vector-plan' and plan.get('version') == 1, 'invalid plan version')
     require(plan.get('library_release_tag') == tag and plan.get('previous') is None, 'plan is not this base')
@@ -106,7 +134,7 @@ def validate(work: Path, tag: str, model: Path, package: str, window: int, wareh
         for p in unfinished:
             target = dest / p.name
             p.rename(target); archived.append(str(target))
-    receipt = {'status': 'VERIFIED_COMPACT_RESUME', 'tag': tag, 'plan_sha256': embed['plan_sha256'],
+    receipt = {'status': 'VERIFIED_BEREL_RESUME', 'tag': tag, 'plan_sha256': embed['plan_sha256'],
                'verified_shards': len(complete), 'verified_records': sum(n for _, n in complete),
                'total_records': embed['records'], 'kept_shards': [p.name for p, _ in complete],
                'partial_directories_preserved_at': archived}
@@ -123,9 +151,10 @@ def main():
     for name in ('tag', 'package'):
         ap.add_argument('--' + name, required=True)
     ap.add_argument('--window', type=int, required=True)
+    ap.add_argument('--inputs-receipt-sha', default='')
     args = ap.parse_args()
     try:
-        print(json.dumps(validate(args.work, args.tag, args.model, args.package, args.window, args.warehouse)), flush=True)
+        print(json.dumps(validate(args.work, args.tag, args.model, args.package, args.window, args.warehouse, args.inputs_receipt_sha)), flush=True)
     except (vs.ContractError, OSError, ValueError, KeyError, TypeError) as e:
         print(f'resume refused (completed work unchanged): {e}', file=sys.stderr)
         return 1
