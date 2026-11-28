@@ -54,6 +54,7 @@ tasks.register("generateSeforimDb") {
     dependsOn(":sefariasqlite:seedGenerations")
     dependsOn(":sefariasqlite:seedAllMetadata")
     dependsOn(":sefariasqlite:seedBookNotices")
+    dependsOn(":generator-common:buildDibburAnchors")
     dependsOn(":generator-common:buildCommentarySideAnchors")
     dependsOn(":generator-common:buildLineNoteIndex")
     dependsOn(":generator-common:buildLineRefIndex")
@@ -84,6 +85,7 @@ val lineContentWriters = listOf(
     ":sefariasqlite:seedGenerations",
     ":sefariasqlite:seedAllMetadata",
     ":sefariasqlite:seedBookNotices",
+    ":generator-common:buildDibburAnchors",
     ":generator-common:buildCommentarySideAnchors",
     ":generator-common:buildLineNoteIndex",
     ":sefariasqlite:synthesizeSeifimAltToc",
@@ -168,9 +170,21 @@ listOf(
     }
 }
 
+// Dibbur anchors read links, line text and final book titles; the commentary side reads their labels.
+project(":generator-common").tasks.matching { it.name == "buildDibburAnchors" }.configureEach {
+    mustRunAfter(":sefariasqlite:generateSefariaSqlite")
+    mustRunAfter(":otzariasqlite:appendOtzaria")
+    mustRunAfter(":otzariasqlite:generateHavroutaLinks")
+    mustRunAfter(":sefariasqlite:renameCategories")
+    mustRunAfter(":sefariasqlite:seedGenerations")
+    mustRunAfter(":sefariasqlite:seedAllMetadata")
+    mustRunAfter(":sefariasqlite:seedBookNotices")
+}
+
 // Commentary-side anchors read the base-side anchors and the full line text, so they follow
 // every link writer and precede buildLineNoteIndex (ordered after them below).
 project(":generator-common").tasks.matching { it.name == "buildCommentarySideAnchors" }.configureEach {
+    mustRunAfter(":generator-common:buildDibburAnchors")
     mustRunAfter(":sefariasqlite:generateSefariaSqlite")
     mustRunAfter(":otzariasqlite:appendOtzaria")
     mustRunAfter(":otzariasqlite:generateHavroutaLinks")

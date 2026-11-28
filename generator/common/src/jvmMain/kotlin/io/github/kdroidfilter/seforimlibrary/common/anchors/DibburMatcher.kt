@@ -1,0 +1,279 @@
+package io.github.kdroidfilter.seforimlibrary.common.anchors
+
+import io.github.kdroidfilter.seforimlibrary.common.visibleUnits
+
+/**
+ * Locates commentary dibburim in a base line, for printed markers that stand after the
+ * quoted words (Tiferet Yisrael's letters in the Mishnah).
+ *
+ * Words are compared on their letters only (points, punctuation and tags ignored). A
+ * plain word also matches across full/defective spelling (ו and י dropped, a final ם/ן
+ * optional) and a leading ה or ו; an abbreviation (`רשב"ג`, `מק"ש`, `וחכ"א`) matches
+ * consecutive words whose openings spell it; a truncated word (`ר'`) matches as a prefix.
+ */
+internal object DibburMatcher {
+
+    /** A base-line word: its letters (finals folded) and visible-char span. */
+    data class Word(val letters: String, val visStart: Int, val visEnd: Int)
+
+    enum class Quality { EXACT, FUZZY }
+
+    data class Match(val firstWord: Int, val lastWord: Int, val visEnd: Int, val quality: Quality)
+
+    sealed interface Token {
+        /** An ordinary word, compared by [skeleton]. */
+        data class Plain(val letters: String) : Token
+
+        /** `ר'`, `חכ'`: the start of one word. */
+        data class Truncated(val letters: String) : Token
+
+        /** `רשב"ג`: [head] split over one or more words, then a word opening with [tail]. */
+        data class Abbreviation(val head: String, val tail: String) : Token
+    }
+
+    private const val FINALS = "ךםןףץ"
+    private const val REGULAR = "כמנפצ"
+    private val CONTINUATION = setOf("כו", "וכו", "וגו", "גו")
+
+    private fun isLetter(c: Char) = c in 'א'..'ת'
+
+    /** Points and cantillation, except maqaf, paseq, sof pasuq and nun hafukha (word breaks). */
+    private fun isMark(c: Char) =
+        c in '֑'..'ׇ' && c != '־' && c != '׀' && c != '׃' && c != '׆'
+
+    private fun isQuote(c: Char) = c == '"' || c == '\'' || c == '״' || c == '׳' || c == '”' || c == '’'
+
+    private fun fold(c: Char): Char = FINALS.indexOf(c).let { if (it >= 0) REGULAR[it] else c }
+
+    /**
+     * The words of [html], skipping a leading "(X) " numbering marker. Offsets are visible
+     * chars ([visibleUnits]); a word's end follows its last letter's points.
+     */
+    fun words(html: String): List<Word> {
+        val units = visibleUnits(html)
+        var i = numberingMarkerEnd(units)
+        val words = ArrayList<Word>()
+        while (i < units.size) {
+            if (!isWordUnit(units[i])) {
+                i++
+                continue
+            }
+            val start = i
+            val letters = StringBuilder()
+            var end = i
+            while (i < units.size && isWordUnit(units[i])) {
+                val c = units[i].single()
+                if (isLetter(c)) {
+                    letters.append(fold(c))
+                    end = i + 1
+                } else if (isMark(c) && letters.isNotEmpty()) {
+                    end = i + 1
+                }
+                i++
+            }
+            if (letters.isNotEmpty()) words += Word(letters.toString(), start, end)
+        }
+        return words
+    }
+
+    private fun isWordUnit(unit: String): Boolean {
+        if (unit.length != 1) return false
+        val c = unit[0]
+        return isLetter(c) || isMark(c) || isQuote(c)
+    }
+
+    private fun numberingMarkerEnd(units: List<String>): Int {
+        var i = 0
+        while (i < units.size && units[i].isBlank()) i++
+        if (i >= units.size || units[i] != "(") return 0
+        val close = (i + 1..minOf(units.size - 1, i + 6)).firstOrNull { units[it] == ")" } ?: return 0
+        if ((i + 1 until close).any { units[it].length != 1 || !isLetter(units[it][0]) }) return 0
+        return close + 1
+    }
+
+    /**
+     * The tokens of a printed dibbur. A continuation marker (`כו'`, `וגו'`) ends it: the
+     * quotation was cut short, so only the words before it are matched.
+     */
+    fun tokens(dibbur: String): List<Token> {
+        val tokens = ArrayList<Token>()
+        for (raw in dibbur.split(' ', '־', '׀', '-', '–', '—')) {
+            val word = raw.filter { isLetter(it) || isQuote(it) }.trimStart { isQuote(it) }
+            val letters = word.filter(::isLetter).map(::fold).joinToString("")
+            if (letters.isEmpty()) continue
+            val lastQuote = word.indexOfLast(::isQuote)
+            val endsWithQuote = lastQuote == word.lastIndex
+            if (endsWithQuote && letters in CONTINUATION) break
+            tokens += when {
+                lastQuote < 0 -> Token.Plain(letters)
+                endsWithQuote -> Token.Truncated(letters)
+                else -> {
+                    val head = word.substring(0, lastQuote).filter(::isLetter).map(::fold).joinToString("")
+                    val tail = word.substring(lastQuote + 1).filter(::isLetter).map(::fold).joinToString("")
+                    if (head.isEmpty()) Token.Plain(letters) else Token.Abbreviation(head, tail)
+                }
+            }
+        }
+        return tokens
+    }
+
+    /**
+     * Spelling-tolerant forms of a word: ו and י dropped, then optionally a word-final ם/ן
+     * (folded to מ/נ), and the same without a leading ה. Forms under two letters are dropped,
+     * so `או` and `אם` never meet.
+     */
+    private val formsCache = HashMap<String, Set<String>>()
+
+    private fun forms(word: String): Set<String> = formsCache.getOrPut(word) { computeForms(word) }
+
+    private fun computeForms(word: String): Set<String> {
+        val result = HashSet<String>(4)
+        for (w in if (word.length > 2 && word[0] == 'ה') listOf(word, word.substring(1)) else listOf(word)) {
+            val s = w.filter { it != 'ו' && it != 'י' }
+            if (s.length >= 2) result += s
+            if (s.length >= 3 && (s.last() == 'מ' || s.last() == 'נ')) result += s.dropLast(1)
+        }
+        return result
+    }
+
+    /** A dibbur may drop the base's leading ו, never add one: `ועולות` is not `עולות`. */
+    private fun plainMatches(token: String, word: String, near: Boolean = false): Boolean {
+        if (token == word) return true
+        if (token.length > 1 && token[0] == 'ו' && word[0] != 'ו') return false
+        return forms(token).any { it in forms(word) } || (near && nearMatch(token, word))
+    }
+
+    /** One letter added, dropped or changed in a skeleton of five or more letters (`ודישתמש`/`ודאשתמש`). */
+    private fun nearMatch(token: String, word: String): Boolean {
+        val a = token.filter { it != 'ו' && it != 'י' }
+        val b = word.filter { it != 'ו' && it != 'י' }
+        if (minOf(a.length, b.length) < 5 || kotlin.math.abs(a.length - b.length) > 1) return false
+        var i = 0
+        while (i < a.length && i < b.length && a[i] == b[i]) i++
+        var j = 0
+        while (j < a.length - i && j < b.length - i && a[a.length - 1 - j] == b[b.length - 1 - j]) j++
+        return a.length - i - j <= 1 && b.length - i - j <= 1
+    }
+
+    /**
+     * End word (exclusive) of each way [token] can consume base words from [from]. A plain
+     * or truncated token takes one word; an abbreviation takes one word per head group and
+     * one for its tail.
+     */
+    private fun consume(token: Token, words: List<Word>, from: Int, near: Boolean = false): List<Int> {
+        if (from >= words.size) return emptyList()
+        val word = words[from].letters
+        return when (token) {
+            is Token.Plain -> if (plainMatches(token.letters, word, near)) listOf(from + 1) else emptyList()
+            is Token.Truncated -> if (word.startsWith(token.letters)) listOf(from + 1) else emptyList()
+            // The base may print the same abbreviation (`אלפ"א`) as one word.
+            is Token.Abbreviation ->
+                if (word == token.head + token.tail) listOf(from + 1) else abbreviationEnds(token, words, from)
+        }
+    }
+
+    private fun abbreviationEnds(token: Token.Abbreviation, words: List<Word>, from: Int): List<Int> {
+        val ends = ArrayList<Int>()
+        fun head(pos: Int, wordIndex: Int) {
+            if (pos == token.head.length) {
+                if (token.tail.isEmpty()) {
+                    ends += wordIndex
+                } else if (wordIndex < words.size && words[wordIndex].letters.startsWith(token.tail)) {
+                    ends += wordIndex + 1
+                }
+                return
+            }
+            if (wordIndex >= words.size) return
+            val word = words[wordIndex].letters
+            var len = 1
+            while (pos + len <= token.head.length && len <= word.length && word[len - 1] == token.head[pos + len - 1]) {
+                head(pos + len, wordIndex + 1)
+                len++
+            }
+        }
+        head(0, from)
+        return ends.distinct().sorted()
+    }
+
+    /** Last base word (exclusive) when all [tokens] match consecutively from [start], else null. */
+    private fun exactAt(tokens: List<Token>, words: List<Word>, start: Int): Int? {
+        fun go(t: Int, w: Int): Int? {
+            if (t == tokens.size) return w
+            for (end in consume(tokens[t], words, w)) go(t + 1, end)?.let { return it }
+            return null
+        }
+        return go(0, start)
+    }
+
+    /**
+     * Last base word (exclusive) of an alignment from [start] that matches the first and last
+     * tokens and spends at most [budget] edits (a word substituted, missing or extra), else null.
+     */
+    private fun fuzzyAt(tokens: List<Token>, words: List<Word>, start: Int, budget: Int): Int? {
+        val first = consume(tokens.first(), words, start, near = true)
+        if (first.isEmpty()) return null
+        var best: Pair<Int, Int>? = null // (cost, end)
+        fun go(t: Int, w: Int, cost: Int) {
+            if (cost > budget) return
+            if (t == tokens.lastIndex) {
+                for (skip in 0..(budget - cost)) {
+                    for (end in consume(tokens[t], words, w + skip, near = true)) {
+                        val total = cost + skip
+                        val cur = best
+                        if (cur == null || total < cur.first || (total == cur.first && end < cur.second)) best = total to end
+                    }
+                }
+                return
+            }
+            for (end in consume(tokens[t], words, w, near = true)) go(t + 1, end, cost)
+            if (w < words.size) {
+                go(t + 1, w + 1, cost + 1) // substituted
+                go(t, w + 1, cost + 1) // extra base word
+            }
+            go(t + 1, w, cost + 1) // word missing from the base
+        }
+        for (end in first) go(1, end, 0)
+        return best?.second
+    }
+
+    /** Edits allowed to a dibbur of [n] tokens; short ones must match exactly. */
+    private fun budgetFor(n: Int) = when {
+        n < 3 -> 0
+        n < 6 -> 1
+        else -> 2
+    }
+
+    /**
+     * Finds each dibbur of [dibburim], in order, in [words]. A dibbur is searched from the
+     * previous match's first word on and must end after it, so a repeated phrase takes its next
+     * occurrence; an exact match anywhere there beats a fuzzy one. Unmatched dibburim are null
+     * and do not move the search.
+     */
+    fun matchInOrder(words: List<Word>, dibburim: List<List<Token>>): List<Match?> {
+        var fromWord = 0
+        var minEnd = 0
+        return dibburim.map { tokens ->
+            if (tokens.isEmpty()) return@map null
+            val match = find(tokens, words, fromWord, minEnd)
+            if (match != null) {
+                fromWord = match.firstWord
+                minEnd = match.lastWord + 2
+            }
+            match
+        }
+    }
+
+    fun find(tokens: List<Token>, words: List<Word>, fromWord: Int = 0, minEnd: Int = 0): Match? {
+        for (start in fromWord until words.size) {
+            val end = exactAt(tokens, words, start) ?: continue
+            if (end > start && end >= minEnd) return Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
+        }
+        val budget = budgetFor(tokens.size)
+        if (budget == 0) return null
+        for (start in fromWord until words.size) {
+            val end = fuzzyAt(tokens, words, start, budget) ?: continue
+            if (end > start && end >= minEnd) return Match(start, end - 1, words[end - 1].visEnd, Quality.FUZZY)
+        }
+        return null
+    }
+}
