@@ -73,7 +73,7 @@ def parse_args(argv=None):
     ap.add_argument("--parity-samples", type=int, default=1000,
                     help=f"texts in the parity certificate, golden texts included (at least {vector_shard.PARITY_MIN_SAMPLES})")
     ap.add_argument("--parity-procs", type=int, default=0, help="ONNX Runtime reference processes (default: CPUs, at most 16)")
-    ap.add_argument("--model-kind", default="meivin", choices=("meivin", "pardesqa491"))
+    ap.add_argument("--model-kind", default="meivin", choices=("meivin", "pardesqa491", "berelqa387"))
     ap.add_argument("--cpu-procs", type=int, default=8, help="persistent exact ONNX CPU processes for compact Pardes")
     ap.add_argument("--cpu-threads", type=int, default=2, help="intra-op threads per exact ONNX CPU process")
     ap.add_argument("--audit-tokens", action="store_true",
@@ -176,9 +176,15 @@ def main(argv=None) -> int:
     import reference
     import torch_bert
     torch.backends.cuda.matmul.allow_tf32 = False
-    cap = MAX_TOKENS
+    cap = 512 if a.model_kind == "berelqa387" else MAX_TOKENS
     tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), cap)
-    model = torch_bert.MeivinTorch(torch_bert.load_weights(graph), mode=a.mode, device=a.device)
+    if a.model_kind == "berelqa387":
+        if plan["model"]["family_id"] != "otzaria/BEREL-QA387-native768":
+            raise vector_shard.ContractError("BEREL requires its isolated native768 family")
+        import torch_berel
+        model = torch_berel.create(graph, mode=a.mode, device=a.device)
+    else:
+        model = torch_bert.MeivinTorch(torch_bert.load_weights(graph), mode=a.mode, device=a.device)
     model_package.check_family(root, a.graph, plan["model"], package, model.dim, POOLING, cap)
     log(f"package {package['checksum'][:12]} ({package['quantization']}) holds the family's tokenizer, "
         f"width {model.dim}, pooling {POOLING}, cap {cap}")

@@ -126,10 +126,11 @@ if [ -n "$RESUME" ]; then
   if [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = meivin-qa491-complete-notes-onnx ]; then
     [[ "$MODE" = dry-run || "$MODE" = base ]] || { echo "::error::complete-notes recovery supports dry-run or base"; exit 64; }
   else
-    [ "$MODE" = base ] && [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = pardesqa491-windows-onnx ] \
-      || { echo "::error::--resume supports only compact Pardes in mode base, or complete-notes in dry-run/base"; exit 64; }
+    [ "$MODE" = base ] && [ "${#NAMES[@]}" -eq 1 ] && [[ "${NAMES[0]}" = pardesqa491-windows-onnx || "${NAMES[0]}" = berel-qa387-windows-onnx ]] \
+      || { echo "::error::--resume supports compact Pardes/BEREL in mode base, or complete-notes in dry-run/base"; exit 64; }
   fi
 fi
+WAREHOUSE_ROOT=${VECTORS_WAREHOUSE_ROOT:-$STATE/warehouse}
 VERSION=${TAG#v}; VERSION=${VERSION%%-*}
 COMPLETE_NOTES=""
 if [[ " ${NAMES[*]} " == *" meivin-qa491-complete-notes-onnx "* ]]; then
@@ -155,6 +156,10 @@ endgroup() { if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::endgroup::"; fi; 
 die() { echo "::error::$*"; exit 1; }
 need_free_space() {
   local free_kb
+  if [ "${VECTORS_SYSTEM_FREE_GB:-0}" -gt 0 ]; then
+    free_kb=$(df -Pk /mnt/c | awk 'NR==2 {print $4}')
+    [ "$free_kb" -ge $((VECTORS_SYSTEM_FREE_GB * 1024 * 1024)) ] || die "system C volume has insufficient headroom; all candidate work retained"
+  fi
   free_kb=$(df -Pk "$STATE" | awk 'NR==2 {print $4}')
   [ "$free_kb" -ge $((MIN_FREE_GB * 1024 * 1024)) ] || die "only $((free_kb / 1024 / 1024)) GiB free on $STATE, fewer than $MIN_FREE_GB"
   # ext4's virtual capacity does not include the Windows volume that hosts its
@@ -187,7 +192,7 @@ canonical "$STATE" state_path
 contains "$work_path" "$state_path" && die "--work $WORK contains the persistent state $STATE"
 # Scratch may be a child of state (the default), but must be disjoint from everything kept
 # across builds, including symlinked caches and custom tool paths outside state.
-PERSISTENT=("$STATE/bin" "$STATE/venv" "$STATE/model-cache" "$STATE/warehouse"
+PERSISTENT=("$STATE/bin" "$STATE/venv" "$STATE/model-cache" "$STATE/warehouse" "$WAREHOUSE_ROOT"
   "$LEDGERS" "$LEDGERS.next" "$LEDGERS.prev" "$LEDGERS.migrating" "$STATE/.lock" "$CLI" "$EXPORT" "$VALIDATE" "$PY")
 # gh and zstd may be command names, or overridden executable paths.
 for tool in "$GH" "$ZSTD"; do case "$tool" in */*) PERSISTENT+=("$tool");; esac; done
@@ -246,7 +251,7 @@ need_free_space
 # directory holding files but no warehouse.json is neither, and --create would empty it.
 for name in "${NAMES[@]}"; do
   select_model_profile "$name"
-  warehouse=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
+  warehouse=$WAREHOUSE_ROOT/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
   if [ ! -f "$warehouse/warehouse.json" ] && [ -n "$(ls -A "$warehouse" 2>/dev/null)" ]; then
     die "$warehouse holds files but no warehouse.json: it is not a warehouse (move it aside to start a new one)"
   fi
@@ -281,9 +286,9 @@ if [ "$MODE" != dry-run ]; then
   echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
   echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
 fi
-if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]] \
+if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* || " ${NAMES[*]} " == *" berel-qa387-windows-onnx "* ]] \
   && [ -d "$WORK" ] && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-  [ -n "$RESUME" ] || die "retained compact Pardes work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
+  [ -n "$RESUME" ] || die "retained candidate vector work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
 fi
 if [ -n "$COMPLETE_NOTES" ] && [ -d "$WORK" ] \
   && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
@@ -292,10 +297,11 @@ fi
 if [ -n "$RESUME" ]; then
   select_model_profile "${NAMES[0]}"
   recovery_helper=resume_compact.py; recovery_args=()
+  if [ "${NAMES[0]}" = berel-qa387-windows-onnx ]; then recovery_helper=resume_berel.py; fi
   if [ -n "$COMPLETE_NOTES" ]; then recovery_helper=resume_complete_notes.py; recovery_args=(--cli "$CLI"); fi
   "$PY" "$HERE/$recovery_helper" --work "$WORK" --tag "$TAG" \
     --model "$STATE/bin/families/${NAMES[0]}/model.json" --package "$PASSAGE_PACKAGE_CHECKSUM" \
-    --window "${MODEL_EMBED_WINDOW:-$EMBED_WINDOW}" --warehouse "$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}" \
+    --window "${MODEL_EMBED_WINDOW:-$EMBED_WINDOW}" --warehouse "$WAREHOUSE_ROOT/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}" \
     ${recovery_args[@]+"${recovery_args[@]}"}
   select_model_profile ""
 else
@@ -321,7 +327,7 @@ echo "$CREATED" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' || die "could not read
 checked_warehouses=" "
 for name in "${NAMES[@]}"; do
   select_model_profile "$name"
-  warehouse=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
+  warehouse=$WAREHOUSE_ROOT/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
   [[ "$checked_warehouses" != *" $warehouse "* ]] || continue
   checked_warehouses="$checked_warehouses$warehouse "
   if [ -f "$warehouse/warehouse.json" ]; then
@@ -673,7 +679,9 @@ publish() {  # <release tag> <title> <notes file> <prerelease> <file>...: a draf
   actual=$("$GH" release view "$tag" --repo "$REPO" --json assets --jq '.assets[] | "\(.name)\t\(.size)"' | sort) \
     || publish_failed "could not list the assets of the draft $tag; it stays a draft"
   [ "$actual" = "$expected" ] || publish_failed "the draft $tag does not hold the files built (expected: $(printf '%s' "$expected" | tr '\t\n' '  '); found: $(printf '%s' "$actual" | tr '\t\n' '  ')); it stays a draft"
-  "$GH" release edit "$tag" --repo "$REPO" --draft=false --latest=false
+  if [ "${LIBRARY_VECTORS_DRAFT:-false}" != true ]; then
+    "$GH" release edit "$tag" --repo "$REPO" --draft=false --latest=false
+  fi
 }
 publish_failed() { echo "::${PUBLISH_LEVEL:-error}::$*"; exit 1; }
 
@@ -690,7 +698,7 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
 build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or "">: steps 2 to 7 of one family, in a subshell of its own
   local name=$1 prefix=$2 codec=$3 threshold=$4
   select_model_profile "$name"
-  local WAREHOUSE=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
+  local WAREHOUSE=$WAREHOUSE_ROOT/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
   local CACHE_POLICY=()
   [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
   local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor
@@ -756,13 +764,13 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
       active_embed_window=${MODEL_EMBED_WINDOW:-$EMBED_WINDOW}
       skip=0; n=0
       while [ "$skip" -lt "$TO_EMBED" ]; do
-        if [ "$name" = pardesqa491-windows-onnx ]; then need_free_space; fi
+        if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ]; then need_free_space; fi
         shard="$FW/shards/$(printf 's%03d' "$n")"
         if [ -n "$RESUME" ] && [ -f "$shard/shard-manifest.json" ]; then
           echo "resume: keeping verified shard $(basename "$shard") ($skip onward), no inference"
           skip=$((skip + active_embed_window)); n=$((n + 1)); continue
         fi
-        "$PY" "$HERE/embed_worker.py" --device "${MODEL_DEVICE:-cuda}" --cpu-procs "$CPU_PROCESSES" --cpu-threads "$CPU_THREADS" --chunk "${MODEL_WRITE_CHUNK:-65536}" --model-kind "${MODEL_WORKER_KIND:-meivin}" --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" --plan "$PLAN" --out "$FW/shards/$(printf 's%03d' "$n")" \
+        "$PY" "$HERE/embed_worker.py" --device "${MODEL_DEVICE:-cuda}" --cpu-procs "$CPU_PROCESSES" --cpu-threads "$CPU_THREADS" --chunk "${MODEL_WRITE_CHUNK:-65536}" --mode "${MODEL_MODE:-mixed}" --model-kind "${MODEL_WORKER_KIND:-meivin}" --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" --plan "$PLAN" --out "$FW/shards/$(printf 's%03d' "$n")" \
           --skip "$skip" --take "$active_embed_window" --cache "$STATE/model-cache" \
           --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --graph "$MODEL_GRAPH" --remote-graph "${MODEL_REMOTE_GRAPH:-}" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"} ${TOKEN_AUDIT[@]+"${TOKEN_AUDIT[@]}"}
         skip=$((skip + active_embed_window)); n=$((n + 1))
@@ -770,12 +778,12 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     fi
     endgroup
     group "4 warehouse ($name): add the shards, held to the plan"
-    if [ "$name" = pardesqa491-windows-onnx ]; then need_free_space; fi
+    if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ]; then need_free_space; fi
     CREATE=()
     [ -z "$FRESH" ] || CREATE=(--create --model "$FAMILY" --passage-quantization "$PASSAGE_QUANTIZATION")
     "$CLI" warehouse-add --warehouse "$WAREHOUSE" ${CREATE[@]+"${CREATE[@]}"} --plan "$PLAN" --shards "$FW/shards"
     # Keep compact shards even after import; a recovery must never destroy completed work.
-    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx ]] || rm -rf "$FW/shards"
+    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx ]] || rm -rf "$FW/shards"
     endgroup
   fi
 
@@ -849,7 +857,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
 
   if [ "$MODE" = dry-run ]; then
     # Kept for inspection: the plan, the release, the files and the logs; the rest (the validator's set) goes.
-    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx ]] || find "$FW" -mindepth 1 -maxdepth 1 ! -name plan ! -name release ! -name files ! -name '*.log' ! -name rotation.bin -exec rm -rf {} +
+    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx ]] || find "$FW" -mindepth 1 -maxdepth 1 ! -name plan ! -name release ! -name files ! -name '*.log' ! -name rotation.bin -exec rm -rf {} +
     echo "dry run: built and verified $STEM ($name); nothing published, the ledger is not persisted; $(du -sh "$FW" | cut -f1) kept in $FW"
     return 0
   fi
@@ -880,6 +888,11 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
     "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
   endgroup
+
+  if [ "${LIBRARY_VECTORS_DRAFT:-false}" = true ]; then
+    echo "Verified vector draft $RELEASE_TAG uploaded; retaining warehouse, shards and assembled release. No published ledger or delta."
+    return 0
+  fi
 
   group "persist the ledger of $TAG ($name)"
   LEDGER=$LEDGERS/$ID8
@@ -992,7 +1005,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     fi
     endgroup
   fi
-  [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx ]] || rm -rf "$FW"
+  [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx ]] || rm -rf "$FW"
 }
 
 PUBLISHED=()
@@ -1007,7 +1020,7 @@ for i in "${!NAMES[@]}"; do
   fi
   [ "$MODE" = dry-run ] || PUBLISHED+=("${PREFIXES[$i]}-$TAG")
 done
-if [ "$MODE" = dry-run ] || [ -n "$COMPLETE_NOTES" ] || [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]]; then
+if [ "${LIBRARY_VECTORS_DRAFT:-false}" = true ] || [ "$MODE" = dry-run ] || [ -n "$COMPLETE_NOTES" ] || [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* || " ${NAMES[*]} " == *" berel-qa387-windows-onnx "* ]]; then
   echo "work directory kept: $WORK"
 else
   rm -rf "$WORK"

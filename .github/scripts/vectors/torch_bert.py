@@ -112,10 +112,11 @@ class MeivinTorch:
             L["ln1"] = tuple(t(x) for x in layer["ln1"])
             L["ln2"] = tuple(t(x) for x in layer["ln2"])
             self.layers.append(L)
-        self.proj = {"w": t(W["proj"])}
-        self.proj["wh"] = self.proj["w"].half()
-        self.proj_ln = tuple(t(x) for x in W["proj_ln"])
-        self.dim = self.proj["w"].shape[1]
+        self.proj = {"w": t(W["proj"])} if W.get("proj") is not None else None
+        if self.proj is not None:
+            self.proj["wh"] = self.proj["w"].half()
+        self.proj_ln = tuple(t(x) for x in W["proj_ln"]) if self.proj is not None else None
+        self.dim = self.proj["w"].shape[1] if self.proj is not None else self.hidden
 
     def _mm(self, x2, p):
         if self.mode == "mixed":
@@ -152,8 +153,10 @@ class MeivinTorch:
             x2 = torch.nn.functional.layer_norm(o, (D,), *Lp["ln2"], eps=1e-12)
         m = maskb.to(torch.float32)[:, :, None]
         pooled = (x2.view(B, L, D) * m).sum(1) / torch.clamp(m.sum(1), min=1.0)
-        pr = self._mm(pooled, self.proj)
-        pr = torch.nn.functional.layer_norm(pr, (self.dim,), *self.proj_ln, eps=1e-5)
+        pr = pooled
+        if self.proj is not None:
+            pr = self._mm(pooled, self.proj)
+            pr = torch.nn.functional.layer_norm(pr, (self.dim,), *self.proj_ln, eps=1e-5)
         n = torch.linalg.vector_norm(pr, dim=1, keepdim=True)
         return pr / torch.clamp(n, min=1e-12)
 

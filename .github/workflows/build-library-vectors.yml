@@ -49,6 +49,7 @@ on:
           - meivin-qa491-onnx
           - meivin-qa491-windows-onnx
           - pardesqa491-windows-onnx
+          - berel-qa387-windows-onnx
       resume:
         description: 'Resume retained Pardes embedding (base); verify and reuse completed vectors'
         type: boolean
@@ -71,7 +72,7 @@ jobs:
     # Recovery already has its verified inputs on the local build machine. Do not
     # make it wait for a GitHub-hosted slot before it can reach that idle machine.
     # This step uses shell/gh only; it does not check out or run repository code.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.resume && fromJSON('["self-hosted","otzaria-db","amd-gpu"]') || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && (inputs.resume || inputs.family == 'berel-qa387-windows-onnx') && fromJSON('["self-hosted","otzaria-db","amd-gpu"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       proceed: ${{ steps.classify.outputs.proceed }}
@@ -162,14 +163,19 @@ jobs:
     # they are few (CPU_EMBED_MAX in pins.env). The windows family's first build embeds ~3.2M
     # texts (about an hour more); if it ever outlasts this bound, a dry run of it alone fills the warehouse.
     # Publishing each family runs ~1.5 h even with nothing to embed; v40 hit the old 6 h bound.
-    timeout-minutes: ${{ inputs.family == 'pardesqa491-windows-onnx' && 4320 || 720 }}
+    timeout-minutes: ${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'berel-qa387-windows-onnx') && 4320 || 720 }}
     env:
       GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       OTZARIA_HF_TOKEN: ${{ secrets.OTZARIA_HF_TOKEN }}
       RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
       MODE: ${{ needs.gate.outputs.mode }}
+      HSA_ENABLE_DXG_DETECTION: '1'
       FAMILY: ${{ inputs.family }}
       RESUME: ${{ inputs.resume }}
+      VECTORS_WAREHOUSE_ROOT: ${{ inputs.family == 'berel-qa387-windows-onnx' && '/mnt/d/OtzariaExperiments/berel_publication_v1/warehouse' || '' }}
+      VECTORS_HOST_FREE_PATH: ${{ inputs.family == 'berel-qa387-windows-onnx' && '/mnt/d' || '' }}
+      VECTORS_SYSTEM_FREE_GB: ${{ inputs.family == 'berel-qa387-windows-onnx' && '15' || '0' }}
+      LIBRARY_VECTORS_DRAFT: ${{ inputs.family == 'berel-qa387-windows-onnx' && 'true' || 'false' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
@@ -182,7 +188,15 @@ jobs:
       - name: Bring the build machine to the pins
         run: |
           [ ! -d "$HOME/.cargo/bin" ] || export PATH="$HOME/.cargo/bin:$PATH"
+          if [ "${FAMILY:-all}" = berel-qa387-windows-onnx ]; then
+            test "$(df -Pk /mnt/c | awk 'NR==2 {print $4}')" -ge 15728640
+          fi
           bash .github/scripts/vectors/bootstrap_runner.sh
+
+      - name: Seed verified BEREL draft packages
+        if: inputs.family == 'berel-qa387-windows-onnx'
+        run: |
+          "$HOME/otzaria-vectors/venv/bin/python" .github/scripts/vectors/seed_berel_draft.py --cache "$HOME/otzaria-vectors/model-cache"
 
       - name: Build the vectors
         run: |
@@ -190,6 +204,9 @@ jobs:
           if [ "${FAMILY:-all}" = pardesqa491-windows-onnx ]; then
             # A new model gets its own scratch tree; preserve the cancelled P107 shards.
             WORK_ARGS=(--work "$HOME/otzaria-vectors/work/$RELEASE_TAG-pardesqa491-int8-v1")
+          fi
+          if [ "${FAMILY:-all}" = berel-qa387-windows-onnx ]; then
+            WORK_ARGS=(--work "/mnt/d/OtzariaExperiments/berel_publication_v1/work/$RELEASE_TAG")
           fi
           if [ "${RESUME:-false}" = true ]; then WORK_ARGS+=(--resume); fi
           bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" --family "${FAMILY:-all}" --repo "$GITHUB_REPOSITORY" "${WORK_ARGS[@]}"

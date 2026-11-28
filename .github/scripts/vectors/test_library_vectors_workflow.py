@@ -95,6 +95,7 @@ G6_FLOORS["meivin-round2-windows-onnx"] = ("0.97", "0.97")
 ROTATION_KEY = f"{FAMILIES[1][0]}.fp32-4a4a2ae8"   # the windows family's rotation, fitted on the stub warehouse
 CHUNKING_IDENTITY = {"meivin-round2-onnx": 2685558872390372738, "meivin-round2-windows-onnx": 320260894818558297}
 CHUNKING_IDENTITY.update({"meivin-qa491-onnx": 2685558872390372738, "meivin-qa491-windows-onnx": 320260894818558297})
+CHUNKING_IDENTITY["berel-qa387-windows-onnx"] = 14986947946731269408
 CHUNKING_IDENTITY["pardesqa491-windows-onnx"] = 13334152532150206612
 CHUNKING_IDENTITY["meivin-qa491-complete-notes-onnx"] = 12470596585207933847
 
@@ -215,7 +216,7 @@ class Workflow(unittest.TestCase):
 
     def test_only_manual_recovery_can_run_the_gate_on_the_local_runner(self):
         self.assertEqual(self.gate["runs-on"],
-                         "${{ github.event_name == 'workflow_dispatch' && inputs.resume && "
+                         "${{ github.event_name == 'workflow_dispatch' && (inputs.resume || inputs.family == 'berel-qa387-windows-onnx') && "
                          "fromJSON('[\"self-hosted\",\"otzaria-db\",\"amd-gpu\"]') || 'ubuntu-latest' }}")
         self.assertFalse(any("uses" in step for step in self.gate["steps"]))
         self.assertEqual(self.gate["timeout-minutes"], 5)
@@ -247,16 +248,16 @@ class Workflow(unittest.TestCase):
         for name, job in self.doc["jobs"].items():
             if name == "vectors":
                 self.assertEqual(job.get("timeout-minutes"),
-                                 "${{ inputs.family == 'pardesqa491-windows-onnx' && 4320 || 720 }}")
+                                 "${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'berel-qa387-windows-onnx') && 4320 || 720 }}")
             else:
                 self.assertIsInstance(job.get("timeout-minutes"), int, name)
 
     def test_the_workflow_is_thin_and_the_driver_does_the_work(self):
         runs = [s for s in self.job["steps"] if "run" in s]
-        self.assertEqual(len(runs), 2)
+        self.assertEqual(len(runs), 3)
         # a changed pin is built on the machine before the driver's preflight checks it
         self.assertIn("bash .github/scripts/vectors/bootstrap_runner.sh", runs[0]["run"])
-        self.assertIn("bash .github/scripts/vectors/build_library_vectors.sh", runs[1]["run"])
+        self.assertIn("bash .github/scripts/vectors/build_library_vectors.sh", runs[2]["run"])
         self.assertTrue(DRIVER.exists() and os.access(DRIVER, os.X_OK))
 
     def test_untrusted_values_never_reach_the_shell_as_expressions(self):
@@ -333,7 +334,7 @@ printf '%s %s %s %s %s\\n' "$PASSAGE_PACKAGE_CHECKSUM" "$QUERY_GRAPH" "$MODEL_RE
     def test_the_family_released_applications_install_is_built_first_under_its_own_tag(self):
         self.assertEqual(CONFIGURED_FAMILIES, [("meivin-qa491-onnx", "vectors-qa491"),
                                     ("meivin-qa491-windows-onnx", "vectors-qa491-windows")])
-        self.assertEqual(OPT_IN_FAMILIES, [("pardesqa491-windows-onnx", "vectors-pardesqa491-windows")])
+        self.assertEqual(OPT_IN_FAMILIES, [("pardesqa491-windows-onnx", "vectors-pardesqa491-windows"), ("berel-qa387-windows-onnx", "vectors-berel-qa387-windows")])
         self.assertEqual(len({name for name, _ in CONFIGURED_FAMILIES}), len(CONFIGURED_FAMILIES))
         for _, prefix in CONFIGURED_FAMILIES[1:]:
             self.assertIsNone(re.match(r"^v(\d+)-", f"{prefix}-{TAG}"))
@@ -738,6 +739,8 @@ class Driver(unittest.TestCase):
             model = {"family_id": "stub", "chunking_identity": CHUNKING_IDENTITY[name]}
             if name.startswith("meivin-qa491"):
                 model["passage_package_checksum"] = "5f80c47d3310a21fcc0c2f541fbb5732ba254555ef45afc2712cab63c8a33059"
+            if name == "berel-qa387-windows-onnx":
+                model["passage_package_checksum"] = "d99d06edc2064ff75d7ebdfd9d0900b6fc610edc23b734547c456bca9eb5e7f3"
             if name == "pardesqa491-windows-onnx":
                 model["passage_package_checksum"] = "edb0b74909ef0ae63ddaa1f47e909c18dc1584908a926471636f759e2de43365"
                 model["passage_quantization"] = "int8"
@@ -970,7 +973,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
     def test_resume_rejects_other_families_before_preflight(self):
         p, calls = self.run_driver(mode="base", args=("--family", LEGACY, "--resume"))
         self.assertEqual(p.returncode, 64)
-        self.assertIn("--resume supports only compact Pardes", p.stdout)
+        self.assertIn("--resume supports compact Pardes/BEREL", p.stdout)
         self.assertFalse(calls)
 
     def test_qa491_uses_a_fresh_package_warehouse_and_cache_only(self):
@@ -1409,6 +1412,31 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
                          sorted([self.id8(n) for n, _ in FAMILIES] + ["rotations"]))
         self.assertFalse((self.state / "work" / TAG).exists())
 
+    def test_berel_keeps_full_gpu_work_and_draft_on_external_storage(self):
+        name = "berel-qa387-windows-onnx"
+        warehouse = self.root / "external-warehouse"
+        p, calls = self.run_driver(mode="base", TO_EMBED=100000, args=("--family", name),
+                                   VECTORS_WAREHOUSE_ROOT=warehouse, LIBRARY_VECTORS_DRAFT="true")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        workers = [c for c in calls if "embed_worker.py" in c]
+        self.assertTrue(workers)
+        self.assertTrue(all("--model-kind berelqa387" in c and "--mode fp32" in c for c in workers))
+        self.assertTrue(any(str(warehouse) in c and "warehouse-add" in c for c in calls))
+        work = self.state / "work" / TAG / name
+        self.assertTrue((work / "shards/s000/shard-manifest.json").is_file())
+        self.assertTrue((work / "release/segment.oxv").is_file())
+        self.assertFalse(any("gh release edit" in c for c in calls))
+        self.assertFalse(list((self.state / "ledger").rglob("published.json")))
+
+    def test_requested_draft_is_never_promoted_or_used_as_published_ledger(self):
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_DRAFT="true")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(any("gh release create" in c for c in calls))
+        self.assertTrue(any("gh release upload" in c for c in calls))
+        self.assertFalse(any("gh release edit" in c for c in calls))
+        self.assertFalse(list((self.state / "ledger").rglob("published.json")))
+        self.assertTrue((self.state / "work" / TAG).is_dir())
+
     def test_a_publish_is_a_prerelease_unless_the_variable_says_false(self):
         for value, flag in ((None, "--prerelease=true"), ("", "--prerelease=true"), ("true", "--prerelease=true"),
                             ("false", "--prerelease=false")):
@@ -1827,7 +1855,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         (df / "df").chmod(0o755)
         path = os.pathsep.join([str(df), str(self.root / "net"), os.environ["PATH"]])
         p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_MIN_FREE_GB=1,
-                                   DF_COUNT=self.root / "df-count", DF_FREE_KB="2000000 2000000 10")
+                                   DF_COUNT=self.root / "df-count", DF_FREE_KB=("2000000 2000000 2000000 2000000 10" if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower() else "2000000 2000000 10"))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("::error::only 0 GiB free on", p.stdout)
         self.assertIn(f"vectors-{TAG} stay published", p.stdout)
@@ -2387,7 +2415,7 @@ if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <des
   url=${@: -2:1}; dest=${@: -1}
   mkdir -p "$dest"
   case "$url" in *otzaria-semantic-search*)
-    for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx; do
+    for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx berel-qa387-windows-onnx; do
       mkdir -p "$dest/config/models/$family"
       echo "{\"family_id\":\"$family\"}" > "$dest/config/models/$family/model.json"
       echo '{"chunking_version":1}' > "$dest/config/models/$family/chunking.json"
