@@ -626,7 +626,7 @@ internal class SefariaBookPayloadReader(
         bookEnTitle: String,
     ): Set<String> {
         if (built.titleSegmentHeadingLines.isEmpty()) return emptySet()
-        val titlesByLine = built.headings.associate { it.lineIndex to it.title }
+        val titlesByLine = built.headings.associate { it.lineIndex to (it.keyTitleOverride ?: it.title) }
         val candidates = buildMap {
             built.refs.forEach { ref ->
                 val index = ref.lineIndex - 1
@@ -825,6 +825,7 @@ internal class SefariaBookPayloadReader(
                     titleSegmentHeadings = if (foldTitleSegments) titleSegmentHeadings else null,
                     preservedTitleRefs = preservedTitleRefs,
                     foldedSectionTitleRefs = foldedSectionTitleRefs,
+                    headingSectionNames = headingSectionNames(node, bookEnTitle, sectionNames),
                 )
                 recordParagraphLines(node, firstRefIndex)
                 if (empty) {
@@ -999,6 +1000,7 @@ internal class SefariaBookPayloadReader(
         titleSegmentHeadings: MutableMap<Int, Int>? = null,
         preservedTitleRefs: Set<String> = emptySet(),
         foldedSectionTitleRefs: MutableSet<String>? = null,
+        headingSectionNames: List<String?> = sectionNames,
     ) {
         // Leaf when depth reached zero, OR when the data is shallower than the
         // schema declares (e.g. Keter Malkhut: schema says depth=2 but most
@@ -1185,10 +1187,13 @@ internal class SefariaBookPayloadReader(
                     3 -> "<h4>" to "</h4>"
                     else -> "<h5>" to "</h5>"
                 }
-                val title = sectionName?.let { "$it $letter" } ?: letter
+                val sourceTitle = sectionName?.let { "$it $letter" } ?: letter
+                val headingName = headingSectionNames.getOrElse(index) { sectionName }
+                val title = headingName?.let { "$it $letter" } ?: letter
                 val legacy = if (currentAddressType == "Talmud") null else legacyThousandsGematria(idx + 1)
-                if (lineKeyHashOverrides != null && legacy != null) {
-                    val oldTitle = sectionName?.let { "$it $legacy" } ?: legacy
+                if (lineKeyHashOverrides != null && (legacy != null || title != sourceTitle)) {
+                    val oldLetter = legacy ?: letter
+                    val oldTitle = sectionName?.let { "$it $oldLetter" } ?: oldLetter
                     lineKeyHashOverrides[output.size] =
                         IdAllocatorBindings.lineNaturalKeyHash("${tag.first}$oldTitle${tag.second}")
                 }
@@ -1196,9 +1201,10 @@ internal class SefariaBookPayloadReader(
                 headings += Heading(
                     title = title,
                     level = level,
-                    lineIndex = output.size - 1
+                    lineIndex = output.size - 1,
+                    keyTitleOverride = sourceTitle.takeIf { it != title },
                 )
-                sectionTitle = title
+                sectionTitle = sourceTitle
             }
 
             // Paragraph/ref offset from index_offsets_by_depth (Zohar-style):
@@ -1239,6 +1245,7 @@ internal class SefariaBookPayloadReader(
                 titleSegmentHeadings = titleSegmentHeadings,
                 preservedTitleRefs = preservedTitleRefs,
                 foldedSectionTitleRefs = foldedSectionTitleRefs,
+                headingSectionNames = headingSectionNames,
             )
             val firstRef = refEntries.getOrNull(refCountBefore)
             if (sectionTitle != null && titleSegmentHeadings != null && lineCountBefore < output.size &&
@@ -1322,6 +1329,18 @@ internal class SefariaBookPayloadReader(
                 if (enVal.isEmpty()) "" else mapSectionNameToHebrew(enVal)
             }
         }
+    }
+
+    private fun headingSectionNames(node: JsonObject, bookEnTitle: String, sourceNames: List<String?>): List<String?> {
+        if (bookEnTitle != "Siftei Kohen on Shulchan Arukh, Yoreh De'ah" &&
+            bookEnTitle != "Siftei Kohen on Shulchan Arukh, Choshen Mishpat") return sourceNames
+        if (node["key"]?.stringOrNull() != "default" || node["depth"]?.jsonPrimitive?.intOrNull != 3) return sourceNames
+        val englishNames = node["sectionNames"]?.jsonArray?.map { it.jsonPrimitive.contentOrNull }
+        if (englishNames != listOf("Siman", "Seif", "Paragraph") || sourceNames != listOf("סימן", "סעיף", "פסקה")) {
+            return sourceNames
+        }
+        // These are the commentary's own numbers; base se'if groups come from COMMENTARY links.
+        return listOf("סימן", "סעיף קטן", "פסקה")
     }
 
     private fun selectNodeText(node: JsonObject, text: JsonElement?): JsonElement? {

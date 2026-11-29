@@ -358,6 +358,8 @@ internal data class Heading(
     val lineIndex: Int,
     // TOC natural keys predate empty-heading removal and include this position.
     val keyLineIndex: Int = lineIndex,
+    // A display correction must not re-key this heading or its descendants.
+    val keyTitleOverride: String? = null,
 )
 
 /** A removed line's old key inputs; retained only for occurrence accounting. */
