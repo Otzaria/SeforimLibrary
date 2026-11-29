@@ -44,7 +44,7 @@ import kotlin.system.exitProcess
  * it, so existing entry ids never shift (entry ids are positional).
  * A book that already has a Seifim structure is skipped, so the task is
  * idempotent; so is a book whose main TOC already carries se'if headings under
- * its simanim (Shach) — a synthesized copy would only duplicate them.
+ * its simanim — a synthesized copy would only duplicate them.
  *
  * All writes run on one JDBC connection in a single transaction with batched
  * statements — the line_alt_toc map alone is hundreds of thousands of rows,
@@ -681,7 +681,7 @@ private fun readTocHeadingRows(conn: Connection, bookId: Long): List<SeifimHeadi
 
 /**
  * The siman headings and their structural ancestors, or null when the book's
- * main TOC already breaks simanim into se'ifim (Shach, Taz on Yoreh De'ah) —
+ * main TOC already breaks simanim into se'ifim (e.g. Taz on Yoreh De'ah) —
  * the reader would then show "סעיף ג" twice, once per structure, pointing at
  * adjacent lines. Lower-level headings such as "סעיף קטן א" are content inside
  * the new se'if group, not containers above it.

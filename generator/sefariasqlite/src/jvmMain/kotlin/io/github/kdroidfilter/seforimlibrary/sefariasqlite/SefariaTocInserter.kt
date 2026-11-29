@@ -42,7 +42,8 @@ internal class SefariaTocInserter(
             // sharing the same title under the same parent (legit in Sefaria's
             // sources) resolve to distinct stable tocEntry ids. Compaction of
             // empty schema headings must not change these keys.
-            ancestorPathStack.addLast(textId)
+            val keyTextId = h.keyTitleOverride?.let { bindings.upsertTocText(it) } ?: textId
+            ancestorPathStack.addLast(keyTextId)
             val ancestorPath = ancestorPathStack.joinToString("/") + "@${h.keyLineIndex}"
             val entry = bindings.assignTocEntryId(
                 TocEntry(
