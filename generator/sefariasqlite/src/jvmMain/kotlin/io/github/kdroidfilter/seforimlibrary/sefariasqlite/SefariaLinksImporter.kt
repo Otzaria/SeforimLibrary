@@ -233,9 +233,16 @@ internal class SefariaLinksImporter(
                         if (row.isEmpty()) continue
                         val conn = row.getOrNull(idxConn)?.trim().orEmpty()
                         if (!conn.equals("commentary", ignoreCase = true)) continue
-                        val c1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
-                        val c2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
-                        if (c1.isEmpty() || c2.isEmpty()) continue
+                        val originalC1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
+                        val originalC2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
+                        val correction = correctKnownSefariaLinkCitations(
+                            ConnectionType.COMMENTARY, originalC1, originalC2,
+                        )
+                        val c1 = correction?.citation1 ?: originalC1
+                        val c2 = correction?.citation2 ?: originalC2
+                        if (c1.isEmpty() || c2.isEmpty() ||
+                            correction != null && !correction.hasExactEndpoints(refsByCanonical)
+                        ) continue
                         val tok1 = topLevelAddressToken(c1)
                         val tok2 = topLevelAddressToken(c2)
                         if (!tok1.matches(DAF_TOKEN_REGEX) || !tok2.matches(DAF_TOKEN_REGEX)) continue
@@ -452,9 +459,16 @@ internal class SefariaLinksImporter(
                 // rowsRead counts EVERY parsed data row, before any skip —
                 // empty-citation rows are read AND dropped.
                 rowsReadByType.bump(csvConnectionType)
-                val c1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
-                val c2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
-                if (c1.isEmpty() || c2.isEmpty()) {
+                val originalC1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
+                val originalC2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
+                val correction = correctKnownSefariaLinkCitations(
+                    csvConnectionType, originalC1, originalC2,
+                )
+                val c1 = correction?.citation1 ?: originalC1
+                val c2 = correction?.citation2 ?: originalC2
+                if (c1.isEmpty() || c2.isEmpty() ||
+                    correction != null && !correction.hasExactEndpoints(refsByCanonical)
+                ) {
                     rowsDroppedByType.bump(csvConnectionType)
                     continue
                 }
@@ -465,10 +479,14 @@ internal class SefariaLinksImporter(
                 // resolved line.
                 val connIsBlank = conn.isBlank() ||
                     conn.equals("none", ignoreCase = true)
-                val cld1 = if (charLevelPending != null && idxCld1 >= 0) {
+                val cld1 = if (charLevelPending != null && idxCld1 >= 0 &&
+                    correction?.discardCharLevelData1 != true
+                ) {
                     parseCharLevelCell(row.getOrNull(idxCld1))
                 } else null
-                val cld2 = if (charLevelPending != null && idxCld2 >= 0) {
+                val cld2 = if (charLevelPending != null && idxCld2 >= 0 &&
+                    correction?.discardCharLevelData2 != true
+                ) {
                     parseCharLevelCell(row.getOrNull(idxCld2))
                 } else null
 
