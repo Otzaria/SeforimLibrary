@@ -13,7 +13,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -91,6 +93,58 @@ class SefariaRadbazAnchorsTest {
         assertEquals(listOf(3 to 7, 11 to 14), insertion.mapRange(0, 7, prefixLength = 3))
     }
 
+    @Test
+    fun unspacedSourceNumberMapsBothSidesWithoutQuotingEitherGeneratedSpace() {
+        val fixture = Json.parseToJsonElement(
+            javaClass.getResourceAsStream("/radbaz_volume_5_excerpt.json")!!.bufferedReader().use { it.readText() },
+        ).jsonObject
+        val source = fixture.getValue("unspacedResponsum").jsonObject.getValue("text").jsonArray[0].jsonPrimitive.content
+        for (side in listOf(0, 1)) withRepository { repository ->
+            val book = book(source)
+            insert(repository, book, radbazIsTarget = side == 1)
+            for (database in listOf(false, true)) {
+                for ((range, expected) in listOf(
+                    (3 to 8) to listOf(0 to 5), // End before the inserted separating space.
+                    (8 to 12) to listOf(10 to 14), // Start after both spaces and the paragraph label.
+                    (3 to 12) to listOf(0 to 5, 10 to 14),
+                )) {
+                    repository.executeRawQuery("DELETE FROM link_anchor")
+                    val entry = pending(book, range.first, range.second).let {
+                        if (side == 0) it else it.copy(srcLineId = 200, tgtLineId = 100, side = 1)
+                    }
+                    generate(repository, book, entry, database)
+                    val anchors = repository.getLinkAnchors(9)
+                    assertEquals(expected, anchors.map { it.charStart to it.charEnd }, "side=$side, range=$range, database=$database")
+                    assertTrue(anchors.all { it.side == side && it.label == null })
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ordinaryLongPrefixedLinesKeepBoundsAndKnownIncorrectSpanChecks() = withRepository { repository ->
+        val source = "<b>שלום</b>" + "ש".repeat(10_000)
+        val original = book(raw)
+        val index = original.refsByLineIndex.keys.single()
+        val lines = original.lines.toMutableList().also { it[index] = "(א) $source" }
+        val book = original.copy(
+            lines = lines,
+            cleanShiftByLineIndex = mapOf(index to 4),
+            generatedInsertionByLineIndex = emptyMap(),
+        )
+        insert(repository, book)
+        val valid = pending(book, 3, 7)
+        for (entry in listOf(
+            valid.copy(endChar = source.length + 1),
+            valid.copy(incorrectSpan = "שלום"),
+        )) {
+            generate(repository, book, entry, database = false)
+            assertTrue(repository.getLinkAnchors(9).isEmpty())
+        }
+        generate(repository, book, valid.copy(incorrectSpan = "אחר"), database = false)
+        assertEquals(listOf(4 to 8), repository.getLinkAnchors(9).map { it.charStart to it.charEnd })
+    }
+
     private fun book(source: String): SefariaInlineAnchors.BookInput {
         val reader = SefariaBookPayloadReader(Json, Logger.withTag("RadbazAnchorsTest"))
         val built = reader.walkTextWithSchema(
@@ -139,7 +193,11 @@ class SefariaRadbazAnchorsTest {
         }
     }
 
-    private suspend fun insert(repository: SeforimRepository, input: SefariaInlineAnchors.BookInput) {
+    private suspend fun insert(
+        repository: SeforimRepository,
+        input: SefariaInlineAnchors.BookInput,
+        radbazIsTarget: Boolean = false,
+    ) {
         val source = repository.insertSource("Sefaria-Test")
         val category = repository.insertCategory(Category(0, null, "שו\"ת", level = 0, order = 1))
         for (id in listOf(1L, 2L)) {
@@ -157,8 +215,13 @@ class SefariaRadbazAnchorsTest {
             Line(id = 200, bookId = 2, lineIndex = 0, content = "פסוק", heRef = null),
         ))
         repository.insertLinksBatch(listOf(Link(
-            id = 9, sourceBookId = 1, targetBookId = 2, sourceLineId = 100, targetLineId = 200,
-            targetLineIndex = 0, connectionType = ConnectionType.QUOTATION,
+            id = 9,
+            sourceBookId = if (radbazIsTarget) 2 else 1,
+            targetBookId = if (radbazIsTarget) 1 else 2,
+            sourceLineId = if (radbazIsTarget) 200 else 100,
+            targetLineId = if (radbazIsTarget) 100 else 200,
+            targetLineIndex = if (radbazIsTarget) index else 0,
+            connectionType = ConnectionType.QUOTATION,
         )))
     }
 

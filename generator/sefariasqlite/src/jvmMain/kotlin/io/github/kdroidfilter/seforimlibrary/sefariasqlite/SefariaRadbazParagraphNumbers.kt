@@ -6,7 +6,8 @@ internal object SefariaRadbazParagraphNumbers {
 
     // Keep the source's tags and spacing. Both "<b>(ב) עוד </b>" and "<b>(ב)</b> עוד"
     // put the generated paragraph label AFTER the printed responsum number.
-    private val printedNumber = Regex("""^(?:<b>)?\(([א-ת][א-ת"'״׳]*)\)(?:</b>)?\s+""")
+    // A source label can also touch the first word: "<b>(רלד)שאלת </b>".
+    private val printedNumber = Regex("""^(?:<b>)?\(([א-ת][א-ת"'״׳]*)\)(?:</b>)?\s*""")
 
     fun insertionOffset(content: String): Int? {
         val match = printedNumber.find(content) ?: return null

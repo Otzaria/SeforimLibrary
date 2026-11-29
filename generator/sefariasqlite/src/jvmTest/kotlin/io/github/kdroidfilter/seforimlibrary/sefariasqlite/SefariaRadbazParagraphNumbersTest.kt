@@ -98,6 +98,8 @@ class SefariaRadbazParagraphNumbersTest {
             "(טו) שאלה" to "(טו) (א) שאלה",
             "<b>(ט\"ו)</b> שאלה" to "<b>(ט\"ו)</b> (א) שאלה",
             "<b>(ב) </b>שאלה" to "<b>(ב) (א) </b>שאלה",
+            "(טו)שאלה" to "(טו) (א) שאלה",
+            "<b>(ט\"ו)</b>שאלה" to "<b>(ט\"ו)</b> (א) שאלה",
         )) {
             val payload = readBook(listOf(listOf(raw, "תשובה")))
             assertEquals(expected, paragraph(payload, 1, 1))
@@ -108,45 +110,33 @@ class SefariaRadbazParagraphNumbersTest {
 
     @Test
     fun sourceKeysAndPersistedIdsSurviveTheNewNumberPosition() {
-        val payload = readExcerpt().precomputeLineData()
-        val precomputed = requireNotNull(payload.precomputed)
-        val oldAllocator = InMemoryIdAllocator.load(null)
-        val bookId = oldAllocator.bookId("Sefaria", heTitle)
-        val oldOccurrences = LineOccurrenceCounter()
-        val oldIds = payload.refEntries.map { ref ->
+        val payload = readExcerpt()
+        assertSourceKeysAndPersistedIds(payload) { ref ->
             val (responsum, paragraph) = ref.ref.removePrefix("$title ").split(':').map(String::toInt)
-            val source = source(responsum - firstResponsum, paragraph - 1)
-            val hash = IdAllocatorBindings.lineNaturalKeyHash(source)
-            assertContentEquals(hash, precomputed.lineKeyHashes!![ref.lineIndex - 1])
-            assertEquals(
-                source,
-                rawSegmentForKey(
-                    payload.lines[ref.lineIndex - 1],
-                    payload.cleanShiftByLineIndex[ref.lineIndex - 1],
-                    payload.generatedInsertionByLineIndex[ref.lineIndex - 1],
-                ),
-            )
-            oldAllocator.lineId(bookId, hash, oldOccurrences.next(bookId, hash))
-        }
-        val temp = Files.createTempDirectory("radbaz-line-ids")
-        try {
-            val state = temp.resolve("build_state.db")
-            oldAllocator.snapshotTo(state)
-            val restored = InMemoryIdAllocator.load(state)
-            assertEquals(bookId, restored.bookId("Sefaria", heTitle))
-            val occurrences = LineOccurrenceCounter()
-            val newIds = payload.refEntries.map { ref ->
-                val hash = precomputed.lineKeyHashes!![ref.lineIndex - 1]
-                restored.lineId(bookId, hash, occurrences.next(bookId, hash))
-            }
-            assertEquals(oldIds, newIds)
-            assertEquals(oldIds.size, newIds.toSet().size)
-        } finally {
-            temp.toFile().deleteRecursively()
+            source(responsum - firstResponsum, paragraph - 1)
         }
         // This also exercises remapping after the 1,373 empty responsa are omitted.
         val insertionRefs = payload.refEntries.filter { it.lineIndex - 1 in payload.generatedInsertionByLineIndex }
         assertEquals(listOf(1374, 1375, 1376, 1378).map { "$title $it:1" }, insertionRefs.map { it.ref })
+    }
+
+    @Test
+    fun unspacedSourceNumberGetsASeparatorWithoutChangingItsSourceOrIds() {
+        val example = fixture.getValue("unspacedResponsum").jsonObject
+        val responsum = example.getValue("number").jsonPrimitive.int
+        val paragraphs = example.getValue("text").jsonArray.map { it.jsonPrimitive.content }
+        val payload = readBook(List(responsum - 1) { emptyList<String>() } + listOf(paragraphs))
+        assertEquals(
+            cleanSefariaLine(paragraphs[0]).replaceFirst("(רלד)", "(רלד) (א) "),
+            paragraph(payload, responsum, 1),
+        )
+        assertEquals("(ב) ${cleanSefariaLine(paragraphs[1])}", paragraph(payload, responsum, 2))
+        assertEquals(listOf("$title $responsum:1", "$title $responsum:2"), payload.refEntries.map { it.ref })
+        val index = payload.refEntries.first().lineIndex - 1
+        assertEquals(5, payload.generatedInsertionByLineIndex.getValue(index).length)
+        assertSourceKeysAndPersistedIds(payload) { ref ->
+            cleanSefariaLine(paragraphs[ref.ref.substringAfterLast(':').toInt() - 1])
+        }
     }
 
     @Test
@@ -181,6 +171,44 @@ class SefariaRadbazParagraphNumbersTest {
         assertEquals("$title 1:1", first.ref)
         assertEquals("<b>(ב) (א) עוד </b>נוסח חלופי", built.lines[index])
         assertEquals(original, rawSegmentForKey(built.lines[index], built.cleanShifts[index], built.generatedInsertions[index]))
+    }
+
+    private fun assertSourceKeysAndPersistedIds(book: BookPayload, sourceForRef: (RefEntry) -> String) {
+        val payload = book.precomputeLineData()
+        val precomputed = requireNotNull(payload.precomputed)
+        val oldAllocator = InMemoryIdAllocator.load(null)
+        val bookId = oldAllocator.bookId("Sefaria", heTitle)
+        val oldOccurrences = LineOccurrenceCounter()
+        val oldIds = payload.refEntries.map { ref ->
+            val source = sourceForRef(ref)
+            val hash = IdAllocatorBindings.lineNaturalKeyHash(source)
+            assertContentEquals(hash, precomputed.lineKeyHashes!![ref.lineIndex - 1])
+            assertEquals(
+                source,
+                rawSegmentForKey(
+                    payload.lines[ref.lineIndex - 1],
+                    payload.cleanShiftByLineIndex[ref.lineIndex - 1],
+                    payload.generatedInsertionByLineIndex[ref.lineIndex - 1],
+                ),
+            )
+            oldAllocator.lineId(bookId, hash, oldOccurrences.next(bookId, hash))
+        }
+        val temp = Files.createTempDirectory("radbaz-line-ids")
+        try {
+            val state = temp.resolve("build_state.db")
+            oldAllocator.snapshotTo(state)
+            val restored = InMemoryIdAllocator.load(state)
+            assertEquals(bookId, restored.bookId("Sefaria", heTitle))
+            val occurrences = LineOccurrenceCounter()
+            val newIds = payload.refEntries.map { ref ->
+                val hash = precomputed.lineKeyHashes!![ref.lineIndex - 1]
+                restored.lineId(bookId, hash, occurrences.next(bookId, hash))
+            }
+            assertEquals(oldIds, newIds)
+            assertEquals(oldIds.size, newIds.toSet().size)
+        } finally {
+            temp.toFile().deleteRecursively()
+        }
     }
 
     private fun source(responsum: Int, paragraph: Int) =

@@ -444,7 +444,7 @@ class SefariaDirectImporter(
                 SefariaInlineAnchors.collectInlineLines(payload.lines, refsByLineIndex), boldedLineIndexes,
                 payload.paragraphLineIndexes,
                 payload.turCmSeifLineIndexes,
-                payload.generatedInsertionByLineIndex,
+                generatedInsertionByLineIndex = payload.generatedInsertionByLineIndex,
             )
 
             // Every precomputed per-line array has been consumed. Drop them now:

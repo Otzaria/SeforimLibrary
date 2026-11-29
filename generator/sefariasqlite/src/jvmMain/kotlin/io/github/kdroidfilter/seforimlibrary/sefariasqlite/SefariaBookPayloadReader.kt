@@ -1104,13 +1104,21 @@ internal class SefariaBookPayloadReader(
                         null
                     }
                     val prefixLength = if (insertionOffset == null) linePrefix.length else 0
+                    // Some source numbers touch the first word, e.g. "(רלד)שאלת".
+                    // Record the separating space as generated text too, so keys and
+                    // raw char offsets still reconstruct the exact original segment.
+                    val insertedLabel = if (insertionOffset != null && !stored[insertionOffset - 1].isWhitespace()) {
+                        " $linePrefix"
+                    } else {
+                        linePrefix
+                    }
                     output += if (insertionOffset == null) {
                         linePrefix + stored
                     } else {
-                        stored.substring(0, insertionOffset) + linePrefix + stored.substring(insertionOffset)
+                        stored.substring(0, insertionOffset) + insertedLabel + stored.substring(insertionOffset)
                     }
                     if (insertionOffset != null) {
-                        generatedInsertions?.put(output.size - 1, GeneratedTextInsertion(insertionOffset, linePrefix.length))
+                        generatedInsertions?.put(output.size - 1, GeneratedTextInsertion(insertionOffset, insertedLabel.length))
                     }
                     if (cleanShifts != null) {
                         if (stored != content) {

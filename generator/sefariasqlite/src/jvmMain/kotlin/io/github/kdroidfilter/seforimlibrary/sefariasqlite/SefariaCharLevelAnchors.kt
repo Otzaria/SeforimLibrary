@@ -108,13 +108,15 @@ internal class SefariaCharLevelAnchors(
                 continue
             }
             val insertion = book.generatedInsertionByLineIndex[entry.lineIndex0]
-            val raw = rawSegmentForKey(content, shift, insertion)
-            if (entry.startChar < 0 || entry.endChar > raw.length || entry.startChar >= entry.endChar) {
+            // Bounds need only lengths. Do not copy an entire prefixed line for
+            // every CSV quote; most quotes have no interior insertion at all.
+            val rawLength = content.length - shift - (insertion?.length ?: 0)
+            if (entry.startChar < 0 || entry.endChar > rawLength || entry.startChar >= entry.endChar) {
                 skip("offsets out of bounds")
                 continue
             }
             val incorrectSpan = entry.incorrectSpan
-            if (incorrectSpan != null && raw.startsWith(incorrectSpan, entry.startChar)) {
+            if (incorrectSpan != null && rawSegmentForKey(content, shift, insertion).startsWith(incorrectSpan, entry.startChar)) {
                 skip("known incorrect quotation offset")
                 continue
             }
@@ -123,21 +125,11 @@ internal class SefariaCharLevelAnchors(
                 skip("no stored link")
                 continue
             }
-            val ranges = insertion?.mapRange(entry.startChar, entry.endChar, shift)
-                ?: listOf(shift + entry.startChar to shift + entry.endChar)
-            for ((start, end) in ranges) {
-                val charStart = countVisibleChars(content, start)
-                val charEnd = countVisibleChars(content, end)
-                // A piece containing only formatting tags is not a visible quote.
-                if (insertion != null && charStart == charEnd) continue
-                for (linkId in linkIds) {
-                    batch += LinkAnchor(
-                        linkId = linkId,
-                        side = entry.side,
-                        charStart = charStart,
-                        charEnd = charEnd,
-                        label = null,
-                    )
+            if (insertion == null) {
+                appendRange(batch, content, shift + entry.startChar, shift + entry.endChar, linkIds, entry.side)
+            } else {
+                for ((start, end) in insertion.mapRange(entry.startChar, entry.endChar, shift)) {
+                    appendRange(batch, content, start, end, linkIds, entry.side, skipEmpty = true)
                 }
             }
             if (batch.size >= SefariaImportTuning.LINK_BATCH_SIZE) {
@@ -160,4 +152,23 @@ internal class SefariaCharLevelAnchors(
             }
         }
     }
+
+    private fun appendRange(
+        batch: MutableList<LinkAnchor>,
+        content: String,
+        start: Int,
+        end: Int,
+        linkIds: List<Long>,
+        side: Int,
+        skipEmpty: Boolean = false,
+    ) {
+        val charStart = countVisibleChars(content, start)
+        val charEnd = countVisibleChars(content, end)
+        // A piece containing only formatting tags is not a visible quote.
+        if (skipEmpty && charStart == charEnd) return
+        for (linkId in linkIds) {
+            batch += LinkAnchor(linkId = linkId, side = side, charStart = charStart, charEnd = charEnd, label = null)
+        }
+    }
+
 }
