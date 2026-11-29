@@ -7,6 +7,7 @@ import java.sql.DriverManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class DumpLinesTest {
 
@@ -107,6 +108,59 @@ class DumpLinesTest {
         )
         // Other sources keep the text verbatim.
         assertEquals("(ח) כפרן", dump(split = false, lines = listOf("(ח) כפרן", "x")).first().split("|")[3])
+    }
+
+    @Test
+    fun `the Tur snapshot masks generated markers without moving citations or changing stored text`() {
+        val single = """<b data-otzaria-tur-seif="true">[סעיף א]</b>"""
+        val grouped = """<b data-otzaria-tur-seif="true">[סעיפים א, ב]</b>"""
+        val stored = listOf(
+            "(א) $single ראה בראשית א א",
+            "📜 פתיחה $grouped ראה שמות ב ב",
+            "<b>[סעיף א]</b> ציון שחיבר המחבר",
+        )
+        val expected = listOf(
+            "<b data-otzaria-tur-seif=\"true\">        </b> ראה בראשית א א",
+            "📜 פתיחה <b data-otzaria-tur-seif=\"true\">             </b> ראה שמות ב ב",
+            stored[2],
+        )
+        for (split in listOf(false, true)) {
+            withSourceDb(split, listOf(TestBook(1, "Sefaria", "טור", stored))) { db ->
+                val out = db.resolveSibling("lines_snapshot.db")
+                withProperties("seforimDb" to db.toString(), "linesSnapshot" to out.toString()) {
+                    Class.forName("io.github.kdroidfilter.seforimlibrary.packaging.DumpLinesKt")
+                        .getMethod("main", Array<String>::class.java)
+                        .invoke(null, arrayOf<String>() as Any)
+                }
+                val dumped = rows(out).map { it.split("|")[3] }
+                assertEquals(expected, dumped, "split=$split")
+                assertEquals(stored[0].length - 4, dumped[0].length, "only the opening numeral is removed")
+                assertEquals(stored[0].indexOf("בראשית") - 4, dumped[0].indexOf("בראשית"))
+                assertEquals(stored[1].length, dumped[1].length, "masking preserves raw UTF-16 offsets")
+                assertEquals(stored[1].indexOf("שמות"), dumped[1].indexOf("שמות"))
+                DriverManager.getConnection("jdbc:sqlite:$db").use { c ->
+                    val sql = if (split) {
+                        "SELECT lc.content FROM line l JOIN line_content lc ON lc.id=l.id ORDER BY l.lineIndex"
+                    } else {
+                        "SELECT content FROM line ORDER BY lineIndex"
+                    }
+                    c.createStatement().use { st ->
+                        st.executeQuery(sql).use { rs ->
+                            val unchanged = buildList { while (rs.next()) add(rs.getString(1)) }
+                            assertEquals(stored, unchanged, "the snapshot view must not alter the library: split=$split")
+                        }
+                    }
+                }
+                DriverManager.getConnection("jdbc:sqlite:$out").use { c ->
+                    c.createStatement().use { st ->
+                        st.executeQuery("SELECT value FROM lines_snapshot_meta WHERE key = 'linker_input_policy'").use { rs ->
+                            assertTrue(rs.next(), "the snapshot must record its input policy")
+                            assertEquals(LinkerInputView.POLICY, rs.getString(1))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     @Test
@@ -338,7 +392,8 @@ class DumpLinesTest {
             DriverManager.getConnection("jdbc:sqlite:$out").use { c ->
                 c.createStatement().use { st ->
                     st.executeQuery("SELECT value FROM lines_snapshot_meta WHERE key = 'linker_input_policy'").use { rs ->
-                        check(rs.next() && rs.getString(1).startsWith("leading-numeral-label-stripped-v2;"))
+                        assertTrue(rs.next(), "the snapshot must record its input policy")
+                        assertEquals(LinkerInputView.POLICY, rs.getString(1))
                     }
                 }
             }
