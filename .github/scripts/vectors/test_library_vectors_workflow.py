@@ -589,16 +589,24 @@ esac
 STUB_PY = r"""#!/usr/bin/env bash
 echo "py $*" >> "$CALLS"
 script=$1; shift
-case "$script" in */resume_compact.py|*/resume_complete_notes.py) exec "${REAL_PYTHON:-python3}" "$script" "$@";; esac
-out=""; cache=""; checksum=""; graph=""
+case "$script" in */resume_compact.py|*/resume_complete_notes.py|*/resume_berel.py) exec "${REAL_PYTHON:-python3}" "$script" "$@";; esac
+out=""; cache=""; checksum=""; graph=""; jobs=""
 while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift 2;; --cache) cache=$2; shift 2;;
-  --checksum) checksum=$2; shift 2;; --graph) graph=$2; shift 2;; *) shift;; esac; done
+  --checksum) checksum=$2; shift 2;; --graph) graph=$2; shift 2;; --shard-jobs) jobs=$2; shift 2;; *) shift;; esac; done
 case "$script" in
   */model_package.py)   # fetch: the verified package's directory on stdout
     if [ "${QA491_CACHE_MISSING:-}" = 1 ] && [ "$graph" = document.fp32.onnx ]; then exit 1; fi
     mkdir -p "$cache/$checksum"; : > "$cache/$checksum/$graph"; echo "$cache/$checksum" ;;
-  *)                    # the GPU worker: a shard in --out
-    mkdir -p "$out"; for f in vectors.f32 keys.bin shard-manifest.json; do : > "$out/$f"; done ;;
+  *)                    # the GPU worker: one shard, or the explicit pending queue
+    [ "${WORKER_FAIL:-0}" -eq 0 ] || exit "$WORKER_FAIL"
+    if [ -n "$jobs" ]; then
+      while IFS= read -r -d '' out; do
+        [ ! -e "$out/shard-manifest.json" ] || exit 2
+        mkdir -p "$out"; for f in vectors.f32 keys.bin shard-manifest.json; do : > "$out/$f"; done
+      done < <(jq -j '.jobs[] | .out + "\u0000"' "$jobs")
+    else
+      mkdir -p "$out"; for f in vectors.f32 keys.bin shard-manifest.json; do : > "$out/$f"; done
+    fi ;;
 esac
 """
 
@@ -787,6 +795,7 @@ class Driver(unittest.TestCase):
                  VECTOR_PYTHON=str(self.root / "bin" / "py"), GH=str(self.root / "bin" / "gh"), ZSTD=str(self.root / "bin" / "zstd"),
                  VALIDATE_SEMANTIC_VECTORS=str(self.root / "bin" / "validate"),
                  VECTORS_MIN_FREE_GB="0", OTZARIA_HF_TOKEN="hf_s3cr3t", GITHUB_ACTIONS="",
+                 COPYFILE_DISABLE="1",  # Match Linux tar when GNU tools let these tests run on macOS.
                  PATH=str(self.root / "net") + os.pathsep + os.environ["PATH"])
         e.update({k: str(v) for k, v in env.items()})
         p = subprocess.run(["bash", str(driver), "--tag", tag, "--mode", mode, "--state", str(self.state), "--repo", "o/r",
@@ -864,6 +873,21 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("requires its own fresh-index run", p.stdout)
         self.assertFalse(calls)
+
+    def test_low_system_c_space_reports_free_gib_and_reserve_and_preserves_work(self):
+        df_env = self.install_host_df_stub()
+        df_env["DF_FREE_KB"] = str(19 * 1024 * 1024 // 4)  # 4.75 GiB, below the unchanged 5 GiB reserve.
+        kept = self.state / "work" / TAG / "berel-qa387-windows-onnx/shards/s000/vectors.f32"
+        kept.parent.mkdir(parents=True)
+        kept.write_bytes(b"retained completed work")
+        p, calls = self.run_driver(mode="base", args=("--family", "berel-qa387-windows-onnx", "--resume"),
+                                   VECTORS_SYSTEM_FREE_GB=5, **df_env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("system C volume has insufficient headroom at /mnt/c: 4.75 GiB free, requires 5 GiB; "
+                      "all candidate work retained", p.stdout)
+        self.assertEqual(kept.read_bytes(), b"retained completed work")
+        self.assertFalse(any("release download" in c or "embed_worker.py" in c or "resume_berel.py" in c
+                             for c in calls))
 
     def test_low_windows_host_space_preserves_retained_work_before_any_download(self):
         df_env = self.install_host_df_stub()
@@ -1419,14 +1443,115 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
                                    VECTORS_WAREHOUSE_ROOT=warehouse, LIBRARY_VECTORS_DRAFT="true")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         workers = [c for c in calls if "embed_worker.py" in c]
-        self.assertTrue(workers)
+        self.assertEqual(len(workers), 1)
         self.assertTrue(all("--model-kind berelqa387" in c and "--mode fp32" in c for c in workers))
+        self.assertIn("--shard-jobs ", workers[0])
         self.assertTrue(any(str(warehouse) in c and "warehouse-add" in c for c in calls))
         work = self.state / "work" / TAG / name
         self.assertTrue((work / "shards/s000/shard-manifest.json").is_file())
+        self.assertTrue((work / "shards/s001/shard-manifest.json").is_file())
+        queue = json.loads((work / "embed-jobs.json").read_text())
+        self.assertEqual((queue["format"], queue["version"], queue["plan_sha256"], queue["completed_records"]),
+                         ("otzaria-embed-jobs", 1, "a" * 64, 0))
+        self.assertEqual(queue["jobs"], [
+            {"out": str(work / "shards/s000"), "skip": 0, "take": 65536},
+            {"out": str(work / "shards/s001"), "skip": 65536, "take": 65536},
+        ])
+        self.assertIn("embedding queue: 0/100000 records already committed; 2 pending atomic shards", p.stdout)
         self.assertTrue((work / "release/segment.oxv").is_file())
         self.assertFalse(any("gh release edit" in c for c in calls))
         self.assertFalse(list((self.state / "ledger").rglob("published.json")))
+
+    def test_berel_worker_receives_all_existing_disk_reserves(self):
+        name = "berel-qa387-windows-onnx"
+        host = self.root / "Windows host volume"
+        host.mkdir()
+        p, calls = self.run_driver(TO_EMBED=100000, args=("--family", name),
+                                   VECTORS_MIN_FREE_GB=40, VECTORS_SYSTEM_FREE_GB=15,
+                                   VECTORS_HOST_FREE_PATH=host, **self.install_host_df_stub())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        queue = json.loads((self.state / "work" / TAG / name / "embed-jobs.json").read_text())
+        self.assertEqual(queue["space_checks"], [
+            {"path": str(self.state), "min_free_gb": 40},
+            {"path": "/mnt/c", "min_free_gb": 15},
+            {"path": str(host), "min_free_gb": 40},
+        ])
+        self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
+
+    def test_berel_worker_failure_never_imports_assembles_or_publishes(self):
+        p, calls = self.run_driver(mode="base", TO_EMBED=100000,
+                                   args=("--family", "berel-qa387-windows-onnx"), WORKER_FAIL=2)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
+        self.assertFalse(any("warehouse-add" in c or "cli assemble" in c or "gh release create" in c
+                             for c in calls))
+
+    def retained_berel_build(self, completed):
+        """Five fixture records in three atomic windows, verified by the real recovery helper."""
+        import vector_shard as vs
+        name = "berel-qa387-windows-onnx"
+        work = self.state / "work" / TAG
+        plan = work / name / "plan"
+        package = {"checksum": "d99d06edc2064ff75d7ebdfd9d0900b6fc610edc23b734547c456bca9eb5e7f3",
+                   "quantization": "fp32"}
+        model = {"family_id": "otzaria/BEREL-QA387-native768", "tokenizer_checksum": "a" * 64,
+                 "embedding_dim": 768, "pooling": "in-graph", "max_tokens": 512,
+                 "embedding_text_version": 3, "normalization_version": 2,
+                 "chunking_identity": CHUNKING_IDENTITY[name], "query_packages": [package]}
+        self.model(name).write_text(json.dumps(model))
+        vs.write_embed_plan(plan, [str(i) for i in range(5)], model, package)
+        for filename in ("books.json", "book-hashes.json", "records.bin", "tombstones.bin"):
+            (plan / filename).write_bytes(b"fixture")
+        files = {p.name: {"sha256": vs.sha256_file(p), "size": p.stat().st_size} for p in plan.iterdir()}
+        (plan / "plan-manifest.json").write_text(json.dumps({
+            "format": "otzaria-vector-plan", "version": 1, "identity": {"model": model},
+            "library_release_tag": TAG, "previous": None, "parity": {"mismatches": 0},
+            "counts": {"to_embed": 5, "unique": 5}, "files": files}))
+        shutil.copy(self.model(name), plan / "model.json")  # Diagnostic file used by the assembly stub.
+        (work / "library-release.json").write_text(json.dumps({"tag_name": TAG, "published_at": "2026-09-30T00:00:00Z"}))
+        (work / "dl").mkdir()
+        (work / "dl/otzaria-library-index.provenance.json").write_text(json.dumps({"libraryReleaseTag": TAG}))
+        (work / "index/index").mkdir(parents=True)
+        (work / "index/index/segment").write_bytes(b"index")
+        (work / "seforim.db").write_bytes(b"db")
+        worker = {"model_kind": "berelqa387", "ep": "rocm", "mode": "torch-fp32"}
+        shards = []
+        for n in completed:
+            out = work / name / "shards" / f"s{n:03d}"
+            vs.write_shard(plan, out, n * 2, 2, lambda texts: [[1.] + [0.] * 767 for _ in texts], worker,
+                           parity_fn=lambda _: ({"samples": 1000, "min_cosine": 1., "mean_cosine": 1.}, {}))
+            shards.append(out)
+        driver = self.unpinned_driver()
+        pins = driver.parent / "pins.env"
+        pins.write_text(re.sub(r"^CPU_EMBED_MAX=.*$", "CPU_EMBED_MAX=0", pins.read_text(), flags=re.M))
+        profile = driver.parent / "model-pins/berelqa387.env"
+        profile.write_text(profile.read_text().replace("MODEL_EMBED_WINDOW=65536", "MODEL_EMBED_WINDOW=2"))
+        return driver, work, shards
+
+    def test_berel_resume_queues_only_missing_windows_and_counts_the_short_tail(self):
+        name = "berel-qa387-windows-onnx"
+        driver, work, completed = self.retained_berel_build([0, 2])
+        before = {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for d in completed for p in d.iterdir()}
+        p, calls = self.run_driver(mode="base", driver=driver, REAL_PYTHON=sys.executable,
+                                   LIBRARY_VECTORS_DRAFT="true", args=("--family", name, "--resume"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        queue = json.loads((work / name / "embed-jobs.json").read_text())
+        self.assertEqual(queue["completed_records"], 3)  # 2 full records + the final record, not 2 windows.
+        self.assertEqual(queue["jobs"], [{"out": str(work / name / "shards/s001"), "skip": 2, "take": 2}])
+        self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
+        self.assertFalse(any(c.startswith("export ") or "release download" in c for c in calls))
+        self.assertEqual({str(f): (f.read_bytes(), f.stat().st_mtime_ns) for d in completed for f in d.iterdir()}, before)
+
+    def test_berel_resume_with_every_shard_complete_does_not_load_the_worker(self):
+        name = "berel-qa387-windows-onnx"
+        driver, work, _ = self.retained_berel_build([0, 1, 2])
+        p, calls = self.run_driver(mode="base", driver=driver, REAL_PYTHON=sys.executable,
+                                   LIBRARY_VECTORS_DRAFT="true", args=("--family", name, "--resume"))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        queue = json.loads((work / name / "embed-jobs.json").read_text())
+        self.assertEqual((queue["completed_records"], queue["jobs"]), (5, []))
+        self.assertFalse(any("embed_worker.py" in c for c in calls))
+        self.assertTrue(any("warehouse-add" in c for c in calls))
 
     def test_requested_draft_is_never_promoted_or_used_as_published_ledger(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_DRAFT="true")
@@ -1854,8 +1979,10 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         (df / "df").write_text(STUB_DF)
         (df / "df").chmod(0o755)
         path = os.pathsep.join([str(df), str(self.root / "net"), os.environ["PATH"]])
+        kernel_release = Path("/proc/sys/kernel/osrelease")
+        is_wsl = kernel_release.is_file() and "microsoft" in kernel_release.read_text().lower()
         p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_MIN_FREE_GB=1,
-                                   DF_COUNT=self.root / "df-count", DF_FREE_KB=("2000000 2000000 2000000 2000000 10" if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower() else "2000000 2000000 10"))
+                                   DF_COUNT=self.root / "df-count", DF_FREE_KB=("2000000 2000000 2000000 2000000 10" if is_wsl else "2000000 2000000 10"))
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("::error::only 0 GiB free on", p.stdout)
         self.assertIn(f"vectors-{TAG} stay published", p.stdout)

@@ -303,6 +303,8 @@ class WorkerOnSmallPlans(unittest.TestCase):
             root = Path(t)
             fam = family()
             vs.write_embed_plan(root / "plan", [f"[PASSAGE] text {i}" for i in range(texts)], fam, fam["query_packages"][1])
+            (root / embed_worker.model_package.DEFAULT_GRAPH).write_bytes(b"mock graph")
+            (root / embed_worker.model_package.TOKENIZER_FILE).write_bytes(b"{}")
             err = io.StringIO()
             try:
                 with contextlib.redirect_stderr(err):

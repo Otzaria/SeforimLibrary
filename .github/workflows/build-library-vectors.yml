@@ -51,7 +51,7 @@ on:
           - pardesqa491-windows-onnx
           - berel-qa387-windows-onnx
       resume:
-        description: 'Resume retained Pardes embedding (base); verify and reuse completed vectors'
+        description: 'Resume retained Pardes or BEREL embedding (base); verify and reuse completed vectors'
         type: boolean
         required: false
         default: false
@@ -157,12 +157,12 @@ jobs:
     if: needs.gate.outputs.proceed == 'true'
     # The build machine: the label the index workflow's local runner carries, and its GPU.
     runs-on: [self-hosted, otzaria-db, amd-gpu]
-    # On a runner with no warehouse yet, the first build plans and embeds the whole library
-    # on the GPU (~1 h), plus the index and the assembly, and its first add creates the
-    # warehouse; a later release embeds only the texts the warehouse lacks, on the CPU when
-    # they are few (CPU_EMBED_MAX in pins.env). The windows family's first build embeds ~3.2M
-    # texts (about an hour more); if it ever outlasts this bound, a dry run of it alone fills the warehouse.
-    # Publishing each family runs ~1.5 h even with nothing to embed; v40 hit the old 6 h bound.
+    # A first build embeds every text absent from that model package's warehouse; corpus
+    # size, model, token lengths and hardware determine its duration. BEREL's v41 plan has
+    # 11.9M texts and needs its own bound. Its worker retains the model between atomic
+    # 65,536-record shards and reports global committed progress, wall throughput and ETA.
+    # Later releases reuse warehouse vectors, with small plans on the CPU (CPU_EMBED_MAX).
+    # Assembly and validation also take time after embedding; the bound covers every stage.
     timeout-minutes: ${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'berel-qa387-windows-onnx') && 4320 || 720 }}
     env:
       GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
