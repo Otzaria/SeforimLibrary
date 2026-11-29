@@ -125,7 +125,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(on["workflow_run"]["workflows"], [self.index["name"]])
         self.assertEqual(on["workflow_run"]["types"], ["completed"])
         inputs = on["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume"})
+        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "fast_recovery"})
         self.assertTrue(inputs["release_tag"]["required"])
         self.assertEqual(inputs["mode"]["options"], ["dry-run", "auto", "base"])
         self.assertEqual(inputs["mode"]["default"], "dry-run")
@@ -254,7 +254,11 @@ class Workflow(unittest.TestCase):
 
     def test_the_workflow_is_thin_and_the_driver_does_the_work(self):
         runs = [s for s in self.job["steps"] if "run" in s]
-        self.assertEqual(len(runs), 3)
+        self.assertEqual(len(runs), 4)
+        receipt = next(s for s in job["steps"] if s.get("name") == "Record persistent BEREL run completion")
+        self.assertIn("always()", receipt["if"])
+        self.assertIn("workflow-receipts", receipt["run"])
+        self.assertNotIn("GH_TOKEN", receipt["run"])
         # a changed pin is built on the machine before the driver's preflight checks it
         self.assertIn("bash .github/scripts/vectors/bootstrap_runner.sh", runs[0]["run"])
         self.assertIn("bash .github/scripts/vectors/build_library_vectors.sh", runs[2]["run"])
