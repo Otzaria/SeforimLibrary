@@ -424,21 +424,21 @@ class YemotTest(unittest.TestCase):
             with self.assertRaises(yemot.YemotError):
                 yemot.split_and_send(content, "עדכון\n", "t", "ivr2:/1", "list", session=Session(fail_on="007-Title"),
                                      progress=progress, save=lambda state: saved.append(dict(state)))
-            self.assertEqual({"base": 5, "uploaded": 2, "tzintuk": False}, progress)
+            self.assertEqual({"base": 5, "uploaded": 2, "tzintuk": False, "plan_version": 2}, progress)
             # The folder grew meanwhile: a resume must keep the recorded numbering.
             second = Session(max_file="007.tts")
             yemot.split_and_send(content, "עדכון\n", "t", "ivr2:/1", "list", session=second,
                                  progress=progress, save=lambda state: saved.append(dict(state)))
         self.assertEqual([("ivr2:/1/007-Title.tts", "כותרת"), ("ivr2:/1/008.tts", "עדכון\n")], second.uploads)
         self.assertFalse(any(url.endswith("GetIVR2DirStats") for url, _ in second.calls))
-        self.assertEqual({"base": 5, "uploaded": 4, "tzintuk": True}, saved[-1])
+        self.assertEqual({"base": 5, "uploaded": 4, "tzintuk": True, "plan_version": 2}, saved[-1])
 
     def test_tzintuk_runs_once_after_every_upload(self):
         progress = {}
         with self.assertRaises(yemot.YemotError):
             yemot.split_and_send({"כ": "א"}, "ע\n", "t", "ivr2:/1", "list", session=Session(fail_tzintuk=True),
                                  progress=progress)
-        self.assertEqual({"base": 5, "uploaded": 3, "tzintuk": False}, progress)
+        self.assertEqual({"base": 5, "uploaded": 3, "tzintuk": False, "plan_version": 2}, progress)
         again = Session()
         yemot.split_and_send({"כ": "א"}, "ע\n", "t", "ivr2:/1", "list", session=again, progress=progress)
         self.assertEqual([], again.uploads)
@@ -449,7 +449,7 @@ class YemotTest(unittest.TestCase):
 
     def test_upload_plan_is_deterministic(self):
         content = {"א": "1\n2", "ב": "3"}
-        self.assertEqual([("006", "1\n2"), ("006-Title", "א"), ("007", "3"), ("007-Title", "ב"), ("008", "ד")],
+        self.assertEqual([("006", "3"), ("006-Title", "ב"), ("007", "1\n2"), ("007-Title", "א"), ("008", "ד")],
                          yemot.upload_plan(content, "ד", 5))
 
     def test_http_errors_and_non_json_fail_loudly(self):
@@ -457,6 +457,116 @@ class YemotTest(unittest.TestCase):
             yemot._checked(Response({}, status=500), "x")
         with self.assertRaisesRegex(yemot.YemotError, "not JSON"):
             yemot._checked(Response(ValueError("bad")), "x")
+
+
+class YemotPlaybackOrderTest(unittest.TestCase):
+    def playback(self, plan):
+        """The line's start=max contract: descending numbers, each title before its file."""
+        files = dict(plan)
+        self.assertEqual(len(plan), len(files), "an upload must not overwrite another planned file")
+        spoken = []
+        for name in sorted((name for name in files if name.isdigit()), key=int, reverse=True):
+            if name + "-Title" in files:
+                spoken.append(files[name + "-Title"])
+            spoken.append(files[name])
+        return spoken
+
+    def test_new_books_play_before_changed_books_without_reordering_forum_sections(self):
+        changes = {
+            "added": [{"name": "א/חדש", "title": "חדש"}],
+            "removed": [{"name": "א/נמחק", "title": "נמחק"}],
+            "moved": [{"name": "א/מועבר", "title": "מועבר", "old_name": "ב/מועבר",
+                       "old_title": "מועבר", "also_changed": False}],
+            "changed": [{"name": "א/השתנה", "title": "השתנה", "edition": None, "also_moved": False}],
+        }
+        titles = ["התווספו הספרים הבאים:", "נמחקו הספרים הבאים:",
+                  "שונה מיקום/שם של הספרים הבאים:", "השתנו הספרים הבאים:"]
+        content = lua.build_yemot_content(changes)
+        self.assertEqual(titles, list(content))
+        plan = yemot.upload_plan(content, "גרסה", 100)
+        self.assertEqual(["גרסה", titles[0], "חדש", titles[1], "נמחק",
+                          titles[2], "מועבר", titles[3], "השתנה"], self.playback(plan))
+        [post] = lua.build_forum_posts(changes, 30, "יום")
+        self.assertEqual(titles, [line[3:] for line in post.splitlines() if line.startswith("## ")])
+        self.assertEqual(titles, list(content), "planning must not mutate the shared content")
+
+    def test_empty_and_single_section_keep_the_heading_first(self):
+        for content, expected in (({}, ["גרסה"]), ({"קבוצה": "ספר"}, ["גרסה", "קבוצה", "ספר"])):
+            with self.subTest(content=content):
+                self.assertEqual(expected, self.playback(yemot.upload_plan(content, "גרסה", 999)))
+        with self.assertRaisesRegex(yemot.YemotError, "no content"):
+            yemot.upload_plan({"ריקה": " \n"}, "גרסה", 5)
+
+    def test_chunks_and_section_titles_follow_text_order_across_number_widths(self):
+        content = {"נוספו": "אאאא\nבבבב\nגגגג", "השתנו": "דדדד\nהההה"}
+        with mock.patch.object(yemot, "CHUNK_SIZE", 5):
+            plan = yemot.upload_plan(content, "גרסה", 997)
+        self.assertEqual(["גרסה", "נוספו", "אאאא", "בבבב", "גגגג", "השתנו", "דדדד", "הההה"],
+                         self.playback(plan))
+        self.assertEqual(1, sum(text == "גרסה" for _, text in plan))
+        self.assertEqual(2, sum(name.endswith("-Title") for name, _ in plan))
+
+    def test_new_plan_resumes_at_every_upload_boundary_without_renumbering(self):
+        content = {"נוספו": "a1\na2\na3", "השתנו": "c1\nc2"}
+        expected = [("006", "c2"), ("007", "c1"), ("007-Title", "השתנו"),
+                    ("008", "a3"), ("009", "a2"), ("010", "a1"),
+                    ("010-Title", "נוספו"), ("011", "גרסה")]
+        with mock.patch.object(yemot, "CHUNK_SIZE", 3):
+            for stop, (failed_name, _) in enumerate(expected):
+                with self.subTest(stop=stop):
+                    progress, saved = {}, []
+                    first = Session(fail_on="/" + failed_name + ".tts")
+                    with self.assertRaises(yemot.YemotError):
+                        yemot.split_and_send(content, "גרסה", "t", "ivr2:/1", "list", session=first,
+                                             progress=progress, save=lambda state: saved.append(dict(state)))
+                    self.assertEqual({"base": 5, "uploaded": 0, "tzintuk": False, "plan_version": 2}, saved[0])
+                    self.assertEqual(stop, progress["uploaded"])
+                    self.assertFalse(any(url.endswith("RunTzintuk") for url, _ in first.calls))
+                    restored = json.loads(json.dumps(progress))
+                    second = Session(max_file="999.tts")
+                    yemot.split_and_send(content, "גרסה", "t", "ivr2:/1", "list", session=second,
+                                         progress=restored)
+                    uploads = [(f"ivr2:/1/{name}.tts", text) for name, text in expected]
+                    self.assertEqual(uploads[:stop], first.uploads)
+                    self.assertEqual(uploads[stop:], second.uploads)
+                    self.assertFalse(any(url.endswith("GetIVR2DirStats") for url, _ in second.calls))
+                    self.assertEqual(1, sum(url.endswith("RunTzintuk") for url, _ in second.calls))
+                    done = Session()
+                    yemot.split_and_send(content, "גרסה", "t", "ivr2:/1", "list", session=done,
+                                         progress=restored)
+                    self.assertEqual([], done.calls)
+
+    def test_legacy_plan_keeps_every_original_filename_when_resumed(self):
+        content = {"נוספו": "a1\na2\na3", "השתנו": "c1\nc2"}
+        # Frozen pre-fix plan, not computed with the current production planner.
+        legacy = [("006", "a3"), ("007", "a2"), ("008", "a1"), ("008-Title", "נוספו"),
+                  ("009", "c2"), ("010", "c1"), ("010-Title", "השתנו"), ("011", "גרסה")]
+        with mock.patch.object(yemot, "CHUNK_SIZE", 3):
+            for version_fields in ({}, {"plan_version": 1}):
+                for uploaded in range(len(legacy) + 1):
+                    with self.subTest(version_fields=version_fields, uploaded=uploaded):
+                        progress = {"base": 5, "uploaded": uploaded, "tzintuk": False, **version_fields}
+                        session = Session(max_file="999.tts")
+                        yemot.split_and_send(content, "גרסה", "t", "ivr2:/1", "list", session=session,
+                                             progress=progress)
+                        self.assertEqual([(f"ivr2:/1/{name}.tts", text) for name, text in legacy[uploaded:]],
+                                         session.uploads)
+                        self.assertFalse(any(url.endswith("GetIVR2DirStats") for url, _ in session.calls))
+                        self.assertEqual(1, sum(url.endswith("RunTzintuk") for url, _ in session.calls))
+                        done = Session()
+                        yemot.split_and_send(content, "גרסה", "t", "ivr2:/1", "list", session=done,
+                                             progress=progress)
+                        self.assertEqual([], done.calls)
+
+    def test_unknown_plan_version_refuses_to_upload_or_notify(self):
+        for version in (0, 3, "2", None, True):
+            with self.subTest(version=version):
+                progress = {"base": 5, "uploaded": 0, "tzintuk": False, "plan_version": version}
+                session = Session()
+                with self.assertRaisesRegex(yemot.YemotError, "unsupported upload plan version"):
+                    yemot.split_and_send({"קבוצה": "ספר"}, "גרסה", "t", "ivr2:/1", "list",
+                                         session=session, progress=progress)
+                self.assertEqual([], session.calls)
 
 
 class RenderAndSendTest(unittest.TestCase):
@@ -564,6 +674,33 @@ class RenderAndSendTest(unittest.TestCase):
         self.assertTrue(heading.startswith("גרסת ספרייה 30\nעדכון "))
         self.assertEqual("t", token)
         self.assertIn("payload_sha256", state)
+
+
+    def test_yemot_plan_version_survives_saved_progress_and_resume(self):
+        self.new = catalog([(1, 2, 1, "בראשית"), (2, 2, 1, "שמות")], [(1, 0, "שונה"), (2, 0, "ב")])
+        self.render(self.old, self.new)
+        progress = self.dir / "progress" / "yemot_progress.json"
+        first = Session(fail_on="007-Title")
+        with mock.patch.object(yemot, "_session", return_value=first):
+            with self.assertRaises(yemot.YemotError):
+                self.send("yemot", {"TOKEN_YEMOT": "t"}, progress)
+        saved = json.loads(progress.read_text(encoding="utf-8"))
+        self.assertEqual(2, saved["plan_version"])
+        self.assertEqual(3, saved["uploaded"])
+        self.assertIn("payload_sha256", saved)
+        second = Session(max_file="999.tts")
+        with mock.patch.object(yemot, "_session", return_value=second):
+            self.assertEqual(0, self.send("yemot", {"TOKEN_YEMOT": "t"}, progress))
+        heading = json.loads((self.dir / "out" / "yemot.json").read_text(encoding="utf-8"))["heading"]
+        self.assertEqual([("ivr2:/1/006.tts", "בראשית"), ("ivr2:/1/006-Title.tts", "השתנו הספרים הבאים:"),
+                          ("ivr2:/1/007.tts", "שמות")], first.uploads)
+        self.assertEqual([("ivr2:/1/007-Title.tts", "התווספו הספרים הבאים:"),
+                          ("ivr2:/1/008.tts", heading)], second.uploads)
+        self.assertFalse(any(url.endswith("GetIVR2DirStats") for url, _ in second.calls))
+        done = json.loads(progress.read_text(encoding="utf-8"))
+        self.assertEqual(2, done["plan_version"])
+        self.assertEqual(5, done["uploaded"])
+        self.assertTrue(done["tzintuk"])
 
 
 class ForumTest(unittest.TestCase):
