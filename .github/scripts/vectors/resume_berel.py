@@ -32,6 +32,41 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def check_worker_policy(fw, worker, parity, document, embed):
+    """Keep historical FP32 and CPU-qualified tuned shards without relabelling."""
+    require(worker.get('model_kind') == 'berelqa387' and worker.get('ep') == 'rocm',
+            'not a BEREL ROCm worker')
+    if worker.get('version') != '1.3':
+        require(worker.get('mode') == 'torch-fp32', 'unqualified precision change')
+        return
+    import gpu_autotune as tuning
+    q = worker.get('gpu_qualification', {})
+    require(worker.get('mode') in ('torch-fp32', 'torch-mixed') and q.get('samples') == 1000,
+            'tuned worker lacks qualification')
+    require(q.get('min_required_cosine', 0) >= tuning.MIN_COSINE
+            and 0 <= q.get('max_allowed_abs', 1) <= tuning.MAX_ABS, 'tuned policy was loosened')
+    require(parity.get('samples', 0) >= 1000 and parity.get('min_cosine', 0) >= tuning.MIN_COSINE
+            and 0 <= parity.get('max_abs', 1) <= tuning.MAX_ABS, 'tuned shard failed strict CPU parity')
+    require(document.get('worker') == worker and document.get('plan_sha256') == embed['plan_sha256']
+            and document.get('passage_package') == embed['passage_package']
+            and document.get('min_cosine') == parity['min_cosine']
+            and document.get('max_abs') == parity['max_abs'], 'tuned parity document differs')
+    path = Path(q.get('report', ''))
+    require(path.parent.resolve() == (fw / '.gpu-autotune').resolve()
+            and re.fullmatch(r'[0-9a-f]{64}\.json', path.name) is not None, 'qualification report escaped retained work')
+    report = read(path)
+    body = report['body']
+    require(report.get('seal') == tuning.seal(body) == q.get('qualification_sha256'), 'qualification report corrupted')
+    fp = body['fingerprint']
+    require(fp.get('package') == embed['passage_package'] and fp.get('gpu') == worker.get('device')
+            and fp.get('source_sha256', {}).get('gpu_autotune.py')
+            == worker.get('reader_source_sha256', {}).get('gpu_autotune.py'), 'qualification source/model differs')
+    selected = next((r for r in body['reports'] if r.get('config') == q.get('config') and tuning.qualified(r)), None)
+    require(selected is not None and selected['min_cosine'] == q.get('min_cosine')
+            and selected['max_abs'] == q.get('max_abs')
+            and worker['mode'] == 'torch-' + selected['config'][0], 'selected configuration was not CPU-qualified')
+
+
 def validate(work: Path, tag: str, model: Path, package: str, window: int, warehouse: Path, inputs_receipt_sha: str = ""):
     require(work.is_dir() and not work.is_symlink(), 'resume needs an existing work directory')
     # Refuse symlink aliases before reading or moving anything from retained work.
@@ -113,12 +148,11 @@ def validate(work: Path, tag: str, model: Path, package: str, window: int, wareh
                 m.get('model') == embed['model'] and m.get('passage_package') == embed['passage_package'],
                 f'completed shard contract differs: {shard.name}')
         worker = m.get('worker', {})
-        require(worker.get('model_kind') == 'berelqa387' and worker.get('ep') == 'rocm'
-                and worker.get('mode') == 'torch-fp32', f'worker policy changed: {shard.name}')
         parity = m.get('parity', {})
         vs.check_parity(parity)
         require(vs.sha256_file(shard / vs.PARITY_DOCUMENT_FILE) == parity.get('document_sha256'),
                 f'parity document corrupted: {shard.name}')
+        check_worker_policy(fw, worker, parity, read(shard / vs.PARITY_DOCUMENT_FILE), embed)
         require({p.name for p in shard.iterdir()} == {'vectors.f32', 'keys.bin', 'shard-manifest.json', vs.PARITY_DOCUMENT_FILE},
                 f'unexpected complete shard content: {shard.name}')
         for filename, digest_key, size in [('vectors.f32', 'vectors_sha256', records * 768 * 4), ('keys.bin', 'keys_sha256', records * 32)]:

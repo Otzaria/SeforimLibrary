@@ -181,6 +181,8 @@ def main(argv=None) -> int:
         # This large immutable plan is verified once while building the seek
         # index. Keep all per-record checks and the same 1,000 parity samples.
         os.environ["OTZARIA_INDEXED_PLAN_READS"] = "1"
+        if a.parity_procs == 0:
+            a.parity_procs = 4
     tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), cap)
     if a.model_kind == "berelqa387":
         if plan["model"]["family_id"] != "otzaria/BEREL-QA387-native768":

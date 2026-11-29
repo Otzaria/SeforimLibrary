@@ -76,7 +76,10 @@ def tune(model, ids, graph, package, cache_dir, log):
     body = read_cache(path, fingerprint)
     if body is None:
         log("GPU tuning: original FP32 versus larger batches/mixed matmuls; CPU reference on all 1000 texts")
-        ref = reference.embed_reference(graph, ids)
+        # Sixteen simultaneous 735-MB ORT initializations can exhaust physical
+        # memory and expand WSL swap on C. Identical single-thread CPU runs in
+        # four processes retain the reference while bounding peak memory.
+        ref = reference.embed_reference(graph, ids, procs=4)
         if not np.isfinite(ref).all():
             raise ValueError("nonfinite CPU qualification reference")
         reports = []
