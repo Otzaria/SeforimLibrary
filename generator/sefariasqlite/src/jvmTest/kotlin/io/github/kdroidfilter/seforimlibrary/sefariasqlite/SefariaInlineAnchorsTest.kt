@@ -49,6 +49,27 @@ class SefariaInlineAnchorsTest {
     }
 
     @Test
+    fun turOrdersSeparateThePrintedLetterFromItsOccurrence() {
+        // sources/Tur/tur.py, replaceWithHTMLTags: gematria + '.' + occurrence.
+        val line = """אב<i data-commentator="Prisha" data-order="3.1"></i>גד<i data-commentator="Prisha" data-order="3.2"></i>"""
+        val itags = parseInlineItags(line)
+        assertEquals(listOf(3, 3), itags.map { it.order })
+        assertEquals(listOf(1, 2), itags.map { it.occurrence })
+        assertEquals(listOf(2, 4), itags.map { it.charStart })
+        assertEquals(listOf(false, false), itags.map { it.invalidOrder })
+    }
+
+    @Test
+    fun malformedOrdersDoNotTruncateToACommentOrFallBackToTheirLabel() {
+        for (order in listOf("0", "1.0", "0.1", "-1.1", "1.", ".1", "1.2.3", "1a", "2147483648.1", "1.2147483648")) {
+            val itag = parseInlineItags("""<i data-commentator="Bach" data-order="$order" data-label="א"></i>""").single()
+            assertNull(itag.order, order)
+            assertNull(itag.occurrence, order)
+            assertEquals(true, itag.invalidOrder, order)
+        }
+    }
+
+    @Test
     fun ignoresNonItagTags() {
         assertEquals(emptyList(), parseInlineItags("<b>בלי עוגנים</b> כלל"))
     }

@@ -165,6 +165,9 @@ internal data class BookPayload(
     val sameTractateHeTitle: String? = null,
     // 0-based content lines whose schema leaf ends in Seif/Comment → Paragraph.
     val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
+    // Content lines in reviewed Tur commentary nodes addressed as Siman/Seif/Seif Katan.
+    // These Choshen Mishpat nodes align to a Tur seif, not to the inline marker number.
+    val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
 ) {
     /**
      * Text-only per-line derivations for this book: computed on the parallel

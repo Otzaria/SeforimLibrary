@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.common.linker.LinkerInputView
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -63,8 +64,12 @@ internal object SefariaTurSeifMarkers {
     }
 
     internal fun marker(labels: List<String>): String {
-        val sorted = labels.sortedBy(::gematria)
-        return if (sorted.size == 1) "<b>[סעיף ${sorted[0]}]</b>" else "<b>[סעיפים ${sorted.joinToString(", ")}]</b>"
+        val sorted = labels.distinct().sortedBy(::gematria)
+        val label = if (sorted.size == 1) "[סעיף ${sorted[0]}]" else "[סעיפים ${sorted.joinToString(", ")}]"
+        // Preserve the visible text, but identify these generated division markers before
+        // citation recognition. Their targets come from the Tur's own section/siman, never
+        // from the linker's previous Shulchan Arukh citation (otzaria#6110, #6075).
+        return "<b ${LinkerInputView.TUR_SEIF_ATTRIBUTE}>$label</b>"
     }
 
     private fun gematria(label: String): Int = label.sumOf { HEBREW_VALUES[it] ?: 0 }

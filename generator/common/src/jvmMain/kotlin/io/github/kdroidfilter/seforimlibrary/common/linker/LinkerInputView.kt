@@ -29,8 +29,10 @@ package io.github.kdroidfilter.seforimlibrary.common.linker
  *
  * The plain label is recognised exactly as LinkerToOtzaria's
  * `leading_hebrew_numeral_marker_end` (src/link_books.py) recognises it. One
- * following space goes with it. Only a prefix is ever removed, so an offset into
- * the view plus the removed length is the same position in the stored line.
+ * following space goes with it. Generated Tur se'if labels are also hidden before
+ * NER/resolution, but replaced with spaces of exactly the same UTF-16 length.
+ * Only a prefix is ever removed, so an offset into the view plus the removed
+ * length is the same position in the stored line, including after a Tur label.
  */
 object LinkerInputView {
 
@@ -38,7 +40,61 @@ object LinkerInputView {
     const val MIN_LABELLED_LINES: Int = 20
 
     /** Recorded in lines_snapshot_meta, so a snapshot made under another view never compares equal. */
-    const val POLICY: String = "leading-numeral-label-stripped-v2;sefaria=plain;other=plain+tagged,min=$MIN_LABELLED_LINES"
+    const val POLICY: String = "leading-numeral-label-stripped-v3;sefaria=plain;other=plain+tagged,min=$MIN_LABELLED_LINES;tur-seif=tagged-mask-v1"
+
+    /** Explicit provenance on labels inserted by SefariaTurSeifMarkers, not authored citations. */
+    const val TUR_SEIF_ATTRIBUTE: String = "data-otzaria-tur-seif=\"true\""
+
+    /** One se'if number and its raw UTF-16 range; [end] is exclusive. */
+    data class TurSeifLabel(val text: String, val start: Int, val end: Int)
+
+    /**
+     * A generated Tur label. [start]/[end] cover the complete HTML fragment and
+     * [textStart]/[textEnd] its bracketed text. All ends are exclusive.
+     */
+    data class TurSeifMarker(
+        val start: Int,
+        val end: Int,
+        val textStart: Int,
+        val textEnd: Int,
+        val labels: List<TurSeifLabel>,
+    )
+
+    private val turSeifMarker = Regex(
+        """<b(?: data-otzaria-tur-seif="true")?>(\[(סעיף|סעיפים) ([א-ת'"׳״]+(?:, [א-ת'"׳״]+)*)])</b>""",
+    )
+    private val turSeifNumber = Regex("""[א-ת'"׳״]+""")
+
+    /**
+     * Parse only the exact markup emitted by the Tur generator. Legacy untagged
+     * fragments are opt-in: callers must first verify the exact Sefaria/Tur book
+     * identity, since ordinary bold citations in other books are authored text.
+     */
+    fun turSeifMarkers(content: String, includeLegacy: Boolean = false): List<TurSeifMarker> {
+        if (!includeLegacy && TUR_SEIF_ATTRIBUTE !in content) return emptyList()
+        return turSeifMarker.findAll(content).mapNotNull { match ->
+            if (!includeLegacy && !match.value.startsWith("<b $TUR_SEIF_ATTRIBUTE>")) return@mapNotNull null
+            val numbers = match.groups[3]!!
+            val labels = turSeifNumber.findAll(numbers.value).map { number ->
+                val start = numbers.range.first + number.range.first
+                TurSeifLabel(number.value, start, start + number.value.length)
+            }.toList()
+            if (labels.any { leadingNumeralMarkerEnd("(${it.text})") != it.text.length + 2 }) return@mapNotNull null
+            if ((match.groupValues[2] == "סעיף") != (labels.size == 1)) return@mapNotNull null
+            val text = match.groups[1]!!
+            TurSeifMarker(match.range.first, match.range.last + 1, text.range.first, text.range.last + 1, labels)
+        }.toList()
+    }
+
+    private fun maskTurSeifMarkers(content: String): String {
+        val markers = turSeifMarkers(content)
+        if (markers.isEmpty()) return content
+        val masked = StringBuilder(content)
+        for (marker in markers) {
+            for (i in marker.textStart until marker.textEnd) masked.setCharAt(i, ' ')
+        }
+        return masked.toString()
+    }
 
     private const val SEFARIA = "Sefaria"
 
@@ -97,7 +153,8 @@ object LinkerInputView {
     /** The line text the linker is given under [mode] (and that its source_hash digests). */
     fun linkerContent(mode: Mode, content: String): String {
         val strip = strippedPrefixLength(mode, content)
-        return if (strip == 0) content else content.substring(strip)
+        val masked = maskTurSeifMarkers(content)
+        return if (strip == 0) masked else masked.substring(strip)
     }
 
     /**
@@ -108,10 +165,16 @@ object LinkerInputView {
     fun offsetShift(content: String, matches: (String) -> Boolean): Int? {
         val wide = strippedPrefixLength(Mode.PLAIN_AND_TAGGED, content)
         val plain = strippedPrefixLength(Mode.PLAIN, content)
-        for (strip in listOf(wide, plain).distinct()) {
-            if (strip > 0 && matches(content.substring(strip))) return strip
+        // The current snapshot masks generated labels; accept historical whole
+        // and prefix-only views too. Their offsets differ by the same prefix,
+        // because masking never adds or removes a raw UTF-16 code unit.
+        for (view in listOf(maskTurSeifMarkers(content), content).distinct()) {
+            for (strip in listOf(wide, plain).distinct()) {
+                if (strip > 0 && matches(view.substring(strip))) return strip
+            }
+            if (matches(view)) return 0
         }
-        return if (matches(content)) 0 else null
+        return null
     }
 
     /**

@@ -442,6 +442,7 @@ class SefariaDirectImporter(
                 bookId, payload.enTitle, bookPath, payload.singleVersionTitle, payload.cleanShiftByLineIndex,
                 SefariaInlineAnchors.collectInlineLines(payload.lines, refsByLineIndex), boldedLineIndexes,
                 payload.paragraphLineIndexes,
+                payload.turCmSeifLineIndexes,
             )
 
             // Every precomputed per-line array has been consumed. Drop them now:

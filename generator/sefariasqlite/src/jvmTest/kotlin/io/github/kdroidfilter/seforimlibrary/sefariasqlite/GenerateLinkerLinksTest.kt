@@ -6,6 +6,7 @@ import co.touchlab.kermit.Logger
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateSnapshot
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateWriter
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.IdTable
+import io.github.kdroidfilter.seforimlibrary.common.linker.LinkerInputView
 import io.github.kdroidfilter.seforimlibrary.common.notes.LineNoteRehydration
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
 import io.github.kdroidfilter.seforimlibrary.core.models.Category
@@ -280,9 +281,10 @@ class GenerateLinkerLinksTest {
         base: Int?,
         target: String = "Genesis 1:1",
         hashedContent: String = sourceContent,
+        sourceTitle: String = "SrcBook",
     ): String {
         val baseField = if (base == null) "" else "\"line_index_base\":$base,"
-        return "{\"book_key\":{\"source_name\":\"Sefaria\",\"canonical_he_title\":\"SrcBook\"}," +
+        return "{\"book_key\":{\"source_name\":\"Sefaria\",\"canonical_he_title\":\"$sourceTitle\"}," +
             "\"line_index\":0,$baseField\"start\":$start,\"end\":$end,\"target_ref\":\"$target\"," +
             "\"source_hash\":\"${linkerContentHash(hashedContent)}\"}"
     }
@@ -304,6 +306,7 @@ class GenerateLinkerLinksTest {
         targets: List<RefEntry> = listOf(RefEntry("Genesis 1:1", "TgtBook 1:1", "Tanakh/Genesis", 1)),
         notes: List<Pair<Int, String>> = emptyList(),
         anchoredNotes: Set<Int> = emptySet(),
+        sourceTitle: String = "SrcBook",
         prepareDb: (Connection) -> Unit = {},
     ): LinkerRun {
         val dir = Files.createTempDirectory("linkerMainFixture")
@@ -322,7 +325,7 @@ class GenerateLinkerLinksTest {
                 val sourceId = repo.insertSource("Sefaria")
                 val catId = repo.insertCategory(Category(0, null, "Cat", level = 0, order = 1))
                 repo.insertBook(Book(id = 1, categoryId = catId, sourceId = sourceId, title = "TgtBook", heRef = "TgtBook"))
-                repo.insertBook(Book(id = 2, categoryId = catId, sourceId = sourceId, title = "SrcBook", heRef = "SrcBook"))
+                repo.insertBook(Book(id = 2, categoryId = catId, sourceId = sourceId, title = sourceTitle, heRef = sourceTitle))
                 repo.insertLinesBatch(
                     targets.mapIndexed { i, t ->
                         Line(id = 10L + i, bookId = 1, lineIndex = t.lineIndex - 1, content = "target", heRef = t.heRef)
@@ -696,6 +699,65 @@ class GenerateLinkerLinksTest {
         assertEquals(null, run.failure)
         assertEquals(1L, run.links)
         assertEquals(listOf(0 to 2), run.targetSpans)
+    }
+
+    @Test
+    fun maskedTurSnapshotKeepsTheRealCitationAfterTwoStructuralLabelsInPlace() {
+        val attr = LinkerInputView.TUR_SEIF_ATTRIBUTE
+        val stored = "(א) <b $attr>[סעיף א]</b> טקסט <b $attr>[סעיפים ג, ד]</b> Genesis 1:1"
+        val snapshot = LinkerInputView.linkerContent(LinkerInputView.Mode.PLAIN, stored)
+        val start = snapshot.indexOf("Genesis")
+        val body = record(start, start + 11, base = 0, hashedContent = snapshot, sourceTitle = "טור")
+        for (split in listOf(false, true)) {
+            val run = runLinkerMain(body, strict = "true", splitLineContent = split, storedSource = stored, sourceTitle = "טור")
+            assertEquals(null, run.failure)
+            assertEquals(1L, run.links)
+            // Visible stored text: "(א) [סעיף א] טקסט [סעיפים ג, ד] Genesis 1:1".
+            assertEquals(listOf(32 to 43), run.anchorRanges)
+        }
+    }
+
+    @Test
+    fun legacyTurStructuralCitationsAreRemovedWhileAnAdjacentRealCitationSurvives() {
+        // The v41 producer emitted this authored-looking label with a valid hash.
+        // The structural marker cannot be accepted merely because its target exists.
+        val stored = "<b>[סעיף א]</b> ראה Genesis 1:1"
+        val start = stored.indexOf("סעיף")
+        val realStart = stored.indexOf("Genesis")
+        val body = record(start, start + 6, base = 0, hashedContent = stored, sourceTitle = "טור") + "\n" +
+            record(realStart, realStart + 11, base = 0, hashedContent = stored, sourceTitle = "טור")
+        val run = runLinkerMain(body, strict = "true", storedSource = stored, sourceTitle = "טור", prepareDb = { connection ->
+            connection.createStatement().use { statement ->
+                statement.execute(
+                    "INSERT INTO link (id, sourceBookId, targetBookId, sourceLineId, targetLineId, " +
+                        "targetLineIndex, targetBookOrderIndex, connectionTypeId) " +
+                        "SELECT 50, 2, 1, 20, 10, 0, 0, id FROM connection_type WHERE name = 'LINKER'",
+                )
+                statement.execute("INSERT INTO link_anchor (linkId, side, charStart, charEnd) VALUES (50, 0, 1, 7)")
+            }
+        })
+        assertEquals(null, run.failure)
+        assertEquals(1L, run.links)
+        assertEquals(listOf(13 to 24), run.anchorRanges, "the previously stored structural anchor must disappear")
+    }
+
+    @Test
+    fun aLegacyBoldSeifCitationInAnotherBookIsStillAuthoredText() {
+        val stored = "<b>[סעיף א]</b> ראה שם"
+        val start = stored.indexOf("סעיף")
+        val run = runLinkerMain(record(start, start + 6, base = 0, hashedContent = stored), strict = "true", storedSource = stored)
+        assertEquals(null, run.failure)
+        assertEquals(listOf(1 to 7), run.anchorRanges)
+    }
+
+    @Test
+    fun explicitlyGeneratedLabelsAreNeverAcceptedFromOldUnmaskedArtifacts() {
+        val stored = "<b ${LinkerInputView.TUR_SEIF_ATTRIBUTE}>[סעיף א]</b> תוכן"
+        val start = stored.indexOf("סעיף")
+        val run = runLinkerMain(record(start, start + 6, base = 0, hashedContent = stored), strict = null, storedSource = stored)
+        assertEquals(null, run.failure)
+        assertEquals(0L, run.links)
+        assertTrue(run.anchorRanges.isEmpty())
     }
 
     @Test

@@ -191,6 +191,7 @@ fun main(args: Array<String>) = runBlocking {
                 QueryResult.Value(Unit)
             }, 0)
         logger.i { "DB maps: ${bookIdByKey.size} books, ${lineMeta.size} lines" }
+        val turBookId = bookIdByKey["Sefaria" to "טור"]
 
         // Resolve and cache exactly ONE source line. Artifact records are written per book in line
         // order, so consecutive citations hit this cache. This replaces both the corpus-sized
@@ -224,7 +225,12 @@ fun main(args: Array<String>) = runBlocking {
             """.trimIndent()
         }
         // [content] is what the linker read.
-        data class SourceLine(val id: Long, val content: String, val contextRef: String)
+        data class SourceLine(
+            val id: Long,
+            val content: String,
+            val contextRef: String,
+            val structuralMarkers: List<LinkerInputView.TurSeifMarker> = emptyList(),
+        )
         // One persistent read-only connection: outside a transaction the driver opens a new
         // connection per statement, re-loading the schema and sqlite_stat1/stat4 every lookup.
         val sourceLineDb = DriverManager.getConnection("jdbc:sqlite:$dbPath").also { sourceLineConnection = it }
@@ -264,6 +270,14 @@ fun main(args: Array<String>) = runBlocking {
                     }
                     if (notes.isNotEmpty()) found = line.copy(content = rehydrateLinkerLine(line.content, notes, anchoredNotes))
                 }
+                // Cache marker ranges with the rehydrated line, rather than scanning the
+                // same long Tur segment once for every citation. Legacy bare bold labels
+                // are generated structure only in this exact source/book pair.
+                val markedLine = found
+                if (markedLine != null) {
+                    val markers = LinkerInputView.turSeifMarkers(markedLine.content, includeLegacy = bookId == turBookId)
+                    if (markers.isNotEmpty()) found = markedLine.copy(structuralMarkers = markers)
+                }
                 cachedSourceBookId = bookId
                 cachedSourceLineIndex = lineIndex
                 cachedSourceLine = found
@@ -296,6 +310,7 @@ fun main(args: Array<String>) = runBlocking {
         var links = 0L; var anchors = 0L; var unresolvedTarget = 0; var ambiguousTarget = 0
         var targetIdentityMismatch = 0; var unmappedSource = 0; var staleSource = 0; var staleContext = 0
         var headingSource = 0
+        var structuralMarkerSource = 0
         var missingSourceHash = 0
         var recordsParsed = 0L
 
@@ -383,6 +398,15 @@ fun main(args: Array<String>) = runBlocking {
                             "+ $shift exceeds source line length ${content.length} for " +
                             "${rec.book_key.canonical_he_title} line ${rec.line_index}"
                     }
+                    // Older artifacts may still contain a resolved structural label with
+                    // a valid source hash and a real, but wrong, target (otzaria#6110).
+                    // Never import any citation overlapping such a marker. The snapshot
+                    // masks generated labels before NER, and deterministic Tur links are
+                    // rebuilt independently after the type-owned LINKER replacement.
+                    if (srcLine.structuralMarkers.any { start < it.end && end > it.start }) {
+                        structuralMarkerSource++
+                        continue
+                    }
 
                     // The allocator returns the same stable id for repeated (source,target,type)
                     // citations; INSERT OR IGNORE performs the dedup without an unbounded map.
@@ -414,7 +438,6 @@ fun main(args: Array<String>) = runBlocking {
             }
         }
         flush()
-        sourceLineDb.close()
         driver.executeQuery(
             null,
             "SELECT COUNT(*) FROM link WHERE connectionTypeId = ?",
@@ -436,6 +459,7 @@ fun main(args: Array<String>) = runBlocking {
         logger.i {
             "LINKER: $links links, $anchors anchors, ${rangeEndByLink.size} target ranges " +
                 "(heading source: $headingSource, " +
+                "structural marker: $structuralMarkerSource, " +
                 "unresolved target: $unresolvedTarget, " +
                 "ambiguous target: $ambiguousTarget, target identity mismatch: $targetIdentityMismatch, " +
                 "unmapped source: $unmappedSource, stale source: $staleSource, stale context: $staleContext)"
@@ -460,6 +484,68 @@ fun main(args: Array<String>) = runBlocking {
                     "${artifactFiles.size} artifact files"
             }
         }
+
+        // Generated Tur division markers are another producer of LINKER anchors (the
+        // app opens that type directly in the destination book). Rebuild them on EVERY
+        // Phase-2 invocation, independently of whether the NER emitted any Tur records,
+        // after the type-owned purge and the strict artifact gate above. Thus they can
+        // neither disappear on a relink nor make an empty/stale NER payload pass strict.
+        val turBookKey = "Sefaria" to "טור"
+        var turAnchors = 0L
+        var turUnresolved = 0L
+        if (turBookId != null) {
+            val turRefsByLine = allRefs.asSequence()
+                .filter { stableBookKeyByPath[it.path] == turBookKey }
+                .groupBy { lineIdByRefKey[it.path to it.lineIndex] }
+            for ((sourceId, sourceRefs) in turRefsByLine) {
+                // A source line must have one semantic address. Never pick the first
+                // of two conflicting sidecar addresses and silently change its siman.
+                val sourceEntry = sourceRefs.distinctBy { canonicalCitation(it.ref) }.singleOrNull()
+                val sourceMeta = sourceId?.let { lineMeta[it] }
+                if (sourceEntry == null || sourceMeta == null ||
+                    !targetIdentityMatches(sourceEntry, sourceMeta.bookId, sourceMeta.lineIndex, sourceMeta.heRef, turBookId) ||
+                    refsByCanonical[canonicalCitation(sourceEntry.ref)].orEmpty()
+                        .distinctBy { it.path to it.lineIndex }.size != 1
+                ) {
+                    turUnresolved++
+                    continue
+                }
+                val source = sourceLineFor(turBookId, sourceMeta.lineIndex) ?: continue
+                if (source.id != sourceId || isHeadingContent(source.content)) continue
+                for (marker in turSeifTargets(sourceEntry.ref, source.content)) {
+                    // Require the exact requested se'if. Unlike general citations,
+                    // a structural marker cannot widen to a chapter/range fallback.
+                    val targetEntry = refsByCanonical[canonicalCitation(marker.ref)].orEmpty()
+                        .distinctBy { it.path to it.lineIndex }.singleOrNull()
+                    val targetId = targetEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+                    val targetMeta = targetId?.let { lineMeta[it] }
+                    val expectedBook = targetEntry?.let { stableBookKeyByPath[it.path] }?.let { bookIdByKey[it] }
+                    if (targetEntry == null || targetId == null || targetMeta == null ||
+                        !targetIdentityMatches(targetEntry, targetMeta.bookId, targetMeta.lineIndex, targetMeta.heRef, expectedBook) ||
+                        source.id == targetId
+                    ) {
+                        turUnresolved++
+                        continue
+                    }
+                    val linkId = allocator.linkId(source.id, targetId, linkerTypeId)
+                    linkBatch.add(Link(
+                        id = linkId, sourceBookId = turBookId, targetBookId = targetMeta.bookId,
+                        sourceLineId = source.id, targetLineId = targetId,
+                        targetLineIndex = targetMeta.lineIndex, connectionType = ConnectionType.LINKER,
+                    ))
+                    anchorBatch.add(LinkAnchor(
+                        linkId = linkId, side = 0,
+                        charStart = countVisibleChars(source.content, marker.start),
+                        charEnd = countVisibleChars(source.content, marker.end),
+                    ))
+                    turAnchors++
+                    if (linkBatch.size >= 5000) flush()
+                }
+            }
+            flush()
+        }
+        sourceLineDb.close()
+        logger.i { "Tur se'if links: $turAnchors deterministic anchors, $turUnresolved unproven source/target identities" }
 
         // LINKER was type-replaced above, so refresh these materialized flags exactly.
         repository.executeRawQuery(
