@@ -1594,7 +1594,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertEqual(original.read_text(),"original failed candidate")
         self.assertEqual({str(f):(f.read_bytes(),f.stat().st_mtime_ns) for shard in shards for f in shard.iterdir()},before)
         self.assertFalse(any("embed_worker.py" in c or "warehouse-add" in c or c.startswith("export ") for c in calls))
-        self.assertTrue(any("assemble --kind base" in c and "--vector-encoding i8-angular-norm-v1" in c for c in calls))
+        self.assertTrue(any("assemble --kind base" in c and "--vector-encoding i8-norm-v1" in c for c in calls))
         self.assertTrue(any("gh release upload" in c for c in calls))
         recovered=list((fast_root if fast else fw).glob("recovery-i8.*/release/validation.json"))
         self.assertTrue(recovered)
