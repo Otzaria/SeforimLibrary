@@ -1378,9 +1378,9 @@ internal fun inferConnectionTypeFromSchema(
     }
 }
 
-// Verified against the export's link rows and the texts' opening lemmas. A
-// different verse number alone cannot distinguish a citation from commentary.
-private val KNOWN_TANAKH_CROSS_REFERENCES = mapOf(
+// Verified against the export's link rows and the texts themselves. Different
+// segment numbers alone cannot distinguish a citation from commentary.
+private val KNOWN_SEGMENT_CROSS_REFERENCES = mapOf(
     // Otzaria/otzaria#3626
     "Genesis 7:1" to setOf("Rashi on Genesis 7:11:1"),
     "Genesis 7:5" to setOf("Rashi on Genesis 7:7:2"),
@@ -1389,6 +1389,8 @@ private val KNOWN_TANAKH_CROSS_REFERENCES = mapOf(
     "Genesis 26:16" to setOf("Rashi on Genesis 26:29:1"),
     // Otzaria/otzaria#1509
     "Deuteronomy 31:23" to setOf("Ramban on Deuteronomy 31:14:1"),
+    // Otzaria/otzaria#6107: Boaz's first comment on 6:1 cites 6:7 (כלקמן מ"ז).
+    "Mishnah Tahorot 6:7" to setOf("Boaz on Mishnah Tahorot 6:1"),
 )
 
 /**
@@ -1404,7 +1406,7 @@ private val KNOWN_TANAKH_CROSS_REFERENCES = mapOf(
  *
  * Blank rows can contain genuine commentary spanning multiple verses. Keep the
  * top-level structural check (siman / perek), and correct only the verified
- * verse-level cross-references in [KNOWN_TANAKH_CROSS_REFERENCES].
+ * segment-level cross-references in [KNOWN_SEGMENT_CROSS_REFERENCES].
  *
  * Daf-style tokens (`4b` vs `11a`) are compared only when [dafAlignedPairs] contains the
  * (dependant, base) book pair — i.e. the pair's explicitly-typed commentary rows proved
@@ -1431,7 +1433,7 @@ internal fun inferBlankConnectionType(
     val dependantRef = if (targetDependsOnSource) tgtRef else srcRef
     val baseRef = if (targetDependsOnSource) srcRef else tgtRef
     if (inferred == ConnectionType.COMMENTARY &&
-        KNOWN_TANAKH_CROSS_REFERENCES[baseRef]?.contains(dependantRef) == true
+        KNOWN_SEGMENT_CROSS_REFERENCES[baseRef]?.contains(dependantRef) == true
     ) {
         return ConnectionType.REFERENCE
     }
