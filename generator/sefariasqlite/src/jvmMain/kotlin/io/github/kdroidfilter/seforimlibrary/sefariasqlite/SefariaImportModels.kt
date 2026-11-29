@@ -127,7 +127,7 @@ internal data class BookPayload(
     // charLevelData offset import. null when multi-version (or unknown).
     val singleVersionTitle: String? = null,
     // Sparse per-line offset bookkeeping for charLevelData mapping:
-    //   absent          -> stored content == raw segment, no prefix
+    //   absent          -> unchanged segment, no prefix (see generatedInsertionByLineIndex)
     //   n >= 0          -> unchanged segment behind a generated prefix of length n
     //   n < 0           -> cleaned segment; prefix length is -(n + 1), offsets unusable
     val cleanShiftByLineIndex: Map<Int, Int> = emptyMap(),
@@ -168,6 +168,8 @@ internal data class BookPayload(
     // Content lines in reviewed Tur commentary nodes addressed as Siman/Seif/Seif Katan.
     // These Choshen Mishpat nodes align to a Tur seif, not to the inline marker number.
     val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
+    // Sparse generated labels inside a segment, after any front prefix is removed.
+    val generatedInsertionByLineIndex: Map<Int, GeneratedTextInsertion> = emptyMap(),
 ) {
     /**
      * Text-only per-line derivations for this book: computed on the parallel
@@ -304,18 +306,22 @@ internal fun BookPayload.precomputeLineData(): BookPayload {
 }
 
 /**
- * The line's text with the generated prefix (`(א) `, daf labels…) stripped off.
+ * The line's text with generated labels (prefix or interior insertion) stripped off.
  * Inserting one verse reprefixes every later line of the chapter, and hashing
  * the prefixed text would renumber all of their ids (issue #1211).
  * Segments with preserved breaks use the reader's historic-key override above.
  */
 private fun BookPayload.rawSegmentForKey(lineIndex: Int, content: String): String =
-    rawSegmentForKey(content, cleanShiftByLineIndex[lineIndex])
+    rawSegmentForKey(content, cleanShiftByLineIndex[lineIndex], generatedInsertionByLineIndex[lineIndex])
 
-internal fun rawSegmentForKey(content: String, encodedShift: Int?): String {
-    if (encodedShift == null) return content
-    val prefixLength = generatedPrefixLength(encodedShift)
-    return if (prefixLength in 1..content.length) content.substring(prefixLength) else content
+internal fun rawSegmentForKey(
+    content: String,
+    encodedShift: Int?,
+    insertion: GeneratedTextInsertion? = null,
+): String {
+    val prefixLength = encodedShift?.let(::generatedPrefixLength) ?: 0
+    val unprefixed = if (prefixLength in 1..content.length) content.substring(prefixLength) else content
+    return insertion?.removeFrom(unprefixed) ?: unprefixed
 }
 
 internal data class VersionMeta(
