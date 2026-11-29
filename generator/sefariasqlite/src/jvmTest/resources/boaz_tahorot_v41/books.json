@@ -1,0 +1,567 @@
+{
+  "release": "https://github.com/Otzaria/SefariaExport/releases/tag/2026-11-26_17-15-45846886986-1",
+  "archive": "sefaria-exports-2026-11-26_17-15-45846886986-1.tar.zst",
+  "archiveSha256": "6c6a7adbc821d762b76ca7fb5308f22fe13c78c67b5ecf07fa682edcf719a01c",
+  "sourceSha256": {
+    "schemas/Mishnah_Tahorot.json": "08019fad6e45eb590a77e59fa985fc2c3d918cd259cc054719f412317dd8f800",
+    "json/Mishnah/Seder Tahorot/Mishnah Tahorot/merged.json": "bed17ce097c187765f272716bff3d4e2a98657f6341cd8b1f6952cbb93a281da",
+    "schemas/Yachin_on_Mishnah_Tahorot.json": "1fe63f3a56cbcebb8a4f521a9235c29b4c89f8437aefc9567719a19873b3b0eb",
+    "json/Mishnah/Acharonim on Mishnah/Yachin/Seder Tahorot/Yachin on Mishnah Tahorot/merged.json": "4bd9c7268b55042c90c3f894dae3aac802ff353dc1696adcf3bd0ec9e3d9e168",
+    "schemas/Boaz_on_Mishnah_Tahorot.json": "8c8c888d1fd80df2f735c4e5b2f07ee5edabb15d5b6c57ce5cce63c4b3aded77",
+    "json/Mishnah/Acharonim on Mishnah/Boaz/Seder Tahorot/Boaz on Mishnah Tahorot/merged.json": "cbb081f0d9216442f3fa80a32fddbd522a0caca8e4642660c88df8ec61938802",
+    "links/links4.csv": "a52408ccd1487b57192a7e592468b2b83d3fd996ebdb0e6886090a1e8fb5423e"
+  },
+  "csvPhysicalRowsIncludingHeader": [
+    1,
+    5363,
+    5364,
+    5367,
+    5368,
+    5369,
+    5370,
+    5371
+  ],
+  "scope": "Index records are unchanged. Merged metadata and selected text segments are unchanged; unselected addresses are replaced by empty arrays/strings or omitted after the last selected address. CSV row contents are unchanged; CRLF line endings are normalized to LF.",
+  "books": [
+    {
+      "index": {
+        "title": "Mishnah Tahorot",
+        "categories": [
+          "Mishnah",
+          "Seder Tahorot"
+        ],
+        "schema": {
+          "nodeType": "JaggedArrayNode",
+          "depth": 2,
+          "addressTypes": [
+            "Perek",
+            "Mishnah"
+          ],
+          "sectionNames": [
+            "Chapter",
+            "Mishnah"
+          ],
+          "match_templates": [
+            {
+              "term_slugs": [
+                "mishnah",
+                "tahorot"
+              ]
+            },
+            {
+              "term_slugs": [
+                "tahorot"
+              ]
+            },
+            {
+              "term_slugs": [
+                "tractate",
+                "tahorot"
+              ]
+            }
+          ],
+          "lengths": [
+            10,
+            92
+          ],
+          "titles": [
+            {
+              "lang": "en",
+              "text": "M. Tahorot"
+            },
+            {
+              "lang": "en",
+              "text": "M Tahorot"
+            },
+            {
+              "lang": "en",
+              "text": "Mishna Tahorot"
+            },
+            {
+              "lang": "en",
+              "text": "Mishnah Taharot"
+            },
+            {
+              "lang": "he",
+              "text": "טהרות"
+            },
+            {
+              "lang": "en",
+              "text": "Toh."
+            },
+            {
+              "lang": "en",
+              "text": "Tohãroth"
+            },
+            {
+              "lang": "en",
+              "text": "Mishnah Toh."
+            },
+            {
+              "lang": "en",
+              "text": "Mishnah Tohãroth"
+            },
+            {
+              "text": "משנה טהרות",
+              "lang": "he",
+              "primary": true
+            },
+            {
+              "text": "Mishnah Tahorot",
+              "lang": "en",
+              "primary": true
+            }
+          ],
+          "title": "Mishnah Tahorot",
+          "heTitle": "משנה טהרות",
+          "heSectionNames": [
+            "פרק",
+            "משנה"
+          ],
+          "key": "Mishnah Tahorot"
+        },
+        "order": [
+          56,
+          5
+        ],
+        "authors": [],
+        "enDesc": "Tahorot (Purities) belongs to the sixth order, Tahorot (Purities) and discusses the miscellaneous laws of purity, especially the actual mechanics of contracting impurity and the laws of the impurity of food. It has ten chapters.",
+        "enShortDesc": "How food, drinks, objects and people become impure and spread impurity.",
+        "heShortDesc": "הדרכים שבהן מיני מאכל ומשקה, כלים ואנשים נהיים טמאים ומטמאים אחרים.",
+        "pubDate": [
+          1492
+        ],
+        "hasErrorMargin": true,
+        "compDate": [
+          190,
+          230
+        ],
+        "compPlace": "Talmudic Israel",
+        "pubPlace": "Naples",
+        "era": "T",
+        "is_cited": true,
+        "corpora": [
+          "Mishnah"
+        ],
+        "heTitle": "משנה טהרות",
+        "titleVariants": [
+          "M. Tahorot",
+          "M Tahorot",
+          "Mishna Tahorot",
+          "Mishnah Taharot",
+          "Toh.",
+          "Tohãroth",
+          "Mishnah Toh.",
+          "Mishnah Tohãroth",
+          "Mishnah Tahorot"
+        ],
+        "heTitleVariants": [
+          "טהרות",
+          "משנה טהרות"
+        ],
+        "sectionNames": [
+          "Chapter",
+          "Mishnah"
+        ],
+        "depth": 2,
+        "heCategories": [
+          "משנה",
+          "סדר טהרות"
+        ],
+        "compDateString": {
+          "en": " (c.190  – c.230 CE)",
+          "he": " (190 – 230 לספירה בקירוב)"
+        },
+        "pubDateString": {
+          "en": " (1492 CE)",
+          "he": " (1492 לספירה)"
+        },
+        "compPlaceString": {
+          "en": "Talmudic Israel",
+          "he": "ישראל התלמודית"
+        },
+        "pubPlaceString": {
+          "en": "Naples",
+          "he": "נאפולי"
+        }
+      },
+      "merged": {
+        "title": "Mishnah Tahorot",
+        "language": "he",
+        "versionTitle": "merged",
+        "versionSource": "https://www.sefaria.org/Mishnah_Tahorot",
+        "text": [
+          [],
+          [],
+          [],
+          [],
+          [],
+          [
+            "מָקוֹם שֶׁהָיָה רְשׁוּת הַיָּחִיד וְנַעֲשָׂה רְשׁוּת הָרַבִּים, חָזַר וְנַעֲשָׂה רְשׁוּת הַיָּחִיד, כְּשֶׁהוּא רְשׁוּת הַיָּחִיד, סְפֵקוֹ טָמֵא. כְּשֶׁהוּא רְשׁוּת הָרַבִּים, סְפֵקוֹ טָהוֹר. הַמְסֻכָּן בִּרְשׁוּת הַיָּחִיד וְהוֹצִיאוּהוּ לִרְשׁוּת הָרַבִּים, וְהֶחֱזִירוּהוּ לִרְשׁוּת הַיָּחִיד, כְּשֶׁהוּא בִרְשׁוּת הַיָּחִיד, סְפֵקוֹ טָמֵא. כְּשֶׁהוּא בִרְשׁוּת הָרַבִּים, סְפֵקוֹ טָהוֹר. רַבִּי שִׁמְעוֹן אוֹמֵר, רְשׁוּת הָרַבִּים מַפְסָקֶת: \n",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "הַבִּקְעָה, בִּימוֹת הַחַמָּה, רְשׁוּת הַיָּחִיד לְשַׁבָּת וּרְשׁוּת הָרַבִּים לַטֻּמְאָה. וּבִימוֹת הַגְּשָׁמִים, רְשׁוּת הַיָּחִיד לְכָךְ וּלְכָךְ: \n"
+          ]
+        ],
+        "versions": [
+          [
+            "Torat Emet 357",
+            "http://www.toratemetfreeware.com/index.html?downloads"
+          ]
+        ],
+        "heTitle": "משנה טהרות",
+        "categories": [
+          "Mishnah",
+          "Seder Tahorot"
+        ],
+        "sectionNames": [
+          "Chapter",
+          "Mishnah"
+        ]
+      },
+      "selectedAddresses": [
+        "6:1",
+        "6:7"
+      ]
+    },
+    {
+      "index": {
+        "title": "Yachin on Mishnah Tahorot",
+        "categories": [
+          "Mishnah",
+          "Acharonim on Mishnah",
+          "Yachin",
+          "Seder Tahorot"
+        ],
+        "schema": {
+          "nodeType": "JaggedArrayNode",
+          "depth": 3,
+          "addressTypes": [
+            "Perek",
+            "Seif",
+            "Integer"
+          ],
+          "sectionNames": [
+            "Chapter",
+            "Seif",
+            "Comment"
+          ],
+          "match_templates": [
+            {
+              "term_slugs": [
+                "yachin",
+                "mishnah",
+                "tahorot"
+              ]
+            }
+          ],
+          "lengths": [
+            10,
+            638,
+            640
+          ],
+          "isSegmentLevelDiburHamatchil": true,
+          "diburHamatchilRegexes": [
+            "^<b>(.+?)</b>"
+          ],
+          "titles": [
+            {
+              "primary": true,
+              "text": "יכין טהרות",
+              "lang": "he"
+            },
+            {
+              "text": "Yachin on Mishnah Tahorot",
+              "lang": "en",
+              "primary": true
+            }
+          ],
+          "title": "Yachin on Mishnah Tahorot",
+          "heTitle": "יכין טהרות",
+          "heSectionNames": [
+            "פרק",
+            "סעיף",
+            "פירוש"
+          ],
+          "key": "Yachin on Mishnah Tahorot"
+        },
+        "authors": [
+          {
+            "en": "Israel Lifschitz",
+            "he": "ישראל ליפשיץ‎‎",
+            "slug": "israel-lifschitz"
+          }
+        ],
+        "enDesc": "Written by Rabbi Israel Lipschitz (1782–1860), Tiferes Yisrael, often referred to as Mishnayos Yachin uBoaz is a commentary on the Mishnah. The commentary is divided into two parts; Yachin and Boaz. Yachin is the plain-sense explanation of the text, and Boaz contains lengthier analytical insights. Appended to each chapter is a section called \"Hilchata Gevirta\" containing a Halachic synopsis of each mishna. Many tractates are also preceded with an introduction and a separate essay discussing the subject matter at length.",
+        "heDesc": "פירוש המשנה לרב ישראל ליפשיץ, נקרא גם \"יכין ובועז\" על שם שהוא נחלק לשני חלקים: \"יכין\" הוא ביאור פשט הפשוט של המשנה, ו\"בועז\" הוא חלק החידושים. בסוף כל פרק יש \"הלכתא גבירתא\" שהוא סיכום הלכתי של כל משנה. גם הוסיף הקדמות לכל הסדרים, ולהרבה מסכתות יש מאמר ארוך העוסק בענינים הנדונים בהם.",
+        "pubDate": [
+          1830
+        ],
+        "hasErrorMargin": true,
+        "compDate": [
+          1810,
+          1830
+        ],
+        "compPlace": "Dessau, Germany",
+        "pubPlace": "Hanover, Germany",
+        "era": "AH",
+        "dependence": "Commentary",
+        "base_text_titles": [
+          {
+            "en": "Mishnah Tahorot",
+            "he": "משנה טהרות"
+          }
+        ],
+        "base_text_mapping": null,
+        "collective_title": {
+          "en": "Yachin",
+          "he": "יכין"
+        },
+        "heTitle": "יכין טהרות",
+        "titleVariants": [
+          "Yachin on Mishnah Tahorot"
+        ],
+        "heTitleVariants": [
+          "יכין טהרות"
+        ],
+        "sectionNames": [
+          "Chapter",
+          "Seif",
+          "Comment"
+        ],
+        "depth": 3,
+        "heCategories": [
+          "משנה",
+          "אחרונים על המשנה",
+          "יכין",
+          "סדר טהרות"
+        ],
+        "compDateString": {
+          "en": " (c.1810  – c.1830 CE)",
+          "he": " (1810 – 1830 לספירה בקירוב)"
+        },
+        "pubDateString": {
+          "en": " (1830 CE)",
+          "he": " (1830 לספירה)"
+        },
+        "compPlaceString": {
+          "en": "Dessau, Germany",
+          "he": "דסאו, גרמניה"
+        }
+      },
+      "merged": {
+        "title": "Yachin on Mishnah Tahorot",
+        "language": "he",
+        "versionTitle": "merged",
+        "versionSource": "https://www.sefaria.org/Yachin_on_Mishnah_Tahorot",
+        "text": [
+          [],
+          [],
+          [],
+          [],
+          [],
+          [
+            [
+              "<b>חזר ונעשה רשות היחיד</b><br> שהיה רה\"י. ומכרו לבני ר\"ה. וחזר ולקחו מהם:"
+            ],
+            [],
+            [],
+            [
+              "<b>כשהוא ברה\"ר</b><br> ר\"ל אבל אותו שנגע בו בר\"ה. אע\"ג שכבר היה מסוכן שם. וכ\"ש ברישא בכה\"ג. כגון שהיה מסוכן במקום שהוא רה\"י. ונעשה ר\"ה. וחזר ונעשה רה\"י. ומצאוהו אח\"כ שם מת. הרי כל מה שהיה עמו בשעה שהיה רה\"י תחלה וסוף טמאים אבל מה שהיה עמו בשעה שהיה ר\"ה טהור. ודוקא אם בשעה שהיה המקום ההוא ר\"ה. לא היה מונח באותו מקום ממש שהיה מונח שם כשהיה אותו מקום רה\"י בתחלה. רק במקום אחר ורק שכשחזר ונתהוה אותו מקום רה\"י חזרו והניחוהו באותו מקום ממש שהיה מונח שם בתחלה כשהיה המקום רה\"י תחלה. אבל אם מתחלה ועד סוף. בכל חלות ג' השמות על אותו מקום. תמיד היה נשאר מונח במקום א'. אז גם מה שהיה עמו בשעה שהיה המקום ר\"ה טמא. דהרי אפילו היה המקום ר\"ה מתחלה ועד סוף. עכ\"פ כיון שנשאר הגוף מונח במקום א'. מחזיקין טומאה מזמן לזמן גם בר\"ה [וכפ\"ה מ\"ז]. ונ\"ל עוד דמה\"ט אם מתחלה כשהיה אותו מקום רה\"י הי' מונח במקום א'. וכשנתהוה ר\"ה הניחוהו במקום אחר וחזר אותו מקום ונתהוה רה\"י אז הדין בהיפוך. דכל שהיה עמו בר\"ה טמא מדמצאוהו מת באותו מקום ממש שהיה מונח שם כשהי' ר\"ה ומה שהיה עמו בשעה שהיה רה\"י בתחלה, טהור. מדלא הי' מונח אז במקום שמצאוהו השתא מת. דגם ברה\"י עצמו אין מחזיקין טומאה ממקום למקום [כפ\"ט מ\"ח]. וכל זה בין שהיה הספק באדם או בכלי שנגע בו. רק דבהיה הספק בכלי שנגע בו. צריך שיהיה הכלי ביד אדם גדול בשעה שנגע הכלי בגוף זה שמסופקין בו אם חי או מת. דאל\"כ הרי אין בכלי דעת לשאל. דאפי' ברה\"י ספקו טהור [כפ\"ג מ\"ו]. מיהו נ\"ל דוקא בטומאת מגע אמרינן דאם היה הכלי ביד אדם בשעה שמסופק בטומאתו. הו\"ל כיש בו דל\"ש. כיון שע\"י אדם שאוחזה נגרם הספק. אבל בטומאת אהל. רק בהכניס אדם הכלי להאהל בשעה שמסופק אם הגוף חי או מת שם. הרי האדם גרם הספק כשהכניסו. וכבר נטמא באותה שעה. אבל כלי שכבר הוא שם בשעה המסופקת. גם אם הכלי ביד אדם באותה שעה מחשב כאבדל\"ש. וספקו טהור. דהרי הוא לא גרם הספק לטומאת הכלי. אלא הוה כספק טומאה הבא בידי אדם [ועיין רש\"י פסחים דכע\"א ונדה דהע\"ב]. מיהו כל זה לרתוי\"ט כאן בריש פרקין. אבל כבר הוכחנו לעיל [פ\"ג סי' י\"ט] דכל שיש חזקה כנגדו גם באבדל\"ש טמא. א\"כ הכא לת\"ק דאין ר\"ה מפסיק מחשב כמזמן לזמן באותו מקום. ובכל גוונא גם כלי טמא אף שאין בהכלי דל\"ש. וכן כ' הרא\"ש כאן:"
+            ],
+            [
+              "דמדמחזקינן לי' בר\"ה בחזקת חי. ואיך נחזיקנו למפרע ברה\"י בחזקת מת:"
+            ]
+          ]
+        ],
+        "versions": [
+          [
+            "Mishnah, ed. Romm, Vilna 1913",
+            "https://www.nli.org.il/he/books/NNL_ALEPH001741739"
+          ]
+        ],
+        "heTitle": "יכין טהרות",
+        "categories": [
+          "Mishnah",
+          "Acharonim on Mishnah",
+          "Yachin",
+          "Seder Tahorot"
+        ],
+        "sectionNames": [
+          "Chapter",
+          "Seif",
+          "Comment"
+        ]
+      },
+      "selectedAddresses": [
+        "6:1:1",
+        "6:4:1",
+        "6:5:1"
+      ]
+    },
+    {
+      "index": {
+        "title": "Boaz on Mishnah Tahorot",
+        "categories": [
+          "Mishnah",
+          "Acharonim on Mishnah",
+          "Boaz",
+          "Seder Tahorot"
+        ],
+        "schema": {
+          "nodeType": "JaggedArrayNode",
+          "depth": 2,
+          "addressTypes": [
+            "Perek",
+            "Integer"
+          ],
+          "sectionNames": [
+            "Chapter",
+            "comment"
+          ],
+          "match_templates": [
+            {
+              "term_slugs": [
+                "boaz",
+                "mishnah",
+                "tahorot"
+              ]
+            }
+          ],
+          "lengths": [
+            10,
+            125
+          ],
+          "titles": [
+            {
+              "lang": "he",
+              "text": "בועז על משנה טהרות",
+              "primary": true
+            },
+            {
+              "text": "Boaz on Mishnah Tahorot",
+              "lang": "en",
+              "primary": true
+            }
+          ],
+          "title": "Boaz on Mishnah Tahorot",
+          "heTitle": "בועז על משנה טהרות",
+          "heSectionNames": [
+            "פרק",
+            ""
+          ],
+          "key": "Boaz on Mishnah Tahorot"
+        },
+        "authors": [
+          {
+            "en": "Israel Lifschitz",
+            "he": "ישראל ליפשיץ‎‎",
+            "slug": "israel-lifschitz"
+          }
+        ],
+        "enDesc": "Written by Rabbi Israel Lipschitz (1782–1860), Tiferes Yisrael, often referred to as Mishnayos Yachin uBoaz is a commentary on the Mishnah. The commentary is divided into two parts; Yachin and Boaz. Yachin is the plain-sense explanation of the text, and Boaz contains lengthier analytical insights. Appended to each chapter is a section called \"Hilchata Gevirta\" containing a Halachic synopsis of each mishna. Many tractates are also preceded with an introduction and a separate essay discussing the subject matter at length.",
+        "heDesc": "פירוש המשנה לרב ישראל ליפשיץ, נקרא גם \"יכין ובועז\" על שם שהוא נחלק לשני חלקים: \"יכין\" הוא ביאור פשט הפשוט של המשנה, ו\"בועז\" הוא חלק החידושים. בסוף כל פרק יש \"הלכתא גבירתא\" שהוא סיכום הלכתי של כל משנה. גם הוסיף הקדמות לכל הסדרים, ולהרבה מסכתות יש מאמר ארוך העוסק בענינים הנדונים בהם.",
+        "pubDate": [
+          1830
+        ],
+        "hasErrorMargin": true,
+        "compDate": [
+          1810,
+          1830
+        ],
+        "compPlace": "Dessau, Germany",
+        "pubPlace": "Hanover, Germany",
+        "era": "AH",
+        "dependence": "Commentary",
+        "base_text_titles": [
+          {
+            "en": "Mishnah Tahorot",
+            "he": "משנה טהרות"
+          },
+          {
+            "en": "Yachin on Mishnah Tahorot",
+            "he": "יכין טהרות"
+          }
+        ],
+        "base_text_mapping": null,
+        "collective_title": {
+          "en": "Boaz",
+          "he": "בועז"
+        },
+        "heTitle": "בועז על משנה טהרות",
+        "titleVariants": [
+          "Boaz on Mishnah Tahorot"
+        ],
+        "heTitleVariants": [
+          "בועז על משנה טהרות"
+        ],
+        "sectionNames": [
+          "Chapter",
+          "comment"
+        ],
+        "depth": 2,
+        "heCategories": [
+          "משנה",
+          "אחרונים על המשנה",
+          "בועז",
+          "סדר טהרות"
+        ],
+        "compDateString": {
+          "en": " (c.1810  – c.1830 CE)",
+          "he": " (1810 – 1830 לספירה בקירוב)"
+        },
+        "pubDateString": {
+          "en": " (1830 CE)",
+          "he": " (1830 לספירה)"
+        },
+        "compPlaceString": {
+          "en": "Dessau, Germany",
+          "he": "דסאו, גרמניה"
+        }
+      },
+      "merged": {
+        "title": "Boaz on Mishnah Tahorot",
+        "language": "he",
+        "versionTitle": "merged",
+        "versionSource": "https://www.sefaria.org/Boaz_on_Mishnah_Tahorot",
+        "text": [
+          [],
+          [],
+          [],
+          [],
+          [],
+          [
+            "ורבינו הר\"ש והר\"ב נושאי כליו פירשו דהיינו כגון בקעה שבימות הגשמים זרוע. והו\"ל רה\"י. ובימות החמה דשכיחי שם קוצרים. חוזר ונעשה רה\"ר כלקמן מ\"ז. ותמהני מה ומי הכריח לרבינו לפרש כן. ולא כפשוטו. ותו דלפי פי' רבותינו נצטרך לדחוקיו לומר דאכפיל תנא ותני בחד פרקא חד דינא תרי זימני בב' משניות במ\"א ובמ\"ז. ותו אי כדברי רבותינו הול\"ל בקיצור. הבקעה בימות הגשמים דינה כרה\"י. ובימות החמה דינה כרה\"ר. ותו דאי כדברי רבותינו ל\"ל למתני התחלפות ב' פעמים. שהיה רה\"י ונעשה רה\"ר. וחזר ונעשה רה\"י. וכי לא ידעינן דכל בקעה יחזור תמיד להיות מרה\"י ר\"ה ומרה\"ר רה\"י. וכן לעולם. וא\"כ בהתחלפות א' סגי. ולכאורה היה נראה שהוכרחו רבותינו לפרש כן. דאל\"כ האיך אפשר שרה\"ר ייחזור לרה\"י. והרי קיי\"ל דמצר שהחזיקוהו רבים אסור לקלקלו [כב\"ב צט\"ב]. אבל אי משום הא לא אריא. דזה דוקא ברה\"ר ששייך לכל באי עולם. ומי יודע אם לא ימחה בזה א' מבאי עולם. אבל במוכר לרבים ידועים כגון ליושבי עיר זו לבד. ודאי רשאין הקונים הללו לחזור ולמכור זכותם ליחיד [כסמ\"ע ח\"מ שע\"ז]. וכן מוכח מבהכ\"נ דמתא מחסיא [מגילה כ\"ו א'] דקאמר דמשום דאדעתיה דידיה קאתי מצי לזבוני'. וכן משמע נמי לשון הרמב\"ם [פ\"כ מאהט\"ו ה\"י] דנקט סתם כלישנא דמתני' ממש. דמשמע טפי כפירושנו. ולפי פירושנו הנ\"ל שפיר חזר ותנא חזר וחזר ב' זמני. מדבעי למשמע תרתי. דרה\"י שנעשה רה\"ר. אמרינן דאע\"ג שכבר רה\"י היה וטמא. אפ\"ה כשחזר ונעשה רה\"ר טהור. ואע\"ג ששני חתיכות הספק לפנינו. ובא לשאול על שניהן ביחד. והדר נמי לחזור ולאשמעינן הך דוגמא ברה\"ר שנעשה רה\"י. דאע\"ג שכשהיה רה\"ר טהור היה. אפ\"ה כשחזר ונעשה רה\"י ספיקו טמא. ולפ\"ז מה דקאמר תנא כשהוא רה\"י טמא. היינו כשחזר ונעשה רה\"י. אחר שכבר היה רה\"ר. דבפעם ראשון כשהי' רה\"י לא אצטריך לאשמעינן דספיקו טמא, דפשיטא. ומה דקאמר תו שכשהוא ברה\"ר ספיקו טהור. היינו אע\"ג שהיה מתחלה רה\"י. ומפרש התנא ב' הדינים. דאתא לאשמעינן והיינו מלמטה למעלה. ודו\"ק. ונ\"ל עוד דקמ\"ל דאע\"ג דכל הטהרות מפעם א' ב' ג' לפנינו הם. אפ\"ה הנך טהורים והנך טמאין. ואפילו נשאל על כולן ביחד וכמש\"ל. ואפילו ר\"ש דפלינ בסיפא וס\"ל רה\"ר מפסקת. אפ\"ה הכא מודה. דהתם שאני. דכל הספיקות בגוף א' טמא היו. ואיכא שפיר למימר. מדהחזקתו כחי איך תחזקנו כמת מקודם. אבל הכא הרי אין כל הספיקות בגוף א' טמא. ודו\"ק: ",
+            "ומיירי נמי דוקא שהוחזר לאותו רה\"י הראשין. ולאותו מקום ממש שהיה שם בתחלה. דאל\"כ הרי לא מחזקינן טומאה ממקום למקום. דהרי אפילו בב' רה\"י סמוכות זה לזה. או אפילו כשטלטלוהו ברה\"י א' מזוית לזוית. מחשב ממקום למקום וטהור [כנדה דד\"א]. ואע\"ג דגבי טומאת מת שמונח באוהל אדם מסוכן. וטלטלוהו באהל מזוית לזוית. ובשנייה מצאוהו שמת. לא שייך לומר שהטהרות שהיו עמו כשהי' בהזוית הראשון יהיו טהורין. מדאין מחזיקין טומאה ממקום למקום. דליתא. דכל האהל כמקום א' דמי לענין טומאת אהל. דכל האהל כמלא טומאה דמי. וכשמצאוהו מת בזוית הב'. הו\"ל כאילו מצאוהו ג\"כ מת בזוית א'. ואין כאן רק החזקת טומאה מזמן לזמן. שמא כבר מת הי' כשהיו הכלים והאדם עמו בפעם הראשון. וטמא. עכ\"פ ברה\"י שאין עליו אהל. או בב' אהלים סמוכין שאינן מעורבין בתקרה א'. ודאי אין מחזיקין טומאה מזה לזה. אלא הכא מיירי שהוחזר למקום שהיה שם תחלה. ודלא כמשמע לכאורה מהר\"ש והר\"ב. שכתבו שאף רה\"י הראשון טמא. והרי מלשון זה משמע דרה\"י הראשון אינו רה\"י האחרון. והרי אי אפשר לומר כן. וכדאמרן: ",
+            "ונ\"ל עוד דה\"ה בהיה איפכא פליגי. וכגון שהיה המסוכן ברה\"ר והוציאוהו לרה\"י וחזרו והוציאוהו לאותו מקום שהי' בתחלה בר\"ה. אז לת\"ק הטהרות שהיו עמו ברה\"י שבאמצע טהורין. דאין מחזיקין את הטומאה ממקום למקום. אבל אותן כלים וטהרות שהיו עמו בפעם הראשון ברה\"ר. כיון שבאותו מקום עצמו שמצאוהו מת שם היה גם בפעם הראשון. הו\"ל רק החזקת טומאה מזמן לזמן דגם ברה\"ר טמא (כמ\"ש לעיל פ\"ד בבית הספק סי' י\"ב). ולר' שמעון בכה\"ג רה\"י מפסקת. וכ\"כ בהיה מסוכן ברה\"ר אי ברה\"י בלתי מקורה בזוית א'. וטלטלוהו לזוית אחרת. והחזירוהו שוב לזוית הראשון ומצאוהו שם מת. לרבנן כל טהרות שנגעו או האהילו עליו בזוית הראשון גם בפעם הראשון טמאין. דמחזיקין טומאה מזמן לזמן. והטהרות שנגעו או האהילו עליו בזוית הב' טהורין. ולר' שמעון כייון שאין מחזיקין טומאה בזוית הב'. א\"כ הוא מפסיק בין זמן לזמן. וגם אותן שהיו עם המסוכן בזוית הראשון בפעם הראשון טהורין: "
+          ]
+        ],
+        "versions": [
+          [
+            "Mishnah, ed. Romm, Vilna 1913",
+            "https://www.nli.org.il/he/books/NNL_ALEPH001741739"
+          ]
+        ],
+        "heTitle": "בועז על משנה טהרות",
+        "categories": [
+          "Mishnah",
+          "Acharonim on Mishnah",
+          "Boaz",
+          "Seder Tahorot"
+        ],
+        "sectionNames": [
+          "Chapter",
+          "comment"
+        ]
+      },
+      "selectedAddresses": [
+        "6:1",
+        "6:2",
+        "6:3"
+      ]
+    }
+  ]
+}
