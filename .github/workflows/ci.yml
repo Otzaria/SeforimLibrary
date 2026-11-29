@@ -4,6 +4,8 @@ on:
   pull_request:
     branches:
       - otzaria
+      # Performance work follows the retained BEREL build without changing trunk.
+      - codex/berel-qa387-vectors-v1
   # `otzaria` is the fork's trunk and is not protected, so a direct merge used
   # to land without ever running allTests (ff8800c, 2026-08-29). Run on push too.
   push:
@@ -130,10 +132,12 @@ jobs:
         run: python .github/scripts/blacklist/test_books_blacklist_check.py
 
   # The library-vectors build's suites (.github/scripts/vectors): its workflow, driver and
-  # bootstrap run against stub tools, and the GPU worker's shard contract. Not a release gate,
-  # so outside the contract loop above. NumPy lets the worker's small-plan tests run its real
-  # parity path; PyTorch is not installed, so its re-implementation tests skip, and a suite that
-  # skips anything else fails the job rather than reporting a hollow green.
+  # bootstrap run against stub tools, plus shard, recovery, indexed-reader, session and
+  # qualification contracts. Not a release gate, so outside the contract loop above.
+  # NumPy lets the worker's small-plan tests run its real parity path; GPU qualification
+  # uses mocked device operations. PyTorch is not installed, so its re-implementation
+  # tests skip, and a suite that skips anything else fails the job rather than reporting
+  # a hollow green. No model downloads, GPU runner or publishing credentials are needed.
   vectors:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -154,7 +158,19 @@ jobs:
       - name: Validate the library-vectors build
         run: |
           set -euo pipefail
-          for suite in test_library_vectors_workflow test_vectors_worker test_token_audit test_resume_complete_notes; do
+          for suite in \
+            test_library_vectors_workflow \
+            test_vectors_worker \
+            test_token_audit \
+            test_resume_complete_notes \
+            test_pardes_worker \
+            test_resume_compact \
+            test_resume_berel \
+            test_resume_tuned_berel \
+            test_plan_reader \
+            test_gpu_autotune \
+            test_berel_session_resume \
+            test_worker_session; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python ".github/scripts/vectors/$suite.py" -v > "$log" 2>&1; then
               cat "$log"

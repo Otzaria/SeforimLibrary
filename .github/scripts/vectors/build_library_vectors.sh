@@ -155,10 +155,13 @@ group() { local t="[+$(( $(date +%s) - T0 ))s]"; if [ "${GITHUB_ACTIONS:-}" = tr
 endgroup() { if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::endgroup::"; fi; }
 die() { echo "::error::$*"; exit 1; }
 need_free_space() {
-  local free_kb
+  local free_kb free_gib
   if [ "${VECTORS_SYSTEM_FREE_GB:-0}" -gt 0 ]; then
     free_kb=$(df -Pk /mnt/c | awk 'NR==2 {print $4}')
-    [ "$free_kb" -ge $((VECTORS_SYSTEM_FREE_GB * 1024 * 1024)) ] || die "system C volume has insufficient headroom; all candidate work retained"
+    [ "$free_kb" -ge $((VECTORS_SYSTEM_FREE_GB * 1024 * 1024)) ] || {
+      free_gib=$(awk -v kb="$free_kb" 'BEGIN {printf "%.2f", kb / 1024 / 1024}')
+      die "system C volume has insufficient headroom at /mnt/c: $free_gib GiB free, requires $VECTORS_SYSTEM_FREE_GB GiB; all candidate work retained"
+    }
   fi
   free_kb=$(df -Pk "$STATE" | awk 'NR==2 {print $4}')
   [ "$free_kb" -ge $((MIN_FREE_GB * 1024 * 1024)) ] || die "only $((free_kb / 1024 / 1024)) GiB free on $STATE, fewer than $MIN_FREE_GB"
@@ -766,19 +769,67 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
         EMBEDDED_BY="seforim-gpu-worker 1.1"
       fi
       active_embed_window=${MODEL_EMBED_WINDOW:-$EMBED_WINDOW}
-      skip=0; n=0
-      while [ "$skip" -lt "$TO_EMBED" ]; do
-        if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ]; then need_free_space; fi
-        shard="$FW/shards/$(printf 's%03d' "$n")"
-        if [ -n "$RESUME" ] && [ -f "$shard/shard-manifest.json" ]; then
-          echo "resume: keeping verified shard $(basename "$shard") ($skip onward), no inference"
-          skip=$((skip + active_embed_window)); n=$((n + 1)); continue
+      local worker_args=(--device "${MODEL_DEVICE:-cuda}" --cpu-procs "$CPU_PROCESSES" --cpu-threads "$CPU_THREADS"
+        --chunk "${MODEL_WRITE_CHUNK:-65536}" --mode "${MODEL_MODE:-mixed}" --model-kind "${MODEL_WORKER_KIND:-meivin}"
+        --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" --plan "$PLAN"
+        --cache "$STATE/model-cache" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --graph "$MODEL_GRAPH"
+        --remote-graph "${MODEL_REMOTE_GRAPH:-}" --token-env OTZARIA_HF_TOKEN)
+      if [ "$name" = berel-qa387-windows-onnx ] && [[ "${MODEL_DEVICE:-cuda}" = cuda* ]]; then
+        # Keep the atomic window size and every per-shard GPU parity gate. One process
+        # retains the model/tokenizer and immutable CPU reference vectors between windows.
+        # The recovery helper above verified every retained manifest before it can be skipped.
+        EMBEDDED_BY="seforim-gpu-worker persistent BEREL session"
+        local jobs_file="$FW/embed-jobs.json" jobs_pending="$FW/embed-jobs.jsonl"
+        local resumed_records=0 pending_shards=0 host_path=${VECTORS_HOST_FREE_PATH:-}
+        : > "$jobs_pending"
+        skip=0; n=0
+        while [ "$skip" -lt "$TO_EMBED" ]; do
+          shard="$FW/shards/$(printf 's%03d' "$n")"
+          if [ -n "$RESUME" ] && [ -f "$shard/shard-manifest.json" ]; then
+            records=$(jq -er '.records | select(type == "number" and . >= 0 and floor == .)' "$shard/shard-manifest.json") \
+              || die "verified shard $(basename "$shard") has no record count"
+            resumed_records=$((resumed_records + records))
+            echo "resume: keeping verified shard $(basename "$shard") ($records records), no inference"
+          else
+            jq -cn --arg out "$shard" --argjson skip "$skip" --argjson take "$active_embed_window" \
+              '{out: $out, skip: $skip, take: $take}' >> "$jobs_pending"
+            pending_shards=$((pending_shards + 1))
+          fi
+          skip=$((skip + active_embed_window)); n=$((n + 1))
+        done
+        # Mirror need_free_space exactly: the state volume, optional C-volume reserve,
+        # and the physical host volume backing WSL. The worker checks before EACH shard.
+        if [ -z "$host_path" ] && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then host_path=/mnt/c; fi
+        jq -n --slurpfile jobs "$jobs_pending" --argjson completed "$resumed_records" \
+          --arg plan_sha256 "$(jq -er .plan_sha256 "$PLAN/embed-manifest.json")" \
+          --arg state "$STATE" --arg host "$host_path" --argjson minimum "$MIN_FREE_GB" \
+          --argjson system_minimum "${VECTORS_SYSTEM_FREE_GB:-0}" \
+          '{format: "otzaria-embed-jobs", version: 1, plan_sha256: $plan_sha256,
+            jobs: $jobs, completed_records: $completed,
+            space_checks: ([{path: $state, min_free_gb: $minimum}]
+              + (if $system_minimum > 0 then [{path: "/mnt/c", min_free_gb: $system_minimum}] else [] end)
+              + (if $host != "" then [{path: $host, min_free_gb: $minimum}] else [] end))}' > "$jobs_file.next"
+        mv "$jobs_file.next" "$jobs_file"; rm "$jobs_pending"
+        echo "embedding queue: $resumed_records/$TO_EMBED records already committed; $pending_shards pending atomic shards"
+        if [ "$pending_shards" -gt 0 ]; then
+          need_free_space
+          "$PY" "$HERE/embed_worker.py" "${worker_args[@]}" --shard-jobs "$jobs_file" \
+            ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"} ${TOKEN_AUDIT[@]+"${TOKEN_AUDIT[@]}"}
         fi
-        "$PY" "$HERE/embed_worker.py" --device "${MODEL_DEVICE:-cuda}" --cpu-procs "$CPU_PROCESSES" --cpu-threads "$CPU_THREADS" --chunk "${MODEL_WRITE_CHUNK:-65536}" --mode "${MODEL_MODE:-mixed}" --model-kind "${MODEL_WORKER_KIND:-meivin}" --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" --plan "$PLAN" --out "$FW/shards/$(printf 's%03d' "$n")" \
-          --skip "$skip" --take "$active_embed_window" --cache "$STATE/model-cache" \
-          --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --graph "$MODEL_GRAPH" --remote-graph "${MODEL_REMOTE_GRAPH:-}" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"} ${TOKEN_AUDIT[@]+"${TOKEN_AUDIT[@]}"}
-        skip=$((skip + active_embed_window)); n=$((n + 1))
-      done
+      else
+        skip=0; n=0
+        while [ "$skip" -lt "$TO_EMBED" ]; do
+          if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ]; then need_free_space; fi
+          shard="$FW/shards/$(printf 's%03d' "$n")"
+          if [ -n "$RESUME" ] && [ -f "$shard/shard-manifest.json" ]; then
+            echo "resume: keeping verified shard $(basename "$shard") ($skip onward), no inference"
+            skip=$((skip + active_embed_window)); n=$((n + 1)); continue
+          fi
+          "$PY" "$HERE/embed_worker.py" "${worker_args[@]}" --out "$shard" --skip "$skip" --take "$active_embed_window" \
+            ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"} ${TOKEN_AUDIT[@]+"${TOKEN_AUDIT[@]}"}
+          skip=$((skip + active_embed_window)); n=$((n + 1))
+        done
+      fi
     fi
     endgroup
     group "4 warehouse ($name): add the shards, held to the plan"

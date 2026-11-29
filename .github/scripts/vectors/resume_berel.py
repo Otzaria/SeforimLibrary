@@ -36,35 +36,119 @@ def check_worker_policy(fw, worker, parity, document, embed):
     """Keep historical FP32 and CPU-qualified tuned shards without relabelling."""
     require(worker.get('model_kind') == 'berelqa387' and worker.get('ep') == 'rocm',
             'not a BEREL ROCm worker')
-    if worker.get('version') != '1.3':
+    if worker.get('version') not in ('1.3', '1.4'):
         require(worker.get('mode') == 'torch-fp32', 'unqualified precision change')
         return
     import gpu_autotune as tuning
-    q = worker.get('gpu_qualification', {})
-    require(worker.get('mode') in ('torch-fp32', 'torch-mixed') and q.get('samples') == 1000,
-            'tuned worker lacks qualification')
-    require(q.get('min_required_cosine', 0) >= tuning.MIN_COSINE
-            and 0 <= q.get('max_allowed_abs', 1) <= tuning.MAX_ABS, 'tuned policy was loosened')
-    require(parity.get('samples', 0) >= 1000 and parity.get('min_cosine', 0) >= tuning.MIN_COSINE
-            and 0 <= parity.get('max_abs', 1) <= tuning.MAX_ABS, 'tuned shard failed strict CPU parity')
-    require(document.get('worker') == worker and document.get('plan_sha256') == embed['plan_sha256']
-            and document.get('passage_package') == embed['passage_package']
-            and document.get('min_cosine') == parity['min_cosine']
-            and document.get('max_abs') == parity['max_abs'], 'tuned parity document differs')
-    path = Path(q.get('report', ''))
-    require(path.parent.resolve() == (fw / '.gpu-autotune').resolve()
-            and re.fullmatch(r'[0-9a-f]{64}\.json', path.name) is not None, 'qualification report escaped retained work')
+    require(worker.get('mode') in ('torch-fp32', 'torch-mixed'), 'unqualified precision change')
+    validate_tuned_parity(worker, parity, document, embed)
+    q = worker['gpu_qualification']
+    recorded_path = q.get('report')
+    require(isinstance(recorded_path, str), 'qualification report path is missing')
+    recorded_path = Path(recorded_path)
+    require(recorded_path.parent.name == '.gpu-autotune'
+            and re.fullmatch(r'[0-9a-f]{64}\.json', recorded_path.name) is not None,
+            'qualification report escaped retained work')
+    # Relocating retained work may invalidate its recorded absolute root. Read
+    # only the sealed report inside THIS work directory, never the old path.
+    cache = fw / '.gpu-autotune'
+    require(cache.is_dir() and not cache.is_symlink(), 'qualification cache is missing or linked')
+    path = cache / recorded_path.name
     report = read(path)
     body = report['body']
     require(report.get('seal') == tuning.seal(body) == q.get('qualification_sha256'), 'qualification report corrupted')
     fp = body['fingerprint']
+    require(isinstance(fp, dict) and isinstance(fp.get('source_sha256'), dict),
+            'qualification fingerprint is invalid')
     require(fp.get('package') == embed['passage_package'] and fp.get('gpu') == worker.get('device')
             and fp.get('source_sha256', {}).get('gpu_autotune.py')
             == worker.get('reader_source_sha256', {}).get('gpu_autotune.py'), 'qualification source/model differs')
-    selected = next((r for r in body['reports'] if r.get('config') == q.get('config') and tuning.qualified(r)), None)
+    require(all(_digest(value) and (name not in worker['reader_source_sha256']
+                    or worker['reader_source_sha256'][name] == value)
+                for name, value in fp['source_sha256'].items()), 'qualification encoder source differs')
+    require(isinstance(body.get('reports'), list), 'qualification reports are missing')
+    selected = next((r for r in body['reports'] if isinstance(r, dict)
+                     and r.get('config') == q.get('config') and tuning.qualified(r)), None)
     require(selected is not None and selected['min_cosine'] == q.get('min_cosine')
             and selected['max_abs'] == q.get('max_abs')
+            and selected['seconds'] == q.get('probe_seconds')
             and worker['mode'] == 'torch-' + selected['config'][0], 'selected configuration was not CPU-qualified')
+
+
+def _finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _digest(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value) is not None
+
+
+def validate_tuned_parity(worker, parity, document, embed):
+    """Check the complete per-shard evidence alongside the sealed tuning report."""
+    from gpu_autotune import CONFIGS, MAX_ABS, MIN_COSINE
+
+    def checked(condition, message):
+        require(condition, f'tuned GPU qualification {message}')
+
+    qualification = worker.get('gpu_qualification')
+    checked(isinstance(qualification, dict), 'is missing')
+    config = qualification.get('config')
+    checked(isinstance(config, list) and tuple(config) in CONFIGS
+            and worker.get('mode') == 'torch-' + config[0],
+            'configuration differs')
+    checked(type(qualification.get('samples')) is int and qualification['samples'] == 1000 and
+            qualification.get('min_required_cosine') == MIN_COSINE and
+            qualification.get('max_allowed_abs') == MAX_ABS, 'thresholds differ')
+    checked(_digest(qualification.get('qualification_sha256')), 'identity is missing')
+    checked(_finite_number(qualification.get('probe_seconds')) and
+            qualification['probe_seconds'] > 0, 'timing is invalid')
+    sources = worker.get('reader_source_sha256')
+    checked(isinstance(sources, dict) and all(_digest(sources.get(name)) for name in
+            ('plan_reader.py', 'vector_shard.py', 'embed_worker.py', 'gpu_autotune.py')),
+            'source identity is missing')
+    for report in (qualification, parity):
+        checked(_finite_number(report.get('min_cosine')) and
+                MIN_COSINE <= report['min_cosine'] <= 1.0 + 1e-9 and
+                _finite_number(report.get('max_abs')) and 0 <= report['max_abs'] <= MAX_ABS,
+                'did not pass strict CPU parity')
+    checked(type(parity.get('samples')) is int and parity['samples'] >= 1000,
+            'sample count is invalid')
+    checked(_finite_number(parity.get('mean_cosine')) and
+            parity['min_cosine'] <= parity['mean_cosine'] <= 1.0 + 1e-9,
+            'mean cosine is invalid')
+    reference = parity.get('reference')
+    checked(isinstance(reference, str) and reference.startswith('onnxruntime ') and
+            reference.endswith(' cpu fp32'), 'reference differs')
+    checked(isinstance(document, dict) and
+            document.get('format') == 'seforim-gpu-worker-parity' and document.get('version') == 1 and
+            document.get('plan_sha256') == embed['plan_sha256'] and
+            document.get('passage_package') == embed['passage_package'] and
+            document.get('worker') == worker and document.get('reference') == reference,
+            'document identity differs')
+    checked(all(document.get(key) == parity[key] for key in ('min_cosine', 'mean_cosine', 'max_abs')),
+            'document statistics differ')
+    golden = json.loads((Path(__file__).parent / 'parity_golden_texts.json').read_text())
+    golden_block = document.get('golden_texts')
+    checked(isinstance(golden_block, dict) and golden_block.get('source') == golden['source'] and
+            isinstance(golden_block.get('cases'), list), 'golden inputs differ')
+    cases = golden_block['cases']
+    checked(len(cases) == len(golden['cases']) and all(isinstance(case, dict) and
+            all(case.get(key) == expected[key] for key in ('name', 'input_utf8_sha256'))
+            for case, expected in zip(cases, golden['cases'])), 'golden inputs differ')
+    samples = document.get('plan_samples')
+    expected_positions = vs.sample_positions(embed['plan_sha256'], embed['records'],
+                                             parity['samples'] - len(cases))
+    checked(isinstance(samples, list) and len(cases) + len(samples) == parity['samples'] and
+            all(isinstance(sample, dict) and _digest(sample.get('embedding_text_sha256')) for sample in samples),
+            'plan sample count or identity differs')
+    checked([sample.get('position') for sample in samples] == expected_positions,
+            'plan sample positions differ')
+    cosines = [case.get('cosine') for case in cases + samples]
+    checked(all(_finite_number(value) and MIN_COSINE <= value <= 1.0 + 1e-9 for value in cosines),
+            'sample cosine failed')
+    checked(min(cosines) == parity['min_cosine'] and
+            math.isclose(math.fsum(cosines) / len(cosines), parity['mean_cosine'], rel_tol=0, abs_tol=1e-12),
+            'sample statistics differ')
 
 
 def validate(work: Path, tag: str, model: Path, package: str, window: int, warehouse: Path, inputs_receipt_sha: str = ""):

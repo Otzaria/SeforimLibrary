@@ -32,6 +32,7 @@ DELTA = WORKFLOWS / "delta-real-diff-test.yml"
 CI = WORKFLOWS / "ci.yml"
 CONTRACT = WORKFLOWS / "contract.yml"
 TRUNK = "otzaria"
+BEREL_BUILD_BRANCH = "codex/berel-qa387-vectors-v1"
 
 # GitHub Actions evaluates a `run:` script as ONE template expression and
 # refuses to LOAD the whole workflow file when it exceeds 21,000 characters.
@@ -182,10 +183,36 @@ class CiWorkflowTest(unittest.TestCase):
                 hits[name] = count
         self.assertEqual(hits, {"ci.yml": 1})
 
-    def test_ci_still_only_runs_on_the_trunk(self):
+    def test_ci_push_stays_on_trunk_and_prs_cover_the_retained_berel_branch(self):
         triggers = self.ci[True]  # YAML 1.1 reads a bare `on:` key as True
         self.assertEqual(triggers["push"], {"branches": [TRUNK]})
-        self.assertEqual(triggers["pull_request"], {"branches": [TRUNK]})
+        self.assertEqual(triggers["pull_request"], {"branches": [TRUNK, BEREL_BUILD_BRANCH]})
+
+    def test_vector_ci_covers_recovery_reader_session_and_qualification_without_gpu(self):
+        job = self.ci["jobs"]["vectors"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["timeout-minutes"], 10)
+        self.assertEqual(job["permissions"], {"contents": "read"})
+        self.assertNotIn("secrets.", json.dumps(job))
+        body = named_step(self.ci, "Validate the library-vectors build")["run"]
+        suites = contract_suites(body)
+        self.assertEqual(len(suites), len(set(suites)))
+        self.assertEqual(set(suites), {
+            "test_library_vectors_workflow", "test_vectors_worker", "test_token_audit",
+            "test_resume_complete_notes", "test_pardes_worker", "test_resume_compact",
+            "test_resume_berel", "test_plan_reader", "test_gpu_autotune", "test_worker_session",
+            "test_berel_session_resume", "test_resume_tuned_berel",
+        })
+        for suite in suites:
+            self.assertTrue((Path(__file__).parent / "vectors" / f"{suite}.py").is_file(), suite)
+        # The new suites must execute, not disappear behind an allowed skip.
+        self.assertIn("set -euo pipefail", body)
+        self.assertIn('"$ran" -eq 0', body)
+        self.assertIn('"$unexpected"', body)
+        self.assertIn("grep -v 'PyTorch and NumPy are not installed'", body)
+        dependencies = named_step(self.ci, "Install the suites' dependencies")["run"]
+        self.assertIn("numpy", dependencies)
+        self.assertNotIn("torch", dependencies)
 
     # ─── contract.yml ──────────────────────────────────────────────────────
 

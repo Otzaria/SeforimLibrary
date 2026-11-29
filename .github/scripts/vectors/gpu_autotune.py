@@ -1,7 +1,9 @@
 """Bounded, CPU-qualified tuning inside the single existing GPU worker.
 
 No extra GPU process is launched. Cache keys include the actual model, inputs,
-GPU/runtime and encoder sources. Every output shard still repeats CPU parity.
+GPU/runtime and encoder/reference sources. Every output shard still compares
+fresh GPU output with the exact CPU reference; a persistent worker may keep that
+immutable reference in memory instead of recomputing it for every shard.
 """
 import hashlib
 import json
@@ -24,16 +26,18 @@ def seal(value):
 def qualified(row):
     if not isinstance(row, dict):
         return False
+    config = row.get("config")
+    if not isinstance(config, (list, tuple)):
+        return False
     values = [row.get(k, float("nan")) for k in ("seconds", "min_cosine", "max_abs", "peak_bytes")]
-    return (tuple(row.get("config", ())) in CONFIGS and row.get("samples") == 1000
-            and all(isinstance(x, (int, float)) and math.isfinite(x) for x in values)
-            and values[0] > 0 and values[1] >= MIN_COSINE and 0 <= values[2] <= MAX_ABS
+    return (tuple(config) in CONFIGS and type(row.get("samples")) is int and row["samples"] == 1000
+            and all(type(x) in (int, float) and math.isfinite(x) for x in values)
+            and values[0] > 0 and MIN_COSINE <= values[1] <= 1.0 + 1e-9 and 0 <= values[2] <= MAX_ABS
             and values[3] >= 0 and row.get("memory_safe") is True)
 
 
 def select_report(reports):
-    baseline = next((r for r in reports if isinstance(r, dict) and tuple(r.get("config", ())) == CONFIGS[0]
-                     and qualified(r)), None)
+    baseline = next((r for r in reports if qualified(r) and tuple(r["config"]) == CONFIGS[0]), None)
     if baseline is None:
         raise ValueError("original FP32 baseline did not pass CPU qualification")
     fastest = min((r for r in reports if qualified(r)), key=lambda r: r["seconds"])
@@ -54,7 +58,14 @@ def read_cache(path, fingerprint):
         return None
 
 
-def tune(model, ids, graph, package, cache_dir, log):
+def tune(model, ids, graph, package, cache_dir, log, reference_fn=None):
+    """Qualify candidate settings, optionally sharing an immutable CPU reference.
+
+    ``reference_fn`` takes no arguments and must return the exact ONNX CPU
+    vectors for these ``ids`` and this graph. It is evaluated only on a cache
+    miss, so a persistent caller can lazily compute that reference once and
+    use it again for each shard's independent GPU parity comparison.
+    """
     import numpy as np
     import torch
     import reference
@@ -69,19 +80,19 @@ def tune(model, ids, graph, package, cache_dir, log):
                    "vram_bytes": int(props.total_memory), "torch": str(torch.__version__),
                    "hip": str(torch.version.hip), "ort": reference.version(),
                    "source_sha256": {n: vector_shard.sha256_file(here / n) for n in
-                                     ("gpu_autotune.py", "torch_bert.py", "torch_berel.py")}}
+                                     ("gpu_autotune.py", "torch_bert.py", "torch_berel.py", "reference.py")}}
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(exist_ok=True)
     path = cache_dir / (seal(fingerprint) + ".json")
     body = read_cache(path, fingerprint)
     if body is None:
         log("GPU tuning: original FP32 versus larger batches/mixed matmuls; CPU reference on all 1000 texts")
-        # Sixteen simultaneous 735-MB ORT initializations can exhaust physical
-        # memory and expand WSL swap on C. Identical single-thread CPU runs in
-        # four processes retain the reference while bounding peak memory.
-        ref = reference.embed_reference(graph, ids, procs=4)
-        if not np.isfinite(ref).all():
-            raise ValueError("nonfinite CPU qualification reference")
+        # Keep standalone qualification bounded to four independent graph
+        # sessions too. A persistent caller supplies its shared CPU reference.
+        ref = np.asarray(reference_fn() if reference_fn is not None
+                         else reference.embed_reference(graph, ids, procs=4))
+        if ref.shape != (len(ids), model.dim) or not np.isfinite(ref).all():
+            raise ValueError("invalid shape or nonfinite CPU qualification reference")
         reports = []
         # Fill an actual maximum-length batch as well: a short probe must not
         # qualify a batch which later exhausts memory on 512-token passages.
@@ -101,15 +112,21 @@ def tune(model, ids, graph, package, cache_dir, log):
                     reports.append({"config": config, "rejected": "maximum-length memory reserve", "peak_bytes": peak})
                     continue
                 elapsed = []
-                for _ in range(2):
+                # The long-batch probe warms only one shape. Three full passes
+                # keep the median from being dominated by a candidate's first
+                # use of the shorter shapes in the actual input distribution.
+                for _ in range(3):
                     torch.cuda.synchronize(model.dev)
                     start = time.perf_counter()
                     mine = torch_bert.embed_id_lists(model, ids, budget, batch)
                     torch.cuda.synchronize(model.dev)
                     elapsed.append(time.perf_counter() - start)
+                if mine.shape != ref.shape or not np.isfinite(mine).all():
+                    reports.append({"config": config, "rejected": "invalid shape or nonfinite probe outputs"})
+                    continue
                 cos = reference.cosines(mine, ref)
-                if not np.isfinite(mine).all() or not np.isfinite(cos).all():
-                    reports.append({"config": config, "rejected": "nonfinite probe outputs/cosines"})
+                if not np.isfinite(cos).all():
+                    reports.append({"config": config, "rejected": "nonfinite probe cosines"})
                     continue
                 peak = int(torch.cuda.max_memory_allocated(model.dev))
                 report = {"config": config, "samples": len(ids), "seconds": statistics.median(elapsed),

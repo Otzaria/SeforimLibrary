@@ -296,7 +296,7 @@ def read_positions(plan_dir: Path, positions: Iterable[int]) -> List[Record]:
 
 
 def write_shard(plan_dir: Path, out: Path, skip: int, take: int, embed_batch, worker: dict,
-                parity_fn=None, chunk: int = 65536, log=None) -> dict:
+                parity_fn=None, chunk: int = 65536, log=None, progress_fn=None) -> dict:
     """Embed records skip..skip+take of the plan into a shard at `out`.
 
     `embed_batch(texts) -> sequence of vectors` embeds a list of texts in order.
@@ -326,6 +326,8 @@ def write_shard(plan_dir: Path, out: Path, skip: int, take: int, embed_batch, wo
                 vectors.write(vector_bytes(v, dim))
         keys.write(b"".join(r.digest for r in batch))
         records += len(batch)
+        if progress_fn:
+            progress_fn(records)
         if log:
             log(f"{records} record(s) embedded")
         batch.clear()
