@@ -177,6 +177,10 @@ def main(argv=None) -> int:
     import torch_bert
     torch.backends.cuda.matmul.allow_tf32 = False
     cap = 512 if a.model_kind == "berelqa387" else MAX_TOKENS
+    if a.model_kind == "berelqa387":
+        # This large immutable plan is verified once while building the seek
+        # index. Keep all per-record checks and the same 1,000 parity samples.
+        os.environ["OTZARIA_INDEXED_PLAN_READS"] = "1"
     tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), cap)
     if a.model_kind == "berelqa387":
         if plan["model"]["family_id"] != "otzaria/BEREL-QA387-native768":
@@ -193,6 +197,12 @@ def main(argv=None) -> int:
               "device": (torch.cuda.get_device_name(0) if on_gpu else "cpu"),
               "ep": ("rocm" if getattr(torch.version, "hip", None) else "cuda") if on_gpu else "cpu",
               "mode": f"torch-{a.mode}", "model_kind": a.model_kind}
+    if a.model_kind == "berelqa387":
+        import plan_reader
+        worker.update(version="1.2", plan_reader="sha256-verified-sparse-jsonl-v1",
+                      plan_reader_sha256=vector_shard.sha256_file(Path(plan_reader.__file__)),
+                      reader_source_sha256={name: vector_shard.sha256_file(HERE / name) for name in
+                                            ("plan_reader.py", "vector_shard.py", "embed_worker.py")})
     audit = None
     if a.audit_tokens:
         from token_audit import PassageAudit

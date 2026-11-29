@@ -111,18 +111,29 @@ def check_record(position: int, record: dict) -> Record:
 def read_window(plan_dir: Path, skip: int, take: int) -> Iterator[Record]:
     """Records skip..skip+take of embed.jsonl, each checked before it is handed out."""
     path = Path(plan_dir) / EMBED_PLAN_FILE
-    end = skip + take
-    with open(path, "rb") as f:
-        for position, line in enumerate(f):
-            if position < skip:
-                continue
-            if position >= end:
-                break
+    if os.environ.get("OTZARIA_INDEXED_PLAN_READS") != "1":
+        with open(path, "rb") as f:
+            for position, line in enumerate(f):
+                if position < skip:
+                    continue
+                if position >= skip + take:
+                    break
+                try:
+                    record = json.loads(line)
+                except ValueError as error:
+                    raise ContractError(f"{path} line {position + 1} is not an embed record: {error}")
+                yield check_record(position, record)
+        return
+    import plan_reader
+    try:
+        for position, line in plan_reader.read_window(plan_dir, read_embed_manifest(plan_dir), skip, take):
             try:
                 record = json.loads(line)
             except ValueError as error:
                 raise ContractError(f"{path} line {position + 1} is not an embed record: {error}")
             yield check_record(position, record)
+    except ValueError as error:
+        raise ContractError(str(error)) from error
 
 
 def owed(manifest: dict, skip: int, take: int) -> int:
@@ -260,21 +271,28 @@ def sample_positions(plan_sha256: str, records: int, count: int) -> List[int]:
 
 
 def read_positions(plan_dir: Path, positions: Iterable[int]) -> List[Record]:
-    """The checked records at `positions` (sorted, any count), in one pass over embed.jsonl."""
-    wanted = sorted(set(positions))
-    out, i = [], 0
-    if not wanted:
+    """Checked records at sorted unique positions, without repeated full-plan scans."""
+    if os.environ.get("OTZARIA_INDEXED_PLAN_READS") != "1":
+        wanted = sorted(set(positions))
+        out, i = [], 0
+        if not wanted:
+            return out
+        with open(Path(plan_dir) / EMBED_PLAN_FILE, "rb") as f:
+            for position, line in enumerate(f):
+                if position == wanted[i]:
+                    out.append(check_record(position, json.loads(line)))
+                    i += 1
+                    if i == len(wanted):
+                        break
+        if i != len(wanted):
+            raise ContractError(f"the plan ends before position {wanted[i]}")
         return out
-    with open(Path(plan_dir) / EMBED_PLAN_FILE, "rb") as f:
-        for position, line in enumerate(f):
-            if position == wanted[i]:
-                out.append(check_record(position, json.loads(line)))
-                i += 1
-                if i == len(wanted):
-                    break
-    if i != len(wanted):
-        raise ContractError(f"the plan ends before position {wanted[i]}")
-    return out
+    import plan_reader
+    try:
+        return [check_record(position, json.loads(line)) for position, line in
+                plan_reader.read_positions(plan_dir, read_embed_manifest(plan_dir), positions)]
+    except ValueError as error:
+        raise ContractError(str(error)) from error
 
 
 def write_shard(plan_dir: Path, out: Path, skip: int, take: int, embed_batch, worker: dict,
