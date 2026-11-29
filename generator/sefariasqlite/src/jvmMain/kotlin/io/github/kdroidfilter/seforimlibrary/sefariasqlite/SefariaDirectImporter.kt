@@ -706,7 +706,8 @@ class SefariaDirectImporter(
             )
             logger.i { "Wrote $curated of ${curatedLinks.size} curated commentary links" }
             val parallelSections = linksImporter.insertParallelSectionLinks(
-                PARALLEL_SECTION_BOOKS.flatMap { parallelSectionLinks(it, refsByPath) },
+                PARALLEL_SECTION_BOOKS.flatMap { parallelSectionLinks(it, refsByPath) } +
+                    beitYosefShulchanArukhSimanLinks(refsByPath),
                 lineKeyToId, lineIdToBookId, headingLineIds, bookMetaById,
             )
             logger.i { "Linked $parallelSections sections of parallel books" }
