@@ -287,6 +287,59 @@ class ShardResume(unittest.TestCase):
             self.refused_unchanged()
             path.write_bytes(original)
 
+    def imported_fixture(self):
+        import shutil
+        manifest, doc = self.documents()
+        shutil.rmtree(self.shard); shutil.rmtree(self.partial)
+        vs.write_shard(self.plan, self.shard, 0, 1000,
+            lambda batch: [[1.] + [0.] * 767 for _ in batch], manifest['worker'],
+            parity_fn=lambda _: (manifest['parity'], doc))
+        warehouse = self.root / 'warehouse'; warehouse.mkdir()
+        model = json.loads(self.model.read_text())
+        identity = {k: model[k] for k in ('family_id','tokenizer_checksum','embedding_dim','pooling','max_tokens')}
+        identity['passage_package'] = self.package
+        embed = vs.read_embed_manifest(self.plan)
+        batch = {'plan_sha256': embed['plan_sha256'], 'records':1000, 'shards':1,
+                 'vectors_sha256':vs.sha256_file(self.shard/'vectors.f32'),
+                 'keys_sha256':vs.sha256_file(self.shard/'keys.bin')}
+        wm = {'format':'otzaria-vector-warehouse','version':1,'identity':identity,'batches':[batch]}
+        (warehouse/'warehouse.json').write_text(json.dumps(wm))
+        self.args = (self.work,self.tag,self.model,'b'*64,1000,warehouse)
+        cli=self.root/'native-verifier';cli.write_text('fixture executable')
+        (self.fw/'release').mkdir(); (self.fw/'release/validation.json').write_text('failed candidate retained')
+        return cli,wm
+
+    def test_imported_recovery_requires_native_success_and_keeps_failed_candidate(self):
+        from unittest.mock import patch
+        import subprocess
+        cli,wm=self.imported_fixture();before=self.snapshot()
+        with patch.object(rb.subprocess,'run',return_value=subprocess.CompletedProcess([],0,'verified')) as run:
+            receipt=rb.validate(*self.args,cli=cli)
+        run.assert_called_once()
+        self.assertEqual(receipt['status'],'VERIFIED_BEREL_IMPORTED_RESUME')
+        self.assertEqual(receipt['verified_records'],1000)
+        for path,expected in before.items():
+            p=self.work/path
+            self.assertEqual((p.stat().st_mtime_ns,p.read_bytes()),expected)
+
+    def test_imported_mismatched_batch_is_refused_without_native_run_or_mutation(self):
+        from unittest.mock import patch
+        cli,wm=self.imported_fixture();wm['batches'][0]['vectors_sha256']='f'*64
+        (self.root/'warehouse/warehouse.json').write_text(json.dumps(wm))
+        before=self.snapshot()
+        with patch.object(rb.subprocess,'run') as run:
+            with self.assertRaises(vs.ContractError):rb.validate(*self.args,cli=cli)
+        run.assert_not_called();self.assertEqual(self.snapshot(),before)
+
+    def test_imported_native_failure_and_missing_verifier_are_refused(self):
+        from unittest.mock import patch
+        import subprocess
+        cli,_=self.imported_fixture();before=self.snapshot()
+        with self.assertRaises(vs.ContractError):rb.validate(*self.args)
+        with patch.object(rb.subprocess,'run',return_value=subprocess.CompletedProcess([],1,'corrupt')):
+            with self.assertRaises(vs.ContractError):rb.validate(*self.args,cli=cli)
+        self.assertEqual(self.snapshot(),before)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -302,14 +302,19 @@ if [ -n "$RESUME" ]; then
   REPLAN=""
   recovery_helper=resume_compact.py; recovery_args=()
   if [ "${NAMES[0]}" = berel-qa387-windows-onnx ]; then
-    recovery_helper=resume_berel.py; recovery_args=(--inputs-receipt-sha "${MODEL_INPUTS_RECEIPT_SHA256:-}")
+    recovery_helper=resume_berel.py; recovery_args=(--inputs-receipt-sha "${MODEL_INPUTS_RECEIPT_SHA256:-}" --cli "$CLI")
     [ -f "$WORK/${NAMES[0]}/plan/plan-manifest.json" ] || REPLAN=1
   fi
   if [ -n "$COMPLETE_NOTES" ]; then recovery_helper=resume_complete_notes.py; recovery_args=(--cli "$CLI"); fi
-  "$PY" "$HERE/$recovery_helper" --work "$WORK" --tag "$TAG" \
+  recovery_receipt=$("$PY" "$HERE/$recovery_helper" --work "$WORK" --tag "$TAG" \
     --model "$STATE/bin/families/${NAMES[0]}/model.json" --package "$PASSAGE_PACKAGE_CHECKSUM" \
     --window "${MODEL_EMBED_WINDOW:-$EMBED_WINDOW}" --warehouse "$WAREHOUSE_ROOT/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}" \
-    ${recovery_args[@]+"${recovery_args[@]}"}
+    ${recovery_args[@]+"${recovery_args[@]}"})
+  echo "$recovery_receipt"
+  BEREL_IMPORTED_RECOVERY=""
+  if [ "$recovery_helper" = resume_berel.py ] && jq -e '.status == "VERIFIED_BEREL_IMPORTED_RESUME"' <<< "$recovery_receipt" >/dev/null; then
+    BEREL_IMPORTED_RECOVERY=1
+  fi
   select_model_profile ""
 else
   rm -rf "$WORK"; mkdir -p "$WORK/dl" "$WORK/index"
@@ -710,7 +715,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
   local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor
   local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY=""
-  if [ -n "$RESUME" ] && [ "$name" = meivin-qa491-complete-notes-onnx ]; then
+  if [ -n "$RESUME" ] && { [ "$name" = meivin-qa491-complete-notes-onnx ] || { [ "$name" = berel-qa387-windows-onnx ] && [ -n "${BEREL_IMPORTED_RECOVERY:-}" ]; }; }; then
     COMPLETE_RECOVERY=1; RETAINED_PLAN=$FW/plan
     # A failed assembly remains available byte-for-byte. Every recovery gets
     # its own fresh i8 output directory and reports.
@@ -875,6 +880,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   fi
   # A delta takes its chain's threshold; a base is given it (previous_chain held it to the chain's).
   [ -z "$threshold" ] || BASE_EPOCH+=(--alias-threshold "$threshold")
+  [ -z "${MODEL_VECTOR_ENCODING:-}" ] || BASE_EPOCH+=(--vector-encoding "$MODEL_VECTOR_ENCODING")
   "$CLI" assemble --kind base --plan "$PLAN" --warehouse "$WAREHOUSE" ${BASE_EPOCH[@]+"${BASE_EPOCH[@]}"} --out "$FW/release" \
     --created-at "$CREATED" --built-by "$BUILT_BY"
   verified "$FW/release"

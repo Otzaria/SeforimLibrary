@@ -1553,6 +1553,38 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertFalse(any("embed_worker.py" in c for c in calls))
         self.assertTrue(any("warehouse-add" in c for c in calls))
 
+    def test_berel_imported_resume_keeps_originals_and_only_reassembles(self):
+        import hashlib
+        name = "berel-qa387-windows-onnx"
+        driver, work, shards = self.retained_berel_build([0, 1, 2])
+        fw = work / name
+        warehouse = self.state / "warehouse/fp32-d99d06ed"
+        warehouse.mkdir(parents=True, exist_ok=True)
+        model = json.loads(self.model(name).read_text())
+        identity = {k: model[k] for k in ("family_id","tokenizer_checksum","embedding_dim","pooling","max_tokens")}
+        embed = json.loads((fw / "plan/embed-manifest.json").read_text())
+        identity["passage_package"] = embed["passage_package"]
+        batch = {"plan_sha256":embed["plan_sha256"],"records":5,"shards":3}
+        for filename,key in [("vectors.f32","vectors_sha256"),("keys.bin","keys_sha256")]:
+            h=hashlib.sha256()
+            for shard in shards:h.update((shard/filename).read_bytes())
+            batch[key]=h.hexdigest()
+        (warehouse/"warehouse.json").write_text(json.dumps({"format":"otzaria-vector-warehouse","version":1,
+            "identity":identity,"batches":[batch]}))
+        (fw/"release").mkdir()
+        original=fw/"release/validation.json";original.write_text("original failed candidate")
+        before={str(p):(p.read_bytes(),p.stat().st_mtime_ns) for shard in shards for p in shard.iterdir()}
+        p,calls=self.run_driver(mode="base",driver=driver,REAL_PYTHON=sys.executable,
+            LIBRARY_VECTORS_DRAFT="true",args=("--family",name,"--resume"))
+        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+        self.assertIn("VERIFIED_BEREL_IMPORTED_RESUME",p.stdout)
+        self.assertEqual(original.read_text(),"original failed candidate")
+        self.assertEqual({str(f):(f.read_bytes(),f.stat().st_mtime_ns) for shard in shards for f in shard.iterdir()},before)
+        self.assertFalse(any("embed_worker.py" in c or "warehouse-add" in c or c.startswith("export ") for c in calls))
+        self.assertTrue(any("assemble --kind base" in c and "--vector-encoding i8-angular-norm-v1" in c for c in calls))
+        self.assertTrue(any("gh release upload" in c for c in calls))
+        self.assertTrue(list(fw.glob("recovery-i8.*/release/validation.json")))
+
     def test_requested_draft_is_never_promoted_or_used_as_published_ledger(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_DRAFT="true")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

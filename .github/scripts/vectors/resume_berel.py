@@ -1,7 +1,7 @@
 """Validate retained BEREL inputs or an interrupted embedding build.
 
-Called while the driver holds STATE/.lock. Only the embedding phase before the
-first warehouse import is resumable. Inputs-only recovery additionally requires a
+Called while the driver holds STATE/.lock. Embedding recovery and fully imported base recovery are supported. Imported
+recovery requires every shard, exact batch digests and the native warehouse verifier. Inputs-only recovery additionally requires a
 manager-pinned receipt over the verified DB and index. Later phases need reconciliation.
 Uncommitted directories are moved intact outside shards, after all checks succeed.
 """
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
+import subprocess
 import json
 import math
 import os
@@ -151,16 +153,28 @@ def validate_tuned_parity(worker, parity, document, embed):
             'sample statistics differ')
 
 
-def validate(work: Path, tag: str, model: Path, package: str, window: int, warehouse: Path, inputs_receipt_sha: str = ""):
+def retained_digest(path, aggregate=None):
+    if aggregate is None:
+        return vs.sha256_file(path)
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(16 << 20), b''):
+            h.update(block); aggregate.update(block)
+    return h.hexdigest()
+
+
+def validate(work: Path, tag: str, model: Path, package: str, window: int, warehouse: Path, inputs_receipt_sha: str = "", cli: Path | None = None):
     require(work.is_dir() and not work.is_symlink(), 'resume needs an existing work directory')
     # Refuse symlink aliases before reading or moving anything from retained work.
     require(not any(p.is_symlink() for p in work.rglob('*')), 'retained work contains a symlink')
     require(window > 0, 'window must be positive')
-    require(not warehouse.exists() or not any(warehouse.iterdir()),
-            'resume is limited to embedding before warehouse import; retain work for reconciliation')
+    imported = warehouse.exists() and any(warehouse.iterdir())
+    if imported:
+        require(cli is not None and cli.is_file(), 'imported recovery requires the native warehouse verifier')
     fw = work / FAMILY
-    require(not any((fw / n).exists() for n in ['release', 'delta', 'ledger']),
-            'later build phase exists; retain work for reconciliation')
+    if not imported:
+        require(not any((fw / n).exists() for n in ['release', 'delta', 'ledger']),
+                'later build phase exists without its imported warehouse; retain work for reconciliation')
     release = read(work / 'library-release.json')
     require(release.get('tag_name') == tag and release.get('published_at'), 'retained release differs')
     provenance = read(work / 'dl/otzaria-library-index.provenance.json')
@@ -213,6 +227,7 @@ def validate(work: Path, tag: str, model: Path, package: str, window: int, wareh
     require(embed['records'] == plan['counts']['to_embed'] == plan['counts']['unique'] > 0, 'plan is not a fresh full base')
     shards = fw / 'shards'
     require(shards.is_dir(), 'retained shards missing')
+    aggregate_hashes = {name: hashlib.sha256() for name in ('vectors.f32', 'keys.bin')}
     windows = math.ceil(embed['records'] / window)
     complete, unfinished = [], []
     for shard in sorted(shards.iterdir()):
@@ -241,10 +256,30 @@ def validate(work: Path, tag: str, model: Path, package: str, window: int, wareh
                 f'unexpected complete shard content: {shard.name}')
         for filename, digest_key, size in [('vectors.f32', 'vectors_sha256', records * 768 * 4), ('keys.bin', 'keys_sha256', records * 32)]:
             f = shard / filename
-            require(f.is_file() and f.stat().st_size == size and vs.sha256_file(f) == m.get(digest_key),
+            require(f.is_file() and f.stat().st_size == size and retained_digest(f, aggregate_hashes[filename] if imported else None) == m.get(digest_key),
                     f'completed shard corrupted: {shard.name}/{filename}')
         complete.append((shard, records))
     # All validation precedes any mutation. Keep incomplete bytes intact, away from warehouse-add.
+    if imported:
+        require(not unfinished and len(complete) == windows and sum(n for _, n in complete) == embed['records'],
+                'imported recovery requires every committed shard; no partial work is moved')
+        wm = read(warehouse / 'warehouse.json')
+        model_data = read(model)
+        identity = {k: model_data[k] for k in ('family_id', 'tokenizer_checksum', 'embedding_dim', 'pooling', 'max_tokens')}
+        identity['passage_package'] = embed['passage_package']
+        require(wm.get('format') == 'otzaria-vector-warehouse' and wm.get('version') == 1
+                and wm.get('identity') == identity, 'imported warehouse identity differs')
+        batches = wm.get('batches', [])
+        require(len(batches) == 1 and batches[0].get('plan_sha256') == embed['plan_sha256']
+                and batches[0].get('records') == embed['records'] and batches[0].get('shards') == windows,
+                'warehouse is not the complete sole batch of this plan')
+        require(batches[0].get('vectors_sha256') == aggregate_hashes['vectors.f32'].hexdigest()
+                and batches[0].get('keys_sha256') == aggregate_hashes['keys.bin'].hexdigest(),
+                'warehouse imported batch differs from completed shards')
+        checked = subprocess.run([str(cli), 'warehouse-verify', '--warehouse', str(warehouse)],
+                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=False)
+        require(checked.returncode == 0, 'native warehouse verification failed: ' + checked.stdout)
+        print(checked.stdout, end='', file=sys.stderr)
     archived = []
     if unfinished:
         dest = work / 'recovery-partials' / (datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8])
@@ -252,7 +287,7 @@ def validate(work: Path, tag: str, model: Path, package: str, window: int, wareh
         for p in unfinished:
             target = dest / p.name
             p.rename(target); archived.append(str(target))
-    receipt = {'status': 'VERIFIED_BEREL_RESUME', 'tag': tag, 'plan_sha256': embed['plan_sha256'],
+    receipt = {'status': 'VERIFIED_BEREL_IMPORTED_RESUME' if imported else 'VERIFIED_BEREL_RESUME', 'tag': tag, 'plan_sha256': embed['plan_sha256'],
                'verified_shards': len(complete), 'verified_records': sum(n for _, n in complete),
                'total_records': embed['records'], 'kept_shards': [p.name for p, _ in complete],
                'partial_directories_preserved_at': archived}
@@ -270,9 +305,10 @@ def main():
         ap.add_argument('--' + name, required=True)
     ap.add_argument('--window', type=int, required=True)
     ap.add_argument('--inputs-receipt-sha', default='')
+    ap.add_argument('--cli', type=Path)
     args = ap.parse_args()
     try:
-        print(json.dumps(validate(args.work, args.tag, args.model, args.package, args.window, args.warehouse, args.inputs_receipt_sha)), flush=True)
+        print(json.dumps(validate(args.work, args.tag, args.model, args.package, args.window, args.warehouse, args.inputs_receipt_sha, args.cli)), flush=True)
     except (vs.ContractError, OSError, ValueError, KeyError, TypeError) as e:
         print(f'resume refused (completed work unchanged): {e}', file=sys.stderr)
         return 1
