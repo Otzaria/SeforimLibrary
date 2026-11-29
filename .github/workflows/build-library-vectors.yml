@@ -210,3 +210,21 @@ jobs:
           fi
           if [ "${RESUME:-false}" = true ]; then WORK_ARGS+=(--resume); fi
           bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" --family "${FAMILY:-all}" --repo "$GITHUB_REPOSITORY" "${WORK_ARGS[@]}"
+
+      - name: Record persistent BEREL run completion
+        if: ${{ always() && inputs.family == 'berel-qa387-windows-onnx' }}
+        env:
+          VECTOR_JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          root = Path(os.environ['VECTORS_WAREHOUSE_ROOT']).parent / 'workflow-receipts'
+          root.mkdir(parents=True, exist_ok=True)
+          target = root / ('run-' + os.environ['GITHUB_RUN_ID'] + '.json')
+          pending = target.with_suffix('.partial')
+          pending.write_text(json.dumps({'format': 'otzaria-vector-run-completion-v1',
+              'run_id': os.environ['GITHUB_RUN_ID'], 'status': os.environ['VECTOR_JOB_STATUS'],
+              'source_sha': os.environ['GITHUB_SHA'], 'library_release_tag': os.environ['RELEASE_TAG']}) + '\n')
+          os.replace(pending, target)
+          PY
