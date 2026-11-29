@@ -75,17 +75,26 @@ class DibburMatchedAnchorsTest {
     }
 
     @Test
-    fun `fuzzy matching tolerates one stray word but needs the first and last words`() {
-        val m = DibburMatcher.find(DibburMatcher.tokens("משעה שהכהנים באים לאכול"), DibburMatcher.words(berakhot))
-        assertEquals(DibburMatcher.Quality.FUZZY, m?.quality)
-        assertEquals(after(berakhot, "לֶאֱכֹל"), m?.visEnd)
-        // The base has a word the dibbur skips.
-        assertEquals(after(berakhot, "הָרִאשׁוֹנָה"), anchorOf(berakhot, "עד האשמורה הראשונה"))
+    fun `approximate matching never substitutes inserts or drops whole words`() {
+        assertNull(anchorOf(berakhot, "משעה שהכהנים באים לאכול"))
+        assertNull(anchorOf(berakhot, "עד האשמורה הראשונה"))
         assertNull(anchorOf(berakhot, "משעה שהכהנים נכנסים לשתות"))
-        // A one-letter variant of a long word is tolerated in fuzzy matching only.
+        assertNull(anchorOf("של גזלן מחשבה מטמאתן", "של גנב מחשבה מטמאתן"))
+        assertNull(anchorOf("ושל גנב אין מחשבה מטמאתן", "של גנב מחשבה מטמאתן"))
+        assertNull(anchorOf("ושל גנב מחשבה מטמאתן", "של גנב אין מחשבה מטמאתן"))
+        assertNull(anchorOf("חייב אלא חטאת אחת", "חייב שני חטאות"))
+        assertNull(anchorOf("חייב שתי חטאות", "חייב שני חטאות"))
+    }
+
+    @Test
+    fun `a unique one-letter typo in one long word is tolerated for a long dibbur only`() {
         val avot = "וּדְלָא יָלֵיף, קְטָלָא חַיָּב. וּדְאִשְׁתַּמַּשׁ בְּתָגָא, חָלַף:"
-        assertEquals(after(avot, "חָלַף"), anchorOf(avot, "ודישתמש בתגא חלף"))
+        val m = DibburMatcher.find(DibburMatcher.tokens("ודישתמש בתגא חלף"), DibburMatcher.words(avot))
+        assertEquals(DibburMatcher.Quality.FUZZY, m?.quality)
+        assertEquals(after(avot, "חָלַף"), m?.visEnd)
         assertNull(anchorOf(avot, "ודישתמש בתגא"))
+        assertNull(anchorOf("ודאשתמש בתגא חלף. ודאשתמש בתגא חלף", "ודישתמש בתגא חלף"))
+        assertNull(anchorOf("ודאשתמש במלאכתו חלף", "ודישתמש במלאחתו חלף"))
     }
 
     @Test
@@ -133,6 +142,118 @@ class DibburMatchedAnchorsTest {
         assertNull(anchorOf(line, "בין"))
         assertNull(anchorOf(line, "אין"))
         assertEquals(after(line, "הִיא"), anchorOf(line, "היא"))
+    }
+
+    @Test
+    fun `an omitted base conjunction matches short words without preferring a later literal quote`() {
+        val line = "ושל גנב מחשבה מטמאתן. של גנב מחשבה מטמאתן"
+        assertEquals(after(line, "מטמאתן"), anchorOf(line, "של גנב מחשבה מטמאתן"))
+        assertEquals(3, anchorOf("ולא", "לא"))
+        assertNull(anchorOf("לא", "ולא"))
+        assertNull(anchorOf("ובן", "בין"))
+        assertNull(anchorOf("והיא", "הוא"))
+    }
+
+    @Test
+    fun `live Sefaria Kelim 26 8 keeps Yachin 87 through 92 on their own clauses`() {
+        // https://www.sefaria.org/Mishnah_Kelim.26.8 and Yachin 26:87:1–26:92:1.
+        // The short של/ושל mismatch used to put פט on Rabbi Shimon's later גזלן
+        // clause, צ on the opposite גנב clause, and lose צא–צב completely.
+        val line = "(ח) עוֹרוֹת בַּעַל הַבַּיִת, מַחֲשָׁבָה מְטַמֵּאתָן. " +
+            "וְשֶׁל עַבְּדָן, אֵין מַחֲשָׁבָה מְטַמֵּאתָן. " +
+            "וְשֶׁל גַּנָּב, מַחֲשָׁבָה מְטַמֵּאתָן. " +
+            "וְשֶׁל גַּזְלָן, אֵין מַחֲשָׁבָה מְטַמֵּאתָן. " +
+            "רַבִּי שִׁמְעוֹן אוֹמֵר, חִלּוּף הַדְּבָרִים, שֶׁל גַּזְלָן, מַחֲשָׁבָה מְטַמֵּאתָן. " +
+            "וְשֶׁל גַּנָּב, אֵין מַחֲשָׁבָה מְטַמֵּאתָן, מִפְּנֵי שֶׁלֹּא נִתְיָאֲשׁוּ הַבְּעָלִים: "
+        val dibburim = listOf(
+            "מחשבה מטמאתן", "ושל עבדן אין מחשבה מטמאתן", "של גנב מחשבה מטמאתן",
+            "ושל גזלן אין מחשבה מטמאתן", "רש\"א חלוף הדברים של גזלן מחשבה מטמאתן",
+            "ושל גנב אין מחשבה מטמאתן",
+        )
+        val labels = listOf("פז", "פח", "פט", "צ", "צא", "צב")
+        val db = db(
+            baseLines = listOf(line),
+            comments = labels.zip(dibburim).map { (label, dh) -> "יכין כלים, כו, $label, א" to "<b>$dh</b><br>פירוש" },
+            links = labels.indices.map { Triple(it + 1L, 0, it) },
+        )
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(6, report.exact)
+        assertEquals(0, report.fuzzy)
+        val expected = labels.zip(listOf(51, 97, 137, 183, 268, 313)).mapIndexed { i, (label, offset) ->
+            listOf<Any?>(i + 1, offset, label)
+        }
+        assertEquals(expected, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
+        assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
+        assertEquals(expected, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
+    }
+
+    @Test
+    fun `a later conjunction does not promote a repeated dibbur past its following comment`() {
+        // Mishnah Shabbat 1:2 / Yachin 1:27:1–1:28:1: the comment on אין מפסיקים
+        // explains ואם התחילו, not the later ואין מפסיקים לתפלה.
+        val line = "(ב) לֹא יֵשֵׁב אָדָם לִפְנֵי הַסַּפָּר סָמוּךְ לַמִּנְחָה, עַד שֶׁיִּתְפַּלֵּל. " +
+            "לֹא יִכָּנֵס אָדָם לַמֶּרְחָץ וְלֹא לַבֻּרְסְקִי וְלֹא לֶאֱכֹל וְלֹא לָדִין. " +
+            "וְאִם הִתְחִילוּ, אֵין מַפְסִיקִין. מַפְסִיקִים לִקְרוֹת קְרִיאַת שְׁמַע, וְאֵין מַפְסִיקִים לַתְּפִלָּה: "
+        val matches = DibburMatcher.matchInOrder(
+            DibburMatcher.words(line), listOf("אין מפסיקים", "מפסיקים לקרות ק\"ש").map(DibburMatcher::tokens),
+        )
+        assertEquals(listOf(191, 229), matches.map { it?.visEnd })
+    }
+
+    @Test
+    fun `long-word conjunction matching and literal preference keep their verified Sefaria clauses`() {
+        // Sheviit refers to תחום טבריא, Gittin to the final command, and Negaim to פשיון.
+        assertEquals(
+            380,
+            anchorOf("(ב) שָׁלֹשׁ אֲרָצוֹת לַבִּעוּר, יְהוּדָה, וְעֵבֶר הַיַּרְדֵּן, וְהַגָּלִיל. וְשָׁלֹשׁ שָׁלֹשׁ אֲרָצוֹת לְכָל אַחַת וְאַחַת. גָּלִיל הָעֶלְיוֹן, וְגָלִיל הַתַּחְתּוֹן, וְהָעֵמֶק. מִכְּפַר חֲנַנְיָה וּלְמַעְלָן, כָּל שֶׁאֵינוֹ מְגַדֵּל שִׁקְמִין, גָּלִיל הָעֶלְיוֹן, וּמִכְּפַר חֲנַנְיָה וּלְמַטָּן, כָּל שֶׁהוּא מְגַדֵּל שִׁקְמִין, גָּלִיל הַתַּחְתּוֹן. וּתְחוּם טְבֶרְיָא, הָעֵמֶק. וּבִיהוּדָה, הָהָר וְהַשְּׁפֵלָה וְהָעֵמֶק. וּשְׁפֵלַת לוּד כִּשְׁפֵלַת הַדָּרוֹם, וְהָהָר שֶׁלָּהּ כְּהַר הַמֶּלֶךְ. מִבֵּית חוֹרוֹן וְעַד הַיָּם מְדִינָה אֶחָת:", "העמק"),
+        )
+        assertEquals(
+            271,
+            anchorOf("(ב) אָמְרוּ לוֹ, נִכְתֹּב גֵּט לְאִשְׁתֶּךָ, וְאָמַר לָהֶם כְּתֹבוּ, אָמְרוּ לַסּוֹפֵר וְכָתַב, וְלָעֵדִים וְחָתְמוּ, אַף עַל פִּי שֶׁכְּתָבוּהוּ וַחֲתָמוּהוּ וּנְתָנוּהוּ לוֹ וְחָזַר וּנְתָנוֹ לָהּ, הֲרֵי הַגֵּט בָּטֵל, עַד שֶׁיֹּאמַר לַסּוֹפֵר כְּתֹב וְלָעֵדִים חֲתֹמוּ:", "ולעדים חתומו"),
+        )
+        assertEquals(
+            315,
+            anchorOf("(ג) עוֹר הַבָּשָׂר מִטַּמֵּא בִשְׁנֵי שָׁבוּעוֹת וּבִשְׁלשָׁה סִימָנִין, בְּשֵׂעָר לָבָן וּבְמִחְיָה וּבְפִסְיוֹן. בְּשֵׂעָר לָבָן וּבְמִחְיָה, בַּתְּחִלָּה, וּבְסוֹף שָׁבוּעַ רִאשׁוֹן, וּבְסוֹף שָׁבוּעַ שֵׁנִי, לְאַחַר הַפְּטוּר. וּבְפִסְיוֹן, בְּסוֹף שָׁבוּעַ רִאשׁוֹן, וּבְסוֹף שָׁבוּעַ שֵׁנִי, לְאַחַר הַפְּטוּר. וּמִטַּמֵּא בִשְׁנֵי שָׁבוּעוֹת, שֶׁהֵן שְׁלשָׁה עָשָׂר יוֹם:", "בסוף שבוע ראשון ובסוף שבוע שני לאחר הפטור"),
+        )
+    }
+
+    @Test
+    fun `missing Menachot dibbur does not move a later repeated yavi to the earlier clause`() {
+        // Mishnah Menachot 7:5 / Yachin 7:37:1–7:41:1. The omitted היא in
+        // comment לח is unsafe to guess; without it, לט must not move to the second יביא.
+        val line = "(ה) הָאוֹמֵר הֲרֵי עָלַי תּוֹדָה, יָבִיא הִיא וְלַחְמָהּ מִן הַחֻלִּין. תּוֹדָה מִן הַחֻלִּין וְלַחְמָהּ מִן הַמַּעֲשֵׂר, יָבִיא הִיא וְלַחְמָהּ מִן הַחֻלִּין. תּוֹדָה מִן הַמַּעֲשֵׂר וְלַחְמָהּ מִן הַחֻלִּין, יָבִיא. הַתּוֹדָה הִיא וְלַחְמָהּ מִן הַמַּעֲשֵׂר, יָבִיא. וְלֹא יָבִיא מֵחִטֵּי מַעֲשֵׂר שֵׁנִי, אֶלָּא מִמְּעוֹת מַעֲשֵׂר שֵׁנִי:"
+        val matches = DibburMatcher.matchInOrder(
+            DibburMatcher.words(line),
+            listOf("יביא היא ולחמה מן החולין", "יביא לחמה מן החולין", "יביא", "ולא יביא", "אלא ממעות מעשר שני")
+                .map(DibburMatcher::tokens),
+        )
+        assertEquals(listOf(70, null, null, 281, 340), matches.map { it?.visEnd })
+    }
+
+    @Test
+    fun `missing Tahorot dibbur does not move tahor to a different opinion`() {
+        // Mishnah Tahorot 4:8 / Yachin 4:43:1–4:45:1. מה explains רבי יוסי,
+        // not the earlier רבי יהודה: after מד is skipped its repeated טהור is ambiguous.
+        val line = "(ח) סְפֵק טֻמְאָה צָפָה עַל פְּנֵי הַמַּיִם, בֵּין בַּכֵּלִים בֵּין בַּקַּרְקַע. רַבִּי שִׁמְעוֹן אוֹמֵר, בַּכֵּלִים, טָמֵא. וּבַקַּרְקַע, טָהוֹר. רַבִּי יְהוּדָה אוֹמֵר, סְפֵק יְרִידָתוֹ, טָמֵא. וּסְפֵק עֲלִיָּתוֹ, טָהוֹר. רַבִּי יוֹסֵי אוֹמֵר, אֲפִלּוּ אֵין שָׁם אֶלָּא מְלֹא אָדָם וְטֻמְאָה, טָהוֹר:"
+        val matches = DibburMatcher.matchInOrder(
+            DibburMatcher.words(line),
+            listOf("ספק ירידתו טמא", "ר' יוסי אומר אפי' אין שם", "טהור").map(DibburMatcher::tokens),
+        )
+        assertEquals(listOf(194, null, null), matches.map { it?.visEnd })
+    }
+
+    @Test
+    fun `a unique dibbur recovers order after missing and ambiguous comments without advancing on skips`() {
+        val line = "ראשון. טמא. טמא. סימן ברור. טמא. טמא"
+        val matches = DibburMatcher.matchInOrder(
+            DibburMatcher.words(line),
+            listOf("ראשון", "דיבור חסר", "טמא", "סימן ברור", "טמא", "טמא").map(DibburMatcher::tokens),
+        )
+        val afterRecovery = line.indexOf("טמא", line.indexOf("סימן ברור"))
+        assertEquals(
+            listOf(after(line, "ראשון"), null, null, after(line, "סימן ברור"), afterRecovery + 3, line.lastIndexOf("טמא") + 3),
+            matches.map { it?.visEnd },
+        )
     }
 
     @Test

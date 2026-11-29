@@ -166,9 +166,16 @@ internal object DibburMatcher {
     private fun plainMatches(token: String, word: String, near: Boolean = false): Boolean {
         if (token == word) return true
         if (token.length > 1 && token[0] == 'ו' && word[0] != 'ו') return false
+        // Only short words need a separate conjunction rule: של/ושל must match without
+        // relaxing the guard that keeps בן/בין distinct. Keep long-word spelling and
+        // ranking unchanged; stripping ו before them can admit a different repeated clause.
+        if (omittedShortConjunction(token, word)) return true
         val wordVariants = variants(word)
         return variants(token).any { t -> wordVariants.any { sameSpelling(t, it) } } || (near && nearMatch(token, word))
     }
+
+    private fun omittedShortConjunction(token: String, word: String): Boolean =
+        token.length < 3 && word.length == token.length + 1 && word[0] == 'ו' && word.regionMatches(1, token, 0, token.length)
 
     /** One letter added, dropped or changed in a skeleton of five or more letters (`ודישתמש`/`ודאשתמש`). */
     private fun nearMatch(token: String, word: String): Boolean {
@@ -233,63 +240,52 @@ internal object DibburMatcher {
     }
 
     /**
-     * Last base word (exclusive) of an alignment from [start] that matches the first and last
-     * tokens and spends at most [budget] edits (a word substituted, missing or extra), else null.
+     * Consecutive alignments allowing one long-word typo. Whole words cannot be changed,
+     * inserted or removed: that could turn של גנב into של גזלן or skip an אין. Every token
+     * must still consume its own base word(s), and [find] rejects multiple possible places.
      */
-    private fun fuzzyAt(tokens: List<Token>, words: List<Word>, start: Int, budget: Int): Int? {
-        val first = consume(tokens.first(), words, start, near = true)
-        if (first.isEmpty()) return null
-        var best: Pair<Int, Int>? = null // (cost, end)
-        fun go(t: Int, w: Int, cost: Int) {
-            if (cost > budget) return
-            if (t == tokens.lastIndex) {
-                for (skip in 0..(budget - cost)) {
-                    for (end in consume(tokens[t], words, w + skip, near = true)) {
-                        val total = cost + skip
-                        val cur = best
-                        if (cur == null || total < cur.first || (total == cur.first && end < cur.second)) best = total to end
-                    }
-                }
+    private fun typoEnds(tokens: List<Token>, words: List<Word>, start: Int): Set<Int> {
+        val ends = HashSet<Int>()
+        fun go(t: Int, w: Int, usedTypo: Boolean) {
+            if (t == tokens.size) {
+                ends += w
                 return
             }
-            for (end in consume(tokens[t], words, w, near = true)) go(t + 1, end, cost)
-            if (w < words.size) {
-                go(t + 1, w + 1, cost + 1) // substituted
-                go(t, w + 1, cost + 1) // extra base word
+            val exact = consume(tokens[t], words, w)
+            for (end in exact) go(t + 1, end, usedTypo)
+            if (!usedTypo && exact.isEmpty()) {
+                for (end in consume(tokens[t], words, w, near = true)) go(t + 1, end, true)
             }
-            go(t + 1, w, cost + 1) // word missing from the base
         }
-        for (end in first) go(1, end, 0)
-        return best?.second
+        go(0, start, false)
+        return ends
     }
 
-    private fun isLiteral(tokens: List<Token>, words: List<Word>, start: Int): Boolean =
+    private fun isLiteral(tokens: List<Token>, words: List<Word>, start: Int, omitConjunction: Boolean = false): Boolean =
         start + tokens.size <= words.size &&
-            tokens.withIndex().all { (i, t) -> t is Token.Plain && t.letters == words[start + i].letters }
-
-    /** Edits allowed to a dibbur of [n] tokens; short ones must match exactly. */
-    private fun budgetFor(n: Int) = when {
-        n < 3 -> 0
-        n < 6 -> 1
-        else -> 2
-    }
+            tokens.withIndex().all { (i, t) ->
+                val word = words[start + i].letters
+                t is Token.Plain && (t.letters == word || (omitConjunction && omittedShortConjunction(t.letters, word)))
+            }
 
     /**
      * Finds each dibbur of [dibburim], in order, in [words]. A dibbur is searched from the
      * previous match's first word on and must end after it, so a repeated phrase takes its next
      * occurrence; an exact match anywhere there beats a fuzzy one. Unmatched dibburim are null
-     * and do not move the search.
+     * and do not move the search. After a missing dibbur, a repeated phrase is skipped until
+     * a unique match reestablishes the order; the missing comment might have preceded it.
      */
     fun matchInOrder(words: List<Word>, dibburim: List<List<Token>>): List<Match?> {
         var fromWord = 0
         var minEnd = 0
+        var requireUnique = false
         return dibburim.map { tokens ->
-            if (tokens.isEmpty()) return@map null
-            val match = find(tokens, words, fromWord, minEnd)
+            val match = findCandidate(tokens, words, fromWord, minEnd, requireUnique)
             if (match != null) {
                 fromWord = match.firstWord
                 minEnd = match.lastWord + 2
             }
+            requireUnique = match == null
             match
         }
     }
@@ -297,23 +293,43 @@ internal object DibburMatcher {
     /**
      * The first match from [fromWord] that ends at or after [minEnd]; a letter-for-letter match
      * further on beats a spelling variant (`אלא תחתון` is not the earlier `אלא התחתון`).
+     * An otherwise literal first match with a short word's omitted conjunction is accepted
+     * immediately; omitting a conjunction later does not promote it over an earlier match.
+     * Without an exact match, a unique consecutive alignment
+     * with one long-word typo is accepted for dibburim of three or more tokens.
      */
-    fun find(tokens: List<Token>, words: List<Word>, fromWord: Int = 0, minEnd: Int = 0): Match? {
+    fun find(tokens: List<Token>, words: List<Word>, fromWord: Int = 0, minEnd: Int = 0): Match? =
+        findCandidate(tokens, words, fromWord, minEnd, requireUnique = false)
+
+    private fun findCandidate(
+        tokens: List<Token>, words: List<Word>, fromWord: Int, minEnd: Int, requireUnique: Boolean,
+    ): Match? {
         var variant: Match? = null
         for (start in fromWord until words.size) {
             val end = exactAt(tokens, words, start) ?: continue
             if (end <= start || end < minEnd) continue
             val match = Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
+            if (requireUnique) {
+                if (variant != null) return null
+                variant = match
+                continue
+            }
             if (isLiteral(tokens, words, start)) return match
-            if (variant == null) variant = match
+            if (variant == null) {
+                variant = match
+                if (isLiteral(tokens, words, start, omitConjunction = true)) return match
+            }
         }
         if (variant != null) return variant
-        val budget = budgetFor(tokens.size)
-        if (budget == 0) return null
+        if (tokens.size < 3) return null
+        var typo: Match? = null
         for (start in fromWord until words.size) {
-            val end = fuzzyAt(tokens, words, start, budget) ?: continue
-            if (end > start && end >= minEnd) return Match(start, end - 1, words[end - 1].visEnd, Quality.FUZZY)
+            for (end in typoEnds(tokens, words, start)) {
+                if (end <= start || end < minEnd) continue
+                if (typo != null) return null
+                typo = Match(start, end - 1, words[end - 1].visEnd, Quality.FUZZY)
+            }
         }
-        return null
+        return typo
     }
 }
