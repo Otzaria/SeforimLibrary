@@ -3,6 +3,7 @@ import re
 BASE_URL = "https://www.call2all.co.il/ym/api/"
 CHUNK_SIZE = 2000
 TIMEOUT = 60
+PLAN_VERSION = 2
 NUMBERED_FILE_RE = re.compile(r"^([0-9]+)\.[A-Za-z0-9]+$")
 
 
@@ -46,10 +47,18 @@ def split_content(content: str, chunk_size: int = CHUNK_SIZE) -> list[str]:
     return [part for part in (p.strip() for p in parts) if part]
 
 
-def upload_plan(content: dict, date_yemot: str, base: int) -> list[tuple[str, str]]:
-    """Every (file name, text) to upload after file `base`, in upload order."""
+def upload_plan(content: dict, date_yemot: str, base: int, *,
+                plan_version: int = PLAN_VERSION) -> list[tuple[str, str]]:
+    """Number files for descending playback, preserving an interrupted legacy plan."""
+    if type(plan_version) is not int or plan_version not in (1, PLAN_VERSION):
+        raise YemotError(f"unsupported upload plan version: {plan_version!r}")
+    sections = list(content.items())
+    # Playback starts at the highest number. Reverse both the sections and their
+    # chunks when allocating numbers, so listeners hear the original text order.
+    if plan_version == PLAN_VERSION:
+        sections.reverse()
     plan, num = [], base
-    for key, value in content.items():
+    for key, value in sections:
         all_partes = split_content(value, CHUNK_SIZE)
         if not all_partes:
             raise YemotError(f"section {key!r} has no content")
@@ -70,9 +79,13 @@ def split_and_send(content: dict, date_yemot: str, token: str, path: str, tzintu
     save = save or (lambda _: None)
     # The numbering is fixed once: a resumed send rewrites the same files, never new ones.
     if "base" not in progress:
-        progress.update(base=get_file_num(token, path, session), uploaded=0, tzintuk=False)
+        progress.update(base=get_file_num(token, path, session), uploaded=0, tzintuk=False,
+                        plan_version=PLAN_VERSION)
         save(progress)
-    plan = upload_plan(content, date_yemot, progress["base"])
+    # Before versioning, an allocated base already fixed the old section order,
+    # even if the first upload failed. Never reinterpret that recorded cursor.
+    plan = upload_plan(content, date_yemot, progress["base"],
+                       plan_version=progress.get("plan_version", 1))
     if not 0 <= progress["uploaded"] <= len(plan):
         raise YemotError(f"progress says {progress['uploaded']} uploads, but the plan has {len(plan)}")
     for file_name, text in plan[progress["uploaded"]:]:
