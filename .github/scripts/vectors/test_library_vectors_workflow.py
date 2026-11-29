@@ -255,7 +255,7 @@ class Workflow(unittest.TestCase):
     def test_the_workflow_is_thin_and_the_driver_does_the_work(self):
         runs = [s for s in self.job["steps"] if "run" in s]
         self.assertEqual(len(runs), 4)
-        receipt = next(s for s in job["steps"] if s.get("name") == "Record persistent BEREL run completion")
+        receipt = next(s for s in self.job["steps"] if s.get("name") == "Record persistent BEREL run completion")
         self.assertIn("always()", receipt["if"])
         self.assertIn("workflow-receipts", receipt["run"])
         self.assertNotIn("GH_TOKEN", receipt["run"])
