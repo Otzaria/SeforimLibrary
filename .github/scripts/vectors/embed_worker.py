@@ -190,6 +190,16 @@ def main(argv=None) -> int:
     else:
         model = torch_bert.MeivinTorch(torch_bert.load_weights(graph), mode=a.mode, device=a.device)
     model_package.check_family(root, a.graph, plan["model"], package, model.dim, POOLING, cap)
+    tuning = None
+    if a.model_kind == "berelqa387" and a.device.startswith("cuda"):
+        import gpu_autotune
+        golden_cases = json.loads(GOLDEN_TEXTS.read_text())["cases"]
+        positions = vector_shard.sample_positions(plan["plan_sha256"], plan["records"], 1000 - len(golden_cases))
+        sampled = vector_shard.read_positions(a.plan, positions)
+        probe_texts = [c["input"] for c in golden_cases] + [r.text for r in sampled]
+        probe_ids = [e.ids for e in tok.encode_batch(probe_texts, add_special_tokens=True)]
+        a.mode, a.token_budget, a.max_batch, tuning = gpu_autotune.tune(
+            model, probe_ids, graph, package, a.plan.parent / ".gpu-autotune", log)
     log(f"package {package['checksum'][:12]} ({package['quantization']}) holds the family's tokenizer, "
         f"width {model.dim}, pooling {POOLING}, cap {cap}")
     on_gpu = a.device.startswith("cuda")
@@ -199,10 +209,12 @@ def main(argv=None) -> int:
               "mode": f"torch-{a.mode}", "model_kind": a.model_kind}
     if a.model_kind == "berelqa387":
         import plan_reader
-        worker.update(version="1.2", plan_reader="sha256-verified-sparse-jsonl-v1",
+        worker.update(version="1.3", plan_reader="sha256-verified-sparse-jsonl-v1",
                       plan_reader_sha256=vector_shard.sha256_file(Path(plan_reader.__file__)),
                       reader_source_sha256={name: vector_shard.sha256_file(HERE / name) for name in
-                                            ("plan_reader.py", "vector_shard.py", "embed_worker.py")})
+                                            ("plan_reader.py", "vector_shard.py", "embed_worker.py", "gpu_autotune.py")})
+        if tuning is not None:
+            worker["gpu_qualification"] = tuning
     audit = None
     if a.audit_tokens:
         from token_audit import PassageAudit
@@ -226,8 +238,15 @@ def main(argv=None) -> int:
         log(f"parity: {len(texts)} texts through ONNX Runtime {reference.version()} on the CPU")
         ref = reference.embed_reference(graph, ids, a.parity_procs)
         cos = reference.cosines(mine, ref)
+        if tuning is not None:
+            max_abs = float(np.max(np.abs(mine - ref)))
+            if (not np.isfinite(mine).all() or not np.isfinite(cos).all()
+                    or float(cos.min()) < gpu_autotune.MIN_COSINE or max_abs > gpu_autotune.MAX_ABS):
+                raise vector_shard.ContractError("tuned GPU shard failed strict 1000-text CPU parity")
         cert = {"reference": f"onnxruntime {reference.version()} cpu {package['quantization']}",
                 "samples": int(len(texts)), "min_cosine": float(cos.min()), "mean_cosine": float(cos.mean())}
+        if tuning is not None:
+            cert["max_abs"] = max_abs
         doc = {"format": "seforim-gpu-worker-parity", "version": 1, "plan_sha256": plan_["plan_sha256"],
                "passage_package": package, "worker": worker, "reference": cert["reference"],
                "golden_texts": {"source": json.load(open(GOLDEN_TEXTS, encoding="utf-8"))["source"],
@@ -237,6 +256,8 @@ def main(argv=None) -> int:
                                 for r, x in zip(sampled, cos[len(golden):])],
                "min_cosine": cert["min_cosine"], "mean_cosine": cert["mean_cosine"],
                "quantiles": {str(q): float(np.quantile(cos, q)) for q in (0.001, 0.01, 0.5)}}
+        if tuning is not None:
+            doc["max_abs"] = max_abs
         log(f"parity: min cosine {cert['min_cosine']:.9f}, mean {cert['mean_cosine']:.9f}")
         timing["parity_s"] = time.time() - tp
         return cert, doc
