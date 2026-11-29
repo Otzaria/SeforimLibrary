@@ -282,7 +282,7 @@ internal class SefariaBookPayloadReader(
             // A heading cannot carry an edition's text overlay. Only fold a title
             // when no Hebrew edition has different text at the same address.
             val preservedTitleRefs = findTitleVariantRefs(initial, textPath.parent, schemaObj, hebrewTitle, englishTitle)
-            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes) = SefariaSameTractateRefs.apply(
+            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = SefariaSameTractateRefs.apply(
                 if (preservedTitleRefs.isEmpty()) initial else build(preservedTitleRefs, recordStats = false),
                 sameTractateHeTitle,
             )
@@ -361,6 +361,7 @@ internal class SefariaBookPayloadReader(
                 sameTractateHeTitle = sameTractateHeTitle,
                 paragraphLineIndexes = paragraphLineIndexes,
                 turCmSeifLineIndexes = turCmSeifLineIndexes,
+                generatedInsertionByLineIndex = generatedInsertions,
             )
         }.onFailure { e ->
             // גרסה מוצהרת שחסרה בייצוא היא שגיאת קלט — לא בולעים אותה.
@@ -593,6 +594,7 @@ internal class SefariaBookPayloadReader(
         val foldedSectionTitleRefs: Set<String> = emptySet(),
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
         val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
+        val generatedInsertions: Map<Int, GeneratedTextInsertion> = emptyMap(),
     )
 
     /**
@@ -655,7 +657,7 @@ internal class SefariaBookPayloadReader(
                 val (title, isSection) = candidates[ref.ref] ?: continue
                 if (ref.ref in preserved || !seen.add(ref.ref)) continue
                 val index = ref.lineIndex - 1
-                val segment = rawSegmentForKey(walk.lines[index], walk.cleanShifts[index])
+                val segment = rawSegmentForKey(walk.lines[index], walk.cleanShifts[index], walk.generatedInsertions[index])
                 val matches = if (isSection) repeatsSectionTitle(segment, title) else repeatsNodeTitle(segment, title)
                 if (!matches) preserved += ref.ref
             }
@@ -738,6 +740,7 @@ internal class SefariaBookPayloadReader(
         val headings = ArrayList<Heading>(100)
         // See BookPayload.cleanShiftByLineIndex — sparse raw-offset bookkeeping.
         val cleanShifts = HashMap<Int, Int>()
+        val generatedInsertions = HashMap<Int, GeneratedTextInsertion>()
         val lineKeyHashOverrides = if (collectLineKeyOverrides) HashMap<Int, ByteArray>() else null
         val simanTopicLines = HashSet<Int>()
         val omittedLineIndices = HashSet<Int>()
@@ -830,6 +833,7 @@ internal class SefariaBookPayloadReader(
                     refIndexOffset = indexOffsets?.top ?: 0,
                     childRefOffsets = indexOffsets?.children,
                     cleanShifts = cleanShifts,
+                    generatedInsertions = generatedInsertions,
                     lineKeyHashOverrides = lineKeyHashOverrides,
                     simanTopicLines = simanTopicLines,
                     numbersIntegerLeaf = numbersIntegerLeaf(node, refPrefix),
@@ -903,6 +907,7 @@ internal class SefariaBookPayloadReader(
                 refIndexOffset = indexOffsets?.top ?: 0,
                 childRefOffsets = indexOffsets?.children,
                 cleanShifts = cleanShifts,
+                generatedInsertions = generatedInsertions,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 simanTopicLines = simanTopicLines,
                 numbersIntegerLeaf = numbersIntegerLeaf(schemaObj, "$bookEnTitle, "),
@@ -921,6 +926,7 @@ internal class SefariaBookPayloadReader(
                 output, refs, headings, cleanShifts, lineKeyHashOverrides.orEmpty(), simanTopicLines,
                 paragraphLineIndexes = paragraphLineIndexes,
                 turCmSeifLineIndexes = turCmSeifLineIndexes,
+                generatedInsertions = generatedInsertions,
             )
         }
 
@@ -984,6 +990,7 @@ internal class SefariaBookPayloadReader(
             foldedSectionTitleRefs,
             remappedParagraphLines,
             remappedTurCmSeifLines,
+            remap(generatedInsertions),
         )
     }
 
@@ -1000,6 +1007,7 @@ internal class SefariaBookPayloadReader(
         bookHeTitle: String,
         headings: MutableList<Heading>,
         linePrefix: String = "",
+        prefixAfterResponsum: Boolean = false,
         addressTypes: List<String> = emptyList(),
         referenceableSections: List<Boolean> = emptyList(),
         // Offsets applied to the *English* ref number built at this iteration.
@@ -1012,6 +1020,7 @@ internal class SefariaBookPayloadReader(
         childRefOffsets: List<Int>? = null,
         // Sparse raw-offset bookkeeping (see BookPayload.cleanShiftByLineIndex).
         cleanShifts: MutableMap<Int, Int>? = null,
+        generatedInsertions: MutableMap<Int, GeneratedTextInsertion>? = null,
         lineKeyHashOverrides: MutableMap<Int, ByteArray>? = null,
         simanTopicLines: MutableSet<Int>? = null,
         numbersIntegerLeaf: Boolean = false,
@@ -1089,16 +1098,29 @@ internal class SefariaBookPayloadReader(
                             lineKeyHashOverrides[output.size] = IdAllocatorBindings.lineNaturalKeyHash(keyContent)
                         }
                     }
-                    output += linePrefix + stored
+                    val insertionOffset = if (prefixAfterResponsum && linePrefix.isNotEmpty()) {
+                        SefariaRadbazParagraphNumbers.insertionOffset(stored)
+                    } else {
+                        null
+                    }
+                    val prefixLength = if (insertionOffset == null) linePrefix.length else 0
+                    output += if (insertionOffset == null) {
+                        linePrefix + stored
+                    } else {
+                        stored.substring(0, insertionOffset) + linePrefix + stored.substring(insertionOffset)
+                    }
+                    if (insertionOffset != null) {
+                        generatedInsertions?.put(output.size - 1, GeneratedTextInsertion(insertionOffset, linePrefix.length))
+                    }
                     if (cleanShifts != null) {
                         if (stored != content) {
                             // Keep the char-offset gate and the generated-prefix
                             // length in one value: anchors reject every negative
                             // value, while the line-key path can still strip the
                             // prefix from cleaned content.
-                            cleanShifts[output.size - 1] = cleanedLineShift(linePrefix.length)
-                        } else if (linePrefix.isNotEmpty()) {
-                            cleanShifts[output.size - 1] = linePrefix.length
+                            cleanShifts[output.size - 1] = cleanedLineShift(prefixLength)
+                        } else if (prefixLength > 0) {
+                            cleanShifts[output.size - 1] = prefixLength
                         }
                     }
                     val cleanRef = trimTrailingSeparators(refPrefix)
@@ -1191,7 +1213,15 @@ internal class SefariaBookPayloadReader(
 
             // An item that already carries its own label for this very number keeps
             // that label alone: "(נח) [נח]" is noise. Any other number keeps the prefix.
-            val selfLabelled = currentAddressType != "Talmud" && ownLabelled?.get(idx) == true
+            // In Radbaz V the opening number identifies the responsum, not paragraph 1.
+            // The first responsum's printed (א) must not accidentally suppress paragraph (א).
+            val numberAfterResponsum = numbered && idx == 0 &&
+                bookEnTitle == SefariaRadbazParagraphNumbers.BOOK_TITLE &&
+                sectionNames == listOf("תשובה", "פסקה") &&
+                (item as? JsonPrimitive)?.contentOrNull?.let {
+                    SefariaRadbazParagraphNumbers.insertionOffset(cleanSefariaLine(it))
+                } != null
+            val selfLabelled = !numberAfterResponsum && currentAddressType != "Talmud" && ownLabelled?.get(idx) == true
             if (numbered) labels.count(selfLabelled)
             val nextLinePrefix = when {
                 baseLetters != null -> baseTextLetterPrefix(baseLetters[idx]!!, (item as? JsonPrimitive)?.content.orEmpty())
@@ -1255,10 +1285,12 @@ internal class SefariaBookPayloadReader(
                 bookHeTitle = bookHeTitle,
                 headings = headings,
                 linePrefix = nextLinePrefix,
+                prefixAfterResponsum = numberAfterResponsum,
                 addressTypes = addressTypes,
                 referenceableSections = referenceableSections,
                 refIndexOffset = nextRefIndexOffset,
                 cleanShifts = cleanShifts,
+                generatedInsertions = generatedInsertions,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 simanTopicLines = simanTopicLines,
                 numbersIntegerLeaf = numbersIntegerLeaf,

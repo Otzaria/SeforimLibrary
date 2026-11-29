@@ -393,6 +393,7 @@ class SefariaDirectImporter(
                 printedMarkerBooks += SefariaInlineAnchors.BookInput(
                     bookId, payload.enTitle, bookPath, payload.lines, refsByLineIndex,
                     payload.singleVersionTitle, payload.cleanShiftByLineIndex,
+                    generatedInsertionByLineIndex = payload.generatedInsertionByLineIndex,
                 )
             }
             if (payload.enTitle in sparseBaseTitles) sparseBaseLines[bookPath] = payload.lines
@@ -443,6 +444,7 @@ class SefariaDirectImporter(
                 SefariaInlineAnchors.collectInlineLines(payload.lines, refsByLineIndex), boldedLineIndexes,
                 payload.paragraphLineIndexes,
                 payload.turCmSeifLineIndexes,
+                payload.generatedInsertionByLineIndex,
             )
 
             // Every precomputed per-line array has been consumed. Drop them now:

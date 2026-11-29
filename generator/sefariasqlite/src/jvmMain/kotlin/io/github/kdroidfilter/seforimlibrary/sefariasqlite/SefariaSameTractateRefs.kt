@@ -112,7 +112,9 @@ internal object SefariaSameTractateRefs {
             val stripped = strip(line, tractateHe)
             if (stripped == line) continue
             val shift = shifts[idx]
-            overrides.getOrPut(idx) { IdAllocatorBindings.lineNaturalKeyHash(rawSegmentForKey(line, shift)) }
+            overrides.getOrPut(idx) {
+                IdAllocatorBindings.lineNaturalKeyHash(rawSegmentForKey(line, shift, built.generatedInsertions[idx]))
+            }
             shifts[idx] = cleanedLineShift(shift?.let(::generatedPrefixLength) ?: 0)
             lines[idx] = stripped
             changed = true

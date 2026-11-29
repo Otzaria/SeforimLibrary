@@ -15,7 +15,7 @@ import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
  *  - the anchored book was merged from exactly ONE version whose title equals
  *    the cell's `versionTitle` (merged text == version text verbatim), and
  *  - `cleanSefariaLine` did not modify the segment (the stored line is the raw
- *    segment, at most behind a known "(א) " prefix), and
+ *    segment apart from known generated paragraph labels), and
  *  - the offsets are within the raw segment's bounds.
  * Word-based cells (startWord/endWord, Tanakh verse sides) are skipped —
  * Sefaria's word-splitting convention is not reproducible here exactly.
@@ -35,6 +35,7 @@ internal class SefariaCharLevelAnchors(
             books = books.map {
                 SefariaInlineAnchors.BookRef(
                     it.bookId, it.enTitle, it.bookPath, it.singleVersionTitle, it.cleanShiftByLineIndex,
+                    generatedInsertionByLineIndex = it.generatedInsertionByLineIndex,
                 )
             },
             lineContent = { book, entry -> byPath[book.bookPath]?.lines?.getOrNull(entry.lineIndex0) },
@@ -106,13 +107,14 @@ internal class SefariaCharLevelAnchors(
                 skip("line not found")
                 continue
             }
-            val rawLength = content.length - shift
-            if (entry.startChar < 0 || entry.endChar > rawLength || entry.startChar >= entry.endChar) {
+            val insertion = book.generatedInsertionByLineIndex[entry.lineIndex0]
+            val raw = rawSegmentForKey(content, shift, insertion)
+            if (entry.startChar < 0 || entry.endChar > raw.length || entry.startChar >= entry.endChar) {
                 skip("offsets out of bounds")
                 continue
             }
             val incorrectSpan = entry.incorrectSpan
-            if (incorrectSpan != null && content.startsWith(incorrectSpan, shift + entry.startChar)) {
+            if (incorrectSpan != null && raw.startsWith(incorrectSpan, entry.startChar)) {
                 skip("known incorrect quotation offset")
                 continue
             }
@@ -121,16 +123,22 @@ internal class SefariaCharLevelAnchors(
                 skip("no stored link")
                 continue
             }
-            val charStart = countVisibleChars(content, shift + entry.startChar)
-            val charEnd = countVisibleChars(content, shift + entry.endChar)
-            for (linkId in linkIds) {
-                batch += LinkAnchor(
-                    linkId = linkId,
-                    side = entry.side,
-                    charStart = charStart,
-                    charEnd = charEnd,
-                    label = null,
-                )
+            val ranges = insertion?.mapRange(entry.startChar, entry.endChar, shift)
+                ?: listOf(shift + entry.startChar to shift + entry.endChar)
+            for ((start, end) in ranges) {
+                val charStart = countVisibleChars(content, start)
+                val charEnd = countVisibleChars(content, end)
+                // A piece containing only formatting tags is not a visible quote.
+                if (insertion != null && charStart == charEnd) continue
+                for (linkId in linkIds) {
+                    batch += LinkAnchor(
+                        linkId = linkId,
+                        side = entry.side,
+                        charStart = charStart,
+                        charEnd = charEnd,
+                        label = null,
+                    )
+                }
             }
             if (batch.size >= SefariaImportTuning.LINK_BATCH_SIZE) {
                 inserted += batch.size

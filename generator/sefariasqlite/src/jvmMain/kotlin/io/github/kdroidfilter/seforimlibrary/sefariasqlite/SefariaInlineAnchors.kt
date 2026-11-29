@@ -158,6 +158,7 @@ internal class SefariaInlineAnchors(
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
         /** Reviewed Choshen Mishpat commentary content grouped by the source Tur seif. */
         val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
+        val generatedInsertionByLineIndex: Map<Int, GeneratedTextInsertion> = emptyMap(),
     )
 
     /** Lightweight per-book metadata retained across import phases. */
@@ -173,6 +174,7 @@ internal class SefariaInlineAnchors(
         /** Same per-node metadata as [BookInput.paragraphLineIndexes], retained after parsing. */
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
         val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
+        val generatedInsertionByLineIndex: Map<Int, GeneratedTextInsertion> = emptyMap(),
     )
 
     internal data class InlineLine(val index: Int, val ref: String?, val itags: List<InlineItag>)
