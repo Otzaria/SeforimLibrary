@@ -170,6 +170,9 @@ internal data class BookPayload(
     val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
     // Sparse generated labels inside a segment, after any front prefix is removed.
     val generatedInsertionByLineIndex: Map<Int, GeneratedTextInsertion> = emptyMap(),
+    // The exact edition selected for the primary text. Unlike singleVersionTitle,
+    // this also covers a preferred-version file without a merged versions array.
+    val sourceVersionTitle: String? = singleVersionTitle,
 ) {
     /**
      * Text-only per-line derivations for this book: computed on the parallel

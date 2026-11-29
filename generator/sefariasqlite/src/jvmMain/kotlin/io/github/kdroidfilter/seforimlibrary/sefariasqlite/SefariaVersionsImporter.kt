@@ -210,7 +210,11 @@ internal class SefariaVersionsImporter(
                     segmentsUnmatched++
                     return@forEach
                 }
-                val content = SefariaSameTractateRefs.strip(walk.lines[ref.lineIndex - 1], input.sameTractateHeTitle)
+                val sourceContent = SefariaSameTractateRefs.strip(walk.lines[ref.lineIndex - 1], input.sameTractateHeTitle)
+                val content = SefariaMekhiltaTextCorrection.apply(
+                    sourceContent, input.enTitle, versionTitle, ref.ref,
+                    walk.cleanShifts[ref.lineIndex - 1], walk.generatedInsertions[ref.lineIndex - 1],
+                )
                 rows += VersionLine(
                     versionId = versionId,
                     lineId = lineId,

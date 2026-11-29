@@ -398,6 +398,7 @@ class SefariaDirectImporter(
             }
             if (payload.enTitle in sparseBaseTitles) sparseBaseLines[bookPath] = payload.lines
             val boldedLineIndexes = BitSet()
+            var anchorCleanShifts = payload.cleanShiftByLineIndex
 
             payload.lines.forEachIndexed { idx, content ->
                 precomputed.reserveOmittedLineOccurrences(bookId, idx, lineOccurrences, legacyLineOccurrences)
@@ -410,8 +411,19 @@ class SefariaDirectImporter(
                 val legacy = LegacyLineKey(legacyHash, legacyLineOccurrences.next(bookId, legacyHash))
                 val lineId = allocator.lineId(bookId, contentHash, occurrence, legacy)
                 val lineCharCount = lineCharCounts[idx]
-                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(content) else content
-                if (storedContent !== content) boldedLineIndexes.set(idx)
+                // A reviewed content correction is stored only after both stable
+                // key schemes have allocated the original source line's ID.
+                val corrected = SefariaMekhiltaTextCorrection.apply(
+                    content, payload.enTitle, payload.sourceVersionTitle, refEntry?.ref,
+                    payload.cleanShiftByLineIndex[idx], payload.generatedInsertionByLineIndex[idx],
+                )
+                if (corrected !== content) {
+                    anchorCleanShifts = anchorCleanShifts + (
+                        idx to cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[idx] ?: 0))
+                    )
+                }
+                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(corrected) else corrected
+                if (storedContent !== corrected) boldedLineIndexes.set(idx)
                 lineBatch += Line(
                     id = lineId,
                     bookId = bookId,
@@ -440,7 +452,7 @@ class SefariaDirectImporter(
             }
 
             anchorBookRefs += SefariaInlineAnchors.BookRef(
-                bookId, payload.enTitle, bookPath, payload.singleVersionTitle, payload.cleanShiftByLineIndex,
+                bookId, payload.enTitle, bookPath, payload.singleVersionTitle, anchorCleanShifts,
                 SefariaInlineAnchors.collectInlineLines(payload.lines, refsByLineIndex), boldedLineIndexes,
                 payload.paragraphLineIndexes,
                 payload.turCmSeifLineIndexes,
