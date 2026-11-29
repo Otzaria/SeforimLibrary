@@ -18,6 +18,9 @@ import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
  *  - `data-order="N"` addresses comment N of that commentary within the shared
  *    top-level section (siman/daf) — i.e. the last component of the commentary
  *    ref — counting Sefaria's empty comment slots.
+ *  - Tur uses `data-order="N.occurrence"`: N is the printed letter's gematria,
+ *    and occurrence distinguishes repetitions of that letter in the base text.
+ *    Both occurrences address the same comment, never different paragraphs.
  *  - When `data-order` is absent, `data-label` carries the printed Hebrew
  *    letter (Mishnah Berurah). Its gematria is the segment number only while
  *    the section has no unlabeled segment before it, so the resolved comment
@@ -35,6 +38,10 @@ internal data class InlineItag(
     val label: String?,
     /** Visible-char offset of the tag in the line content (charCount convention). */
     val charStart: Int,
+    /** Tur's repeated-marker ordinal, not a component of the commentary ref. */
+    val occurrence: Int? = null,
+    /** An explicit but unrecognised order must not fall back to guessing from its label. */
+    val invalidOrder: Boolean = false,
 )
 
 private const val ITAG_MARKER = "<i data-commentator="
@@ -43,7 +50,7 @@ private const val ITAG_MARKER = "<i data-commentator="
 // (`data-commentator=Mishnah Berurah"`): the opening quote is optional, the
 // closing quote is required.
 private val COMMENTATOR_ATTR = Regex("""data-commentator="?([^"<>]+?)"""")
-private val ORDER_ATTR = Regex("""data-order="(\d+)"""")
+private val ORDER_ATTR = Regex("""data-order="(\d+)(?:\.(\d+))?"""")
 private val LABEL_ATTR = Regex("""data-label="([^"]*)"""")
 
 /**
@@ -69,11 +76,19 @@ internal fun parseInlineItags(content: String): List<InlineItag> {
                     val tag = content.substring(i, close + 1)
                     val commentator = COMMENTATOR_ATTR.find(tag)?.groupValues?.get(1)?.trim()
                     if (!commentator.isNullOrEmpty()) {
+                        val orderMatch = ORDER_ATTR.find(tag)
+                        val order = orderMatch?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 }
+                        val occurrenceText = orderMatch?.groupValues?.get(2).orEmpty()
+                        val occurrence = occurrenceText.toIntOrNull()?.takeIf { it > 0 }
+                        val invalidOrder = tag.contains("data-order=") &&
+                            (order == null || occurrenceText.isNotEmpty() && occurrence == null)
                         result += InlineItag(
                             commentator = commentator,
-                            order = ORDER_ATTR.find(tag)?.groupValues?.get(1)?.toIntOrNull(),
+                            order = order.takeUnless { invalidOrder },
                             label = LABEL_ATTR.find(tag)?.groupValues?.get(1)?.takeIf { it.isNotBlank() },
                             charStart = visible,
+                            occurrence = occurrence.takeUnless { invalidOrder },
+                            invalidOrder = invalidOrder,
                         )
                     }
                 }
@@ -141,6 +156,8 @@ internal class SefariaInlineAnchors(
         val cleanShiftByLineIndex: Map<Int, Int> = emptyMap(),
         /** Content lines belonging to schema-declared paragraphs inside a numbered comment. */
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
+        /** Reviewed Choshen Mishpat commentary content grouped by the source Tur seif. */
+        val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
     )
 
     /** Lightweight per-book metadata retained across import phases. */
@@ -155,6 +172,7 @@ internal class SefariaInlineAnchors(
         val boldedLineIndexes: java.util.BitSet = java.util.BitSet(),
         /** Same per-node metadata as [BookInput.paragraphLineIndexes], retained after parsing. */
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
+        val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
     )
 
     internal data class InlineLine(val index: Int, val ref: String?, val itags: List<InlineItag>)
@@ -188,6 +206,7 @@ internal class SefariaInlineAnchors(
                     it.bookId, it.enTitle, it.bookPath,
                     inlineLines = collectInlineLines(it.lines, it.refsByLineIndex),
                     paragraphLineIndexes = it.paragraphLineIndexes,
+                    turCmSeifLineIndexes = it.turCmSeifLineIndexes,
                 )
             },
             printedLabelValue = { entry ->
@@ -246,6 +265,28 @@ internal class SefariaInlineAnchors(
         }
         val enTitleByBookId = books.associate { it.bookId to it.enTitle }
         val booksByPath = books.associateBy { it.bookPath }
+        val booksById = books.associateBy { it.bookId }
+        // CM commentaries are grouped by the Tur's seif, and a group may aggregate
+        // several printed letters into one stored paragraph. Index each group once;
+        // a group with multiple content rows is deliberately unresolved. Neither the
+        // marker number nor its occurrence identifies a child in that schema.
+        val turCmSeifEntries by lazy {
+            val unique = HashMap<Pair<Long, String>, RefEntry?>()
+            for (entries in refsByCanonical.values) for (entry in entries) {
+                val commentary = booksByPath[entry.path] ?: continue
+                if (!commentary.turCmSeifLineIndexes[entry.lineIndex - 1]) continue
+                val sectionPrefix = canonicalCitation("${commentary.enTitle}, Choshen Mishpat") + " "
+                if (!canonicalCitation(entry.ref).startsWith(sectionPrefix)) continue
+                val group = commentary.bookId to canonicalCitation(entry.ref.substringBeforeLast(':'))
+                if (!unique.containsKey(group)) {
+                    unique[group] = entry
+                } else {
+                    val previous = unique[group]
+                    if (previous?.path != entry.path || previous?.lineIndex != entry.lineIndex) unique[group] = null
+                }
+            }
+            unique
+        }
 
         var anchorsInserted = 0L
         var labelShiftsApplied = 0
@@ -269,13 +310,22 @@ internal class SefariaInlineAnchors(
                 }
 
                 for (itag in itags) {
+                    if (itag.invalidOrder || itag.occurrence != null && book.enTitle != "Tur") {
+                        skip("unsupported marker order") { "${itag.commentator} on $baseRef" }
+                        continue
+                    }
                     val order = itag.order ?: itag.label?.let { gematriaValue(it) }
                     if (order == null) {
                         skip("tag without order/label") { "${itag.commentator} on $baseRef" }
                         continue
                     }
                     val candidates = candidatesByName[itag.commentator]
-                        ?.filter { bookMetaById[it]?.sefariaDeclaredBaseTextBookIds?.contains(book.bookId) == true }
+                        ?.filter { candidate ->
+                            val declared = bookMetaById[candidate]?.sefariaDeclaredBaseTextBookIds ?: emptySet()
+                            book.bookId in declared || declared.isEmpty() &&
+                                bookMetaById[candidate]?.dependence == Dependence.COMMENTARY &&
+                                isReviewedInlineBase(book.enTitle, enTitleByBookId[candidate])
+                        }
                         .orEmpty()
                     val targetBookId = when {
                         candidates.isEmpty() -> {
@@ -297,15 +347,21 @@ internal class SefariaInlineAnchors(
                         commentaryEnTitle = enTitleByBookId.getValue(targetBookId),
                         order = segment,
                     )
-                    val targetRef = commentRef(order)
+                    val turCmGroup = book.enTitle == "Tur" && canonicalCitation(baseRef).startsWith("tur choshen mishpat ") &&
+                        !booksById.getValue(targetBookId).turCmSeifLineIndexes.isEmpty
+                    val targetRef = if (turCmGroup) {
+                        enTitleByBookId.getValue(targetBookId) + baseRef.removePrefix("Tur")
+                    } else commentRef(order)
                     if (targetRef == null) {
                         skip("base ref without title prefix") { "$baseRef (base ${book.enTitle})" }
                         continue
                     }
-                    var entries = refsByCanonical[canonicalCitation(targetRef)]
+                    var entries = if (turCmGroup) {
+                        turCmSeifEntries[targetBookId to canonicalCitation(targetRef)]?.let(::listOf)
+                    } else refsByCanonical[canonicalCitation(targetRef)]
                     // A comment split into paragraphs (Shach on Yoreh De'ah: siman:sk:paragraph)
                     // has no line at its own ref; Sefaria links its first paragraph.
-                    if (entries.isNullOrEmpty()) {
+                    if (!turCmGroup && entries.isNullOrEmpty()) {
                         // Only paragraphs INSIDE a numbered comment can add this component. A minor-tractate
                         // Chapter:Halakhah:Comment ref can coincidentally exist at the same path.
                         entries = refsByCanonical[canonicalCitation("$targetRef:1")]?.filter { entry ->
@@ -313,12 +369,12 @@ internal class SefariaInlineAnchors(
                         }
                     }
                     if (entries.isNullOrEmpty()) {
-                        skip("comment ref not found") { targetRef }
+                        skip(if (turCmGroup) "commentary seif without unique content" else "comment ref not found") { targetRef }
                         continue
                     }
                     // data-label is the printed number, not the segment: a section opening
                     // with an unlabeled intro (Mishnah Berurah 645) shifts every comment by one.
-                    if (itag.order == null) {
+                    if (itag.order == null && !turCmGroup) {
                         val printed = printedLabelValue(entries.first())
                         if (printed != order) {
                             var shifted: List<RefEntry>? = null
@@ -391,6 +447,16 @@ internal class SefariaInlineAnchors(
     }
 
 }
+
+/**
+ * Sefaria's Beit Yosef schema omits `base_text_titles` in the v41 source export.
+ * Its Tur itags and the existing Tur → Beit Yosef links independently identify
+ * this pair (Otzaria/otzaria#6110). Keep the correction local to marker resolution:
+ * it is not a Sefaria declaration, and must not change declared-base provenance
+ * or admit arbitrary books with missing metadata. A conflicting declaration wins.
+ */
+private fun isReviewedInlineBase(baseTitle: String, commentaryTitle: String?): Boolean =
+    baseTitle == "Tur" && commentaryTitle == "Beit Yosef"
 
 /** Nearest offsets first, so the closest segment carrying the printed number wins. */
 private val PRINTED_LABEL_SHIFTS = listOf(1, -1, 2, -2, 3, -3)

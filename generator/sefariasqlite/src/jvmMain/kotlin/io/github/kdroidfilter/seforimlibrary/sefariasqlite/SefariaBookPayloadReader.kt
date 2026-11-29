@@ -282,7 +282,7 @@ internal class SefariaBookPayloadReader(
             // A heading cannot carry an edition's text overlay. Only fold a title
             // when no Hebrew edition has different text at the same address.
             val preservedTitleRefs = findTitleVariantRefs(initial, textPath.parent, schemaObj, hebrewTitle, englishTitle)
-            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes) = SefariaSameTractateRefs.apply(
+            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes) = SefariaSameTractateRefs.apply(
                 if (preservedTitleRefs.isEmpty()) initial else build(preservedTitleRefs, recordStats = false),
                 sameTractateHeTitle,
             )
@@ -360,6 +360,7 @@ internal class SefariaBookPayloadReader(
                 isReferenceWork = isReferenceWork,
                 sameTractateHeTitle = sameTractateHeTitle,
                 paragraphLineIndexes = paragraphLineIndexes,
+                turCmSeifLineIndexes = turCmSeifLineIndexes,
             )
         }.onFailure { e ->
             // גרסה מוצהרת שחסרה בייצוא היא שגיאת קלט — לא בולעים אותה.
@@ -591,6 +592,7 @@ internal class SefariaBookPayloadReader(
         // Section numbers admit a terminal geresh; schema-node names do not.
         val foldedSectionTitleRefs: Set<String> = emptySet(),
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
+        val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
     )
 
     /**
@@ -702,6 +704,7 @@ internal class SefariaBookPayloadReader(
         val output = ArrayList<String>(1000)
         val refs = ArrayList<RefEntry>(1000)
         val paragraphLineIndexes = java.util.BitSet()
+        val turCmSeifLineIndexes = java.util.BitSet()
 
         fun recordParagraphLines(node: JsonObject, firstRefIndex: Int) {
             val sections = (node["sectionNames"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }
@@ -713,13 +716,23 @@ internal class SefariaBookPayloadReader(
             val isCommentParagraph = if (!sections.isNullOrEmpty()) {
                 sections.size == depth && sections.last().equals("Paragraph", ignoreCase = true) &&
                     (sections[depth - 2].equals("Seif", ignoreCase = true) ||
+                        sections[depth - 2].equals("Seif Katan", ignoreCase = true) ||
                         sections[depth - 2].equals("Comment", ignoreCase = true))
             } else {
                 heSections != null && heSections.size == depth && heSections.last() == "פסקה" &&
-                    heSections[depth - 2] in setOf("סעיף", "פירוש", "הערה")
+                    heSections[depth - 2] in setOf("סעיף", "סעיף קטן", "פירוש", "הערה")
             }
             if (isCommentParagraph) {
                 for (i in firstRefIndex until refs.size) paragraphLineIndexes.set(refs[i].lineIndex - 1)
+            }
+            // The live schemas of these five Tur commentaries use a different model
+            // in CM: the middle component is the Tur's own seif. Their import links
+            // that whole group to the Tur seif, so a printed marker is not an address.
+            // See Sefaria-Data/sources/Tur/choshen_mishpat_bach_bi.py:post_text_and_link.
+            if (bookEnTitle in TUR_CM_SEIF_COMMENTARIES && node["title"]?.stringOrNull() == "Choshen Mishpat" &&
+                depth == 3 && sections == listOf("Siman", "Seif", "Seif Katan")
+            ) {
+                for (i in firstRefIndex until refs.size) turCmSeifLineIndexes.set(refs[i].lineIndex - 1)
             }
         }
         val headings = ArrayList<Heading>(100)
@@ -907,6 +920,7 @@ internal class SefariaBookPayloadReader(
             return BuiltBookContent(
                 output, refs, headings, cleanShifts, lineKeyHashOverrides.orEmpty(), simanTopicLines,
                 paragraphLineIndexes = paragraphLineIndexes,
+                turCmSeifLineIndexes = turCmSeifLineIndexes,
             )
         }
 
@@ -955,6 +969,13 @@ internal class SefariaBookPayloadReader(
             }
             paragraphLine = paragraphLineIndexes.nextSetBit(paragraphLine + 1)
         }
+        val remappedTurCmSeifLines = java.util.BitSet()
+        var cmLine = turCmSeifLineIndexes.nextSetBit(0)
+        while (cmLine >= 0) {
+            // A folded title is a heading, not a content row eligible for the unique-group fallback.
+            if (cmLine !in omittedLineIndices) remappedTurCmSeifLines.set(newIndex[cmLine])
+            cmLine = turCmSeifLineIndexes.nextSetBit(cmLine + 1)
+        }
         return BuiltBookContent(
             output, refs, headings, shifts, remap(lineKeyHashOverrides.orEmpty()),
             simanTopicLines.filterNot { it in omittedLineIndices }.mapTo(HashSet()) { newIndex[it] },
@@ -962,6 +983,7 @@ internal class SefariaBookPayloadReader(
             titleSegmentHeadingLines,
             foldedSectionTitleRefs,
             remappedParagraphLines,
+            remappedTurCmSeifLines,
         )
     }
 
@@ -1354,6 +1376,10 @@ internal class SefariaBookPayloadReader(
         }
     }
 }
+
+// All four sections' schemas were checked against Sefaria's public index API on 2026-11-29.
+// OC/YD/EH use Seif Katan/Paragraph; only CM uses the source-aligned seif grouping above.
+private val TUR_CM_SEIF_COMMENTARIES = setOf("Bach", "Beit Yosef", "Prisha", "Drisha", "Darkhei Moshe")
 
 // Integer leaves Sefaria names as paragraphs, comments or lines stay unprefixed;
 // "מדרש" too, since the Simanim alt-TOC already prints its letters.

@@ -21,7 +21,7 @@ class SefariaTurSeifMarkersTest {
             listOf(point("נוהגין", "א", "נוהגין שלא לישא"), point("ויש", "ב", "ויש מקומות שנהגו")),
         )
         assertEquals(
-            "<b>[סעיף א]</b> נוהגין שלא לישא אשה <b>[סעיף ב]</b> ${itag}ויש מקומות שנהגו שלא להסתפר ומצאתי כתוב מנהג",
+            "<b data-otzaria-tur-seif=\"true\">[סעיף א]</b> נוהגין שלא לישא אשה <b data-otzaria-tur-seif=\"true\">[סעיף ב]</b> ${itag}ויש מקומות שנהגו שלא להסתפר ומצאתי כתוב מנהג",
             marked,
         )
     }
@@ -36,14 +36,14 @@ class SefariaTurSeifMarkersTest {
                 point("נוהגין", "א", "נוהגין שלא לישא"),
             ),
         )
-        assertTrue(marked.startsWith("<b>[סעיפים א, ב]</b> נוהגין"), marked)
-        assertTrue("<b>[סעיף ד]</b> ומצאתי" in marked, marked)
+        assertTrue(marked.startsWith("<b data-otzaria-tur-seif=\"true\">[סעיפים א, ב]</b> נוהגין"), marked)
+        assertTrue("<b data-otzaria-tur-seif=\"true\">[סעיף ד]</b> ומצאתי" in marked, marked)
     }
 
     @Test
     fun `finds a point whose words moved and drops one whose words are gone`() {
         val moved = SefariaTurSeifMarkers.insert(line, listOf(point("ומצאתי", "ג", "ומצאתי כתוב מנהג", shift = -7)))
-        assertTrue("<b>[סעיף ג]</b> ומצאתי" in moved, moved)
+        assertTrue("<b data-otzaria-tur-seif=\"true\">[סעיף ג]</b> ומצאתי" in moved, moved)
 
         val gone = SefariaTurSeifMarkers.insert(line, listOf(point("ומצאתי", "ג", "ומצאתי כתוב אחר")))
         assertEquals(line, gone)
@@ -59,7 +59,7 @@ class SefariaTurSeifMarkersTest {
     fun `recovers at a complete word instead of accepting a matching word suffix`() {
         val changed = "מעשה האיש ההוא עשה האיש ההוא"
         assertEquals(
-            "מעשה האיש ההוא <b>[סעיף א]</b> עשה האיש ההוא",
+            "מעשה האיש ההוא <b data-otzaria-tur-seif=\"true\">[סעיף א]</b> עשה האיש ההוא",
             SefariaTurSeifMarkers.insert(changed, listOf(Point(1, "א", "עשה האיש ההוא"))),
         )
     }
@@ -68,7 +68,7 @@ class SefariaTurSeifMarkersTest {
     fun `accepts words attached to brackets or sentence punctuation in both lookup paths`() {
         for (prefix in listOf("[", "{", "משפט קודם.")) {
             val changed = "${prefix}עשה האיש ההוא"
-            val expected = "$prefix <b>[סעיף א]</b> עשה האיש ההוא"
+            val expected = "$prefix <b data-otzaria-tur-seif=\"true\">[סעיף א]</b> עשה האיש ההוא"
             for (offset in listOf(prefix.length, changed.length)) {
                 assertEquals(expected, SefariaTurSeifMarkers.insert(changed, listOf(Point(offset, "א", "עשה האיש ההוא"))))
             }

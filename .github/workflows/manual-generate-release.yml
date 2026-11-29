@@ -586,9 +586,11 @@ jobs:
             .github/host
             .github/contracts
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
+            generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaRangeRefs.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
           persist-credentials: false
 
       # `gh` gives GH_TOKEN precedence over GITHUB_TOKEN. Verify the repository
@@ -1663,8 +1665,9 @@ jobs:
 
       # Recovery keeps the expensive source/data build pinned to source_commit, but
       # Phase-2 must run the fail-closed implementation shipped by this workflow
-      # revision. Copy only the reviewed source files (the importer, its id allocator and
-      # the section/range ref index it calls) and make the one exact heap substitution
+      # revision. Copy only the reviewed source files (the importer, its id allocator,
+      # input policy, section/range ref index and deterministic Tur se'if links)
+      # and make the one exact heap substitution
       # required by the pinned task; all other payload code remains pinned.
       - name: Overlay pinned recovery Phase-2 implementation
         if: inputs.relink_recovery_run_id != ''
@@ -1672,9 +1675,11 @@ jobs:
           set -euo pipefail
           files=(
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
+            generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaRangeRefs.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
           )
           # The pinned Phase-2 writes LINKER anchors on the full line (note bodies in place).
           # A payload whose buildLineNoteIndex still remaps link_anchor to the stored line

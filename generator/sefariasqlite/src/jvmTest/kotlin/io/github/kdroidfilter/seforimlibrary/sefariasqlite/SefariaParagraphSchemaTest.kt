@@ -59,6 +59,12 @@ class SefariaParagraphSchemaTest {
             """"depth":2,"sectionNames":["Chapter","Paragraph"]""" to false,
             """"depth":3,"sectionNames":["Chapter","Halakhah","Comment"],"heSectionNames":["פרק","הלכה","פסקה"]""" to false,
             """"depth":3,"heSectionNames":["סימן","סעיף","פסקה"]""" to true,
+            // Tur commentaries use Seif Katan (not Seif) before the paragraph leaf.
+            """"depth":3,"sectionNames":["Siman","Seif Katan","Paragraph"]""" to true,
+            """"depth":3,"heSectionNames":["סימן","סעיף קטן","פסקה"]""" to true,
+            // Their Choshen Mishpat nodes have a different address model; a numbered
+            // Seif Katan leaf is not an unnumbered paragraph by coincidence.
+            """"depth":3,"sectionNames":["Siman","Seif","Seif Katan"]""" to false,
         )
         for ((fields, expected) in cases) {
             val built = reader.walkTextWithSchema(
@@ -68,5 +74,28 @@ class SefariaParagraphSchemaTest {
             )
             assertEquals(expected, built.paragraphLineIndexes[built.refs.single().lineIndex - 1], fields)
         }
+    }
+
+    @Test
+    fun turCmGroupingIsSchemaScopedAndKeepsOnlyContentAfterCompaction() {
+        val schema = Json.parseToJsonElement("""{"nodes":[
+            {"key":"Empty","title":"Empty","heTitle":"ריק","depth":1,"sectionNames":["Paragraph"]},
+            {"key":"Choshen Mishpat","title":"Choshen Mishpat","heTitle":"חושן משפט","depth":3,
+             "sectionNames":["Siman","Seif","Seif Katan"],"heSectionNames":["סימן","סעיף","סעיף קטן"],
+             "addressTypes":["Siman","Seif","Integer"]}]}""").jsonObject
+        // A sole child repeating its seif heading is folded. With multiple Seif Katan
+        // children, the reader adds a printed "(א)" prefix, so it is no longer a title echo.
+        val text = Json.parseToJsonElement("""{"Empty":[],"Choshen Mishpat":[[["סעיף א"],["תוכן ראשון"],["תוכן שני"]]]}""")
+        val built = reader.walkTextWithSchema(schema, text, "ב\"ח", "Bach")
+        val unrelated = reader.walkTextWithSchema(schema, text, "אחר", "Other Commentary")
+
+        assertTrue(built.lines.none { it.contains("ריק") })
+        assertTrue(built.titleSegmentHeadingLines.isNotEmpty())
+        assertTrue(built.paragraphLineIndexes.isEmpty)
+        assertEquals(2, built.turCmSeifLineIndexes.cardinality())
+        for (ref in built.refs) {
+            assertEquals(built.lines[ref.lineIndex - 1].contains("תוכן"), built.turCmSeifLineIndexes[ref.lineIndex - 1], ref.ref)
+        }
+        assertTrue(unrelated.turCmSeifLineIndexes.isEmpty)
     }
 }

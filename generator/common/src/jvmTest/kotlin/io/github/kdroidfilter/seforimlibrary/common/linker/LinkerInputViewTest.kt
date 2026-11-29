@@ -3,6 +3,7 @@ package io.github.kdroidfilter.seforimlibrary.common.linker
 import io.github.kdroidfilter.seforimlibrary.common.linker.LinkerInputView.Mode
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class LinkerInputViewTest {
@@ -66,6 +67,65 @@ class LinkerInputViewTest {
         assertEquals(0, LinkerInputView.offsetShift(stored) { it == stored })
         assertEquals(null, LinkerInputView.offsetShift(stored) { false })
         assertEquals(4, LinkerInputView.offsetShift("(ח) טקסט") { it == "טקסט" })
+    }
+
+    @Test
+    fun generatedTurLabelsAreHiddenBeforeResolutionWithoutMovingRealCitations() {
+        val attr = LinkerInputView.TUR_SEIF_ATTRIBUTE
+        val stored = "(א) <b $attr>[סעיף א]</b> ראה Genesis 1:1 " +
+            "<b $attr>[סעיפים ג, ד]</b> ושוב Exodus 2:3"
+        val masked = view(stored)
+        assertFalse("סעיף" in masked)
+        assertFalse("סעיפים" in masked)
+        assertEquals(stored.length - 4, masked.length)
+        for (citation in listOf("Genesis 1:1", "Exodus 2:3")) {
+            assertEquals(stored.indexOf(citation) - 4, masked.indexOf(citation))
+        }
+        val markers = LinkerInputView.turSeifMarkers(stored)
+        assertEquals(listOf(listOf("א"), listOf("ג", "ד")), markers.map { it.labels.map { label -> label.text } })
+        for (marker in markers) {
+            assertTrue(masked.substring(marker.textStart - 4, marker.textEnd - 4).all { it == ' ' })
+            assertEquals(stored.substring(marker.start, marker.textStart), masked.substring(marker.start - 4, marker.textStart - 4))
+        }
+    }
+
+    @Test
+    fun maskedAndHistoricalTurViewsMapToTheSameStoredCitation() {
+        val stored = "(יא) <b ${LinkerInputView.TUR_SEIF_ATTRIBUTE}>[סעיף ב]</b> ראה Genesis 1:1"
+        val masked = view(stored)
+        val wholeMasked = view(stored, Mode.NONE)
+        assertEquals(5, LinkerInputView.offsetShift(stored) { it == masked })
+        assertEquals(5, LinkerInputView.offsetShift(stored) { it == stored.substring(5) })
+        assertEquals(0, LinkerInputView.offsetShift(stored) { it == wholeMasked })
+        assertEquals(0, LinkerInputView.offsetShift(stored) { it == stored })
+        assertEquals(null, LinkerInputView.offsetShift(stored) { it == masked + " stale" })
+        // The actual snapshot text changes, invalidating Tur's book/line cache.
+        assertFalse(masked == stored.substring(5))
+    }
+
+    @Test
+    fun legacyTurRecognitionIsExplicitAndPreservesIndividualLabelOffsets() {
+        val stored = "😀 <b>[סעיפים ג, טו]</b> תוכן <b>[סעיף ג]</b>"
+        assertTrue(LinkerInputView.turSeifMarkers(stored).isEmpty())
+        assertEquals(stored, view(stored))
+        val markers = LinkerInputView.turSeifMarkers(stored, includeLegacy = true)
+        assertEquals(listOf("[סעיפים ג, טו]", "[סעיף ג]"), markers.map { stored.substring(it.textStart, it.textEnd) })
+        assertEquals(listOf("ג", "טו", "ג"), markers.flatMap { it.labels }.map { stored.substring(it.start, it.end) })
+        assertEquals(listOf(3, 30), markers.map { it.start })
+    }
+
+    @Test
+    fun ordinaryBoldCitationsAndMalformedMarkersAreNotMasked() {
+        val attr = LinkerInputView.TUR_SEIF_ATTRIBUTE
+        val prose = listOf(
+            "<b>[סעיף א]</b> ראה שם", // no generated provenance
+            "<b $attr>[סעיף שם]</b>", // not a canonical number
+            "<b $attr>[סעיף א, ב]</b>", // singular/plural mismatch
+            "<b $attr>[סעיפים א]</b>",
+            "<b $attr>[סעיף א] המשך</b>", // not a standalone label
+            "<b $attr>[סעיף א]</i>",
+        )
+        for (line in prose) assertEquals(line, view(line))
     }
 
     private fun hebrew(n: Int): String = listOf(

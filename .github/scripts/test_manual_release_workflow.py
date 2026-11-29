@@ -261,6 +261,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/"
             "seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt"
         )
+        input_view = (
+            "generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/"
+            "seforimlibrary/common/linker/LinkerInputView.kt"
+        )
         importer = (
             "generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/"
             "seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt"
@@ -273,7 +277,11 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/"
             "seforimlibrary/sefariasqlite/LinkerTargetResolution.kt"
         )
-        for source in (disk_allocator, importer, range_refs, target_refs):
+        tur_seif_links = (
+            "generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/"
+            "seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt"
+        )
+        for source in (disk_allocator, input_view, importer, range_refs, target_refs, tur_seif_links):
             self.assertIn(source, checkout)
             self.assertIn(f"            {source}\n", overlay)
         self.assertIn("if: inputs.relink_recovery_run_id != ''", overlay)
@@ -333,7 +341,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             re.M,
         )
         # Common APIs must predate supported recovery payloads or be explicitly overlaid
-        # (the allocator above). A same-package-only scan missed LineNoteRehydration and
+        # (the allocator and input policy above). A same-package-only scan missed LineNoteRehydration and
         # left historical payloads unable to compile. Review new common imports explicitly.
         common_imports = set(re.findall(
             r"^import (io\.github\.kdroidfilter\.seforimlibrary\.common\.[\w.]+)$", importer, re.M,
