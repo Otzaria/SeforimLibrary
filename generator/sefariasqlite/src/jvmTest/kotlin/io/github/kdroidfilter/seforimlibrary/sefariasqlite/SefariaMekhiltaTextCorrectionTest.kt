@@ -49,6 +49,14 @@ class SefariaMekhiltaTextCorrectionTest {
     }
 
     @Test
+    fun recognizesTheRealDefaultNodesCanonicalAddress() {
+        assertEquals(expected, correct(raw, ref = "$BOOK,  14:23"))
+        assertSame(raw, correct(raw, ref = "$BOOK,  14:22"))
+        assertSame(raw, correct(raw, ref = "$BOOK, Additions,  14:23"))
+        assertSame(raw, correct(raw, ref = "$BOOK,  14:23-24"))
+    }
+
+    @Test
     fun doesNotGuessAnEditionOrAReference() {
         assertSame(raw, correct(raw, version = null))
         assertSame(raw, correct(raw, version = "Other Edition"))
@@ -115,7 +123,7 @@ class SefariaMekhiltaTextCorrectionTest {
             val payload = payloads(root).single { it.enTitle == BOOK }
             assertNull(payload.sourceVersionTitle)
             assertNull(payload.singleVersionTitle)
-            val entry = payload.refEntries.single { it.ref == REF }
+            val entry = payload.refEntries.single { canonicalCitation(it.ref) == canonicalCitation(REF) }
             val content = payload.lines[entry.lineIndex - 1]
             assertSame(content, SefariaMekhiltaTextCorrection.apply(
                 content, payload.enTitle, payload.sourceVersionTitle, entry.ref,
@@ -132,8 +140,9 @@ class SefariaMekhiltaTextCorrectionTest {
             withExport { root ->
                 val books = payloads(root).sortedBy { it.heTitle }
                 val main = books.single { it.enTitle == BOOK }
-                val target = main.refEntries.single { it.ref == REF }
-                val control = main.refEntries.single { it.ref == "$BOOK 14:22" }
+                val target = main.refEntries.single { canonicalCitation(it.ref) == canonicalCitation(REF) }
+                assertNotEquals(REF, target.ref, "The real default-node schema uses its internal address punctuation")
+                val control = main.refEntries.single { canonicalCitation(it.ref) == canonicalCitation("$BOOK 14:22") }
                 val source = books.single { it.enTitle == SOURCE_BOOK }
                 val sourceRef = source.refEntries.single { it.ref == "$SOURCE_BOOK 1:1" }
                 assertEquals(raw, rawSegmentForKey(

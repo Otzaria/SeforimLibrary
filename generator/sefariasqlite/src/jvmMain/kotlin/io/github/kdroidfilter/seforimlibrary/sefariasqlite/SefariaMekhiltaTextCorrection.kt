@@ -29,7 +29,10 @@ internal object SefariaMekhiltaTextCorrection {
         encodedShift: Int? = null,
         insertion: GeneratedTextInsertion? = null,
     ): String {
-        if (bookTitle != BOOK || versionTitle != EDITION || ref != REF) return content
+        if (bookTitle != BOOK || versionTitle != EDITION || ref == null) return content
+        // The reader's default node emits a comma and extra space after the
+        // title. Use the same canonical address as the links resolver.
+        if (canonicalCitation(ref) != canonicalCitation(REF)) return content
         if (rawSegmentForKey(content, encodedShift, insertion) != EXPECTED_SEGMENT) return content
         val start = content.indexOf(OLD_NAME)
         if (start < 0 || start != content.lastIndexOf(OLD_NAME)) return content
