@@ -655,25 +655,25 @@ validated() {  # <what> <report> <release>...: the set those releases install, v
   [ "$VALIDATED" -eq 0 ]
 }
 
-release_files() {  # <release dir> <log>: STEM, DATA and MANIFEST_SHA of its published files, in $FW/files
+release_files() {  # <release dir> <log>: STEM, DATA and MANIFEST_SHA of its published files, in $RELEASE_FILES_DIR
   local rel=$1/release.json size f
   STEM=$(jq -r '"otzaria-vectors-\(.identityDigest[0:8])-" + if .kind == "delta"
     then "v\(.fromLibraryVersion)-v\(.toLibraryVersion)" else "v\(.toLibraryVersion)-base" end' "$rel")
   echo "$STEM" | grep -Eqx 'otzaria-vectors-[0-9a-f]{8}-v[0-9]+-(base|v[0-9]+)' || die "$rel states no identity digest or versions"
-  "$ZSTD" -q -T0 -10 "$1/segment.oxv" -o "$FW/files/$STEM.oxv.zst"
-  size=$(stat -c %s "$FW/files/$STEM.oxv.zst")
+  "$ZSTD" -q -T0 -10 "$1/segment.oxv" -o "$RELEASE_FILES_DIR/$STEM.oxv.zst"
+  size=$(stat -c %s "$RELEASE_FILES_DIR/$STEM.oxv.zst")
   if [ "$size" -ge "$PART_SIZE" ]; then
-    split -b "$PART_SIZE" -d -a 3 "$FW/files/$STEM.oxv.zst" "$FW/files/$STEM.oxv.zst.part-"
-    rm "$FW/files/$STEM.oxv.zst"
+    split -b "$PART_SIZE" -d -a 3 "$RELEASE_FILES_DIR/$STEM.oxv.zst" "$RELEASE_FILES_DIR/$STEM.oxv.zst.part-"
+    rm "$RELEASE_FILES_DIR/$STEM.oxv.zst"
   fi
   DATA=()
-  while IFS= read -r -d '' f; do DATA+=("$f"); done < <(find "$FW/files" -maxdepth 1 -name "$STEM.oxv.zst*" -print0 | sort -z)
+  while IFS= read -r -d '' f; do DATA+=("$f"); done < <(find "$RELEASE_FILES_DIR" -maxdepth 1 -name "$STEM.oxv.zst*" -print0 | sort -z)
   local file_args=()
   for f in "${DATA[@]}"; do file_args+=(--files "$f"); done
-  "$CLI" release-files --release "$rel" --compression zstd "${file_args[@]}" --out "$FW/files/$STEM.manifest.json" | tee "$FW/$2"
+  "$CLI" release-files --release "$rel" --compression zstd "${file_args[@]}" --out "$RELEASE_FILES_DIR/$STEM.manifest.json" | tee "$FW/$2"
   MANIFEST_SHA=$(sed -n 's/^Manifest SHA-256 \([0-9a-f]\{64\}\)$/\1/p' "$FW/$2" | tail -n1)
   [ -n "$MANIFEST_SHA" ] || die "release-files printed no manifest SHA-256"
-  [ "$(sha256sum < "$FW/files/$STEM.manifest.json" | cut -d' ' -f1)" = "$MANIFEST_SHA" ] || die "the manifest written is not the one release-files names"
+  [ "$(sha256sum < "$RELEASE_FILES_DIR/$STEM.manifest.json" | cut -d' ' -f1)" = "$MANIFEST_SHA" ] || die "the manifest written is not the one release-files names"
   echo "manifest $STEM.manifest.json sha256 $MANIFEST_SHA; data: ${#DATA[@]} file(s)"
 }
 
@@ -714,12 +714,26 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   local CACHE_POLICY=()
   [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
   local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor
-  local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY=""
+  local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY="" RELEASE_FILES_DIR=""
   if [ -n "$RESUME" ] && { [ "$name" = meivin-qa491-complete-notes-onnx ] || { [ "$name" = berel-qa387-windows-onnx ] && [ -n "${BEREL_IMPORTED_RECOVERY:-}" ]; }; }; then
     COMPLETE_RECOVERY=1; RETAINED_PLAN=$FW/plan
     # A failed assembly remains available byte-for-byte. Every recovery gets
     # its own fresh i8 output directory and reports.
-    FW=$(mktemp -d "$FW/recovery-i8.XXXXXXXX")
+    if [ "$name" = berel-qa387-windows-onnx ] && [ -n "${VECTORS_RECOVERY_ROOT:-}" ]; then
+      # An opt-in ext4 scratch tree avoids slow mmap over WSL's Windows drive bridge.
+      # Keep two full segments plus at least17GiB physical C headroom; downloads stayD.
+      local segment_bytes free_kb required
+      segment_bytes=$(jq -er '.segment.size | select(type == "number" and . > 0 and floor == .)' "$FW/release/release.json") \
+        || die "fast recovery needs the previous committed candidate size"
+      free_kb=$(df -Pk /mnt/c | awk 'NR==2 {print $4}')
+      required=$((2 * segment_bytes + 17 * 1073741824))
+      [ "$((free_kb * 1024))" -ge "$required" ] || die "insufficient physical C headroom for two fast recovery segments"
+      mkdir -p "$VECTORS_RECOVERY_ROOT"
+      FW=$(mktemp -d "$VECTORS_RECOVERY_ROOT/recovery-i8.XXXXXXXX")
+      RELEASE_FILES_DIR="$WORK/$name/recovery-files/${FW##*/}"
+    else
+      FW=$(mktemp -d "$FW/recovery-i8.XXXXXXXX")
+    fi
     echo "recovery output: $FW; retained plan/shards and original release are read-only"
   fi
   if [ "$name" = meivin-qa491-complete-notes-onnx ]; then
@@ -728,7 +742,8 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   fi
   anchor=${FAMILY_CONFIGS%% *}; anchor=${anchor%%:*}; anchor=${anchor##*/}
   need_free_space   # the families before this one hold space too
-  mkdir -p "$FW/shards" "$FW/files"
+  RELEASE_FILES_DIR=${RELEASE_FILES_DIR:-$FW/files}
+  mkdir -p "$FW/shards" "$RELEASE_FILES_DIR"
   PREV=""; PV=""; PREV_TAG=""; PREV_RELEASE=""; PREVIOUS=(); CHAIN=(); ROTATION=""; ROTATION_FITTED=""
   # A fitted rotation is the warehouse's: another warehouse fits its own.
   ROTATION_KEY=$name.${WAREHOUSE##*/}; ROTATION_KEPT=$LEDGERS/rotations/$ROTATION_KEY.bin
@@ -947,7 +962,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     echo "Gates: \`gates.json\` (assemble --verify) and \`validation.json\` (validate_semantic_vectors on the release index: G3, G4, G6)."
   } > "$notes"
   publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
-    "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
+    "$FW/release/validation.json" "$RELEASE_FILES_DIR/$STEM.manifest.json"   # data first, the manifest last
   endgroup
 
   if [ "${LIBRARY_VECTORS_DRAFT:-false}" = true ]; then
@@ -1003,15 +1018,15 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   if [[ " ${DELTA_PREFIXES:-} " == *" $prefix "* ]]; then
     group "back the ledger of $TAG ($name) up in $LEDGER_BACKUPS-$TAG"
     # Not an application's asset: named outside otzaria-vectors-*, in a prerelease of its own.
-    backup="$FW/files/$prefix.ledger-$ID8-v$VERSION.tar"
+    backup="$RELEASE_FILES_DIR/$prefix.ledger-$ID8-v$VERSION.tar"
     tar -C "$LEDGERS" -cf "$backup" --exclude="$ID8/release" --exclude="$ID8/chain" --exclude="$ID8/chain.pending" "$ID8"
     "$ZSTD" -q -T0 -10 "$backup" -o "$backup.zst"
     uploads=("$backup.zst")
     if [ -f "$ROTATION_KEPT" ]; then
       # The rotation fitted on this warehouse, to restore, or to commit as rotation/<family>.bin and pin in ROTATIONS
       rotation_sha=$(sha256sum < "$ROTATION_KEPT" | cut -d' ' -f1)
-      cp "$ROTATION_KEPT" "$FW/files/$prefix.rotation-$ROTATION_KEY-${rotation_sha:0:16}.bin"
-      uploads+=("$FW/files/$prefix.rotation-$ROTATION_KEY-${rotation_sha:0:16}.bin")
+      cp "$ROTATION_KEPT" "$RELEASE_FILES_DIR/$prefix.rotation-$ROTATION_KEY-${rotation_sha:0:16}.bin"
+      uploads+=("$RELEASE_FILES_DIR/$prefix.rotation-$ROTATION_KEY-${rotation_sha:0:16}.bin")
     fi
     if ! "$GH" release view "$LEDGER_BACKUPS-$TAG" --repo "$REPO" >/dev/null 2>&1; then
       echo "The ledgers the build machine plans the next deltas against, after $TAG. Not for applications." > "$FW/ledger-notes.md"
@@ -1047,7 +1062,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     set +e
     ( set -e; PUBLISH_LEVEL=warning
       publish "$prefix-delta-$TAG" "Library vectors delta $TAG" "$FW/delta-notes.md" true "${delta_files[@]}" \
-        "$FW/files/$DELTA_STEM.manifest.json" )
+        "$RELEASE_FILES_DIR/$DELTA_STEM.manifest.json" )
     published=$?
     set -e
     if [ "$published" -eq 0 ]; then

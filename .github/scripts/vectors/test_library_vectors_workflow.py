@@ -1554,6 +1554,12 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertTrue(any("warehouse-add" in c for c in calls))
 
     def test_berel_imported_resume_keeps_originals_and_only_reassembles(self):
+        self.imported_berel_case(False)
+
+    def test_berel_fast_imported_resume_separates_scratch_from_download_files(self):
+        self.imported_berel_case(True)
+
+    def imported_berel_case(self, fast):
         import hashlib
         name = "berel-qa387-windows-onnx"
         driver, work, shards = self.retained_berel_build([0, 1, 2])
@@ -1573,9 +1579,12 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
             "identity":identity,"batches":[batch]}))
         (fw/"release").mkdir()
         original=fw/"release/validation.json";original.write_text("original failed candidate")
+        (fw/"release/release.json").write_text(json.dumps({"segment":{"size":1024}}))
         before={str(p):(p.read_bytes(),p.stat().st_mtime_ns) for shard in shards for p in shard.iterdir()}
+        fast_root=self.root/"fast-recovery"
+        extra={"VECTORS_RECOVERY_ROOT":str(fast_root)} if fast else {}
         p,calls=self.run_driver(mode="base",driver=driver,REAL_PYTHON=sys.executable,
-            LIBRARY_VECTORS_DRAFT="true",args=("--family",name,"--resume"))
+            LIBRARY_VECTORS_DRAFT="true",args=("--family",name,"--resume"),**extra)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         self.assertIn("VERIFIED_BEREL_IMPORTED_RESUME",p.stdout)
         self.assertEqual(original.read_text(),"original failed candidate")
@@ -1583,7 +1592,11 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertFalse(any("embed_worker.py" in c or "warehouse-add" in c or c.startswith("export ") for c in calls))
         self.assertTrue(any("assemble --kind base" in c and "--vector-encoding i8-angular-norm-v1" in c for c in calls))
         self.assertTrue(any("gh release upload" in c for c in calls))
-        self.assertTrue(list(fw.glob("recovery-i8.*/release/validation.json")))
+        recovered=list((fast_root if fast else fw).glob("recovery-i8.*/release/validation.json"))
+        self.assertTrue(recovered)
+        if fast:
+            self.assertTrue(list((fw/"recovery-files").glob("recovery-i8.*/*.manifest.json")))
+            self.assertFalse(list(fast_root.glob("recovery-i8.*/files/*")))
 
     def test_requested_draft_is_never_promoted_or_used_as_published_ledger(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_DRAFT="true")

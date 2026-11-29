@@ -26,6 +26,11 @@ on:
     types: [completed]
   workflow_dispatch:
     inputs:
+      fast_recovery:
+        description: 'BEREL imported recovery only: ext4 scratch, unchanged source shards and physical C reserve'
+        type: boolean
+        required: false
+        default: false
       release_tag:
         description: 'Library release tag (v<dbVersion>-<utcTimestamp>)'
         type: string
@@ -176,6 +181,7 @@ jobs:
       VECTORS_HOST_FREE_PATH: ${{ inputs.family == 'berel-qa387-windows-onnx' && '/mnt/d' || '' }}
       VECTORS_SYSTEM_FREE_GB: ${{ inputs.family == 'berel-qa387-windows-onnx' && '15' || '0' }}
       LIBRARY_VECTORS_DRAFT: ${{ inputs.family == 'berel-qa387-windows-onnx' && 'true' || 'false' }}
+      VECTORS_RECOVERY_ROOT: ${{ inputs.family == 'berel-qa387-windows-onnx' && inputs.fast_recovery && '/home/runner/otzaria-vectors/fast-berel-recovery' || '' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
