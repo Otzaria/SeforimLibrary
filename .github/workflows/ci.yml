@@ -59,6 +59,7 @@ jobs:
           total=0
           for suite in \
             test_build_provenance \
+            test_book_links_catalogue \
             test_otzaria_provenance \
             test_host_safety \
             test_manual_release_workflow \

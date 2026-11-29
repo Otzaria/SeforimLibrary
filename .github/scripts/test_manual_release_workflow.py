@@ -2816,6 +2816,24 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("validate_build_provenance.py \"$STAGE/build_provenance.json\"", stage)
         self.assertNotIn("--quiet", stage)
 
+    def test_book_links_are_generated_from_the_final_db_before_staging(self):
+        catalogue = self.step("Export book link catalogue")
+        stage = self.step("Stage release assets")
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        self.assertLess(names.index("Compress Seforim Database (zstd)"),
+                        names.index("Export book link catalogue"))
+        self.assertLess(names.index("Export book link catalogue"),
+                        names.index("Stage release assets"))
+        self.assertIn("EXPECTED_DB_VERSION: ${{ steps.discover.outputs.db_version }}", catalogue)
+        self.assertIn("RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}", catalogue)
+        self.assertIn("set -euo pipefail", catalogue)
+        self.assertIn(".pipeline-control/.github/scripts/export_book_links.py", catalogue)
+        self.assertIn("--db build/seforim.db", catalogue)
+        self.assertNotIn("continue-on-error", catalogue)
+        copy = 'cp build/book-links/book_links.csv build/book-links/book_links.json "$STAGE/"'
+        self.assertIn(copy, stage)
+        self.assertLess(stage.index(copy), stage.index('python3 - "$STAGE"'))
+
     def test_library_stats_are_an_advisory_staged_asset(self):
         # library_stats.json is display-only (the website's stats banner), so it
         # must never cost the release — and it must still be a STAGED asset:
@@ -3214,6 +3232,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # this replaced, followed by the three suites no workflow used to run.
         suites = [
             "test_build_provenance",
+            "test_book_links_catalogue",
             "test_otzaria_provenance",
             "test_host_safety",
             "test_manual_release_workflow",

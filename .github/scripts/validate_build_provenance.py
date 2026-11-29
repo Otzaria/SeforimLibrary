@@ -183,6 +183,11 @@ def validate(value: dict) -> None:
         names.append(name)
     if names != sorted(names, key=lambda item: item.encode("utf-8")) or len(names) != len(set(names)):
         raise ValueError("asset names must be unique and bytewise sorted")
+    # Old releases predate the catalogue. New releases publish both views of
+    # the same snapshot; a lone CSV or JSON must not validate as a complete pair.
+    catalogue = {"book_links.csv", "book_links.json"}
+    if catalogue & set(names) and not catalogue.issubset(names):
+        raise ValueError("book link catalogue must include both CSV and JSON assets")
     # From v5 the buildstate ships compressed (~2x off a 990 MB SQLite file) and
     # the duplicate lines snapshot is not published on the DB release at all —
     # snapshot_release_tag names the immutable pre-release that carries it.

@@ -86,6 +86,20 @@ class BuildProvenanceContractTest(unittest.TestCase):
             value = contract.load(self.write(tmp))
             contract.validate(value)
 
+    def test_book_links_are_optional_for_old_releases_but_publish_as_a_pair(self):
+        value = self.value()
+        contract.validate(value)
+        for name in ("book_links.csv", "book_links.json"):
+            with self.subTest(missing_pair=name):
+                partial = dict(value, assets=[{"name": name, "size": 1, "sha256": "c" * 64}] + value["assets"])
+                with self.assertRaisesRegex(ValueError, "both CSV and JSON"):
+                    contract.validate(partial)
+        value["assets"][:0] = [
+            {"name": name, "size": 1, "sha256": "c" * 64}
+            for name in ("book_links.csv", "book_links.json")
+        ]
+        contract.validate(value)
+
     def test_published_v1_contract_remains_readable_but_cannot_claim_v2_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             value = self.downgrade(1)

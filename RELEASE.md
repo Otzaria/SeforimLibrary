@@ -108,6 +108,67 @@ update path via `chooseUpdatePath(localVersion, meta)`, and either:
     be too expensive (more than 70 % of the full-bundle size by default)
     or the client is outside the retention window.
 
+## Book link catalogue
+
+The manual release workflow derives `book_links.csv` and `book_links.json` from the
+final `build/seforim.db`, after book ID allocation, linking and compaction. It reads
+only the database version, book identities and category tree in one read-only
+transaction. It does not export line text, notes, local user books or attached
+libraries. Books in the official database retain their IDs, including books whose
+text is protected by the application.
+
+The JSON catalogue has `schema_version: 1`, `db_version`, `release_tag`, and `books`.
+Each book has `book_id`, the exact `title`, an ordered `category_path` array from
+root to leaf, and `link`. Rows are sorted by the numeric book ID; duplicate titles
+remain separate records. The link is `otzaria://open/book/<book_id>`, the official
+database form consumed by Otzaria. A database `sourceId` identifies an importer
+and must not be appended as a deep-link `source` parameter.
+
+The CSV columns are `book_id,title,category_path,link,db_version,release_tag`.
+It is UTF-8 with a BOM and CRLF records for spreadsheet import. Category labels
+are joined with ` / ` for display; use JSON when exact path segment boundaries
+matter. CSV cells that could be interpreted as spreadsheet formulas receive an
+apostrophe prefix. The JSON keeps the original text without that display escape.
+
+The release tag and expected database version must agree with the final DB.
+Missing or duplicate IDs, invalid category paths, an empty book table, or output
+errors fail generation rather than publishing a partial catalogue. Renames retain
+the current DB ID; additions and removals are reflected in the next release.
+
+Both files are staged **before** `build_provenance.json` is computed. Their sizes
+and SHA-256 hashes therefore participate in the existing draft upload, exact
+remote verification, and release-reuse checks. Old releases without either file
+remain valid; a provenance containing only one of the two is rejected. No separate
+upload after release publication is needed or permitted.
+
+After a release containing this feature is published, its two fixed asset names
+can be downloaded from that release's `/releases/download/<release_tag>/` URL.
+The corresponding `/releases/latest/download/book_links.csv` and
+`/releases/latest/download/book_links.json` URLs refer to the latest full release;
+their contents still identify its exact version and tag. A link to a newly added
+book requires a client library version that contains that book. No release or
+database migration is performed just by generating these files.
+
+To generate a local catalogue from a completed official build:
+
+```bash
+python3 .github/scripts/export_book_links.py \
+  --db build/seforim.db --output-dir build/book-links \
+  --expected-db-version 41 --release-tag v41-20261129010203
+```
+
+Use the actual version and tag of the build. The output directory must not already
+exist, preventing stale files from being mistaken for a new snapshot. Contract
+tests use small fixtures created from the production SQL schema and run the
+workflow's staging and remote-verification code; they do not require a full DB:
+
+```bash
+python3 .github/scripts/test_book_links_catalogue.py
+python3 .github/scripts/test_build_provenance.py
+python3 .github/scripts/test_manual_release_workflow.py
+python3 .github/scripts/test_ci_workflows.py
+```
+
 ## Retention
 
 By default `release_meta.json.retentionWindow = 30`: the server can

@@ -182,6 +182,7 @@ jobs:
           total=0
           for suite in \
             test_build_provenance \
+            test_book_links_catalogue \
             test_otzaria_provenance \
             test_host_safety \
             test_manual_release_workflow \
@@ -2292,6 +2293,20 @@ jobs:
           mv "$OUT.tmp" "$OUT" || skip "could not write $OUT"
           echo "library_stats.json: $(cat "$OUT")"
 
+      # Derived from the final DB, after IDs, links and compaction have settled.
+      # These are ordinary staged assets, covered by the provenance and the
+      # exact remote-asset verification; never upload them after publication.
+      - name: Export book link catalogue
+        env:
+          EXPECTED_DB_VERSION: ${{ steps.discover.outputs.db_version }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf build/book-links
+          python3 .pipeline-control/.github/scripts/export_book_links.py \
+            --db build/seforim.db --output-dir build/book-links \
+            --expected-db-version "$EXPECTED_DB_VERSION" --release-tag "$RELEASE_TAG"
+
       # ─── Stage release assets ──────────────────────────────────────────────
       - name: Stage release assets
         env:
@@ -2342,6 +2357,7 @@ jobs:
               rm -f "$STAGE/library_stats.json" || true
             fi
           fi
+          cp build/book-links/book_links.csv build/book-links/book_links.json "$STAGE/"
           echo "Staged assets:"
           ls -lh "$STAGE/"
           # Sanity: every asset must fit GitHub's 2 GiB per-asset cap.
