@@ -179,6 +179,35 @@ class SefariaBeitYosefParallelImportTest {
             put("nodes", JsonArray(nodes))
         }, byText)
 
+        // The production sparse-commentary stage requires this complete trio
+        // whenever Beit Yosef is present, even when its CSV has no commentary.
+        for ((title, heTitle) in listOf("Tur" to "טור", "Darkhei Moshe" to "דרכי משה")) {
+            val companionParts = if (title == "Tur") listOf(parts[0]) else listOf(parts[0], parts[3])
+            val companionNodes = companionParts.map { part ->
+                buildJsonObject {
+                    put("key", part.en)
+                    put("title", part.en)
+                    put("heTitle", part.he)
+                    put("depth", 2)
+                    put("sectionNames", strings("Siman", "Seif"))
+                    put("heSectionNames", strings("סימן", "סעיף"))
+                    put("addressTypes", strings("Integer", "Integer"))
+                }
+            }
+            writeBook(root, title, heTitle, buildJsonObject {
+                put("title", title)
+                put("heTitle", heTitle)
+                put("nodes", JsonArray(companionNodes))
+            }, buildJsonObject {
+                companionParts.forEach { part ->
+                    val content = if (title == "Tur") {
+                        """<i data-commentator="Beit Yosef" data-order="1.1"></i>tur-fixture"""
+                    } else "darkhei-moshe-fixture"
+                    put(part.en, JsonArray(listOf(strings(content))))
+                }
+            })
+        }
+
         parts.forEachIndexed { index, part ->
             val title = "Shulchan Arukh, ${part.en}"
             val heTitle = "שולחן ערוך ${part.he}"
