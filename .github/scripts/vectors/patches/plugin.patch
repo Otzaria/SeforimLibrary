@@ -1,0 +1,3220 @@
+diff --git a/rust/Cargo.lock b/rust/Cargo.lock
+index 38ef6ff..fbbe190 100644
+--- a/rust/Cargo.lock
++++ b/rust/Cargo.lock
+@@ -1433,7 +1433,6 @@ dependencies = [
+ [[package]]
+ name = "otzaria-semantic-search"
+ version = "0.1.0"
+-source = "git+https://github.com/Otzaria/otzaria-semantic-search?rev=3af594287f0dba1e858ac40937ea10615f923bba#3af594287f0dba1e858ac40937ea10615f923bba"
+ dependencies = [
+  "crc32fast",
+  "libloading",
+diff --git a/rust/src/bin/export_semantic_plan.rs b/rust/src/bin/export_semantic_plan.rs
+index 4e2e8d8..c8a6a78 100644
+--- a/rust/src/bin/export_semantic_plan.rs
++++ b/rust/src/bin/export_semantic_plan.rs
+@@ -30,7 +30,10 @@ fn main() {
+     use otzaria_semantic_search::distribution::plan::HeldVectors;
+     use otzaria_semantic_search::distribution::warehouse::{Warehouse, WarehouseIdentity};
+     use otzaria_semantic_search::semantic::versioning::ModelIdentity;
+-    use search_engine::semantic_plan::{export_plan, utc_timestamp, PlanExport};
++    use search_engine::semantic_plan::{
++        export_plan_with_options, plan_identity, utc_timestamp, write_source_catalog, PlanExport,
++    };
++    use search_engine::semantic_plan_cache::PlanOptions;
+     use std::path::{Path, PathBuf};
+     use std::process;
+ 
+@@ -55,13 +58,38 @@ fn main() {
+         process::exit(1);
+     };
+ 
+-    let library_version = match required("--library-version").parse::<u32>() {
+-        Ok(version) if version > 0 => version,
++    if let Some(db) = flag("--seforim-db") {
++        search_engine::api::search_engine::configure_line_source(db)
++            .unwrap_or_else(|error| fail("Could not use the library database", &error));
++    }
++    let source_catalog = match (flag("--source-catalog"), flag("--source-catalog-sha256")) {
++        (Some(path), Some(sha)) => Some((PathBuf::from(path), sha)),
++        (None, None) => None,
+         _ => fail(
+             "Error",
+-            &"--library-version is the library's db_version, a whole number from 1",
++            &"--source-catalog and --source-catalog-sha256 must be given together",
+         ),
+     };
++    let options = PlanOptions {
++        source_cache: flag("--source-cache").map(PathBuf::from),
++        plan_cache: flag("--plan-cache").map(PathBuf::from),
++        source_db: flag("--seforim-db").map(PathBuf::from),
++        source_catalog,
++    };
++    if let Some(out) = flag("--source-catalog-out") {
++        let result =
++            write_source_catalog(Path::new(&required("--index")), &options, Path::new(&out))
++                .unwrap_or_else(|error| fail("Source catalog failed", &format!("{error:#}")));
++        if let Some(path) = flag("--metrics") {
++            search_engine::semantic_plan_cache::atomic_write(
++                Path::new(&path),
++                &serde_json::to_vec_pretty(&result).unwrap(),
++            )
++            .unwrap_or_else(|error| fail("Writing metrics failed", &error));
++        }
++        println!("{result}");
++        return;
++    }
+     let model_path = required("--model");
+     let model: ModelIdentity = std::fs::read_to_string(&model_path)
+         .map_err(|error| error.to_string())
+@@ -79,6 +107,27 @@ fn main() {
+                 &format!("the family has no {quantization} package among its query packages"),
+             )
+         });
++    if args.iter().any(|arg| arg == "--identity-only") {
++        let mut identity = plan_identity(&model, &passage_package)
++            .unwrap_or_else(|error| fail("Invalid plan identity", &error));
++        if let Some(codec) = flag("--codec") {
++            identity =
++                otzaria_semantic_search::distribution::assemble::release_identity_for_codec_name(
++                    &identity, &codec,
++                )
++                .unwrap_or_else(|error| fail("Invalid release codec", &error));
++        }
++        println!(
++            "{}",
++            serde_json::json!({"identity": identity,
++            "identityDigest": identity.identity_digest_hex()})
++        );
++        return;
++    }
++    let library_version = match required("--library-version").parse::<u32>() {
++        Ok(version) if version > 0 => version,
++        _ => fail("Error", &"--library-version must be a positive integer"),
++    };
+     let previous = flag("--previous-ledger").map(|dir| {
+         Ledger::open(Path::new(&dir), None)
+             .unwrap_or_else(|error| fail("Could not open the previous ledger", &error))
+@@ -100,25 +149,30 @@ fn main() {
+         warehouse
+     });
+ 
+-    if let Some(db) = flag("--seforim-db") {
+-        search_engine::api::search_engine::configure_line_source(db)
+-            .unwrap_or_else(|error| fail("Could not use the library database", &error));
+-    }
+-    let report = export_plan(PlanExport {
+-        index_path: PathBuf::from(required("--index")),
+-        out_dir: PathBuf::from(required("--out")),
+-        library_version,
+-        library_release_tag: flag("--release-tag").unwrap_or_default(),
+-        model,
+-        passage_package,
+-        previous: previous.as_ref(),
+-        warehouse: warehouse
+-            .as_ref()
+-            .map(|warehouse| warehouse as &dyn HeldVectors),
+-        created_at: flag("--created-at").unwrap_or_else(utc_timestamp),
+-    })
++    let report = export_plan_with_options(
++        PlanExport {
++            index_path: PathBuf::from(required("--index")),
++            out_dir: PathBuf::from(required("--out")),
++            library_version,
++            library_release_tag: flag("--release-tag").unwrap_or_default(),
++            model,
++            passage_package,
++            previous: previous.as_ref(),
++            warehouse: warehouse
++                .as_ref()
++                .map(|warehouse| warehouse as &dyn HeldVectors),
++            created_at: flag("--created-at").unwrap_or_else(utc_timestamp),
++        },
++        &options,
++    )
+     .unwrap_or_else(|error| fail("Planning failed", &format!("{error:#}")));
+ 
++    if let Some(path) = flag("--metrics") {
++        let bytes = serde_json::to_vec_pretty(&report.metrics).expect("metrics serialize");
++        search_engine::semantic_plan_cache::atomic_write(Path::new(&path), &bytes)
++            .unwrap_or_else(|error| fail("Writing metrics failed", &error));
++    }
++
+     let manifest = &report.manifest;
+     let counts = manifest.counts;
+     println!("\n=== Planned v{} ===", manifest.library_version);
+@@ -174,5 +228,15 @@ Usage:
+   --warehouse <dir>        Leave out of embed.jsonl every text it holds a vector for
+   --previous-ledger <dir>  The previous release's ledger, to split against
+   --created-at <time>      The manifest's timestamp (default: now, UTC)
++  --identity-only          Print {identity,identityDigest} and exit without reading a corpus
++  --codec <name>           With --identity-only, project to the assembled release's
++                           precision/store format using the sidecar's canonical mapping
++  --source-cache <dir>     Digest-authenticated immutable source snapshots shared with validation
++  --plan-cache <dir>       Reuse unchanged books' content-addressed chunking results
++  --source-catalog-out <file> Produce source-only per-book SHA-256 identities, no model
++                           required; authenticate its checksum in input handoff provenance
++  --source-catalog <file>  Reuse producer source identities without reloading unchanged books
++  --source-catalog-sha256 <hex> Required authenticated handoff checksum of that catalog
++  --metrics <file>         Write stage timings and cache-hit counters as JSON
+ 
+ Embed embed.jsonl with `otzaria-semantic-search embed-shard`, in windows of its records.";
+diff --git a/rust/src/bin/validate_semantic_vectors.rs b/rust/src/bin/validate_semantic_vectors.rs
+index 9cbec30..7913e3f 100644
+--- a/rust/src/bin/validate_semantic_vectors.rs
++++ b/rust/src/bin/validate_semantic_vectors.rs
+@@ -100,9 +100,12 @@ mod gates {
+     use otzaria_semantic_search::semantic::segment_set::SegmentSet;
+     use otzaria_semantic_search::semantic::versioning::{ModelIdentity, ModelPackage};
+     use search_engine::semantic_plan::{
+-        installation_identity, sample_queries, validate, Validation, MAX_SAMPLED_QUERIES,
++        installation_identity, sample_queries, SourceSnapshot, Validation, MAX_SAMPLED_QUERIES,
+     };
++    use search_engine::semantic_plan_cache::PlanOptions;
++    use serde::Deserialize;
+     use serde_json::{json, Value};
++    use sha2::{Digest, Sha256};
+     use std::collections::HashMap;
+     use std::path::{Path, PathBuf};
+     use std::time::Instant;
+@@ -145,8 +148,15 @@ mod gates {
+         "--min-recall-50",
+         "--threads",
+         "--report",
++        "--candidates",
++        "--source-cache",
++        "--source-catalog",
++        "--source-catalog-sha256",
++        "--metrics",
++        "--query-batch",
+     ];
+ 
++    #[derive(Clone)]
+     struct Args {
+         values: HashMap<&'static str, String>,
+         /// `--release`, a flag given once per release, in order.
+@@ -155,6 +165,33 @@ mod gates {
+         skipped: Vec<&'static str>,
+     }
+ 
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Candidates {
++        version: u32,
++        candidates: Vec<Candidate>,
++    }
++
++    #[derive(Deserialize)]
++    #[serde(deny_unknown_fields)]
++    struct Candidate {
++        name: String,
++        #[serde(default)]
++        releases: Vec<PathBuf>,
++        vectors: Option<String>,
++        report: String,
++        plan: Option<String>,
++    }
++
++    #[derive(Default)]
++    struct QuerySession {
++        runtime: Option<EmbeddingRuntime>,
++        runtime_key: Option<String>,
++        queries: Option<Vec<String>>,
++        vectors: Option<Vec<Vec<f32>>>,
++        warehouse: Option<Warehouse>,
++    }
++
+     impl Args {
+         fn parse(args: Vec<String>) -> Result<Option<Self>> {
+             let mut values = HashMap::new();
+@@ -326,6 +363,148 @@ mod gates {
+             search_engine::api::search_engine::configure_line_source(db.to_string())
+                 .context("could not use the library database")?;
+         }
++        let started = Instant::now();
++        let temporary_cache =
++            if args.get("--candidates").is_some() && args.get("--source-cache").is_none() {
++                Some(
++                    tempfile::Builder::new()
++                        .prefix("vector-validation-source-")
++                        .tempdir()?,
++                )
++            } else {
++                None
++            };
++        let options = PlanOptions {
++            source_cache: args
++                .get("--source-cache")
++                .map(PathBuf::from)
++                .or_else(|| temporary_cache.as_ref().map(|dir| dir.path().to_path_buf())),
++            plan_cache: None,
++            source_db: args.get("--seforim-db").map(PathBuf::from),
++            source_catalog: match (
++                args.get("--source-catalog"),
++                args.get("--source-catalog-sha256"),
++            ) {
++                (Some(path), Some(sha)) => Some((PathBuf::from(path), sha.to_owned())),
++                (None, None) => None,
++                _ => bail!("--source-catalog and --source-catalog-sha256 must be given together"),
++            },
++        };
++        let snapshot = if args.skips("G3") && args.skips("G4") && args.get("--queries").is_some() {
++            None
++        } else {
++            Some(SourceSnapshot::open(&index, &options)?)
++        };
++        let mut session = QuerySession::default();
++        let mut candidate_input_errors = Vec::new();
++        let passed = if let Some(path) = args.get("--candidates") {
++            anyhow::ensure!(
++                args.releases.is_empty() && args.get("--vectors").is_none(),
++                "--candidates cannot be combined with top-level --release/--vectors"
++            );
++            let candidates: Candidates = serde_json::from_slice(&std::fs::read(path)?)?;
++            anyhow::ensure!(
++                candidates.version == 1
++                    && !candidates.candidates.is_empty()
++                    && candidates.candidates.len() <= 32,
++                "unsupported/empty/oversized candidate manifest"
++            );
++            let mut names = std::collections::HashSet::new();
++            let mut reports = std::collections::HashSet::new();
++            if let Some(path) = args.get("--report") {
++                reports.insert(path.to_owned());
++            }
++            if let Some(path) = args.get("--metrics") {
++                reports.insert(path.to_owned());
++            }
++            let mut results = Vec::new();
++            for candidate in candidates.candidates {
++                anyhow::ensure!(
++                    !candidate.name.trim().is_empty()
++                        && names.insert(candidate.name.clone())
++                        && reports.insert(candidate.report.clone()),
++                    "candidate names and report paths must be unique"
++                );
++                let mut candidate_args = args.clone();
++                candidate_args.values.remove("--candidates");
++                candidate_args.values.remove("--metrics");
++                candidate_args
++                    .values
++                    .insert("--report", candidate.report.clone());
++                if let Some(vectors) = candidate.vectors {
++                    candidate_args.values.insert("--vectors", vectors);
++                }
++                if let Some(plan) = candidate.plan {
++                    candidate_args.values.insert("--plan", plan);
++                }
++                candidate_args.releases = candidate.releases;
++                let (passed, error) =
++                    match run_one(&candidate_args, snapshot.as_ref(), &mut session) {
++                        Ok(passed) => (passed, None),
++                        Err(error) => {
++                            let message = format!("{error:#}");
++                            // An unreadable candidate cannot erase another topology's
++                            // independently computed verdict or leave a stale success file.
++                            write_json(
++                                &candidate.report,
++                                &json!({"tool":"validate_semantic_vectors",
++                            "reportVersion":REPORT_VERSION,"passed":false,"gates":[],
++                            "error":message,"candidate":candidate.name}),
++                            )?;
++                            candidate_input_errors.push(format!("{}: {message}", candidate.name));
++                            (false, Some(message))
++                        }
++                    };
++                results.push(json!({"name":candidate.name,"passed":passed,"report":candidate.report,"error":error}));
++            }
++            let passed = results.iter().all(|r| r["passed"] == true);
++            if let Some(path) = args.get("--report") {
++                write_json(
++                    path,
++                    &json!({"version":1,"passed":passed,"candidates":results}),
++                )?;
++            }
++            passed
++        } else {
++            run_one(&args, snapshot.as_ref(), &mut session)?
++        };
++        if let Some(path) = args.get("--metrics") {
++            write_json(
++                path,
++                &json!({"elapsedMs":started.elapsed().as_millis() as u64,
++                "source":snapshot.as_ref().map(SourceSnapshot::metrics),"passed":passed}),
++            )?;
++        }
++        anyhow::ensure!(
++            candidate_input_errors.is_empty(),
++            "candidate inputs failed: {}",
++            candidate_input_errors.join("; ")
++        );
++        Ok(passed)
++    }
++
++    fn write_json(path: &str, document: &Value) -> Result<()> {
++        let path = Path::new(path);
++        let parent = path
++            .parent()
++            .filter(|p| !p.as_os_str().is_empty())
++            .unwrap_or(Path::new("."));
++        std::fs::create_dir_all(parent)?;
++        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
++        use std::io::Write;
++        temporary.write_all(&serde_json::to_vec_pretty(document)?)?;
++        temporary.as_file().sync_all()?;
++        temporary.persist(path).map_err(|error| error.error)?;
++        Ok(())
++    }
++
++    fn run_one(
++        args: &Args,
++        snapshot: Option<&SourceSnapshot>,
++        session: &mut QuerySession,
++    ) -> Result<bool> {
++        let index = PathBuf::from(args.required("--index")?);
++        let candidate_started = Instant::now();
+         // The set: one installed already, or the one the releases install into a set of this
+         // run's own, removed after.
+         let installed;
+@@ -391,11 +570,33 @@ mod gates {
+         );
+ 
+         // G3 and G4 both read every book of the index against the set, once.
++        let source_started = Instant::now();
++        let source_before = snapshot.map(SourceSnapshot::metrics);
+         let validation = if args.skips("G3") && args.skips("G4") {
+             None
+         } else {
+-            Some(validate(&index, &set).context("could not validate against the index")?)
++            Some(
++                snapshot
++                    .context("source snapshot unavailable")?
++                    .validate(&set)
++                    .context("could not validate against the index")?,
++            )
++        };
++        let source_validation_ms = source_started.elapsed().as_millis() as u64;
++        let source_after = snapshot.map(SourceSnapshot::metrics);
++        let source_time = |key: &str| {
++            source_after
++                .as_ref()
++                .and_then(|m| m[key].as_u64())
++                .unwrap_or(0)
++                .saturating_sub(
++                    source_before
++                        .as_ref()
++                        .and_then(|m| m[key].as_u64())
++                        .unwrap_or(0),
++                )
+         };
++        let coverage_started = Instant::now();
+         let coverage_gate = match &validation {
+             _ if args.skips("G3") => Gate::skipped("G3", "coverage"),
+             Some(validation) => g3(&set, validation, args.get("--plan").map(Path::new))?,
+@@ -406,6 +607,7 @@ mod gates {
+             Some(validation) => g4(validation, max_stale_hints),
+             None => unreachable!("the index is read unless G3 and G4 are both skipped"),
+         };
++        let coverage_and_verdict_ms = coverage_started.elapsed().as_millis() as u64;
+         let retrieval_gate = match retrieval_inputs {
+             _ if args.skips("G6") => Gate::skipped("G6", "retrieval"),
+             [Some(warehouse), Some(model), Some(identity)] => g6(
+@@ -421,7 +623,10 @@ mod gates {
+                     min_recall_10,
+                     min_recall_50,
+                     threads,
++                    query_batch: args.number::<usize>("--query-batch")?.unwrap_or(8),
+                 },
++                snapshot,
++                session,
+             )?,
+             _ => Gate::not_run(
+                 "G6",
+@@ -464,12 +669,16 @@ mod gates {
+                     "slotsDead": info.slots_dead,
+                 },
+                 "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(),
++                "timings": {
++                    "sourceValidationMs": source_validation_ms,
++                    "sourceExpectedMs": source_time("expectedBatchElapsedMs"),
++                    "topologyAuditMs": source_time("topologyAuditElapsedMs"),
++                    "planCoverageAndVerdictsMs": coverage_and_verdict_ms,
++                    "setOpenAndInstallMs": source_started.duration_since(candidate_started).as_millis() as u64,
++                    "candidateElapsedMs": candidate_started.elapsed().as_millis() as u64,
++                },
+             });
+-            std::fs::write(
+-                report,
+-                serde_json::to_vec_pretty(&document).expect("a report serializes"),
+-            )
+-            .with_context(|| format!("writing the report to {report}"))?;
++            write_json(report, &document)?;
+         }
+         Ok(passed)
+     }
+@@ -684,17 +893,42 @@ mod gates {
+         min_recall_10: f64,
+         min_recall_50: f64,
+         threads: usize,
++        query_batch: usize,
+     }
+ 
+     /// G6: recall of the runtime scan against the exact scan of the warehouse's vectors.
+-    fn g6(index: &Path, set: &SegmentSet, request: &Retrieval<'_>) -> Result<Gate> {
++    fn g6(
++        index: &Path,
++        set: &SegmentSet,
++        request: &Retrieval<'_>,
++        snapshot: Option<&SourceSnapshot>,
++        session: &mut QuerySession,
++    ) -> Result<Gate> {
+         let started = Instant::now();
++        anyhow::ensure!(
++            (1..=256).contains(&request.query_batch),
++            "--query-batch must be in 1..=256"
++        );
+         let family: ModelIdentity = serde_json::from_str(
+             &std::fs::read_to_string(request.identity)
+                 .with_context(|| format!("reading {}", request.identity.display()))?,
+         )
+         .with_context(|| format!("{} is not a model identity", request.identity.display()))?;
+-        let runtime = query_runtime(request, &family)?;
++        let runtime_key = serde_json::to_string(&json!({"family":family,"model":request.model,
++            "onnxRuntime":request.onnx_runtime}))?;
++        if let Some(key) = &session.runtime_key {
++            anyhow::ensure!(
++                key == &runtime_key,
++                "a query session cannot mix model/runtime identities"
++            );
++        }
++        let load_started = Instant::now();
++        if session.runtime.is_none() {
++            session.runtime = Some(query_runtime(request, &family)?);
++            session.runtime_key = Some(runtime_key);
++        }
++        let runtime_load_ms = load_started.elapsed().as_millis() as u64;
++        let runtime = session.runtime.as_ref().expect("runtime loaded");
+         let checksum = runtime.model_checksum().unwrap_or_default().to_string();
+         let package = family
+             .query_packages
+@@ -725,17 +959,25 @@ mod gates {
+             anyhow::anyhow!("the set does not take queries from this model: {error}")
+         })?;
+ 
+-        let queries = match &request.queries {
+-            Some(path) => std::fs::read_to_string(path)
+-                .with_context(|| format!("reading {}", path.display()))?
+-                .lines()
+-                .map(str::trim)
+-                .filter(|line| !line.is_empty())
+-                .map(str::to_string)
+-                .collect::<Vec<_>>(),
+-            None => sample_queries(index, request.sample)
++        let sample_started = Instant::now();
++        if session.queries.is_none() {
++            session.queries = Some(match &request.queries {
++                Some(path) => std::fs::read_to_string(path)
++                    .with_context(|| format!("reading {}", path.display()))?
++                    .lines()
++                    .map(str::trim)
++                    .filter(|line| !line.is_empty())
++                    .map(str::to_string)
++                    .collect::<Vec<_>>(),
++                None => match snapshot {
++                    Some(snapshot) => snapshot.sample_queries(request.sample),
++                    None => sample_queries(index, request.sample),
++                }
+                 .context("could not draw queries from the index")?,
+-        };
++            });
++        }
++        let query_sample_ms = sample_started.elapsed().as_millis() as u64;
++        let queries = session.queries.as_ref().expect("queries prepared");
+         if queries.is_empty() {
+             bail!("there is no query to measure retrieval with");
+         }
+@@ -746,26 +988,80 @@ mod gates {
+         };
+         let text = EmbeddingTextRecipe::from_version(family.embedding_text_version)?;
+         let normalization = TextNormalizationRecipe::from_version(family.normalization_version)?;
++        let mut query_text_sha = Sha256::new();
++        for query in queries {
++            query_text_sha.update((query.len() as u64).to_le_bytes());
++            query_text_sha.update(query.as_bytes());
++        }
++        let mut query_vector_sha = Sha256::new();
+ 
+-        let warehouse = Warehouse::open(request.warehouse)
+-            .map_err(|error| anyhow::anyhow!("could not open the warehouse: {error}"))?;
+-        let reference = ExactReference::new(set, &warehouse).map_err(|error| {
++        let reference_started = Instant::now();
++        if session.warehouse.is_none() {
++            session.warehouse = Some(
++                Warehouse::open_snapshot(request.warehouse)
++                    .map_err(|error| anyhow::anyhow!("could not open the warehouse: {error}"))?,
++            );
++        }
++        let reference = ExactReference::new(set, session.warehouse.as_ref().expect("warehouse opened")).map_err(|error| {
+             anyhow::anyhow!(
+                 "the warehouse fails its check, or is not the one the set was assembled from: {error}"
+             )
+         })?;
++        let reference_open_ms = reference_started.elapsed().as_millis() as u64;
+         let cancel = CancellationToken::new();
+         let (mut sum_10, mut sum_50) = (0.0, 0.0);
+         let (mut worst_10, mut worst_50) = (1.0f64, 1.0f64);
+-        for query in &queries {
++        let embed_query = |query: &str| -> Result<Vec<f32>> {
+             let input = query_input(text, normalization, query)
+                 .with_context(|| format!("the query {query:?} has nothing to embed"))?;
+-            let vector = runtime
++            runtime
+                 .embed_one(&input)
+-                .with_context(|| format!("embedding the query {query:?}"))?;
+-            let scanned: Vec<ChunkKey> = set
+-                .scan(
+-                    &vector,
++                .with_context(|| format!("embedding the query {query:?}"))
++        };
++        let mut embedding_ms = 0u64;
++        let mut scan_ms = 0u64;
++        let mut exact_ms = 0u64;
++        // Reuse the small reference query set across candidates. Large explicit query
++        // files stay tiled: caching is capped independently of the query-count limit.
++        let cache_vectors = queries
++            .len()
++            .saturating_mul(family.embedding_dim as usize)
++            .saturating_mul(4)
++            <= 32 * 1024 * 1024;
++        let query_cache_hit = cache_vectors && session.vectors.is_some();
++        if cache_vectors && session.vectors.is_none() {
++            let begin = Instant::now();
++            session.vectors = Some(
++                queries
++                    .iter()
++                    .map(|q| embed_query(q))
++                    .collect::<Result<Vec<_>>>()?,
++            );
++            embedding_ms += begin.elapsed().as_millis() as u64;
++        }
++        for (batch, chunk) in queries.chunks(request.query_batch).enumerate() {
++            let temporary_vectors;
++            let vectors = if let Some(vectors) = session.vectors.as_ref() {
++                &vectors[batch * request.query_batch..batch * request.query_batch + chunk.len()]
++            } else {
++                let begin = Instant::now();
++                temporary_vectors = chunk
++                    .iter()
++                    .map(|q| embed_query(q))
++                    .collect::<Result<Vec<_>>>()?;
++                embedding_ms += begin.elapsed().as_millis() as u64;
++                temporary_vectors.as_slice()
++            };
++            let references: Vec<&[f32]> = vectors.iter().map(Vec::as_slice).collect();
++            for vector in vectors {
++                for value in vector {
++                    query_vector_sha.update(value.to_le_bytes());
++                }
++            }
++            let begin = Instant::now();
++            let scanned = set
++                .scan_many(
++                    &references,
+                     &ScanRequest {
+                         top_k: 50,
+                         books: None,
+@@ -774,22 +1070,26 @@ mod gates {
+                     },
+                     &cancel,
+                 )
+-                .map_err(|error| anyhow::anyhow!("scanning the set: {error}"))?
+-                .into_iter()
+-                .map(|hit| hit.key)
+-                .collect();
+-            let exact: Vec<ChunkKey> = reference
+-                .top_k(&vector, 50, request.threads)
+-                .into_iter()
+-                .map(|(key, _)| key)
+-                .collect();
+-            let at = |keys: &[ChunkKey], k: usize| keys[..k.min(keys.len())].to_vec();
+-            let r10 = recall(&at(&scanned, 10), &at(&exact, 10));
+-            let r50 = recall(&at(&scanned, 50), &at(&exact, 50));
+-            sum_10 += r10;
+-            sum_50 += r50;
+-            worst_10 = worst_10.min(r10);
+-            worst_50 = worst_50.min(r50);
++                .map_err(|error| anyhow::anyhow!("scanning the set: {error}"))?;
++            scan_ms += begin.elapsed().as_millis() as u64;
++            let begin = Instant::now();
++            let exact = reference.top_k_many(&references, 50, request.threads);
++            exact_ms += begin.elapsed().as_millis() as u64;
++            anyhow::ensure!(
++                scanned.len() == chunk.len() && exact.len() == chunk.len(),
++                "query batch result cardinality mismatch"
++            );
++            for (scanned, exact) in scanned.into_iter().zip(exact) {
++                let scanned: Vec<ChunkKey> = scanned.into_iter().map(|hit| hit.key).collect();
++                let exact: Vec<ChunkKey> = exact.into_iter().map(|(key, _)| key).collect();
++                let at = |keys: &[ChunkKey], k: usize| keys[..k.min(keys.len())].to_vec();
++                let r10 = recall(&at(&scanned, 10), &at(&exact, 10));
++                let r50 = recall(&at(&scanned, 50), &at(&exact, 50));
++                sum_10 += r10;
++                sum_50 += r50;
++                worst_10 = worst_10.min(r10);
++                worst_50 = worst_50.min(r50);
++            }
+         }
+         let n = queries.len() as f64;
+         let (recall_10, recall_50) = (sum_10 / n, sum_50 / n);
+@@ -817,6 +1117,8 @@ mod gates {
+             metrics: json!({
+                 "queries": queries.len(),
+                 "querySource": source,
++                "queryTextSha256": format!("{:x}", query_text_sha.finalize()),
++                "queryVectorSha256": format!("{:x}", query_vector_sha.finalize()),
+                 "recallAt10": recall_10,
+                 "recallAt50": recall_50,
+                 "minRecallAt10": request.min_recall_10,
+@@ -827,6 +1129,14 @@ mod gates {
+                 "exactKeys": reference.len(),
+                 "queryPackage": { "checksum": checksum, "quantization": package.quantization },
+                 "elapsedMs": started.elapsed().as_millis() as u64,
++                "runtimeLoadMs": runtime_load_ms,
++                "querySampleMs": query_sample_ms,
++                "referenceOpenMs": reference_open_ms,
++                "queryEmbeddingMs": embedding_ms,
++                "runtimeScanMs": scan_ms,
++                "exactScanMs": exact_ms,
++                "queryBatch": request.query_batch,
++                "queryCacheHit": query_cache_hit,
+             }),
+         })
+     }
+@@ -869,6 +1179,13 @@ Usage:
+                             last, they are installed as a device installs them into a set
+                             of this run's own, removed after
+   --vectors <dir>           Or a vector set installed already
++  --candidates <file>       Version 1 JSON: {version,candidates:[{name,releases,report}]};
++                            each may use vectors instead of releases and override plan.
++                            Every candidate retains independent G3/G4/G6 verdicts.
++  --source-cache <dir>      Share authenticated source/expected books across candidates
++  --source-catalog <file>   Optional producer catalog for measured byte budgeting;
++                            validation still derives expected keys independently
++  --source-catalog-sha256 <hex> Catalog checksum from authenticated input provenance
+ 
+ G3, coverage — every keyed line of the index recorded in its book by the set:
+   --plan <dir>              And the plan the set was assembled from: every record must be
+@@ -892,6 +1209,8 @@ G6, retrieval — recall of the set's scan against the exact f32 scan:
+   --min-recall-50 <r>       The least mean recall@50, over distinct texts (default 0.99;
+                             0.98 for a set in rot192-i8i4)
+   --threads <n>             Threads to scan with (default: every core)
++  --query-batch <n>         Scan tiles of 1..256 queries (default 8); query inference
++                            remains the exact single-text embed_one path
+ 
+   --skip <gate>             Do not run G3, G4 or G6, and do not hold the release to it;
+                             given once per gate, and recorded in the output and the report.
+@@ -899,6 +1218,8 @@ G6, retrieval — recall of the set's scan against the exact f32 scan:
+                             run, and fails the release. At least one gate runs: skipping
+                             all three is a wrong argument
+   --report <file>           Write every gate's verdict and numbers as JSON
++                            (aggregate verdict when --candidates is supplied)
++  --metrics <file>          Write session timings and source/cache counters as JSON
+ 
+ Exit status: 0 when every gate passed or was skipped, 1 when one failed or did not run,
+ 2 when the inputs could not be read or the arguments are wrong.";
+diff --git a/rust/src/doc_store.rs b/rust/src/doc_store.rs
+index c1098e4..d1248db 100644
+--- a/rust/src/doc_store.rs
++++ b/rust/src/doc_store.rs
+@@ -189,4 +189,89 @@ mod tests {
+         assert_eq!(segment_to_store(7 << 32, 0), None);
+         assert_eq!(segment_to_store(5, 0), Some(0));
+     }
++
++    /// An isolated comparison of the exact old/new loader paths in one binary. It is
++    /// deliberately opt-in; synthetic fixture times are not production predictions.
++    #[test]
++    #[ignore = "synthetic loader benchmark; run alone with --nocapture"]
++    fn measure_reused_document_loader() {
++        use crate::api::search_engine::{SearchEngine, TextStorage};
++        use std::time::Instant;
++        let dir = tempfile::tempdir().unwrap();
++        let mut engine = SearchEngine::new(dir.path().to_str().unwrap());
++        let text = (0..10_000)
++            .map(|line| format!("שורה מקורית ארוכה מספיק לבדיקת קריאה חוזרת של עמודות הספר {line}"))
++            .collect::<Vec<_>>()
++            .join("\n");
++        engine
++            .add_text_book(
++                "Loader benchmark".into(),
++                "/bench".into(),
++                "/books/bench.txt".into(),
++                text,
++                None,
++                TextStorage::InIndex,
++                None,
++                None,
++            )
++            .unwrap();
++        engine.commit().unwrap();
++        drop(engine);
++        let index = tantivy::Index::open_in_dir(dir.path()).unwrap();
++        let searcher = index.reader().unwrap().searcher();
++        let docs: Vec<_> = searcher
++            .segment_readers()
++            .iter()
++            .enumerate()
++            .flat_map(|(segment, reader)| {
++                reader
++                    .doc_ids_alive()
++                    .map(move |doc| DocAddress::new(segment as u32, doc))
++            })
++            .collect();
++        let mut loader = DocumentLoader::new(&searcher);
++        for address in docs.iter().take(100) {
++            assert_eq!(
++                load_document(&searcher, *address).unwrap(),
++                loader.load(*address).unwrap()
++            );
++        }
++        let mut single = Vec::new();
++        let mut reused = Vec::new();
++        // Alternate order after warming so filesystem and block caches do not belong
++        // exclusively to one implementation.
++        for round in 0..4 {
++            for reuse in if round % 2 == 0 {
++                [false, true]
++            } else {
++                [true, false]
++            } {
++                let started = Instant::now();
++                let mut loader = DocumentLoader::new(&searcher);
++                for address in &docs {
++                    std::hint::black_box(
++                        if reuse {
++                            loader.load(*address)
++                        } else {
++                            load_document(&searcher, *address)
++                        }
++                        .unwrap(),
++                    );
++                }
++                let elapsed = started.elapsed().as_secs_f64() * 1000.0;
++                if reuse {
++                    reused.push(elapsed);
++                } else {
++                    single.push(elapsed);
++                }
++            }
++        }
++        println!(
++            "OTZARIA_LOADER_BENCH {}",
++            serde_json::json!({"documents":docs.len(),
++            "segments":searcher.segment_readers().len(),"profile":if cfg!(debug_assertions) {"debug"} else {"release"},
++            "perDocumentLoaderMs":single,"reusedLoaderMs":reused,
++            "perDocumentLoaderCreations":docs.len(),"reusedLoaderCreations":1})
++        );
++    }
+ }
+diff --git a/rust/src/lib.rs b/rust/src/lib.rs
+index a2dbac6..389d023 100644
+--- a/rust/src/lib.rs
++++ b/rust/src/lib.rs
+@@ -90,6 +90,8 @@ pub mod semantic_corpus;
+ // crate root for the reason `semantic_corpus` is.
+ #[cfg(feature = "semantic-integration")]
+ pub mod semantic_plan;
++#[cfg(feature = "semantic-integration")]
++pub mod semantic_plan_cache;
+ // Which `SemanticErrorKind` each sidecar failure is. At the crate root for the reason
+ // `semantic_corpus` is: it matches the sidecar's error types, which Dart never sees, and
+ // flutter_rust_bridge must not generate bindings for it. The kinds themselves are in
+diff --git a/rust/src/semantic_plan.rs b/rust/src/semantic_plan.rs
+index 0fd79db..9d8c719 100644
+--- a/rust/src/semantic_plan.rs
++++ b/rust/src/semantic_plan.rs
+@@ -28,6 +28,7 @@
+ 
+ use crate::api::search_engine::{semantic_texts, TextStatus, LINE_TEXT_VERSION};
+ use crate::semantic_keys::{keyed_chunkings, pardes_chunking, production_chunking};
++use crate::semantic_plan_cache::{self as cache, PlanOptions};
+ use anyhow::{Context, Result};
+ use otzaria_semantic_search::distribution::ledger::{split, Ledger};
+ use otzaria_semantic_search::distribution::plan::{
+@@ -44,9 +45,12 @@ use otzaria_semantic_search::semantic::versioning::{
+     IndexVersion, ModelIdentity, ModelPackage, StoreIdentity, TextIdentity,
+ };
+ use rayon::prelude::*;
++use serde::{Deserialize, Serialize};
+ use sha2::{Digest, Sha256};
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::Instant;
+ use tantivy::columnar::Column;
+ use tantivy::schema::Value;
+ use tantivy::{DocAddress, Index, ReloadPolicy, Searcher, TantivyDocument};
+@@ -81,17 +85,471 @@ pub struct PlanExportReport {
+     /// Live documents in the index, and the PDF lines among them that were not planned.
+     pub documents: u64,
+     pub pdf_lines: u64,
++    pub metrics: serde_json::Value,
+ }
+ 
+ /// Books read and keyed at once: enough to keep every core busy, few enough that their
+ /// texts stay small.
+ const BOOKS_PER_BATCH: usize = 64;
++const DEFAULT_BATCH_BYTES: u64 = 256 * 1024 * 1024;
++
++fn batch_bytes() -> u64 {
++    std::env::var("OTZARIA_VECTOR_PLAN_BATCH_BYTES")
++        .ok()
++        .and_then(|value| value.parse::<u64>().ok())
++        .filter(|value| *value >= 1024 * 1024)
++        .unwrap_or(DEFAULT_BATCH_BYTES)
++}
++
++/// A bounded book batch avoids holding 64 very large books merely because the machine
++/// has many cores. One exceptionally large book is processed alone, never split across
++/// context boundaries. The source/shard layers enforce the process's byte budget.
++fn book_batches<'a>(
++    names: &'a [&'a String],
++    books: &BTreeMap<String, Vec<DocAddress>>,
++    catalog: Option<&SourceCatalog>,
++) -> Vec<&'a [&'a String]> {
++    let workers = rayon::current_num_threads().clamp(1, BOOKS_PER_BATCH);
++    let budget = batch_bytes();
++    let mut batches = Vec::new();
++    let mut start = 0;
++    while start < names.len() {
++        let mut end = start;
++        let mut documents = 0usize;
++        let mut bytes = 0u64;
++        while end < names.len() && end - start < workers {
++            let next = books[names[end]].len();
++            // Producer catalog measures canonical source bytes. Without one, retain a
++            // conservative estimate until a producer is available. Six source copies
++            // budget documents, normalized strings, windows and serialization buffers.
++            let next_bytes = catalog
++                .and_then(|catalog| catalog.books.get(names[end]))
++                .map_or((next as u64).saturating_mul(4096), |book| {
++                    book.source_bytes.saturating_mul(6)
++                });
++            if end > start
++                && (documents.saturating_add(next) > 65_536
++                    || bytes.saturating_add(next_bytes) > budget)
++            {
++                break;
++            }
++            documents += next;
++            end += 1;
++            bytes = bytes.saturating_add(next_bytes);
++        }
++        batches.push(&names[start..end]);
++        start = end;
++    }
++    batches
++}
++
++/// Shared, read-only corpus view. A validator session reuses the book/address scan and
++/// independently derived expected keys across candidates. Its expected-key namespace is
++/// intentionally disjoint from the producer's plan cache.
++pub struct SourceSnapshot {
++    index_path: PathBuf,
++    searcher: Searcher,
++    chunk_key: Option<tantivy::schema::Field>,
++    books: BTreeMap<String, Vec<DocAddress>>,
++    source_cache: Option<PathBuf>,
++    source_id: Option<String>,
++    catalog: Option<SourceCatalog>,
++    source_open_ms: u64,
++    book_grouping_ms: u64,
++    authentication_ms: u64,
++    source_hits: AtomicU64,
++    source_misses: AtomicU64,
++    plan_hits: AtomicU64,
++    plan_misses: AtomicU64,
++    expected_hits: AtomicU64,
++    expected_misses: AtomicU64,
++    catalog_hits: AtomicU64,
++    source_worker_us: AtomicU64,
++    chunking_worker_us: AtomicU64,
++    expected_batch_us: AtomicU64,
++    topology_audit_us: AtomicU64,
++}
++
++/// Produced without a chunker or model. Its digest is carried in the immutable input
++/// handoff alongside the index/database checksums. Version 1 records the combined-text
++/// rendering used by current QA491 families; other renderings take the exact fallback.
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields, rename_all = "camelCase")]
++struct SourceCatalog {
++    version: u32,
++    implementation: String,
++    source_identity: String,
++    line_text_version: u32,
++    rendering: String,
++    books: BTreeMap<String, SourceCatalogBook>,
++}
++
++#[derive(Serialize, Deserialize)]
++#[serde(deny_unknown_fields, rename_all = "camelCase")]
++struct SourceCatalogBook {
++    documents: u64,
++    source_sha256: String,
++    source_bytes: u64,
++}
++
++#[derive(Serialize, Deserialize)]
++struct SourceBook {
++    texts: Vec<String>,
++    notes: Vec<Vec<String>>,
++    sections: Vec<u64>,
++    pdf: Vec<bool>,
++    stored_keys: Vec<Option<u64>>,
++}
++
++impl SourceSnapshot {
++    pub fn open(index: &Path, options: &PlanOptions) -> Result<Self> {
++        Self::open_authenticated(index, options, false)
++    }
++
++    fn open_authenticated(index: &Path, options: &PlanOptions, force: bool) -> Result<Self> {
++        let started = Instant::now();
++        let (searcher, chunk_key) = open_index(index)?;
++        let group_started = Instant::now();
++        let books = books_of(&searcher)?;
++        let book_grouping_ms = group_started.elapsed().as_millis() as u64;
++        for root in [&options.source_cache, &options.plan_cache]
++            .into_iter()
++            .flatten()
++        {
++            std::fs::create_dir_all(root)?;
++            anyhow::ensure!(
++                !root.canonicalize()?.starts_with(index.canonicalize()?),
++                "cache directory must be outside the immutable source index"
++            );
++        }
++        let authenticate =
++            force || options.source_cache.is_some() || options.source_catalog.is_some();
++        if authenticate {
++            anyhow::ensure!(!crate::api::search_engine::line_source_status().configured || options.source_db.is_some(),
++                "source caching requires the configured library database path in PlanOptions.source_db");
++            anyhow::ensure!(
++                !books
++                    .keys()
++                    .any(|name| name.starts_with("uid:") || name.starts_with("db:")),
++                "source caching does not authenticate personal or attached databases"
++            );
++        }
++        let auth_started = Instant::now();
++        let source_id = authenticate
++            .then(|| cache::source_digest(index, options.source_db.as_deref()))
++            .transpose()?;
++        let catalog = options
++            .source_catalog
++            .as_ref()
++            .map(|(path, expected)| -> Result<SourceCatalog> {
++                let bytes = std::fs::read(path)?;
++                anyhow::ensure!(
++                    expected.len() == 64 && cache::digest(&bytes) == *expected,
++                    "source catalog checksum differs from authenticated provenance"
++                );
++                let catalog: SourceCatalog = serde_json::from_slice(&bytes)?;
++                anyhow::ensure!(
++                    catalog.version == 1
++                        && catalog.implementation == cache::implementation_digest()
++                        && Some(&catalog.source_identity) == source_id.as_ref()
++                        && catalog.line_text_version == LINE_TEXT_VERSION
++                        && catalog.rendering == "combined-text-v1",
++                    "source catalog identity/version mismatch"
++                );
++                anyhow::ensure!(
++                    catalog.books.len() == books.len()
++                        && books.iter().all(|(name, docs)| {
++                            catalog.books.get(name).is_some_and(|book| {
++                                book.documents == docs.len() as u64
++                                    && book.source_sha256.len() == 64
++                                    && book
++                                        .source_sha256
++                                        .bytes()
++                                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
++                            })
++                        }),
++                    "source catalog book membership/ordinal-count mismatch"
++                );
++                Ok(catalog)
++            })
++            .transpose()?;
++        Ok(Self {
++            index_path: index.to_path_buf(),
++            searcher,
++            chunk_key,
++            books,
++            source_cache: options.source_cache.clone(),
++            source_id,
++            catalog,
++            source_open_ms: started.elapsed().as_millis() as u64,
++            book_grouping_ms,
++            authentication_ms: auth_started.elapsed().as_millis() as u64,
++            source_hits: AtomicU64::new(0),
++            source_misses: AtomicU64::new(0),
++            plan_hits: AtomicU64::new(0),
++            plan_misses: AtomicU64::new(0),
++            expected_hits: AtomicU64::new(0),
++            expected_misses: AtomicU64::new(0),
++            catalog_hits: AtomicU64::new(0),
++            source_worker_us: AtomicU64::new(0),
++            chunking_worker_us: AtomicU64::new(0),
++            expected_batch_us: AtomicU64::new(0),
++            topology_audit_us: AtomicU64::new(0),
++        })
++    }
++
++    pub fn metrics(&self) -> serde_json::Value {
++        serde_json::json!({
++            "openAndAuthenticateMs": self.source_open_ms,
++            "bookGroupingMs": self.book_grouping_ms,
++            "sourceAuthenticationMs": self.authentication_ms,
++            "bookBatchBudgetBytes": batch_bytes(),
++            "bookBatchBytesFromCatalog": self.catalog.is_some(),
++            "sourceIdentity": self.source_id,
++            "books": self.books.len(),
++            "sourceCacheHits": self.source_hits.load(Ordering::Relaxed),
++            "sourceCacheMisses": self.source_misses.load(Ordering::Relaxed),
++            "planBookCacheHits": self.plan_hits.load(Ordering::Relaxed),
++            "planBookCacheMisses": self.plan_misses.load(Ordering::Relaxed),
++            "expectedBookCacheHits": self.expected_hits.load(Ordering::Relaxed),
++            "expectedBookCacheMisses": self.expected_misses.load(Ordering::Relaxed),
++            "catalogPlanBookHits": self.catalog_hits.load(Ordering::Relaxed),
++            "sourceBookWorkerMs": self.source_worker_us.load(Ordering::Relaxed) / 1000,
++            "chunkingBookWorkerMs": self.chunking_worker_us.load(Ordering::Relaxed) / 1000,
++            "expectedBatchElapsedMs": self.expected_batch_us.load(Ordering::Relaxed) / 1000,
++            "topologyAuditElapsedMs": self.topology_audit_us.load(Ordering::Relaxed) / 1000,
++            "cacheAdmission": cache::metrics(),
++        })
++    }
++
++    fn plan_book(
++        &self,
++        columns: &SegmentColumns,
++        chunker: &Chunker,
++        name: &str,
++        coverage: Option<usize>,
++        plan_cache: Option<&Path>,
++        validation: bool,
++    ) -> Result<Vec<PlannedLine>> {
++        let separated = chunker.recipe().1 == otzaria_semantic_search::semantic::recipe::EmbeddingTextRecipe::RolePrefixedMainAndNotes;
++        let make_plan_key = |source_sha: &str| -> Result<String> {
++            Ok(cache::digest(&serde_json::to_vec(&(
++                "planned-book-v1",
++                cache::implementation_digest(),
++                source_sha,
++                chunker.config(),
++                coverage,
++            ))?))
++        };
++        // A producer-authenticated source digest lets unchanged books hit their plans
++        // before loading/normalizing the source. Validation never consumes producer plans.
++        if !validation && !separated {
++            if let (Some(root), Some(catalog)) = (plan_cache, self.catalog.as_ref()) {
++                let key = make_plan_key(&catalog.books[name].source_sha256)?;
++                if let Some(lines) = cache::read(root, &key)? {
++                    self.plan_hits.fetch_add(1, Ordering::Relaxed);
++                    self.catalog_hits.fetch_add(1, Ordering::Relaxed);
++                    return Ok(lines);
++                }
++            }
++        }
++        let expected_key = self.source_id.as_ref().map(|id| {
++            cache::digest(
++                &serde_json::to_vec(&(
++                    "independent-expected-v1",
++                    id,
++                    name,
++                    chunker.config(),
++                    coverage,
++                ))
++                .expect("keys serialize"),
++            )
++        });
++        if validation {
++            if let (Some(root), Some(key)) = (plan_cache, expected_key.as_ref()) {
++                if let Some(lines) = cache::read(&root.join("expected"), key)? {
++                    self.expected_hits.fetch_add(1, Ordering::Relaxed);
++                    return Ok(lines);
++                }
++            }
++            self.expected_misses.fetch_add(1, Ordering::Relaxed);
++        }
++        let source_key = self.source_id.as_ref().map(|id| {
++            cache::digest(
++                &serde_json::to_vec(&("source-book-v1", id, name, separated))
++                    .expect("keys serialize"),
++            )
++        });
++        let source_started = Instant::now();
++        let source =
++            if let (Some(root), Some(key)) = (self.source_cache.as_ref(), source_key.as_ref()) {
++                if let Some(source) = cache::read::<SourceBook>(&root.join("source"), key)? {
++                    self.source_hits.fetch_add(1, Ordering::Relaxed);
++                    source
++                } else {
++                    self.source_misses.fetch_add(1, Ordering::Relaxed);
++                    let source =
++                        load_source_book(&self.searcher, columns, &self.books[name], separated)?;
++                    cache::write(&root.join("source"), key, &source)?;
++                    source
++                }
++            } else {
++                self.source_misses.fetch_add(1, Ordering::Relaxed);
++                load_source_book(&self.searcher, columns, &self.books[name], separated)?
++            };
++        self.source_worker_us.fetch_add(
++            source_started.elapsed().as_micros() as u64,
++            Ordering::Relaxed,
++        );
++        let plan_key = if !validation && plan_cache.is_some() {
++            Some(make_plan_key(&cache::digest(&serde_json::to_vec(
++                &source,
++            )?))?)
++        } else {
++            None
++        };
++        if !validation {
++            if let (Some(root), Some(key)) = (plan_cache, plan_key.as_ref()) {
++                if let Some(lines) = cache::read(root, key)? {
++                    self.plan_hits.fetch_add(1, Ordering::Relaxed);
++                    return Ok(lines);
++                }
++            }
++            self.plan_misses.fetch_add(1, Ordering::Relaxed);
++        }
++        let chunking_started = Instant::now();
++        let mut lines = plan_source_book(chunker, &source, coverage)?;
++        self.chunking_worker_us.fetch_add(
++            chunking_started.elapsed().as_micros() as u64,
++            Ordering::Relaxed,
++        );
++        if validation {
++            // Validation needs independent keys/spans, not copies of every embedding
++            // string. Cache only those expectations, never the producer's records.bin.
++            for line in &mut lines {
++                if let Some((_, text)) = &mut line.text {
++                    text.clear();
++                }
++                for (_, _, text) in &mut line.windows {
++                    text.clear();
++                }
++            }
++            if let (Some(root), Some(key)) = (plan_cache, expected_key.as_ref()) {
++                cache::write(&root.join("expected"), key, &lines)?;
++            }
++        } else if let (Some(root), Some(key)) = (plan_cache, plan_key.as_ref()) {
++            cache::write(root, key, &lines)?;
++        }
++        Ok(lines)
++    }
++}
++
++/// Export source identities once on the input producer. This does not instantiate a
++/// chunker, create a plan, run a model, or consume a previous planner's output. Handoff
++/// provenance must record the returned catalog SHA-256 before consumers may trust it.
++pub fn write_source_catalog(
++    index: &Path,
++    options: &PlanOptions,
++    out: &Path,
++) -> Result<serde_json::Value> {
++    let started = Instant::now();
++    anyhow::ensure!(
++        options.source_catalog.is_none(),
++        "a source producer cannot consume a source catalog"
++    );
++    let parent = out
++        .parent()
++        .filter(|p| !p.as_os_str().is_empty())
++        .unwrap_or(Path::new("."));
++    std::fs::create_dir_all(parent)?;
++    anyhow::ensure!(
++        !parent.canonicalize()?.starts_with(index.canonicalize()?),
++        "source catalog must be outside the immutable source index"
++    );
++    let snapshot = SourceSnapshot::open_authenticated(index, options, true)?;
++    let source_identity = snapshot.source_id.as_ref().expect("authenticated source");
++    let columns = SegmentColumns::of(&snapshot.searcher, snapshot.chunk_key.is_some())?;
++    let mut catalog = SourceCatalog {
++        version: 1,
++        implementation: cache::implementation_digest().to_owned(),
++        source_identity: source_identity.clone(),
++        line_text_version: LINE_TEXT_VERSION,
++        rendering: "combined-text-v1".to_owned(),
++        books: BTreeMap::new(),
++    };
++    let names: Vec<&String> = snapshot.books.keys().collect();
++    for names in book_batches(&names, &snapshot.books, None) {
++        let entries = names
++            .par_iter()
++            .map(|name| -> Result<(String, SourceCatalogBook)> {
++                let source =
++                    load_source_book(&snapshot.searcher, &columns, &snapshot.books[*name], false)?;
++                let bytes = serde_json::to_vec(&source)?;
++                let sha = cache::digest(&bytes);
++                if let Some(root) = &options.source_cache {
++                    let key = cache::digest(&serde_json::to_vec(&(
++                        "source-book-v1",
++                        source_identity,
++                        *name,
++                        false,
++                    ))?);
++                    cache::write(&root.join("source"), &key, &source)?;
++                }
++                Ok((
++                    (*name).clone(),
++                    SourceCatalogBook {
++                        documents: source.texts.len() as u64,
++                        source_sha256: sha,
++                        source_bytes: bytes.len() as u64,
++                    },
++                ))
++            })
++            .collect::<Result<Vec<_>>>()?;
++        catalog.books.extend(entries);
++    }
++    anyhow::ensure!(
++        cache::source_digest(index, options.source_db.as_deref())? == *source_identity,
++        "source changed while exporting its catalog"
++    );
++    let bytes = serde_json::to_vec(&catalog)?;
++    cache::atomic_write(out, &bytes)?;
++    Ok(
++        serde_json::json!({"version":1, "catalogSha256":cache::digest(&bytes),
++        "sourceIdentity":source_identity,"books":catalog.books.len(),
++        "elapsedMs":started.elapsed().as_millis() as u64, "cacheAdmission":cache::metrics()}),
++    )
++}
+ 
+ /// Write the plan of the index at `request.index_path` into `request.out_dir`.
+ ///
+ /// The plan is written even when the parity gate fails, so the counts can be read; the
+ /// report's `manifest.parity` says so, and the sidecar refuses to read such a plan.
+ pub fn export_plan(request: PlanExport<'_>) -> Result<PlanExportReport> {
++    export_plan_with_options(request, &PlanOptions::default())
++}
++
++/// Identity preflight, deliberately independent of the index and its millions of lines.
++pub fn plan_identity(model: &ModelIdentity, passage: &ModelPackage) -> Result<IndexVersion> {
++    let chunking = chunking_of(model.chunking_identity)?;
++    EmbeddingRecipe::resolve(&chunking, model)?;
++    anyhow::ensure!(
++        model.query_packages.contains(passage),
++        "passage package is not in model identity"
++    );
++    let identity = IndexVersion {
++        text: TextIdentity::with_line_text_version(LINE_TEXT_VERSION),
++        model: model.clone(),
++        store: readable_store_identity(),
++    };
++    identity.validate_complete()?;
++    Ok(identity)
++}
++
++pub fn export_plan_with_options(
++    request: PlanExport<'_>,
++    options: &PlanOptions,
++) -> Result<PlanExportReport> {
++    let started = Instant::now();
+     // The cheap refusals first: nothing below is worth reading six million lines for if
+     // the manifest at the end could not be written.
+     let chunking = chunking_of(request.model.chunking_identity)?;
+@@ -111,17 +569,14 @@ pub fn export_plan(request: PlanExport<'_>) -> Result<PlanExportReport> {
+         "the release tag {:?} is longer than 64 bytes or holds a control character",
+         request.library_release_tag
+     );
+-    let identity = IndexVersion {
+-        text: TextIdentity::with_line_text_version(LINE_TEXT_VERSION),
+-        model: request.model.clone(),
+-        store: readable_store_identity(),
+-    };
+-    identity.validate_complete()?;
++    let identity = plan_identity(&request.model, &request.passage_package)?;
+ 
+-    let (searcher, chunk_key) = open_index(&request.index_path)?;
++    let snapshot = SourceSnapshot::open(&request.index_path, options)?;
++    let searcher = &snapshot.searcher;
++    let chunk_key = snapshot.chunk_key;
+     let chunk_key = chunk_key.filter(|_| chunking.embedding_text_version != 4);
+     let columns = SegmentColumns::of(&searcher, chunk_key.is_some())?;
+-    let books = books_of(&searcher)?;
++    let books = &snapshot.books;
+     let documents: u64 = books.values().map(|lines| lines.len() as u64).sum();
+ 
+     let dir = &request.out_dir;
+@@ -164,13 +619,24 @@ pub fn export_plan(request: PlanExport<'_>) -> Result<PlanExportReport> {
+     let mut parity = Parity::default();
+     let mut pdf_lines = 0u64;
+     let names: Vec<&String> = books.keys().collect();
+-    for (batch, chunk) in names.chunks(BOOKS_PER_BATCH).enumerate() {
++    let mut book_offset = 0usize;
++    let planning_started = Instant::now();
++    for chunk in book_batches(&names, books, snapshot.catalog.as_ref()) {
+         let planned = chunk
+             .par_iter()
+-            .map(|name| plan_book(&searcher, &columns, &chunker, &books[*name], None))
++            .map(|name| {
++                snapshot.plan_book(
++                    &columns,
++                    &chunker,
++                    name,
++                    None,
++                    options.plan_cache.as_deref(),
++                    false,
++                )
++            })
+             .collect::<Result<Vec<_>>>()?;
+         for (offset, lines) in planned.into_iter().enumerate() {
+-            let book = (batch * BOOKS_PER_BATCH + offset) as u32;
++            let book = (book_offset + offset) as u32;
+             for (ordinal, line) in lines.into_iter().enumerate() {
+                 if let Some(column) = line.column {
+                     parity.checked += 1;
+@@ -199,14 +665,10 @@ pub fn export_plan(request: PlanExport<'_>) -> Result<PlanExportReport> {
+                 }
+             }
+         }
+-        if (batch + 1) % 50 == 0 {
+-            log::info!(
+-                "planned {} of {} book(s)",
+-                (batch + 1) * BOOKS_PER_BATCH,
+-                names.len()
+-            );
+-        }
++        book_offset += chunk.len();
+     }
++    let planning_ms = planning_started.elapsed().as_millis() as u64;
++    let writing_started = Instant::now();
+     let record_count = records.finish()?;
+     let to_embed = embed.records();
+     let embed = embed.finish(
+@@ -246,6 +708,12 @@ pub fn export_plan(request: PlanExport<'_>) -> Result<PlanExportReport> {
+         column_checked: chunk_key.is_some(),
+         documents,
+         pdf_lines,
++        metrics: serde_json::json!({
++            "elapsedMs": started.elapsed().as_millis() as u64,
++            "planBooksMs": planning_ms,
++            "finishAndSplitMs": writing_started.elapsed().as_millis() as u64,
++            "source": snapshot.metrics(),
++        }),
+     })
+ }
+ 
+@@ -308,164 +776,191 @@ pub fn validate(
+     index_path: &Path,
+     set: &otzaria_semantic_search::semantic::segment_set::SegmentSet,
+ ) -> Result<Validation> {
+-    use crate::semantic_resolver::{LiveResolver, ResolverCache};
+-    use otzaria_semantic_search::cancellation::CancellationToken;
+-    use otzaria_semantic_search::semantic::oxv::reader::Segment;
+-    use std::collections::BTreeSet;
+-    use std::sync::Mutex;
+-    let (searcher, chunk_key) = open_index(index_path)?;
+-    let chunking = chunking_of(set.identity().model.chunking_identity)?;
+-    crate::api::search_engine::ensure_semantic_projection(index_path, &chunking)?;
+-    let chunk_key = chunk_key.filter(|_| chunking.embedding_text_version != 4);
+-    let columns = SegmentColumns::of(&searcher, chunk_key.is_some())?;
+-    let books = books_of(&searcher)?;
+-    // The column belongs to the production recipe, never to another family's keys.
+-    // It remains independently audited by plan_book below. For a different recipe,
+-    // audit_records resolves using the complete keys recomputed from the actual text.
+-    let resolver_chunk_key =
+-        if chunking.anchor().identity() == production_chunking().anchor().identity() {
+-            chunk_key
+-        } else {
+-            None
++    SourceSnapshot::open(index_path, &PlanOptions::default())?.validate(set)
++}
++
++impl SourceSnapshot {
++    pub fn validate(
++        &self,
++        set: &otzaria_semantic_search::semantic::segment_set::SegmentSet,
++    ) -> Result<Validation> {
++        use crate::semantic_resolver::{LiveResolver, ResolverCache};
++        use otzaria_semantic_search::cancellation::CancellationToken;
++        use otzaria_semantic_search::semantic::oxv::reader::Segment;
++        use std::collections::BTreeSet;
++        use std::sync::Mutex;
++        let searcher = &self.searcher;
++        let chunk_key = self.chunk_key;
++        let chunking = chunking_of(set.identity().model.chunking_identity)?;
++        crate::api::search_engine::ensure_semantic_projection(&self.index_path, &chunking)?;
++        let chunk_key = chunk_key.filter(|_| chunking.embedding_text_version != 4);
++        let columns = SegmentColumns::of(&searcher, chunk_key.is_some())?;
++        let books = &self.books;
++        // The column belongs to the production recipe, never to another family's keys.
++        // It remains independently audited by plan_book below. For a different recipe,
++        // audit_records resolves using the complete keys recomputed from the actual text.
++        let resolver_chunk_key =
++            if chunking.anchor().identity() == production_chunking().anchor().identity() {
++                chunk_key
++            } else {
++                None
++            };
++        let standalone_min_chars = chunking.min_meaningful_chars;
++        let chunker = Chunker::new(chunking.clone())?;
++        let names: Vec<&String> = books.keys().collect();
++        // The set holds this many bytes of a key, and is audited at that width.
++        let key_len = otzaria_semantic_search::semantic::oxv::format::key_len(
++            set.identity().store.store_format_version,
++        );
++        let cache = Mutex::new(ResolverCache::default());
++        let resolver =
++            LiveResolver::for_chunking(searcher.clone(), resolver_chunk_key, &cache, chunking)?;
++        let cancel = CancellationToken::new();
++        let mut validation = Validation {
++            column_checked: chunk_key.is_some(),
++            ..Validation::default()
+         };
+-    let standalone_min_chars = chunking.min_meaningful_chars;
+-    let chunker = Chunker::new(chunking.clone())?;
+-    let names: Vec<&String> = books.keys().collect();
+-    // The set holds this many bytes of a key, and is audited at that width.
+-    let key_len = otzaria_semantic_search::semantic::oxv::format::key_len(
+-        set.identity().store.store_format_version,
+-    );
+-    let cache = Mutex::new(ResolverCache::default());
+-    let resolver =
+-        LiveResolver::for_chunking(searcher.clone(), resolver_chunk_key, &cache, chunking)?;
+-    let cancel = CancellationToken::new();
+-    let mut validation = Validation {
+-        column_checked: chunk_key.is_some(),
+-        ..Validation::default()
+-    };
+-    let mut records = Vec::new();
+-    for chunk in names.chunks(BOOKS_PER_BATCH) {
+-        let keyed = chunk
+-            .par_iter()
+-            .map(|name| {
+-                let mut mismatches = 0u64;
+-                let mut text_coverage = TextSpanCoverage::default();
+-                let mut unwindowed_standalone_lines = 0u64;
+-                let mut partially_windowed_standalone_lines = 0u64;
+-                let key = |sha256: &[u8; 32]| {
+-                    let mut key = [0u8; 16];
+-                    key[..key_len].copy_from_slice(&sha256[..key_len]);
+-                    key
+-                };
+-                let keys = plan_book(
+-                    &searcher,
+-                    &columns,
+-                    &chunker,
+-                    &books[*name],
+-                    Some(standalone_min_chars),
+-                )?
+-                .into_iter()
+-                .map(|line| {
+-                    text_coverage.source += line.coverage.source;
+-                    text_coverage.windowed += line.coverage.windowed;
+-                    text_coverage.borrowed_context_lines += line.coverage.borrowed_context_lines;
+-                    unwindowed_standalone_lines +=
+-                        u64::from(line.coverage.source > 0 && line.coverage.windowed == 0);
+-                    partially_windowed_standalone_lines += u64::from(
+-                        line.coverage.windowed > 0 && line.coverage.windowed < line.coverage.source,
+-                    );
+-                    if let Some(column) = line.column {
+-                        mismatches += u64::from(column != line.expected_column);
+-                    }
+-                    match &line.text {
+-                        Some((sha256, _)) if !line.pdf => std::iter::once((0, key(sha256)))
+-                            .chain(
+-                                line.windows
+-                                    .iter()
+-                                    .map(|(window, sha256, _)| (*window, key(sha256))),
+-                            )
+-                            .collect(),
+-                        _ => Vec::new(),
+-                    }
++        let mut records = Vec::new();
++        for chunk in book_batches(&names, books, self.catalog.as_ref()) {
++            let expected_started = Instant::now();
++            let keyed = chunk
++                .par_iter()
++                .map(|name| {
++                    let mut mismatches = 0u64;
++                    let mut text_coverage = TextSpanCoverage::default();
++                    let mut unwindowed_standalone_lines = 0u64;
++                    let mut partially_windowed_standalone_lines = 0u64;
++                    let key = |sha256: &[u8; 32]| {
++                        let mut key = [0u8; 16];
++                        key[..key_len].copy_from_slice(&sha256[..key_len]);
++                        key
++                    };
++                    let keys = self
++                        .plan_book(
++                            &columns,
++                            &chunker,
++                            name,
++                            Some(standalone_min_chars),
++                            self.source_cache.as_deref(),
++                            true,
++                        )?
++                        .into_iter()
++                        .map(|line| {
++                            text_coverage.source += line.coverage.source;
++                            text_coverage.windowed += line.coverage.windowed;
++                            text_coverage.borrowed_context_lines +=
++                                line.coverage.borrowed_context_lines;
++                            unwindowed_standalone_lines +=
++                                u64::from(line.coverage.source > 0 && line.coverage.windowed == 0);
++                            partially_windowed_standalone_lines += u64::from(
++                                line.coverage.windowed > 0
++                                    && line.coverage.windowed < line.coverage.source,
++                            );
++                            if let Some(column) = line.column {
++                                mismatches += u64::from(column != line.expected_column);
++                            }
++                            match &line.text {
++                                Some((sha256, _)) if !line.pdf => std::iter::once((0, key(sha256)))
++                                    .chain(
++                                        line.windows
++                                            .iter()
++                                            .map(|(window, sha256, _)| (*window, key(sha256))),
++                                    )
++                                    .collect(),
++                                _ => Vec::new(),
++                            }
++                        })
++                        .collect::<Vec<Vec<(u8, [u8; 16])>>>();
++                    Ok((
++                        keys,
++                        mismatches,
++                        text_coverage,
++                        unwindowed_standalone_lines,
++                        partially_windowed_standalone_lines,
++                    ))
+                 })
+-                .collect::<Vec<Vec<(u8, [u8; 16])>>>();
+-                Ok((
++                .collect::<Result<Vec<_>>>()?;
++            self.expected_batch_us.fetch_add(
++                expected_started.elapsed().as_micros() as u64,
++                Ordering::Relaxed,
++            );
++            let topology_started = Instant::now();
++            for (
++                name,
++                (
+                     keys,
+                     mismatches,
+                     text_coverage,
+                     unwindowed_standalone_lines,
+                     partially_windowed_standalone_lines,
+-                ))
+-            })
+-            .collect::<Result<Vec<_>>>()?;
+-        for (
+-            name,
+-            (
+-                keys,
+-                mismatches,
+-                text_coverage,
+-                unwindowed_standalone_lines,
+-                partially_windowed_standalone_lines,
+-            ),
+-        ) in chunk.iter().zip(keyed)
+-        {
+-            validation.column_mismatches += mismatches;
+-            validation.standalone_text_chars += text_coverage.source;
+-            validation.windowed_standalone_chars += text_coverage.windowed;
+-            validation.borrowed_context_lines += text_coverage.borrowed_context_lines;
+-            validation.unwindowed_standalone_lines += unwindowed_standalone_lines;
+-            validation.partially_windowed_standalone_lines += partially_windowed_standalone_lines;
+-            set.book_occurrences(name, &mut records);
+-            let audit = resolver.audit_records(name, &records, &keys, &cancel)?;
+-            anyhow::ensure!(
+-                audit.records.len() == records.len(),
+-                "the resolver audit returned a different number of records"
+-            );
+-            for (ordinal, line) in keys.iter().enumerate() {
+-                for &(window, key) in line {
+-                    let covered = u64::from(audit.reached.contains(&(ordinal as u32, window, key)));
+-                    if window == 0 {
+-                        validation.keyed_lines += 1;
+-                        validation.covered_lines += covered;
+-                    } else {
+-                        validation.keyed_windows += 1;
+-                        validation.covered_windows += covered;
++                ),
++            ) in chunk.iter().zip(keyed)
++            {
++                validation.column_mismatches += mismatches;
++                validation.standalone_text_chars += text_coverage.source;
++                validation.windowed_standalone_chars += text_coverage.windowed;
++                validation.borrowed_context_lines += text_coverage.borrowed_context_lines;
++                validation.unwindowed_standalone_lines += unwindowed_standalone_lines;
++                validation.partially_windowed_standalone_lines +=
++                    partially_windowed_standalone_lines;
++                set.book_occurrences(name, &mut records);
++                let audit = resolver.audit_records(name, &records, &keys, &cancel)?;
++                anyhow::ensure!(
++                    audit.records.len() == records.len(),
++                    "the resolver audit returned a different number of records"
++                );
++                for (ordinal, line) in keys.iter().enumerate() {
++                    for &(window, key) in line {
++                        let covered =
++                            u64::from(audit.reached.contains(&(ordinal as u32, window, key)));
++                        if window == 0 {
++                            validation.keyed_lines += 1;
++                            validation.covered_lines += covered;
++                        } else {
++                            validation.keyed_windows += 1;
++                            validation.covered_windows += covered;
++                        }
+                     }
+                 }
+-            }
+-            for record in audit.records {
+-                validation.records += 1;
+-                if record.at_hint {
+-                    validation.at_hint += 1;
+-                } else if record.resolved {
+-                    validation.moved += 1;
+-                } else {
+-                    validation.gone += 1;
++                for record in audit.records {
++                    validation.records += 1;
++                    if record.at_hint {
++                        validation.at_hint += 1;
++                    } else if record.resolved {
++                        validation.moved += 1;
++                    } else {
++                        validation.gone += 1;
++                    }
+                 }
+             }
++            self.topology_audit_us.fetch_add(
++                topology_started.elapsed().as_micros() as u64,
++                Ordering::Relaxed,
++            );
+         }
+-    }
+ 
+-    // The books the set records texts in, from its segments' book tables: those the index
+-    // does not hold resolve nowhere.
+-    let mut set_books = BTreeSet::new();
+-    for segment in &set.info().segments {
+-        let path = set
+-            .dir()
+-            .join("segments")
+-            .join(format!("{}.oxv", segment.id));
+-        let opened = Segment::open(&path).with_context(|| format!("opening {}", path.display()))?;
+-        set_books.extend(opened.books().iter().map(|book| book.name.to_string()));
+-    }
+-    for name in set_books.iter().filter(|name| !books.contains_key(*name)) {
+-        set.book_occurrences(name, &mut records);
+-        if !records.is_empty() {
+-            validation.books_missing += 1;
+-            validation.records += records.len() as u64;
+-            validation.gone += records.len() as u64;
++        // The books the set records texts in, from its segments' book tables: those the index
++        // does not hold resolve nowhere.
++        let mut set_books = BTreeSet::new();
++        for segment in &set.info().segments {
++            let path = set
++                .dir()
++                .join("segments")
++                .join(format!("{}.oxv", segment.id));
++            let opened =
++                Segment::open(&path).with_context(|| format!("opening {}", path.display()))?;
++            set_books.extend(opened.books().iter().map(|book| book.name.to_string()));
++        }
++        for name in set_books.iter().filter(|name| !books.contains_key(*name)) {
++            set.book_occurrences(name, &mut records);
++            if !records.is_empty() {
++                validation.books_missing += 1;
++                validation.records += records.len() as u64;
++                validation.gone += records.len() as u64;
++            }
+         }
++        Ok(validation)
+     }
+-    Ok(validation)
+ }
+ 
+ /// What a vector set that declares the store `declared` must declare to be opened by this
+@@ -490,54 +985,72 @@ pub const MAX_SAMPLED_QUERIES: usize = 100_000;
+ /// measures retrieval with when it is handed no queries; fewer only for an index with fewer
+ /// lines of three words than the draw finds.
+ pub fn sample_queries(index_path: &Path, count: usize) -> Result<Vec<String>> {
+-    anyhow::ensure!(
+-        (1..=MAX_SAMPLED_QUERIES).contains(&count),
+-        "{count} queries cannot be drawn: the count is from 1 to {MAX_SAMPLED_QUERIES}"
+-    );
+-    let (searcher, _) = open_index(index_path)?;
+-    let books = books_of(&searcher)?;
+-    let lines: Vec<DocAddress> = books.into_values().flatten().collect();
+-    anyhow::ensure!(
+-        !lines.is_empty(),
+-        "the index at {} holds no line",
+-        index_path.display()
+-    );
+-    let schema = searcher.schema();
+-    let is_pdf_field = schema.get_field("isPdf")?;
+-    let mut state: u64 = 0x005E_ED0F_0E1A_7CA5;
+-    let mut next = move || {
+-        state ^= state << 13;
+-        state ^= state >> 7;
+-        state ^= state << 17;
+-        state
+-    };
+-    // Never for more than the most a count may be, whatever reaches here.
+-    let mut queries = Vec::with_capacity(count.min(MAX_SAMPLED_QUERIES));
+-    let mut draws = 0usize;
+-    while queries.len() < count && draws < count.saturating_mul(50).max(50) {
+-        draws += 1;
+-        let address = lines[(next() % lines.len() as u64) as usize];
+-        let document: TantivyDocument = crate::doc_store::load_document(&searcher, address)
+-            .with_context(|| format!("reading the document at {address:?}"))?;
+-        if document
+-            .get_first(is_pdf_field)
+-            .and_then(|value| value.as_bool())
+-            .unwrap_or(false)
+-        {
+-            continue;
+-        }
+-        let text = indexed_lines(&searcher, vec![(address, document)])?
+-            .pop()
+-            .expect("one text for one document");
+-        let words: Vec<&str> = text.split_whitespace().collect();
+-        if words.len() < 3 {
+-            continue;
++    SourceSnapshot::open(index_path, &PlanOptions::default())?.sample_queries(count)
++}
++
++impl SourceSnapshot {
++    pub fn sample_queries(&self, count: usize) -> Result<Vec<String>> {
++        anyhow::ensure!(
++            (1..=MAX_SAMPLED_QUERIES).contains(&count),
++            "{count} queries cannot be drawn: the count is from 1 to {MAX_SAMPLED_QUERIES}"
++        );
++        let searcher = &self.searcher;
++        let mut end = 0usize;
++        let ranges: Vec<_> = self
++            .books
++            .values()
++            .map(|book| {
++                end += book.len();
++                (end, book)
++            })
++            .collect();
++        anyhow::ensure!(
++            end > 0,
++            "the index at {} holds no line",
++            self.index_path.display()
++        );
++        let schema = searcher.schema();
++        let is_pdf_field = schema.get_field("isPdf")?;
++        let mut state: u64 = 0x005E_ED0F_0E1A_7CA5;
++        let mut next = move || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state
++        };
++        // Never for more than the most a count may be, whatever reaches here.
++        let mut queries = Vec::with_capacity(count.min(MAX_SAMPLED_QUERIES));
++        let mut loader = crate::doc_store::DocumentLoader::new(searcher);
++        let mut draws = 0usize;
++        while queries.len() < count && draws < count.saturating_mul(50).max(50) {
++            draws += 1;
++            let offset = (next() % end as u64) as usize;
++            let book = ranges.partition_point(|(last, _)| *last <= offset);
++            let start = if book == 0 { 0 } else { ranges[book - 1].0 };
++            let address = ranges[book].1[offset - start];
++            let document: TantivyDocument = loader
++                .load(address)
++                .with_context(|| format!("reading the document at {address:?}"))?;
++            if document
++                .get_first(is_pdf_field)
++                .and_then(|value| value.as_bool())
++                .unwrap_or(false)
++            {
++                continue;
++            }
++            let text = indexed_lines(&searcher, vec![(address, document)])?
++                .pop()
++                .expect("one text for one document");
++            let words: Vec<&str> = text.split_whitespace().collect();
++            if words.len() < 3 {
++                continue;
++            }
++            let len = (3 + (next() % 8) as usize).min(words.len());
++            let start = (next() % (words.len() - len + 1) as u64) as usize;
++            queries.push(words[start..start + len].join(" "));
+         }
+-        let len = (3 + (next() % 8) as usize).min(words.len());
+-        let start = (next() % (words.len() - len + 1) as u64) as usize;
+-        queries.push(words[start..start + len].join(" "));
++        Ok(queries)
+     }
+-    Ok(queries)
+ }
+ 
+ /// The index at `index_path`, read-only, and its `chunkKey` column when this build uses it.
+@@ -560,6 +1073,7 @@ fn open_index(index_path: &Path) -> Result<(Searcher, Option<tantivy::schema::Fi
+ }
+ 
+ /// What one line of a book plans to.
++#[derive(Serialize, Deserialize)]
+ struct PlannedLine {
+     /// The SHA-256 of the text the recipe embeds for it, and the text; `None` when it
+     /// embeds none. Its first window: what the `chunkKey` column holds.
+@@ -577,7 +1091,7 @@ struct PlannedLine {
+     coverage: TextSpanCoverage,
+ }
+ 
+-#[derive(Default)]
++#[derive(Default, Serialize, Deserialize)]
+ struct TextSpanCoverage {
+     source: u64,
+     windowed: u64,
+@@ -668,13 +1182,15 @@ impl SegmentColumns {
+ fn books_of(searcher: &Searcher) -> Result<BTreeMap<String, Vec<DocAddress>>> {
+     let mut books: BTreeMap<String, Vec<(u64, DocAddress)>> = BTreeMap::new();
+     let mut scanned = 0u64;
+-    let mut name = String::new();
+     for (segment_ord, reader) in searcher.segment_readers().iter().enumerate() {
+         let ids = reader.fast_fields().u64("id")?;
+         let paths = reader
+             .fast_fields()
+             .str("filePath")?
+             .context("the index has no filePath column")?;
++        // The term ordinal repeats once per line of a book. Accumulate using its
++        // compact integer; decode/allocate a path once per distinct term/segment.
++        let mut by_ordinal: HashMap<u64, Vec<(u64, DocAddress)>> = HashMap::new();
+         for doc in reader.doc_ids_alive() {
+             scanned += 1;
+             let id = ids
+@@ -683,13 +1199,19 @@ fn books_of(searcher: &Searcher) -> Result<BTreeMap<String, Vec<DocAddress>>> {
+             let ord = paths.term_ords(doc).next().with_context(|| {
+                 format!("document {doc} of segment {segment_ord} has no filePath")
+             })?;
+-            name.clear();
+-            paths.ord_to_str(ord, &mut name)?;
+-            books
+-                .entry(name.clone())
++            by_ordinal
++                .entry(ord)
+                 .or_default()
+                 .push((id, DocAddress::new(segment_ord as u32, doc)));
+         }
++        for (ord, lines) in by_ordinal {
++            let mut name = String::new();
++            anyhow::ensure!(
++                paths.ord_to_str(ord, &mut name)?,
++                "filePath ordinal {ord} is absent"
++            );
++            books.entry(name).or_default().extend(lines);
++        }
+     }
+     anyhow::ensure!(
+         scanned == searcher.num_docs(),
+@@ -709,21 +1231,22 @@ fn books_of(searcher: &Searcher) -> Result<BTreeMap<String, Vec<DocAddress>>> {
+ }
+ 
+ /// One book's lines, read from the index and planned under `chunker`.
+-fn plan_book(
++fn load_source_book(
+     searcher: &Searcher,
+     columns: &SegmentColumns,
+-    chunker: &Chunker,
+     book: &[DocAddress],
+-    standalone_min_chars: Option<usize>,
+-) -> Result<Vec<PlannedLine>> {
++    separated: bool,
++) -> Result<SourceBook> {
+     let schema = searcher.schema();
+     let is_pdf_field = schema.get_field("isPdf")?;
+     let mut documents = Vec::with_capacity(book.len());
+     let mut sections = Vec::with_capacity(book.len());
+     let mut pdf = Vec::with_capacity(book.len());
+     let mut stored_keys = Vec::with_capacity(book.len());
++    let mut loader = crate::doc_store::DocumentLoader::new(searcher);
+     for &address in book {
+-        let document: TantivyDocument = crate::doc_store::load_document(searcher, address)
++        let document: TantivyDocument = loader
++            .load(address)
+             .with_context(|| format!("reading the document at {address:?}"))?;
+         pdf.push(
+             document
+@@ -744,8 +1267,6 @@ fn plan_book(
+                 .map(|column| column.first(address.doc_id).unwrap_or(0)),
+         );
+     }
+-    let separated = chunker.recipe().1
+-        == otzaria_semantic_search::semantic::recipe::EmbeddingTextRecipe::RolePrefixedMainAndNotes;
+     if separated {
+         let expected = crate::semantic_keys::recompute_chunk_keys_for(
+             searcher,
+@@ -766,10 +1287,36 @@ fn plan_book(
+             TextStatus::Unavailable => anyhow::bail!("the document at {address:?} keeps its text in the library database, which cannot be read (pass --seforim-db)"),
+         }
+     }
+-    let texts: Vec<String> = semantic.iter().map(|line| line.text.clone()).collect();
++    let (texts, notes) = semantic
++        .into_iter()
++        .map(|line| (line.text, line.semantic_notes))
++        .unzip();
++    Ok(SourceBook {
++        texts,
++        notes,
++        sections,
++        pdf,
++        stored_keys,
++    })
++}
++
++fn plan_source_book(
++    chunker: &Chunker,
++    source: &SourceBook,
++    standalone_min_chars: Option<usize>,
++) -> Result<Vec<PlannedLine>> {
++    let SourceBook {
++        texts,
++        notes,
++        sections,
++        pdf,
++        stored_keys,
++    } = source;
++    let separated = chunker.recipe().1
++        == otzaria_semantic_search::semantic::recipe::EmbeddingTextRecipe::RolePrefixedMainAndNotes;
+     let lines: Vec<LineRef<'_>> = texts
+         .iter()
+-        .zip(&sections)
++        .zip(sections)
+         .map(|(text, &section)| LineRef { text, section })
+         .collect();
+     // live_chunk_key_field accepts only the unchanged production column recipe.
+@@ -778,22 +1325,26 @@ fn plan_book(
+     let column_chunker = Chunker::new(production_chunking())?;
+     let same_column_text = chunker.recipe().1 == column_chunker.recipe().1
+         && chunker.recipe().2 == column_chunker.recipe().2;
+-    for index in 0..book.len() {
++    for index in 0..texts.len() {
+         if !pdf[index] {
+-            chunker.validate_line_coverage(&lines, index, &semantic[index].semantic_notes)?;
++            chunker.validate_line_coverage(&lines, index, &notes[index])?;
+         }
+     }
+-    Ok((0..book.len())
++    Ok((0..texts.len())
+         .map(|index| {
+             let embedded = if pdf[index] {
+                 Vec::new()
+             } else {
+-                chunker.embedded_windows_with_notes(&lines, index, &semantic[index].semantic_notes)
++                chunker.embedded_windows_with_notes(&lines, index, &notes[index])
+             };
+             let coverage = match standalone_min_chars.filter(|_| !pdf[index]) {
+                 Some(min_chars) => {
+-                    let main_windows = chunker.embedded_windows(&lines, index);
+-                    text_span_coverage(chunker, &texts[index], &main_windows, min_chars)
++                    if separated {
++                        let main_windows = chunker.embedded_windows(&lines, index);
++                        text_span_coverage(chunker, &texts[index], &main_windows, min_chars)
++                    } else {
++                        text_span_coverage(chunker, &texts[index], &embedded, min_chars)
++                    }
+                 }
+                 None => TextSpanCoverage::default(),
+             };
+@@ -907,3 +1458,83 @@ pub fn utc_timestamp() -> String {
+         second_of_day % 60
+     )
+ }
++
++#[cfg(test)]
++mod sampling_regression {
++    use super::*;
++
++    /// The former flat-address sampler, kept only as an independent compatibility
++    /// oracle while the production sampler uses cumulative book ranges.
++    fn flat_sample(snapshot: &SourceSnapshot, count: usize) -> Vec<String> {
++        let searcher = &snapshot.searcher;
++        let lines: Vec<_> = snapshot.books.values().flatten().copied().collect();
++        let is_pdf = searcher.schema().get_field("isPdf").unwrap();
++        let mut state = 0x005E_ED0F_0E1A_7CA5u64;
++        let mut next = || {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state
++        };
++        let mut queries = Vec::new();
++        let mut draws = 0;
++        while queries.len() < count && draws < count.saturating_mul(50).max(50) {
++            draws += 1;
++            let address = lines[(next() % lines.len() as u64) as usize];
++            let document = crate::doc_store::load_document(searcher, address).unwrap();
++            if document
++                .get_first(is_pdf)
++                .and_then(|v| v.as_bool())
++                .unwrap_or(false)
++            {
++                continue;
++            }
++            let text = indexed_lines(searcher, vec![(address, document)])
++                .unwrap()
++                .pop()
++                .unwrap();
++            let words: Vec<_> = text.split_whitespace().collect();
++            if words.len() < 3 {
++                continue;
++            }
++            let len = (3 + (next() % 8) as usize).min(words.len());
++            let start = (next() % (words.len() - len + 1) as u64) as usize;
++            queries.push(words[start..start + len].join(" "));
++        }
++        queries
++    }
++
++    #[test]
++    fn range_sampler_preserves_the_legacy_query_sequence() {
++        use crate::api::search_engine::{SearchEngine, TextStorage};
++        let dir = tempfile::tempdir().unwrap();
++        let mut engine = SearchEngine::new(dir.path().to_str().unwrap());
++        for book in 0..3 {
++            let text = (0..(17 + book * 13)).map(|line| {
++                if line % 7 == 0 { "tiny".to_owned() }
++                else { format!("Book {book} line {line} supplies exactly the same deterministic query words as before") }
++            }).collect::<Vec<_>>().join("\n");
++            engine
++                .add_text_book(
++                    format!("Book {book}"),
++                    "/test".into(),
++                    format!("/books/{book}"),
++                    text,
++                    None,
++                    TextStorage::InIndex,
++                    None,
++                    None,
++                )
++                .unwrap();
++        }
++        engine.commit().unwrap();
++        drop(engine);
++        let snapshot = SourceSnapshot::open(dir.path(), &PlanOptions::default()).unwrap();
++        for count in [1, 200, 501] {
++            assert_eq!(
++                snapshot.sample_queries(count).unwrap(),
++                flat_sample(&snapshot, count)
++            );
++        }
++    }
++}
+diff --git a/rust/src/semantic_plan_cache.rs b/rust/src/semantic_plan_cache.rs
+new file mode 100644
+index 0000000..4c911f5
+--- /dev/null
++++ b/rust/src/semantic_plan_cache.rs
+@@ -0,0 +1,503 @@
++//! Content-addressed, optional acceleration for offline builds. No cache substitutes
++//! for source authentication: a source namespace includes every byte of the immutable
++//! index/database and the implementation. Each entry is verified before deserialization.
++use anyhow::Result;
++use serde::{de::DeserializeOwned, Deserialize, Serialize};
++use sha2::{Digest, Sha256};
++use std::collections::HashMap;
++use std::ffi::OsString;
++use std::io::{Read, Write};
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::sync::Mutex;
++
++#[derive(Clone, Debug, Default)]
++pub struct PlanOptions {
++    pub source_cache: Option<PathBuf>,
++    pub plan_cache: Option<PathBuf>,
++    /// Must be supplied when official text is read from a database. The CLI supplies
++    /// exactly the path passed to configure_line_source.
++    pub source_db: Option<PathBuf>,
++    /// The source producer's catalog and its SHA-256 from authenticated handoff
++    /// provenance. A digest embedded in the catalog itself is not an authority.
++    pub source_catalog: Option<(PathBuf, String)>,
++}
++
++pub(crate) fn digest(bytes: &[u8]) -> String {
++    format!("{:x}", Sha256::digest(bytes))
++}
++
++pub(crate) fn implementation_digest() -> &'static str {
++    static VALUE: once_cell::sync::Lazy<String> = once_cell::sync::Lazy::new(|| {
++        let mut h = Sha256::new();
++        h.update(
++            option_env!("OTZARIA_VECTOR_BUILD_ID")
++                .unwrap_or("unversioned-development")
++                .as_bytes(),
++        );
++        for source in [
++            include_str!("semantic_plan.rs"),
++            include_str!("semantic_plan_cache.rs"),
++            include_str!("doc_store.rs"),
++            include_str!("semantic_keys.rs"),
++            include_str!("api/search_engine.rs"),
++            include_str!("../Cargo.lock"),
++        ] {
++            h.update(source.as_bytes());
++        }
++        format!("{:x}", h.finalize())
++    });
++    VALUE.as_str()
++}
++
++/// Rehash immutable source inputs, not mtimes or the index's 64-bit text fingerprints.
++/// Index input is flat in Tantivy; recursively include auxiliary projection directories.
++pub(crate) fn source_digest(index: &Path, db: Option<&Path>) -> Result<String> {
++    fn files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
++        for entry in std::fs::read_dir(dir)? {
++            let entry = entry?;
++            let kind = entry.file_type()?;
++            anyhow::ensure!(
++                !kind.is_symlink(),
++                "source snapshot contains symlink {}",
++                entry.path().display()
++            );
++            if kind.is_dir() {
++                files(root, &entry.path(), out)?;
++            } else if kind.is_file() {
++                let path = entry.path();
++                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
++                if !name.ends_with(".lock") {
++                    out.push(path.strip_prefix(root)?.to_path_buf());
++                }
++            }
++        }
++        Ok(())
++    }
++    fn append(h: &mut Sha256, label: &[u8], path: &Path) -> Result<()> {
++        h.update((label.len() as u64).to_le_bytes());
++        h.update(label);
++        let mut file = std::fs::File::open(path)?;
++        let before = file.metadata()?;
++        h.update(before.len().to_le_bytes());
++        let mut buffer = [0u8; 256 * 1024];
++        loop {
++            let n = file.read(&mut buffer)?;
++            if n == 0 {
++                break;
++            }
++            h.update(&buffer[..n]);
++        }
++        let after = file.metadata()?;
++        anyhow::ensure!(
++            before.len() == after.len() && before.modified()? == after.modified()?,
++            "source changed while hashing {}",
++            path.display()
++        );
++        Ok(())
++    }
++    let mut entries = Vec::new();
++    files(index, index, &mut entries)?;
++    entries.sort();
++    let mut h = Sha256::new();
++    h.update(b"semantic-source-v1\0");
++    h.update(implementation_digest().as_bytes());
++    for relative in entries {
++        append(
++            &mut h,
++            relative.to_string_lossy().as_bytes(),
++            &index.join(&relative),
++        )?;
++    }
++    if let Some(db) = db {
++        let wal = PathBuf::from(format!("{}-wal", db.display()));
++        anyhow::ensure!(
++            !wal.exists() || std::fs::metadata(&wal)?.len() == 0,
++            "source cache requires an immutable checkpointed database, found {}",
++            wal.display()
++        );
++        append(&mut h, b"library-database", db)?;
++    }
++    Ok(format!("{:x}", h.finalize()))
++}
++
++const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
++const DEFAULT_NAMESPACE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
++
++#[derive(Default)]
++struct Namespace {
++    /// Committed bytes plus every in-flight temporary-file reservation.
++    used: u64,
++    files: HashMap<OsString, u64>,
++}
++
++static NAMESPACES: once_cell::sync::Lazy<Mutex<HashMap<PathBuf, Namespace>>> =
++    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
++static ADMISSION_SKIPS: AtomicU64 = AtomicU64::new(0);
++static CAPACITY_SKIPS: AtomicU64 = AtomicU64::new(0);
++static CAPACITY_WARNING: AtomicBool = AtomicBool::new(false);
++
++fn namespace_bytes() -> Result<u64> {
++    match std::env::var("OTZARIA_VECTOR_CACHE_NAMESPACE_BYTES") {
++        Ok(value) => value.parse().map_err(|_| {
++            anyhow::anyhow!("OTZARIA_VECTOR_CACHE_NAMESPACE_BYTES must be a nonnegative integer")
++        }),
++        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_NAMESPACE_BYTES),
++        Err(error) => Err(error.into()),
++    }
++}
++
++pub(crate) fn metrics() -> serde_json::Value {
++    serde_json::json!({
++        "namespaceLimitBytes": namespace_bytes().ok(),
++        "admissionSkippedEntries": ADMISSION_SKIPS.load(Ordering::Relaxed),
++        "capacitySkippedEntries": CAPACITY_SKIPS.load(Ordering::Relaxed),
++    })
++}
++
++struct Reservation {
++    root: PathBuf,
++    bytes: u64,
++    files: Vec<OsString>,
++}
++
++impl Reservation {
++    fn acquire(root: &Path, bytes: u64, limit: u64) -> Result<Option<Self>> {
++        let root = root.canonicalize()?;
++        let mut namespaces = NAMESPACES
++            .lock()
++            .map_err(|_| anyhow::anyhow!("cache budget lock poisoned"))?;
++        if !namespaces.contains_key(&root) {
++            // Exactly once per namespace/process. The driver owns the state lease;
++            // retention cannot race this inventory or any active cached build.
++            let mut state = Namespace::default();
++            for entry in std::fs::read_dir(&root)? {
++                let entry = entry?;
++                let kind = entry.file_type()?;
++                anyhow::ensure!(
++                    !kind.is_symlink(),
++                    "cache namespace contains a symbolic link"
++                );
++                if kind.is_file() {
++                    let size = entry.metadata()?.len();
++                    state.used = state.used.saturating_add(size);
++                    state.files.insert(entry.file_name(), size);
++                }
++            }
++            namespaces.insert(root.clone(), state);
++        }
++        let state = namespaces.get_mut(&root).expect("inserted namespace");
++        if state
++            .used
++            .checked_add(bytes)
++            .is_none_or(|next| next > limit)
++        {
++            ADMISSION_SKIPS.fetch_add(1, Ordering::Relaxed);
++            return Ok(None);
++        }
++        state.used += bytes;
++        Ok(Some(Self {
++            root,
++            bytes,
++            files: Vec::new(),
++        }))
++    }
++
++    fn track(&mut self, path: &Path) {
++        self.files
++            .push(path.file_name().expect("cache filename").to_owned());
++    }
++}
++
++impl Drop for Reservation {
++    fn drop(&mut self) {
++        if let Ok(mut namespaces) = NAMESPACES.lock() {
++            // Reconcile actual committed filenames, including an error after a
++            // successful rename. Concurrent writers retain their reservations;
++            // their cleanup observes the then-current filename as well.
++            let mut actual = Vec::with_capacity(self.files.len());
++            for name in &self.files {
++                match std::fs::symlink_metadata(self.root.join(name)) {
++                    Ok(metadata) if metadata.is_file() => {
++                        actual.push((name.clone(), Some(metadata.len())))
++                    }
++                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++                        actual.push((name.clone(), None))
++                    }
++                    _ => return, // Unknown state: conservatively retain the whole reservation.
++                }
++            }
++            let state = namespaces.get_mut(&self.root).expect("reserved namespace");
++            state.used = state.used.saturating_sub(self.bytes);
++            for (name, size) in actual {
++                let previous = if let Some(size) = size {
++                    state.files.insert(name, size)
++                } else {
++                    state.files.remove(&name)
++                }
++                .unwrap_or(0);
++                state.used = state
++                    .used
++                    .saturating_sub(previous)
++                    .saturating_add(size.unwrap_or(0));
++            }
++        }
++    }
++}
++
++fn capacity_error(error: &anyhow::Error) -> bool {
++    error.chain().any(|cause| {
++        cause.downcast_ref::<std::io::Error>().is_some_and(|error| {
++            error.kind() == std::io::ErrorKind::StorageFull || error.raw_os_error() == Some(122)
++            // Linux EDQUOT
++        })
++    })
++}
++
++#[derive(Serialize, Deserialize)]
++struct Receipt {
++    key: String,
++    digest: String,
++    bytes: u64,
++}
++
++/// Receipts are committed last. A missing receipt is a miss; a corrupt committed
++/// entry is an error, never a source of silently accepted keys or text.
++pub(crate) fn read<T: DeserializeOwned>(root: &Path, key: &str) -> Result<Option<T>> {
++    let receipt_path = root.join(format!("{key}.json"));
++    if !receipt_path.exists() {
++        return Ok(None);
++    }
++    anyhow::ensure!(
++        std::fs::metadata(&receipt_path)?.len() < 4096,
++        "oversized cache receipt"
++    );
++    let receipt: Receipt = serde_json::from_slice(&std::fs::read(&receipt_path)?)?;
++    anyhow::ensure!(
++        receipt.key == key && receipt.bytes <= MAX_ENTRY_BYTES,
++        "cache receipt identity/budget mismatch"
++    );
++    anyhow::ensure!(
++        receipt.digest.len() == 64
++            && receipt
++                .digest
++                .bytes()
++                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)),
++        "cache receipt has an invalid content digest"
++    );
++    let path = root.join(format!("{}.data", receipt.digest));
++    anyhow::ensure!(
++        std::fs::metadata(&path)?.len() == receipt.bytes,
++        "cache entry size mismatch"
++    );
++    let bytes = std::fs::read(path)?;
++    anyhow::ensure!(
++        digest(&bytes) == receipt.digest,
++        "cache entry digest mismatch"
++    );
++    let value = serde_json::from_slice(&bytes)?;
++    // The driver collects old entries under the same state lease. Touch only a
++    // fully verified, deserialized hit so its receipt represents last use, not
++    // creation time. Read-only caches remain usable when metadata cannot change.
++    let _ = std::fs::File::open(receipt_path)
++        .and_then(|file| file.set_modified(std::time::SystemTime::now()));
++    Ok(Some(value))
++}
++
++pub(crate) fn write<T: Serialize>(root: &Path, key: &str, value: &T) -> Result<()> {
++    let limit = namespace_bytes()?;
++    if CAPACITY_WARNING.load(Ordering::Relaxed) {
++        CAPACITY_SKIPS.fetch_add(1, Ordering::Relaxed);
++        return Ok(());
++    }
++    let result = write_with_limit(root, key, value, limit);
++    if let Err(error) = &result {
++        if capacity_error(error) {
++            CAPACITY_SKIPS.fetch_add(1, Ordering::Relaxed);
++            if !CAPACITY_WARNING.swap(true, Ordering::Relaxed) {
++                eprintln!("cache capacity exhausted; skipping optional cache writes and continuing exact computation");
++            }
++            return Ok(());
++        }
++    }
++    result
++}
++
++fn write_with_limit<T: Serialize>(root: &Path, key: &str, value: &T, limit: u64) -> Result<()> {
++    let bytes = serde_json::to_vec(value)?;
++    if bytes.len() as u64 > MAX_ENTRY_BYTES {
++        return Ok(());
++    }
++    std::fs::create_dir_all(root)?;
++    let sha = digest(&bytes);
++    let data = root.join(format!("{sha}.data"));
++    let receipt = root.join(format!("{key}.json"));
++    let receipt_bytes = serde_json::to_vec(&Receipt {
++        key: key.to_owned(),
++        digest: sha,
++        bytes: bytes.len() as u64,
++    })?;
++    // Reserve all possible temporary bytes before either write. Existing payloads
++    // and receipts stay accounted until replacements commit; no per-book rescan.
++    let Some(mut reservation) =
++        Reservation::acquire(root, (bytes.len() + receipt_bytes.len()) as u64, limit)?
++    else {
++        return Ok(());
++    };
++    reservation.track(&data);
++    reservation.track(&receipt);
++    atomic_write(&data, &bytes)?;
++    atomic_write(&receipt, &receipt_bytes)?;
++    Ok(())
++}
++
++pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
++    let parent = path
++        .parent()
++        .filter(|p| !p.as_os_str().is_empty())
++        .unwrap_or(Path::new("."));
++    std::fs::create_dir_all(parent)?;
++    let mut file = tempfile::NamedTempFile::new_in(parent)?;
++    file.write_all(bytes)?;
++    file.as_file().sync_all()?;
++    file.persist(path).map_err(|error| error.error)?;
++    // Receipt-last publication needs the payload's directory entry durable too.
++    // Windows cannot open directories through std::fs::File.
++    #[cfg(unix)]
++    std::fs::File::open(parent)?.sync_all()?;
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn committed_corruption_is_not_a_hit() {
++        let dir = tempfile::tempdir().unwrap();
++        write(dir.path(), "test", &vec!["source"]).unwrap();
++        assert_eq!(
++            read::<Vec<String>>(dir.path(), "test").unwrap().unwrap(),
++            ["source"]
++        );
++        let receipt: Receipt =
++            serde_json::from_slice(&std::fs::read(dir.path().join("test.json")).unwrap()).unwrap();
++        std::fs::write(
++            dir.path().join(format!("{}.data", receipt.digest)),
++            b"[\"tamper\"]",
++        )
++        .unwrap();
++        assert!(read::<Vec<String>>(dir.path(), "test").is_err());
++    }
++    #[test]
++    fn a_source_byte_change_changes_namespace() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join("source");
++        std::fs::write(&path, b"one").unwrap();
++        let before = source_digest(dir.path(), None).unwrap();
++        std::fs::write(path, b"two").unwrap();
++        assert_ne!(before, source_digest(dir.path(), None).unwrap());
++    }
++
++    #[test]
++    fn verified_hits_refresh_lru_but_corruption_does_not() {
++        let dir = tempfile::tempdir().unwrap();
++        write(dir.path(), "entry", &vec!["raw source"]).unwrap();
++        let path = dir.path().join("entry.json");
++        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
++        std::fs::File::open(&path)
++            .unwrap()
++            .set_modified(old)
++            .unwrap();
++        assert!(read::<Vec<String>>(dir.path(), "entry").unwrap().is_some());
++        assert!(std::fs::metadata(&path).unwrap().modified().unwrap() > old);
++        let receipt: Receipt = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
++        std::fs::write(
++            dir.path().join(format!("{}.data", receipt.digest)),
++            b"corrupt",
++        )
++        .unwrap();
++        std::fs::File::open(&path)
++            .unwrap()
++            .set_modified(old)
++            .unwrap();
++        assert!(read::<Vec<String>>(dir.path(), "entry").is_err());
++        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
++    }
++
++    #[test]
++    fn full_namespace_preserves_readable_entries_and_reserves_temporary_bytes() {
++        let dir = tempfile::tempdir().unwrap();
++        write_with_limit(dir.path(), "first", &vec!["source"], 200).unwrap();
++        let receipt = dir.path().join("first.json");
++        let before = std::fs::read(&receipt).unwrap();
++        write_with_limit(dir.path(), "second", &vec!["other source"], 200).unwrap();
++        assert!(!dir.path().join("second.json").exists());
++        // Even replacement needs space for an atomic temporary file; a full
++        // namespace skips the write and retains the previously committed entry.
++        write_with_limit(dir.path(), "first", &vec!["source"], 200).unwrap();
++        assert_eq!(std::fs::read(receipt).unwrap(), before);
++        assert_eq!(
++            read::<Vec<String>>(dir.path(), "first").unwrap().unwrap(),
++            ["source"]
++        );
++        let size: u64 = std::fs::read_dir(dir.path())
++            .unwrap()
++            .map(|e| e.unwrap().metadata().unwrap().len())
++            .sum();
++        assert!(size <= 200);
++    }
++
++    #[test]
++    fn concurrent_replacements_account_for_the_committed_receipt_size() {
++        let dir = tempfile::tempdir().unwrap();
++        std::thread::scope(|scope| {
++            for worker in 0..8 {
++                let root = dir.path();
++                scope.spawn(move || {
++                    let value = "s".repeat(1 << worker);
++                    write_with_limit(root, "shared-key", &value, 8 * 1024).unwrap();
++                });
++            }
++        });
++        assert!(read::<String>(dir.path(), "shared-key").unwrap().is_some());
++        let bytes: u64 = std::fs::read_dir(dir.path())
++            .unwrap()
++            .map(|entry| entry.unwrap().metadata().unwrap().len())
++            .sum();
++        let namespaces = NAMESPACES.lock().unwrap();
++        assert_eq!(namespaces[&dir.path().canonicalize().unwrap()].used, bytes);
++    }
++
++    #[test]
++    fn parallel_cache_admission_keeps_the_namespace_bounded() {
++        let dir = tempfile::tempdir().unwrap();
++        std::thread::scope(|scope| {
++            for worker in 0..8 {
++                let root = dir.path();
++                scope.spawn(move || {
++                    for index in 0..10 {
++                        let key = format!("{worker}-{index}");
++                        let value = format!("{key}:{}", "a".repeat(1000));
++                        write_with_limit(root, &key, &value, 8 * 1024).unwrap();
++                    }
++                });
++            }
++        });
++        let files: Vec<_> = std::fs::read_dir(dir.path())
++            .unwrap()
++            .map(|e| e.unwrap().path())
++            .collect();
++        let bytes: u64 = files.iter().map(|p| p.metadata().unwrap().len()).sum();
++        assert!(bytes > 0 && bytes <= 8 * 1024);
++        for receipt in files
++            .iter()
++            .filter(|p| p.extension().is_some_and(|e| e == "json"))
++        {
++            let key = receipt.file_stem().unwrap().to_str().unwrap();
++            assert!(read::<String>(dir.path(), key)
++                .unwrap()
++                .unwrap()
++                .starts_with(key));
++        }
++    }
++}
+diff --git a/rust/tests/export_semantic_plan.rs b/rust/tests/export_semantic_plan.rs
+index eb376b6..bb74b75 100644
+--- a/rust/tests/export_semantic_plan.rs
++++ b/rust/tests/export_semantic_plan.rs
+@@ -84,6 +84,14 @@ fn model() -> ModelIdentity {
+ /// The fixture library's index, its `chunkKey` column counting as absent when
+ /// `without_column` asks: this engine's schema, and metadata that records no recipe for it.
+ fn library(dir: &Path, without_column: bool) -> PathBuf {
++    library_with_books(dir, without_column, books())
++}
++
++fn library_with_books(
++    dir: &Path,
++    without_column: bool,
++    input: Vec<(&str, &str, u32, String)>,
++) -> PathBuf {
+     let index = dir.join("index");
+     std::fs::create_dir_all(&index).unwrap();
+     if without_column {
+@@ -110,7 +118,7 @@ fn library(dir: &Path, without_column: bool) -> PathBuf {
+     }
+     let mut engine = SearchEngine::new(index.to_str().unwrap());
+     let mut places = Vec::new();
+-    for (title, path, order, text) in books() {
++    for (title, path, order, text) in input {
+         places.push(BookOrderEntry {
+             file_path: path.to_string(),
+             catalogue_order: order,
+@@ -170,6 +178,374 @@ fn bytes(dir: &Path, name: &str) -> Vec<u8> {
+     std::fs::read(dir.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
+ }
+ 
++fn assert_same_plan(actual: &Path, expected: &Path) {
++    for name in [
++        RECORDS_FILE,
++        BOOKS_FILE,
++        EMBED_PLAN_FILE,
++        EMBED_MANIFEST_FILE,
++        TOMBSTONES_FILE,
++        "plan-manifest.json",
++    ] {
++        assert_eq!(bytes(actual, name), bytes(expected, name), "{name}");
++    }
++}
++
++fn cached_export(
++    index: &Path,
++    out: &Path,
++    model: &Path,
++    cache: &Path,
++    catalog: Option<(&Path, &str)>,
++) -> serde_json::Value {
++    cached_export_with_budget(index, out, model, cache, catalog, None)
++}
++
++fn cached_export_with_budget(
++    index: &Path,
++    out: &Path,
++    model: &Path,
++    cache: &Path,
++    catalog: Option<(&Path, &str)>,
++    namespace_bytes: Option<u64>,
++) -> serde_json::Value {
++    let metrics = out.with_extension("metrics.json");
++    let mut command = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"));
++    command.args([
++        "--index",
++        index.to_str().unwrap(),
++        "--out",
++        out.to_str().unwrap(),
++        "--model",
++        model.to_str().unwrap(),
++        "--library-version",
++        "30",
++        "--release-tag",
++        RELEASE_TAG,
++        "--created-at",
++        CREATED_AT,
++        "--source-cache",
++        cache.join("sources").to_str().unwrap(),
++        "--plan-cache",
++        cache.join("plans").to_str().unwrap(),
++        "--metrics",
++        metrics.to_str().unwrap(),
++    ]);
++    if let Some((path, sha)) = catalog {
++        command.args([
++            "--source-catalog",
++            path.to_str().unwrap(),
++            "--source-catalog-sha256",
++            sha,
++        ]);
++    }
++    if let Some(limit) = namespace_bytes {
++        command.env("OTZARIA_VECTOR_CACHE_NAMESPACE_BYTES", limit.to_string());
++    }
++    let output = command.output().unwrap();
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    serde_json::from_slice(&std::fs::read(metrics).unwrap()).unwrap()
++}
++
++fn source_catalog(index: &Path, out: &Path) -> String {
++    let output = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"))
++        .args([
++            "--index",
++            index.to_str().unwrap(),
++            "--source-catalog-out",
++            out.to_str().unwrap(),
++        ])
++        .output()
++        .unwrap();
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
++    result["catalogSha256"].as_str().unwrap().to_owned()
++}
++
++#[test]
++fn exhausted_cache_budget_falls_back_to_the_exact_same_plan() {
++    let dir = TempDir::new().unwrap();
++    let model_file = dir.path().join("model.json");
++    std::fs::write(&model_file, serde_json::to_vec(&model()).unwrap()).unwrap();
++    let index = library(&dir.path().join("source"), false);
++    let baseline = dir.path().join("baseline");
++    assert!(run_export(&index, &baseline, &model_file, None)
++        .status
++        .success());
++    let limited = dir.path().join("limited");
++    let cache = dir.path().join("cache");
++    let measured = cached_export_with_budget(&index, &limited, &model_file, &cache, None, Some(0));
++    assert_same_plan(&limited, &baseline);
++    assert_eq!(
++        measured["source"]["cacheAdmission"]["namespaceLimitBytes"],
++        0
++    );
++    assert_eq!(
++        measured["source"]["cacheAdmission"]["admissionSkippedEntries"],
++        6
++    );
++    assert_eq!(
++        std::fs::read_dir(cache.join("sources/source"))
++            .unwrap()
++            .count(),
++        0
++    );
++    assert_eq!(std::fs::read_dir(cache.join("plans")).unwrap().count(), 0);
++}
++
++#[test]
++fn authenticated_caches_preserve_bytes_and_reuse_unchanged_books_across_releases() {
++    let dir = TempDir::new().unwrap();
++    let model_file = dir.path().join("model.json");
++    std::fs::write(&model_file, serde_json::to_vec(&model()).unwrap()).unwrap();
++    let index = library(&dir.path().join("old"), false);
++    let baseline = dir.path().join("baseline");
++    assert!(run_export(&index, &baseline, &model_file, None)
++        .status
++        .success());
++    let cache = dir.path().join("cache");
++    let cold = dir.path().join("cold");
++    let result = cached_export(&index, &cold, &model_file, &cache, None);
++    assert_eq!(result["source"]["planBookCacheMisses"], 3);
++    assert_same_plan(&cold, &baseline);
++    let warm = dir.path().join("warm");
++    let result = cached_export(&index, &warm, &model_file, &cache, None);
++    assert_eq!(result["source"]["sourceCacheHits"], 3);
++    assert_eq!(result["source"]["planBookCacheHits"], 3);
++    assert_same_plan(&warm, &baseline);
++
++    let catalog = dir.path().join("catalog.json");
++    let sha = source_catalog(&index, &catalog);
++    let catalog_plan = dir.path().join("catalog-plan");
++    let result = cached_export(
++        &index,
++        &catalog_plan,
++        &model_file,
++        &cache,
++        Some((&catalog, &sha)),
++    );
++    assert_eq!(result["source"]["catalogPlanBookHits"], 3);
++    assert_eq!(result["source"]["sourceCacheHits"], 0);
++    assert_eq!(result["source"]["sourceCacheMisses"], 0);
++    assert_same_plan(&catalog_plan, &baseline);
++
++    let mut changed = books();
++    changed[2]
++        .3
++        .push_str(" A changed sentence makes this a different source book.");
++    let new_index = library_with_books(&dir.path().join("new"), false, changed);
++    let new_catalog = dir.path().join("new-catalog.json");
++    let new_sha = source_catalog(&new_index, &new_catalog);
++    let incremental = dir.path().join("incremental");
++    let result = cached_export(
++        &new_index,
++        &incremental,
++        &model_file,
++        &cache,
++        Some((&new_catalog, &new_sha)),
++    );
++    assert_eq!(result["source"]["catalogPlanBookHits"], 2);
++    assert_eq!(result["source"]["sourceCacheMisses"], 1);
++    assert_eq!(result["source"]["planBookCacheMisses"], 1);
++    let new_baseline = dir.path().join("new-baseline");
++    assert!(run_export(&new_index, &new_baseline, &model_file, None)
++        .status
++        .success());
++    assert_same_plan(&incremental, &new_baseline);
++
++    // A genuine old catalog still cannot authenticate a new source snapshot.
++    let output = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"))
++        .args([
++            "--index",
++            new_index.to_str().unwrap(),
++            "--out",
++            dir.path().join("refused").to_str().unwrap(),
++            "--model",
++            model_file.to_str().unwrap(),
++            "--library-version",
++            "30",
++            "--source-catalog",
++            catalog.to_str().unwrap(),
++            "--source-catalog-sha256",
++            &sha,
++        ])
++        .output()
++        .unwrap();
++    assert!(!output.status.success());
++    assert!(String::from_utf8_lossy(&output.stderr).contains("catalog identity/version mismatch"));
++    let mut tampered: serde_json::Value =
++        serde_json::from_slice(&std::fs::read(&new_catalog).unwrap()).unwrap();
++    tampered["books"]["/books/a.txt"]["sourceSha256"] = serde_json::json!("0".repeat(64));
++    std::fs::write(&new_catalog, serde_json::to_vec(&tampered).unwrap()).unwrap();
++    let output = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"))
++        .args([
++            "--index",
++            new_index.to_str().unwrap(),
++            "--out",
++            dir.path().join("tampered").to_str().unwrap(),
++            "--model",
++            model_file.to_str().unwrap(),
++            "--library-version",
++            "30",
++            "--source-catalog",
++            new_catalog.to_str().unwrap(),
++            "--source-catalog-sha256",
++            &new_sha,
++        ])
++        .output()
++        .unwrap();
++    assert!(!output.status.success());
++    assert!(String::from_utf8_lossy(&output.stderr).contains("catalog checksum"));
++}
++
++#[test]
++fn identity_only_needs_no_corpus_and_matches_the_full_plan() {
++    let dir = TempDir::new().unwrap();
++    let model_file = dir.path().join("model.json");
++    std::fs::write(&model_file, serde_json::to_vec(&model()).unwrap()).unwrap();
++    let output = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"))
++        .args(["--identity-only", "--model", model_file.to_str().unwrap()])
++        .output()
++        .unwrap();
++    assert!(
++        output.status.success(),
++        "{}",
++        String::from_utf8_lossy(&output.stderr)
++    );
++    let identity: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
++    let index = library(&dir.path().join("library"), false);
++    let out = dir.path().join("plan");
++    assert!(run_export(&index, &out, &model_file, None).status.success());
++    let plan = Plan::open(&out).unwrap();
++    assert_eq!(
++        identity["identity"],
++        serde_json::to_value(&plan.manifest.identity).unwrap()
++    );
++    assert_eq!(
++        identity["identityDigest"],
++        plan.manifest.identity.identity_digest_hex()
++    );
++    for (name, codec) in [
++        (
++            "f32",
++            otzaria_semantic_search::semantic::oxv::codec::Codec::f32(256).unwrap(),
++        ),
++        (
++            "i8-sym-vec",
++            otzaria_semantic_search::semantic::oxv::codec::Codec::i8_sym_vec(256).unwrap(),
++        ),
++    ] {
++        let output = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"))
++            .args([
++                "--identity-only",
++                "--model",
++                model_file.to_str().unwrap(),
++                "--codec",
++                name,
++            ])
++            .output()
++            .unwrap();
++        assert!(output.status.success());
++        let actual: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
++        let expected = otzaria_semantic_search::distribution::assemble::release_identity(
++            &plan.manifest.identity,
++            &codec,
++        );
++        assert_eq!(actual["identity"], serde_json::to_value(&expected).unwrap());
++        assert_eq!(actual["identityDigest"], expected.identity_digest_hex());
++    }
++}
++
++#[test]
++fn incremental_rename_delete_context_and_notes_match_full_split_and_tombstones() {
++    use otzaria_semantic_search::distribution::ledger::{write_plan_ledger, BaseRecord};
++    use otzaria_semantic_search::semantic::oxv::codec::Codec;
++    let dir = TempDir::new().unwrap();
++    let model_file = dir.path().join("model.json");
++    std::fs::write(&model_file, serde_json::to_vec(&model()).unwrap()).unwrap();
++    let old_index = library(&dir.path().join("old"), false);
++    let cache = dir.path().join("cache");
++    let old_plan = dir.path().join("old-plan");
++    cached_export(&old_index, &old_plan, &model_file, &cache, None);
++    let ledger = dir.path().join("ledger");
++    std::fs::create_dir(&ledger).unwrap();
++    write_plan_ledger(
++        &Plan::open(&old_plan).unwrap(),
++        None,
++        &Codec::i8_sym_vec(256).unwrap(),
++        BaseRecord {
++            library_version: 30,
++            size: 1000,
++        },
++        0,
++        &ledger,
++    )
++    .unwrap();
++
++    let mut changed = books();
++    changed.remove(1);
++    changed[0].1 = "/books/renamed-a.txt";
++    changed[1].3 = "<h2>Chapter</h2>\nsmall\nThe new neighboring paragraph changes the context borrowed by the short line. <sup class=\"footnote-marker\">1</sup><i class=\"footnote\">A changed note with independent words.</i>".into();
++    changed.push((
++        "Added",
++        "/books/added.txt",
++        3,
++        "An entirely new book supplies a newly added source occurrence.".into(),
++    ));
++    let index = library_with_books(&dir.path().join("new"), false, changed);
++    let catalog = dir.path().join("catalog.json");
++    let sha = source_catalog(&index, &catalog);
++    let full = dir.path().join("full");
++    let incremental = dir.path().join("incremental");
++    for (out, cached) in [(&full, false), (&incremental, true)] {
++        let mut command = Command::new(env!("CARGO_BIN_EXE_export_semantic_plan"));
++        command.args([
++            "--index",
++            index.to_str().unwrap(),
++            "--out",
++            out.to_str().unwrap(),
++            "--model",
++            model_file.to_str().unwrap(),
++            "--library-version",
++            "31",
++            "--release-tag",
++            "v31",
++            "--created-at",
++            CREATED_AT,
++            "--previous-ledger",
++            ledger.to_str().unwrap(),
++        ]);
++        if cached {
++            command.args([
++                "--source-cache",
++                cache.join("sources").to_str().unwrap(),
++                "--plan-cache",
++                cache.join("plans").to_str().unwrap(),
++                "--source-catalog",
++                catalog.to_str().unwrap(),
++                "--source-catalog-sha256",
++                &sha,
++            ]);
++        }
++        let output = command.output().unwrap();
++        assert!(
++            output.status.success(),
++            "{}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++    }
++    assert_same_plan(&incremental, &full);
++    assert!(Plan::open(&incremental).unwrap().manifest.counts.tombstones > 0);
++}
++
+ /// The plan opens as the sidecar opens one, and is what its own planner writes over the same
+ /// index; an index without the column plans to the same files, keyed from its text.
+ #[test]
+diff --git a/rust/tests/validate_semantic_vectors.rs b/rust/tests/validate_semantic_vectors.rs
+index d58b291..7b1d2e3 100644
+--- a/rust/tests/validate_semantic_vectors.rs
++++ b/rust/tests/validate_semantic_vectors.rs
+@@ -422,6 +422,186 @@ fn gate<'r>(report: &'r Value, gate: &str) -> (&'r str, &'r Value) {
+     (found["status"].as_str().unwrap(), &found["metrics"])
+ }
+ 
++#[test]
++fn authenticated_raw_source_is_shared_but_validation_expectations_are_independent() {
++    use search_engine::semantic_plan::write_source_catalog;
++    use search_engine::semantic_plan_cache::PlanOptions;
++    let release = release(&books());
++    let shared = release.path("shared-source-cache");
++    let catalog = release.path("source-catalog.json");
++    let produced = write_source_catalog(
++        &release.index,
++        &PlanOptions {
++            source_cache: Some(shared.clone()),
++            ..Default::default()
++        },
++        &catalog,
++    )
++    .unwrap();
++    assert!(shared.join("source").is_dir());
++    assert!(!shared.join("expected").exists());
++    let output = release.path("shared-report.json");
++    let metrics = release.path("shared-metrics.json");
++    let mut args = all_gates(&release, &release.warehouse, &output);
++    args.extend([
++        "--source-cache".to_owned(),
++        shared.to_string_lossy().into_owned(),
++        "--source-catalog".to_owned(),
++        catalog.to_string_lossy().into_owned(),
++        "--source-catalog-sha256".to_owned(),
++        produced["catalogSha256"].as_str().unwrap().to_owned(),
++        "--metrics".to_owned(),
++        metrics.to_string_lossy().into_owned(),
++    ]);
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 0, "{printed}");
++    let first = report(&output);
++    let measured = report(&metrics);
++    assert_eq!(measured["source"]["sourceCacheHits"], 3);
++    assert_eq!(measured["source"]["sourceCacheMisses"], 0);
++    assert_eq!(measured["source"]["expectedBookCacheHits"], 0);
++    assert_eq!(measured["source"]["expectedBookCacheMisses"], 3);
++    assert_eq!(measured["source"]["planBookCacheHits"], 0);
++    assert!(shared.join("expected").is_dir());
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 0, "{printed}");
++    assert_eq!(report(&metrics)["source"]["expectedBookCacheHits"], 3);
++    for id in ["G3", "G4"] {
++        assert_eq!(gate(&first, id), gate(&report(&output), id));
++    }
++}
++
++#[test]
++fn candidate_session_reuses_source_and_queries_with_identical_retrieval() {
++    let release = release(&books());
++    let scalar_report = release.path("scalar.json");
++    let mut args = all_gates(&release, &release.warehouse, &scalar_report);
++    args.extend(["--query-batch".to_owned(), "1".to_owned()]);
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 0, "{printed}");
++
++    let first = release.path("first.json");
++    let second = release.path("second.json");
++    let manifest = release.path("candidates.json");
++    std::fs::write(
++        &manifest,
++        serde_json::to_vec(&serde_json::json!({"version":1,"candidates":[
++            {"name":"installed","vectors":release.vectors,"report":first},
++            {"name":"release","releases":[release.assembled],"report":second}
++        ]}))
++        .unwrap(),
++    )
++    .unwrap();
++    let aggregate = release.path("aggregate.json");
++    let metrics = release.path("metrics.json");
++    let mut args = gate_inputs(&release, &release.warehouse, &aggregate);
++    args.extend([
++        "--candidates".to_owned(),
++        manifest.to_string_lossy().into_owned(),
++        "--query-batch".to_owned(),
++        "8".to_owned(),
++        "--metrics".to_owned(),
++        metrics.to_string_lossy().into_owned(),
++    ]);
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 0, "{printed}");
++    assert_eq!(report(&aggregate)["passed"], true);
++    let metrics = report(&metrics);
++    assert_eq!(metrics["source"]["sourceCacheMisses"], 3);
++    assert_eq!(metrics["source"]["expectedBookCacheMisses"], 3);
++    assert_eq!(metrics["source"]["expectedBookCacheHits"], 3);
++    let first = report(&first);
++    let second = report(&second);
++    let scalar = report(&scalar_report);
++    for id in ["G3", "G4"] {
++        assert_eq!(gate(&first, id), gate(&second, id));
++        assert_eq!(gate(&first, id), gate(&scalar, id));
++    }
++    let (_, baseline) = gate(&scalar, "G6");
++    for candidate in [&first, &second] {
++        let (status, actual) = gate(candidate, "G6");
++        assert_eq!(status, "passed");
++        for key in [
++            "queries",
++            "querySource",
++            "recallAt10",
++            "recallAt50",
++            "worstRecallAt10",
++            "worstRecallAt50",
++            "exactKeys",
++            "queryPackage",
++            "queryTextSha256",
++            "queryVectorSha256",
++        ] {
++            assert_eq!(actual[key], baseline[key], "{key}");
++        }
++    }
++    assert_eq!(gate(&first, "G6").1["queryCacheHit"], false);
++    assert_eq!(gate(&second, "G6").1["queryCacheHit"], true);
++}
++
++#[test]
++fn one_failed_candidate_cannot_borrow_another_candidates_pass() {
++    let good = release(&books());
++    let incomplete = release(&books()[..2]);
++    let first = good.path("good.json");
++    let second = good.path("missing-book.json");
++    let manifest = good.path("candidates.json");
++    std::fs::write(
++        &manifest,
++        serde_json::to_vec(&serde_json::json!({"version":1,"candidates":[
++            {"name":"base","releases":[good.assembled],"report":first},
++            {"name":"incomplete","releases":[incomplete.assembled],"report":second}
++        ]}))
++        .unwrap(),
++    )
++    .unwrap();
++    let aggregate = good.path("aggregate.json");
++    let mut args = gate_inputs(&good, &good.warehouse, &aggregate);
++    args.extend([
++        "--candidates".to_owned(),
++        manifest.to_string_lossy().into_owned(),
++    ]);
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 1, "{printed}");
++    assert_eq!(report(&first)["passed"], true);
++    assert_eq!(report(&second)["passed"], false);
++    assert_eq!(gate(&report(&second), "G3").0, "failed");
++    assert_eq!(report(&aggregate)["passed"], false);
++    assert_eq!(report(&aggregate)["candidates"][0]["passed"], true);
++    assert_eq!(report(&aggregate)["candidates"][1]["passed"], false);
++}
++
++#[test]
++fn unreadable_candidate_writes_failure_instead_of_retaining_a_stale_report() {
++    let release = release(&books());
++    let first = release.path("valid.json");
++    let second = release.path("unreadable.json");
++    std::fs::write(&second, br#"{"passed":true}"#).unwrap();
++    let manifest = release.path("candidates.json");
++    std::fs::write(
++        &manifest,
++        serde_json::to_vec(&serde_json::json!({"version":1,"candidates":[
++            {"name":"base","releases":[release.assembled],"report":first},
++            {"name":"broken","releases":[release.path("does-not-exist")],"report":second}
++        ]}))
++        .unwrap(),
++    )
++    .unwrap();
++    let aggregate = release.path("aggregate.json");
++    let mut args = gate_inputs(&release, &release.warehouse, &aggregate);
++    args.extend([
++        "--candidates".to_owned(),
++        manifest.to_string_lossy().into_owned(),
++    ]);
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 2, "{printed}");
++    assert_eq!(report(&first)["passed"], true);
++    assert_eq!(report(&second)["passed"], false);
++    assert!(report(&second)["error"].is_string());
++    assert_eq!(report(&aggregate)["passed"], false);
++}
++
+ /// A release assembled from the index's own plan and warehouse, installed as a device
+ /// installs it into a set of the validator's own, passes every gate, and its report says so
+ /// with the numbers. Nothing of that set is left after.

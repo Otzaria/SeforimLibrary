@@ -57,13 +57,16 @@ def _one(ids):
 def embed_reference(graph: str, id_lists: List[List[int]], procs: int = 0,
                     disable_kleidiai: bool = False) -> np.ndarray:
     """ONNX Runtime CPU vectors for already-tokenized texts, `procs` single-thread sessions."""
-    procs = procs or min(16, os.cpu_count() or 1)
+    from worker_metrics import available_cpus
+    procs = min(procs or 4, available_cpus())
     if procs <= 1 or len(id_lists) < 64:
         s = session(graph, 1, disable_kleidiai)
-        return np.stack([run_ids(s, ids) for ids in id_lists]).astype(np.float32)
-    ctx = mp.get_context("fork")
+        return np.stack([run_ids(s, ids) for ids in id_lists]).astype(np.float32, copy=False)
+    # GPU and tokenizer libraries are already threaded by this point. Children
+    # load independent CPU sessions rather than inheriting their runtime locks.
+    ctx = mp.get_context("spawn")
     with ctx.Pool(procs, initializer=_init, initargs=(graph,disable_kleidiai)) as pool:
-        return np.stack(pool.map(_one, id_lists, chunksize=8)).astype(np.float32)
+        return np.stack(pool.map(_one, id_lists, chunksize=8)).astype(np.float32, copy=False)
 
 
 def version() -> str:

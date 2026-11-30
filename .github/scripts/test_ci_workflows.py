@@ -17,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,7 @@ RELEASE = WORKFLOWS / "manual-generate-release.yml"
 DELTA = WORKFLOWS / "delta-real-diff-test.yml"
 CI = WORKFLOWS / "ci.yml"
 CONTRACT = WORKFLOWS / "contract.yml"
+VECTORS_CI = WORKFLOWS / "vectors-performance-ci.yml"
 TRUNK = "otzaria"
 
 # GitHub Actions evaluates a `run:` script as ONE template expression and
@@ -255,6 +257,70 @@ class CiWorkflowTest(unittest.TestCase):
         # A missing PyYAML would skip most of those suites and still report a
         # green check, so the job says which interpreter it proved.
         self.assertIn("import sys, yaml;", "\n".join(self.run_bodies(self.ci)))
+
+    def test_vector_numerical_ci_is_hosted_read_only_and_scoped_to_pipeline_changes(self):
+        doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
+        self.assertEqual(doc["permissions"], {"contents": "read"})
+        for trigger in ("push", "pull_request"):
+            self.assertEqual(doc[True][trigger]["branches"], [TRUNK])
+            paths = doc[True][trigger]["paths"]
+            self.assertIn(".github/scripts/vectors/**", paths)
+            self.assertIn(".github/workflows/vectors-performance-ci.yml", paths)
+            self.assertIn(".github/workflows/build-library-index.yml", paths)
+            self.assertIn(".github/workflows/build-library-vectors.yml", paths)
+            self.assertNotIn("**", paths)
+        for job in doc["jobs"].values():
+            self.assertEqual(job["runs-on"], "ubuntu-latest")
+            self.assertLessEqual(job["timeout-minutes"], 45)
+        install = named_step(doc, "Install exact numerical dependencies")["run"]
+        self.assertIn("torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu", install)
+        self.assertIn(". .github/scripts/vectors/pins.env", install)
+        self.assertIn("pyyaml $PY_PINS", install)
+        self.assertIn("zstd", install)
+
+    def test_vector_discovery_gate_really_refuses_skips_failures_and_zero_tests(self):
+        doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
+        body = named_step(doc, "Run every vector suite without numerical skips")["run"]
+        self.assertIn("discover('.github/scripts/vectors', pattern='test_*.py')", body)
+        cases = {
+            "pass": ("def test_ok(self): self.assertEqual(2 + 2, 4)", 0),
+            "skip": ("@unittest.skip('dependency missing')\n    def test_skip(self): pass", 1),
+            "failure": ("def test_failure(self): self.fail('broken contract')", 1),
+            "empty": (None, 1),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for case, (method, expected) in cases.items():
+                with self.subTest(case=case):
+                    root = Path(tmp) / case
+                    suites = root / ".github/scripts/vectors"
+                    suites.mkdir(parents=True)
+                    if method is not None:
+                        (suites / "test_fixture.py").write_text(
+                            "import unittest\nclass Fixture(unittest.TestCase):\n    " + method + "\n")
+                    # Execute the real workflow gate; only point the shell's
+                    # `python` command at the interpreter running this suite.
+                    body_for_test = body.replace("python - <<'PY'", "\"$FIXTURE_PYTHON\" - <<'PY'", 1)
+                    result = subprocess.run(["bash", "-c", body_for_test], cwd=root,
+                                            env={**os.environ, "FIXTURE_PYTHON": sys.executable},
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertIn("tests: vector pipeline", result.stdout)
+
+    def test_vector_rust_ci_tests_patched_sources_and_real_production_feature_sets(self):
+        doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
+        job = doc["jobs"]["rust"]
+        self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
+        self.assertEqual(job["env"]["CARGO_INCREMENTAL"], "0")
+        step = named_step(doc, "Apply exact patches and test both dependency feature sets")["run"]
+        self.assertEqual(step.strip(), "bash .github/scripts/vectors/ci_dependencies.sh")
+        script = (Path(__file__).parent / "vectors/ci_dependencies.sh").read_text()
+        self.assertLess(script.index('checkout -q "$revision"'), script.index('dependency_patches.py" apply'))
+        self.assertLess(script.index('dependency_patches.py" apply'), script.index("cargo test"))
+        self.assertIn("--locked --features mock-embedding", script)
+        self.assertIn("--locked --features onnx-backend --bin otzaria-semantic-search", script)
+        self.assertIn("--no-default-features --features sqlite-bundled,semantic-mock", script)
+        self.assertIn("--features semantic --bin export_semantic_plan --bin validate_semantic_vectors", script)
+        self.assertIn('refusing to replace existing dependency checkout', script)
 
     # ─── every workflow in the repository ──────────────────────────────────
 

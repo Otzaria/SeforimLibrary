@@ -20,6 +20,9 @@ import math
 import os
 import struct
 import sys
+from contextlib import nullcontext
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -84,12 +87,12 @@ def read_embed_manifest(plan_dir: Path) -> dict:
         raise ContractError(f"{path}: records is not a count")
     return manifest
 
-
 class Record:
-    __slots__ = ("position", "digest", "text")
+    __slots__ = ("position", "digest", "text", "utf8_bytes")
 
-    def __init__(self, position: int, digest: bytes, text: str):
+    def __init__(self, position: int, digest: bytes, text: str, utf8_bytes=None):
         self.position, self.digest, self.text = position, digest, text
+        self.utf8_bytes = len(text.encode("utf-8")) if utf8_bytes is None else utf8_bytes
 
 
 def check_record(position: int, record: dict) -> Record:
@@ -98,31 +101,43 @@ def check_record(position: int, record: dict) -> Record:
     declared = record.get("embedding_text_sha256")
     if not isinstance(text, str) or not isinstance(declared, str):
         raise ContractError(f"record {position} is not an embed record")
-    actual = hashlib.sha256(text.encode("utf-8")).digest()
+    encoded = text.encode("utf-8")
+    actual = hashlib.sha256(encoded).digest()
     if actual.hex() != declared:
         raise ContractError(f"record {position}: its text hashes to {actual.hex()} and the plan "
                             f"declares {declared} — the plan was damaged on its way; stop")
     if record.get("key") != actual[:16].hex():
         raise ContractError(f"record {position}'s key is {record.get('key')} and its text's digest "
                             f"begins {actual[:16].hex()}")
-    return Record(position, actual, text)
+    return Record(position, actual, text, len(encoded))
 
 
 def read_window(plan_dir: Path, skip: int, take: int) -> Iterator[Record]:
     """Records skip..skip+take of embed.jsonl, each checked before it is handed out."""
     path = Path(plan_dir) / EMBED_PLAN_FILE
-    end = skip + take
-    with open(path, "rb") as f:
-        for position, line in enumerate(f):
-            if position < skip:
-                continue
-            if position >= end:
-                break
+    if os.environ.get("OTZARIA_INDEXED_PLAN_READS") != "1":
+        with open(path, "rb") as f:
+            for position, line in enumerate(f):
+                if position < skip:
+                    continue
+                if position >= skip + take:
+                    break
+                try:
+                    record = json.loads(line)
+                except ValueError as error:
+                    raise ContractError(f"{path} line {position + 1} is not an embed record: {error}")
+                yield check_record(position, record)
+        return
+    import plan_reader
+    try:
+        for position, line in plan_reader.read_window(plan_dir, read_embed_manifest(plan_dir), skip, take):
             try:
                 record = json.loads(line)
             except ValueError as error:
                 raise ContractError(f"{path} line {position + 1} is not an embed record: {error}")
             yield check_record(position, record)
+    except ValueError as error:
+        raise ContractError(str(error)) from error
 
 
 def owed(manifest: dict, skip: int, take: int) -> int:
@@ -168,6 +183,10 @@ class HashingWriter:
         os.replace(partial(self.path), self.path)
         return self.hasher.hexdigest()
 
+    def close(self):
+        if not self.file.closed:
+            self.file.close()
+
 
 def vector_bytes(vector: Sequence[float], dim: int) -> bytes:
     """One vector as little-endian f32, refused unless finite, `dim` wide and of unit norm."""
@@ -191,19 +210,32 @@ def vector_bytes(vector: Sequence[float], dim: int) -> bytes:
     return data
 
 
-def matrix_bytes(matrix, dim: int) -> bytes:
-    """A numpy [n, dim] matrix as little-endian f32 rows, under vector_bytes' rules."""
+def matrix_buffer(matrix, dim: int, block_rows: int = 4096):
+    """Checked contiguous little-endian f32 buffer, without a full float64 copy.
+
+    Float64 accumulation keeps the existing norm contract. Only the reduction
+    order changes; callers must not mutate the returned view before writing it.
+    """
     import numpy as np
-    m = np.asarray(matrix, dtype="<f4")
+    if block_rows < 1:
+        raise ContractError("matrix validation block size must be positive")
+    m = np.ascontiguousarray(matrix, dtype="<f4")
     if m.ndim != 2 or m.shape[1] != dim:
         raise ContractError(f"vectors came back {m.shape}, and each must be {dim} wide")
-    if not np.isfinite(m).all():
-        raise ContractError("a vector is not finite")
-    norms = np.sqrt((m.astype(np.float64) ** 2).sum(1))
-    bad = np.abs(norms - 1.0) > UNIT_NORM_TOLERANCE
-    if bad.any():
-        raise ContractError(f"a vector's norm is {float(norms[bad][0])}, not 1 within {UNIT_NORM_TOLERANCE}")
-    return m.tobytes()
+    for start in range(0, len(m), block_rows):
+        rows = m[start:start + block_rows]
+        if not np.isfinite(rows).all():
+            raise ContractError("a vector is not finite")
+        norms = np.sqrt(np.einsum("ij,ij->i", rows, rows, dtype=np.float64, optimize=False))
+        bad = np.abs(norms - 1.0) > UNIT_NORM_TOLERANCE
+        if bad.any():
+            raise ContractError(f"a vector's norm is {float(norms[bad][0])}, not 1 within {UNIT_NORM_TOLERANCE}")
+    return memoryview(m).cast("B") if len(m) else memoryview(b"")
+
+
+def matrix_bytes(matrix, dim: int) -> bytes:
+    """Compatibility API; production shard writes use matrix_buffer directly."""
+    return bytes(matrix_buffer(matrix, dim))
 
 
 def write_json_atomic(path: Path, value: dict) -> None:
@@ -260,25 +292,76 @@ def sample_positions(plan_sha256: str, records: int, count: int) -> List[int]:
 
 
 def read_positions(plan_dir: Path, positions: Iterable[int]) -> List[Record]:
-    """The checked records at `positions` (sorted, any count), in one pass over embed.jsonl."""
-    wanted = sorted(set(positions))
-    out, i = [], 0
-    if not wanted:
+    """Checked records at sorted unique positions, without repeated full-plan scans."""
+    if os.environ.get("OTZARIA_INDEXED_PLAN_READS") != "1":
+        wanted = sorted(set(positions))
+        out, i = [], 0
+        if not wanted:
+            return out
+        with open(Path(plan_dir) / EMBED_PLAN_FILE, "rb") as f:
+            for position, line in enumerate(f):
+                if position == wanted[i]:
+                    out.append(check_record(position, json.loads(line)))
+                    i += 1
+                    if i == len(wanted):
+                        break
+        if i != len(wanted):
+            raise ContractError(f"the plan ends before position {wanted[i]}")
         return out
-    with open(Path(plan_dir) / EMBED_PLAN_FILE, "rb") as f:
-        for position, line in enumerate(f):
-            if position == wanted[i]:
-                out.append(check_record(position, json.loads(line)))
-                i += 1
-                if i == len(wanted):
-                    break
-    if i != len(wanted):
-        raise ContractError(f"the plan ends before position {wanted[i]}")
-    return out
+    import plan_reader
+    try:
+        return [check_record(position, json.loads(line)) for position, line in
+                plan_reader.read_positions(plan_dir, read_embed_manifest(plan_dir), positions)]
+    except ValueError as error:
+        raise ContractError(str(error)) from error
+
+
+def _prepared_chunks(records, chunk, max_chunk_bytes, prepare, metrics):
+    phase = metrics.phase if metrics else lambda name: nullcontext()
+    batch, size = [], 0
+    iterator = iter(records)
+    while True:
+        with phase("read_parse_hash"):
+            row = next(iterator, None)
+        if row is not None and row.utf8_bytes > max_chunk_bytes:
+            raise ContractError("one plan text exceeds the configured chunk byte budget")
+        if batch and (row is None or len(batch) >= chunk or size + row.utf8_bytes > max_chunk_bytes):
+            with phase("prepare_tokenize"):
+                texts = [r.text for r in batch]
+                prepared = prepare(texts) if prepare else texts
+            yield batch, prepared
+            batch, size = [], 0
+        if row is None:
+            break
+        batch.append(row)
+        size += row.utf8_bytes
+
+
+def _prefetched(chunks, depth):
+    """One producer only; at most depth prepared chunks plus the active chunk."""
+    if not depth:
+        yield from chunks
+        return
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vector-plan-reader")
+    pending = deque(pool.submit(next, chunks, None) for _ in range(depth))
+    try:
+        while pending:
+            value = pending.popleft().result()
+            if value is None:
+                break
+            pending.append(pool.submit(next, chunks, None))
+            yield value
+    finally:
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
+        chunks.close()
 
 
 def write_shard(plan_dir: Path, out: Path, skip: int, take: int, embed_batch, worker: dict,
-                parity_fn=None, chunk: int = 65536, log=None) -> dict:
+                parity_fn=None, chunk: int = 65536, log=None, progress_fn=None,
+                prepare_batch=None, prefetch_chunks=0, max_chunk_bytes=64 << 20,
+                metrics=None, before_commit=None) -> dict:
     """Embed records skip..skip+take of the plan into a shard at `out`.
 
     `embed_batch(texts) -> sequence of vectors` embeds a list of texts in order.
@@ -287,40 +370,46 @@ def write_shard(plan_dir: Path, out: Path, skip: int, take: int, embed_batch, wo
     Runtime on a CPU.
     """
     plan = read_embed_manifest(plan_dir)
+    if chunk < 1 or max_chunk_bytes < 1 or prefetch_chunks not in (0, 1, 2):
+        raise ContractError("positive chunk/byte budgets and prefetch depth 0, 1 or 2 required")
+    phase = metrics.phase if metrics else lambda name: nullcontext()
     out = Path(out)
     ensure_output_dir(out)
     dim = plan["model"]["embedding_dim"]
     vectors, keys = HashingWriter(out / VECTORS_FILE), HashingWriter(out / KEYS_FILE)
     records = 0
-    batch: List[Record] = []
-
-    def flush():
-        nonlocal records
-        if not batch:
-            return
-        embedded = embed_batch([r.text for r in batch])
-        if len(embedded) != len(batch):
-            raise ContractError(f"{len(embedded)} vector(s) came back for {len(batch)} text(s)")
-        if hasattr(embedded, "shape"):  # a numpy matrix: checked and written in bulk
-            vectors.write(matrix_bytes(embedded, dim))
-        else:
-            for v in embedded:
-                vectors.write(vector_bytes(v, dim))
-        keys.write(b"".join(r.digest for r in batch))
-        records += len(batch)
-        if log:
-            log(f"{records} record(s) embedded")
-        batch.clear()
-
-    for record in read_window(plan_dir, skip, take):
-        batch.append(record)
-        if len(batch) >= chunk:
-            flush()
-    flush()
-    if records != owed(plan, skip, take):
-        raise ContractError(f"the plan held {records} record(s) from {skip}, and its manifest "
-                            f"promises {owed(plan, skip, take)}")
-    vectors_sha256, keys_sha256 = vectors.finish(), keys.finish()
+    chunks = _prepared_chunks(read_window(plan_dir, skip, take), chunk, max_chunk_bytes, prepare_batch, metrics)
+    batches = _prefetched(chunks, prefetch_chunks)
+    try:
+        for batch, prepared in batches:
+            with phase("inference_transfer"):
+                embedded = embed_batch(prepared)
+            if len(embedded) != len(batch):
+                raise ContractError(f"{len(embedded)} vector(s) came back for {len(batch)} text(s)")
+            with phase("vector_validation_write_hash"):
+                if hasattr(embedded, "shape"):
+                    vectors.write(matrix_buffer(embedded, dim))
+                else:
+                    for v in embedded:
+                        vectors.write(vector_bytes(v, dim))
+                keys.write(b"".join(r.digest for r in batch))
+            records += len(batch)
+            if metrics:
+                metrics.add("records", len(batch))
+                metrics.add("text_utf8_bytes", sum(r.utf8_bytes for r in batch))
+            if progress_fn:
+                progress_fn(records)
+            if log:
+                log(f"{records} record(s) embedded")
+        if records != owed(plan, skip, take):
+            raise ContractError(f"the plan held {records} record(s) from {skip}, and its manifest "
+                                f"promises {owed(plan, skip, take)}")
+        with phase("data_fsync_commit"):
+            vectors_sha256, keys_sha256 = vectors.finish(), keys.finish()
+    finally:
+        batches.close()
+        vectors.close()
+        keys.close()
     reference = worker.get("ep") == "cpu" and worker.get("mode") == "onnxruntime"
     parity = None
     if parity_fn is not None:
@@ -331,8 +420,11 @@ def write_shard(plan_dir: Path, out: Path, skip: int, take: int, embed_batch, wo
         check_parity(parity)
     elif not reference:
         raise ContractError("a worker that is not ONNX Runtime on a CPU must carry a parity certificate")
+    if before_commit:
+        before_commit()
     manifest = shard_manifest(plan, skip, take, records, vectors_sha256, keys_sha256, worker, parity)
-    write_json_atomic(out / SHARD_MANIFEST_FILE, manifest)
+    with phase("manifest_commit"):
+        write_json_atomic(out / SHARD_MANIFEST_FILE, manifest)
     return manifest
 
 

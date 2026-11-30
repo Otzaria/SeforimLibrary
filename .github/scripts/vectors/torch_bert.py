@@ -22,6 +22,7 @@ from __future__ import annotations
 import numpy as np
 import re
 import torch
+import time
 
 PAD_L = 16
 GRAPH_FP32 = "seforim-embed-round2-fp32.onnx"
@@ -91,6 +92,8 @@ class MeivinTorch:
         if mode not in ("mixed", "fp32"):
             raise ValueError(f"mode {mode!r}: this worker runs 'mixed' or 'fp32'")
         self.mode, self.dev, self.heads = mode, torch.device(device), heads
+        self.attention_kernel = "eager"
+        self._fixed_mode = None
         t = lambda a: torch.from_numpy(np.array(a, dtype=np.float32, copy=True)).to(self.dev)
         self.word, self.pos, self.tt = t(W["word"]), t(W["pos"]), t(W["tt"])
         self.hidden = self.word.shape[1]
@@ -117,7 +120,28 @@ class MeivinTorch:
         self.proj_ln = tuple(t(x) for x in W["proj_ln"])
         self.dim = self.proj["w"].shape[1]
 
+    def release_unused_weights(self):
+        """After qualification, retain only the selected linear representation.
+
+        Embeddings, biases and normalization stay FP32. A later mode switch is
+        refused instead of silently constructing a lossy FP32 weight from FP16.
+        """
+        key = "w" if self.mode == "mixed" else "wh"
+        released = 0
+        for layer in self.layers:
+            for role in ("qkv", "o", "f1", "f2"):
+                value = layer[role].pop(key, None)
+                if value is not None:
+                    released += value.numel() * value.element_size()
+        value = self.proj.pop(key, None)
+        if value is not None:
+            released += value.numel() * value.element_size()
+        self._fixed_mode = self.mode
+        return released
+
     def _mm(self, x2, p):
+        if self._fixed_mode is not None and self.mode != self._fixed_mode:
+            raise ValueError("precision changed after unused weights were released; reload and qualify")
         if self.mode == "mixed":
             return torch.mm(x2.half(), p["wh"], out_dtype=torch.float32)
         return torch.mm(x2, p["w"])
@@ -141,9 +165,17 @@ class MeivinTorch:
             q = qkv[:, :D].reshape(B, L, H, DH).transpose(1, 2) * self.scale
             kT = qkv[:, D:2 * D].reshape(B, L, H, DH).permute(0, 2, 3, 1) * self.scale
             v = qkv[:, 2 * D:].reshape(B, L, H, DH).transpose(1, 2)
-            s = self._bmm(q.reshape(B * H, L, DH), kT.reshape(B * H, DH, L)).view(B, H, L, L) + key_add
-            p = torch.softmax(s, dim=-1)
-            c = self._bmm(p.reshape(B * H, L, L), v.reshape(B * H, L, DH)).view(B, H, L, DH)
+            if self.attention_kernel == "sdpa":
+                # Experimental only: the worker qualifies this arithmetic
+                # against the exact graph before any output can be committed.
+                cast = lambda t: t.half() if self.mode == "mixed" else t
+                cq, ck, cv = cast(q), cast(kT.transpose(-1, -2)), cast(v)
+                c = torch.nn.functional.scaled_dot_product_attention(
+                    cq, ck, cv, attn_mask=key_add.to(cq.dtype), dropout_p=0.0, scale=1.0).float()
+            else:
+                s = self._bmm(q.reshape(B * H, L, DH), kT.reshape(B * H, DH, L)).view(B, H, L, L) + key_add
+                p = torch.softmax(s, dim=-1)
+                c = self._bmm(p.reshape(B * H, L, L), v.reshape(B * H, L, DH)).view(B, H, L, DH)
             c2 = c.transpose(1, 2).reshape(B * L, D)
             a = Lp["o"]["b"] + self._mm(c2, Lp["o"]) + x2
             x2 = torch.nn.functional.layer_norm(a, (D,), *Lp["ln1"], eps=1e-12)
@@ -160,6 +192,8 @@ class MeivinTorch:
 
 def make_batches(lengths, token_budget=32768, max_batch=1024):
     """Indices sorted by length (descending), cut into batches whose padded size fits the budget."""
+    if token_budget < 1 or max_batch < 1:
+        raise ValueError("positive token budget and batch limit required")
     order = np.argsort(-np.asarray(lengths), kind="stable")
     batches, cur, cur_max = [], [], 0
     for i in order:
@@ -178,12 +212,21 @@ def make_batches(lengths, token_budget=32768, max_batch=1024):
 def embed_id_lists(model: MeivinTorch, id_lists, token_budget=32768, max_batch=1024) -> np.ndarray:
     lengths = np.array([len(x) for x in id_lists])
     out = np.empty((len(id_lists), model.dim), dtype=np.float32)
+    metrics = getattr(model, "metrics", None)
     for b in make_batches(lengths, token_budget, max_batch):
+        started = time.monotonic()
         Lp = -(-int(lengths[b].max()) // PAD_L) * PAD_L
         arr = np.full((len(b), Lp), getattr(model, "pad_id", 0), dtype=np.int64)
         for j, i in enumerate(b):
             arr[j, : lengths[i]] = id_lists[i]
         ids = torch.from_numpy(arr).to(model.dev)
-        lens = torch.from_numpy(lengths[b].astype(np.int64)).to(model.dev)
+        lens = torch.from_numpy(lengths[b].astype(np.int64, copy=False)).to(model.dev)
+        if metrics:
+            metrics.add("gpu_batches", 1)
+            metrics.add("actual_tokens", int(lengths[b].sum()))
+            metrics.add("padded_tokens", len(b) * Lp)
+            metrics.add("host_input_bytes", arr.nbytes + len(b) * 8)
         out[b] = model.forward(ids, lens).float().cpu().numpy()
+        if metrics:
+            metrics.add("gpu_batch_wall_s", time.monotonic() - started)
     return out

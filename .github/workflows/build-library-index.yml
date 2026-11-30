@@ -904,6 +904,9 @@ jobs:
           echo "INDEX_BYTES=$(du -sb "$WORK/index" | cut -f1)" >> "$GITHUB_ENV"
           echo "Catalogue of ${CATALOGUE:-an unreported number of} books indexed into $(du -sh "$WORK/index" | cut -f1)"
 
+      - name: Prepare an authenticated vector source catalog when available
+        run: bash .github/scripts/vectors/index_handoff.sh catalog "$WORK" "$RELEASE_TAG"
+
       - name: Pack, describe and split the index
         env:
           # Through the environment, never interpolated into the command line:
@@ -937,6 +940,8 @@ jobs:
             --arg indexArchive "$INDEX_ARCHIVE" \
             --arg indexArchiveSha256 "$ARCHIVE_SHA" \
             --argjson indexUncompressedBytes "$INDEX_BYTES" \
+            --argjson seforimDbUncompressedBytes "$(stat -c %s "$WORK/books/seforim.db")" \
+            --slurpfile sourceCatalog "$WORK/vector-catalog-metadata.json" \
             --argjson catalogueBooks "$CATALOGUE_BOOKS" \
             --argjson indexSegments "$INDEX_SEGMENTS" \
             --arg talmudBavliSha256 "$TALMUD_BAVLI_SHA256" \
@@ -956,6 +961,7 @@ jobs:
               indexArchive: $indexArchive,
               indexArchiveSha256: $indexArchiveSha256,
               indexUncompressedBytes: $indexUncompressedBytes,
+              seforimDbUncompressedBytes: $seforimDbUncompressedBytes,
               catalogueBooks: $catalogueBooks,
               indexSegments: $indexSegments,
               talmudBavliSha256: $talmudBavliSha256,
@@ -971,7 +977,7 @@ jobs:
               },
               builtBy: {repository: "Otzaria/SeforimLibrary", runId: $builderRunId},
               builtAt: $builtAt
-            }' > "$WORK/parts/$PROVENANCE_ASSET"
+            } + $sourceCatalog[0]' > "$WORK/parts/$PROVENANCE_ASSET"
 
           # Whole when it fits one asset, as the full DB is; parts and a manifest only above it.
           if [ "$(stat -c '%s' "$WORK/$INDEX_ARCHIVE")" -le "$PART_SIZE" ]; then
@@ -1002,6 +1008,9 @@ jobs:
             done
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json assets --jq '.assets[] | select(.name | startswith("otzaria-library-index")) | "\(.name)\t\(.size)"'
+
+      - name: Retain verified local inputs for the vector build
+        run: bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"
 
       - name: Release the work directory
         if: always()

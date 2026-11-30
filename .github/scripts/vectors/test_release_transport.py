@@ -1,0 +1,445 @@
+"""Release publication reconciliation and completed-release inspection, without GitHub."""
+import contextlib
+import copy
+import hashlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ledger_backup as lb
+import release_transport as rt
+
+
+class FakeGitHub(rt.GitHub):
+    def __init__(self):
+        super().__init__("Otzaria/SeforimLibrary", attempts=3, timeout=1)
+        self.releases, self.data, self.actions, self.failures = {}, {}, [], {}
+        self.downloads = []
+
+    def release(self, tag):
+        return copy.deepcopy(self.releases.get(tag))
+
+    def put(self, tag, name, data):
+        self.data[tag, name] = data
+        info = self.releases[tag]
+        info["assets"] = [asset for asset in info["assets"] if asset["name"] != name]
+        info["assets"].append({"id": len(self.data), "name": name, "size": len(data),
+                               "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                               "state": "uploaded"})
+
+    def seed(self, tag, files=None, draft=False, target="a" * 40):
+        self.releases[tag] = {"id": len(self.releases) + 1, "draft": draft,
+                              "prerelease": True, "target_commitish": target,
+                              "body": "", "assets": [], "_assets_complete": True}
+        for name, data in (files or {}).items():
+            self.put(tag, name, data)
+
+    def call(self, args, retry=True):
+        self.actions.append(list(args))
+        action, tag = args[1:3]
+        name = Path(args[3]).name if action == "upload" else action
+        failures = self.failures.get((action, name), [])
+        failure = failures.pop(0) if failures else None
+        if failure in ("timeout_before", "forbidden"):
+            raise RuntimeError("HTTP 403 forbidden" if failure == "forbidden" else "transfer timed out")
+        if action == "create":
+            if tag in self.releases:
+                raise RuntimeError("release already exists")
+            self.seed(tag, draft="--draft" in args, target=args[args.index("--target") + 1])
+            self.releases[tag]["prerelease"] = "--prerelease=true" in args
+            self.releases[tag]["body"] = Path(args[args.index("--notes-file") + 1]).read_text()
+        elif action == "upload":
+            if (tag, name) in self.data:
+                raise RuntimeError("asset already exists")
+            data = Path(args[3]).read_bytes()
+            self.put(tag, name, b"corrupt" if failure == "mismatch_after" else data)
+        elif action == "edit":
+            self.releases[tag]["draft"] = False
+        elif action == "download":
+            name = args[args.index("--pattern") + 1]
+            output = Path(args[args.index("--output") + 1])
+            self.downloads.append((tag, name, output))
+            data = self.data[tag, name]
+            output.write_bytes(data[:max(1, len(data) // 2)] if failure == "partial_timeout" else data)
+        else:
+            raise AssertionError(args)
+        if failure in ("timeout_after", "mismatch_after", "partial_timeout"):
+            raise RuntimeError("transfer timed out")
+        return ""
+
+
+class TransportFixture(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.client = FakeGitHub()
+        self.notes = self.root / "notes.md"
+        self.notes.write_text("A verified test release.\n")
+        self.receipt = self.root / "receipt.json"
+        self.paths = []
+        for name in ("segment.oxv.zst", "gates.json", "vectors.manifest.json"):
+            path = self.root / name
+            path.write_bytes(name.encode())
+            self.paths.append(path)
+        self.sleep = mock.patch.object(rt.time, "sleep")
+        self.sleep.start()
+        self.addCleanup(self.sleep.stop)
+
+    def publish(self, **kwargs):
+        return rt.publish(self.client, "vectors-v41", "Vectors", "a" * 40, self.notes,
+                          True, self.paths, self.receipt, **kwargs)
+
+    def mutations(self):
+        return [args for args in self.client.actions if args[1] in ("create", "upload", "edit")]
+
+
+class Transport(TransportFixture):
+    def test_missing_api_digest_is_reused_only_for_same_immutable_asset_version(self):
+        self.client.seed("v", {"object.bin": b"first"})
+        asset = self.client.release("v")["assets"][0]
+        asset.pop("digest")
+        asset["updated_at"] = "2026-11-30T00:00:00Z"
+        first = hashlib.sha256(b"first").hexdigest()
+        self.assertEqual(self.client.digest("v", asset), first)
+        self.assertEqual(self.client.digest("v", dict(asset)), first)
+        self.assertEqual(len(self.client.downloads), 1)
+        # Clobbering a same-name/same-size object gives another immutable ID or
+        # metadata revision. Neither may reuse the earlier authenticated bytes.
+        for field, value in (("id", asset["id"] + 99),
+                             ("updated_at", "2026-11-30T00:00:01Z")):
+            self.client.data["v", "object.bin"] = b"other"
+            changed = dict(asset, **{field: value})
+            self.assertEqual(self.client.digest("v", changed), hashlib.sha256(b"other").hexdigest())
+        self.assertEqual(len(self.client.downloads), 3)
+        # An incomplete/legacy asset cannot establish a reusable digest receipt.
+        for override in ({"id": None}, {"updated_at": None}, {"state": "new"}):
+            changed = dict(asset, **override)
+            before = len(self.client.downloads)
+            self.client.digest("v", changed)
+            self.client.digest("v", changed)
+            self.assertEqual(len(self.client.downloads), before + 2)
+        # An API SHA remains authoritative and needs no fallback transfer.
+        before = len(self.client.downloads)
+        self.assertEqual(self.client.digest("v", dict(asset, digest="sha256:" + "f" * 64)), "f" * 64)
+        self.assertEqual(len(self.client.downloads), before)
+
+    def test_failed_digest_download_does_not_populate_the_process_cache(self):
+        self.client.seed("v", {"object.bin": b"first"})
+        asset = dict(self.client.release("v")["assets"][0], digest=None,
+                     updated_at="2026-11-30T00:00:00Z")
+        self.client.failures[("download", "download")] = ["forbidden"]
+        with self.assertRaisesRegex(RuntimeError, "403"):
+            self.client.digest("v", asset)
+        self.assertEqual(self.client._digest_cache, {})
+        self.assertEqual(self.client.digest("v", asset), hashlib.sha256(b"first").hexdigest())
+        self.assertEqual(len(self.client.downloads), 1)
+
+    def test_publish_uploads_in_order_finalizes_and_repeated_call_mutates_nothing(self):
+        result = self.publish()
+        self.assertTrue(result["published"])
+        self.assertEqual([args[1] for args in self.mutations()], ["create", "upload", "upload", "upload", "edit"])
+        self.assertEqual([Path(args[3]).name for args in self.mutations() if args[1] == "upload"],
+                         [path.name for path in self.paths])
+        count = len(self.mutations())
+        self.assertEqual(self.publish(), result)
+        self.assertEqual(len(self.mutations()), count)
+        self.assertEqual(json.loads(self.receipt.read_text()), result)
+        self.assertTrue(all("--clobber" not in args for args in self.client.actions))
+
+    def test_stage_only_never_finalizes_and_requires_identical_intent_to_resume(self):
+        result = self.publish(stage_only=True)
+        self.assertTrue(result["staged"])
+        self.assertFalse(result["published"])
+        self.assertFalse(any(args[1] == "edit" for args in self.mutations()))
+        self.paths[0].write_bytes(b"different intent")
+        with self.assertRaisesRegex(ValueError, "another publication identity"):
+            self.publish()
+        self.paths[0].write_bytes(self.paths[0].name.encode())
+        self.assertTrue(self.publish()["published"])
+        self.assertEqual(sum(args[1] == "upload" for args in self.mutations()), 3)
+
+    def test_ambiguous_create_upload_and_finalize_are_reconciled_once(self):
+        self.client.failures = {("create", "create"): ["timeout_after"],
+                                ("upload", self.paths[0].name): ["timeout_after"],
+                                ("edit", "edit"): ["timeout_after"]}
+        self.assertTrue(self.publish()["published"])
+        self.assertEqual([args[1] for args in self.mutations()], ["create", "upload", "upload", "upload", "edit"])
+
+    def test_transient_upload_retries_but_permission_failure_does_not(self):
+        self.client.failures[("upload", self.paths[0].name)] = ["timeout_before"]
+        self.assertTrue(self.publish()["published"])
+        self.assertEqual(sum(args[1] == "upload" for args in self.mutations()), 4)
+        self.client = FakeGitHub()
+        self.receipt.unlink()
+        self.client.failures[("upload", self.paths[0].name)] = ["forbidden"]
+        with self.assertRaisesRegex(RuntimeError, "403"):
+            self.publish()
+        self.assertEqual(sum(args[1] == "upload" for args in self.mutations()), 1)
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(self.client.releases["vectors-v41"]["draft"])
+
+    def test_mismatched_ambiguous_upload_leaves_draft_and_never_overwrites(self):
+        self.client.failures[("upload", self.paths[0].name)] = ["mismatch_after"]
+        with self.assertRaisesRegex(ValueError, "mismatched"):
+            self.publish()
+        self.assertFalse(self.receipt.exists())
+        self.assertTrue(self.client.releases["vectors-v41"]["draft"])
+        self.assertFalse(any(args[1] == "edit" for args in self.mutations()))
+        self.assertEqual(self.client.data["vectors-v41", self.paths[0].name], b"corrupt")
+
+    def test_interleaved_premature_publication_stops_all_later_appends(self):
+        original = self.client.call
+        def publish_between_files(args, retry=True):
+            result = original(args, retry)
+            if args[1] == "upload":
+                self.client.releases[args[2]]["draft"] = False
+            return result
+        with mock.patch.object(self.client, "call", side_effect=publish_between_files):
+            with self.assertRaisesRegex(ValueError, "published before"):
+                self.publish()
+        self.assertEqual(sum(args[1] == "upload" for args in self.mutations()), 1)
+        self.assertFalse(self.receipt.exists())
+
+    def test_published_missing_wrong_or_extra_assets_are_never_repaired_by_mutation(self):
+        for fault in ("missing", "wrong", "extra", "target"):
+            with self.subTest(fault=fault):
+                self.client = FakeGitHub()
+                self.publish()
+                if fault == "missing":
+                    self.client.releases["vectors-v41"]["assets"].pop(0)
+                elif fault == "wrong":
+                    self.client.put("vectors-v41", self.paths[0].name, b"bad digest")
+                elif fault == "extra":
+                    self.client.put("vectors-v41", "unexpected.json", b"extra")
+                else:
+                    self.client.releases["vectors-v41"]["target_commitish"] = "b" * 40
+                count = len(self.mutations())
+                with self.assertRaises(ValueError):
+                    self.publish()
+                self.assertEqual(len(self.mutations()), count)
+
+    def test_shared_backup_preserves_other_families_and_uploads_manifest_last(self):
+        tag = "vectors-ledger-v41"
+        # Legacy tar backup from another family remains untouched.
+        self.client.seed(tag, {"old-family.tar.zst": b"previous backup"})
+        results = []
+        for family in ("familyA-12345678", "familyB-87654321"):
+            source = self.root / family
+            source.mkdir()
+            (source / "records.bin").write_bytes((family * 150).encode())
+            result = lb.create(source, self.root / (family + "-backup"), self.client,
+                               tag, name=family, codec="gzip", chunk_size=1024)
+            files = [*result["new_assets"], result["manifest"]]
+            receipt = self.root / (family + ".json")
+            published = rt.backup(self.client, tag, "Ledger", "a" * 40, self.notes, files, receipt)
+            self.assertEqual(set(published["assets"]), {Path(path).name for path in files})
+            self.assertEqual(Path(self.mutations()[-1][3]).name, Path(result["manifest"]).name)
+            self.assertFalse(self.client.releases[tag]["draft"])
+            results.append((result, files, receipt))
+        self.assertEqual(self.client.data[tag, "old-family.tar.zst"], b"previous backup")
+        count = len(self.mutations())
+        rt.backup(self.client, tag, "Ledger", "a" * 40, self.notes, results[0][1], results[0][2])
+        self.assertEqual(len(self.mutations()), count)
+        lb.restore(Path(results[0][0]["manifest"]), self.client, self.root / "restored-familyA")
+        self.assertEqual((self.root / "restored-familyA" / "records.bin").read_bytes(),
+                         (self.root / "familyA-12345678" / "records.bin").read_bytes())
+        self.assertTrue(all("--clobber" not in args for args in self.client.actions))
+
+    def test_backup_conflict_is_detected_before_sending_any_chunk(self):
+        source = self.root / "ledger"
+        source.mkdir()
+        (source / "records.bin").write_bytes(b"data")
+        tag = "vectors-ledger-v41"
+        result = lb.create(source, self.root / "backup", self.client, tag, codec="gzip")
+        self.client.seed(tag, {Path(result["manifest"]).name: b"another family backup"})
+        with self.assertRaisesRegex(ValueError, "manifest has a different digest"):
+            rt.backup(self.client, tag, "Ledger", "a" * 40, self.notes,
+                      [*result["new_assets"], result["manifest"]], self.receipt)
+        self.assertEqual(self.mutations(), [])
+
+    def test_backup_new_shell_is_a_prerelease_and_missing_parent_object_blocks_next_manifest(self):
+        source = self.root / "ledger"
+        source.mkdir()
+        (source / "records.bin").write_bytes(b"data" * 2000)
+        tag = "vectors-ledger-v41"
+        first = lb.create(source, self.root / "backup-1", self.client, tag, codec="gzip")
+        rt.backup(self.client, tag, "Ledger", "a" * 40, self.notes,
+                  [*first["new_assets"], first["manifest"]], self.receipt)
+        self.assertFalse(self.client.releases[tag]["draft"])
+        self.assertTrue(self.client.releases[tag]["prerelease"])
+        second = lb.create(source, self.root / "backup-2", self.client, "vectors-ledger-v42",
+                           previous_manifest=Path(first["manifest"]), codec="gzip")
+        self.assertEqual(second["new_assets"], [])
+        asset = Path(first["new_assets"][0]).name
+        self.client.releases[tag]["assets"] = [row for row in self.client.releases[tag]["assets"]
+                                                if row["name"] != asset]
+        count = len(self.mutations())
+        with self.assertRaisesRegex(ValueError, "absent"):
+            rt.backup(self.client, "vectors-ledger-v42", "Ledger", "a" * 40, self.notes,
+                      [second["manifest"]], self.root / "receipt-2.json")
+        self.assertEqual(len(self.mutations()), count)
+        self.assertNotIn("vectors-ledger-v42", self.client.releases)
+
+    def test_download_reconciles_complete_timeout_and_retries_partial_into_fresh_path(self):
+        for failure, attempts in (("timeout_after", 1), ("partial_timeout", 2)):
+            with self.subTest(failure=failure):
+                self.client = FakeGitHub()
+                self.client.seed("v", {"data.zst": b"0123456789"})
+                self.client.failures[("download", "download")] = [failure]
+                asset = self.client.release("v")["assets"][0]
+                target = self.root / "downloaded"
+                self.client.download("v", asset, target)
+                self.assertEqual(target.read_bytes(), b"0123456789")
+                self.assertEqual(len(self.client.downloads), attempts)
+                self.assertEqual(len({row[2] for row in self.client.downloads}), attempts)
+
+
+class Inspection(TransportFixture):
+    def fixture(self):
+        self.identity = {"text": {"line_text_version": 1, "key_version": 1},
+                         "model": {"family_id": "unit-test@revision", "max_tokens": 128},
+                         "store": {"backend_id": "oxv", "store_format_version": 2,
+                                   "vector_precision": "i8-sym-vec"}}
+        self.digest = "b" * 64
+        self.identity_file = self.root / "identity.json"
+        self.identity_file.write_text(json.dumps({"identity": self.identity, "identityDigest": self.digest}))
+        self.stem = f"otzaria-vectors-{self.digest[:8]}-v41-base"
+        data = b"compressed segment bytes"
+        self.manifest = {"format": "otzaria-vectors-release", "formatVersion": 1, "kind": "base",
+                         "identity": copy.deepcopy(self.identity), "identityDigest": self.digest,
+                         "fromLibraryVersion": 0, "toLibraryVersion": 41,
+                         "libraryReleaseTag": "v41-library", "segmentId": "c" * 32,
+                         "packageDigest": "d" * 64, "codecParamsSha256": "e" * 64,
+                         "segment": {"size": 123456, "sha256": "f" * 64},
+                         "counts": {"books": 3, "slots": 50, "extras": 0, "foreign": 0, "tombstones": 0},
+                         "provenance": {"passage_package": {"checksum": "a" * 64, "quantization": "fp32"}},
+                         "files": [{"file": self.stem + ".oxv.zst", "compression": "zstd",
+                                    "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                                    "uncompressedSize": 123456, "uncompressedSha256": "f" * 64}]}
+        self.gates = {"segmentId": "c" * 32, "gates": [
+            {"gate": name, "passed": True, "status": "notApplicable" if name == "G10" else "passed"}
+            for name in ("G1", "G5", "G7", "G8", "G9", "G10")]}
+        self.validation = {"tool": "validate_semantic_vectors", "reportVersion": 1,
+                           "passed": True, "skipped": [],
+                           "set": {"identityDigest": self.digest, "libraryVersion": 41,
+                                   "libraryReleaseTag": "v41-library", "segments": 1,
+                                   "slotsLive": 50, "slotsDead": 0},
+                           "gates": [{"gate": name, "status": "passed", "metrics": {
+                               "queries": 16, "recallAt10": 0.99, "recallAt50": 0.995,
+                               "minRecallAt10": 0.98, "minRecallAt50": 0.98}} for name in ("G3", "G4", "G6")]}
+        self.client.seed("vectors-v41", {self.stem + ".oxv.zst": data})
+        self.sync_reports()
+
+    def sync_reports(self):
+        for name, value in ((self.stem + ".manifest.json", self.manifest),
+                            ("gates.json", self.gates), ("validation.json", self.validation)):
+            self.client.put("vectors-v41", name, json.dumps(value).encode())
+
+    def inspect(self, **kwargs):
+        return rt.inspect(self.client, "vectors-v41", "a" * 40, self.identity_file,
+                          41, "v41-library", **kwargs)
+
+    def test_complete_publication_checks_all_bytes_or_api_digests_without_inference(self):
+        self.fixture()
+        result = self.inspect(passage_package="a" * 64, codec_params_sha256="e" * 64)
+        self.assertEqual(result["status"], "verified")
+        self.assertTrue(result["verified"])
+        self.assertFalse(result["inference_performed"])
+        self.assertEqual({row[1] for row in self.client.downloads},
+                         {"gates.json", "validation.json", self.stem + ".manifest.json"})
+        self.assertEqual(self.mutations(), [])
+
+    def test_absent_api_digest_streams_and_hashes_data(self):
+        self.fixture()
+        asset = self.client.releases["vectors-v41"]["assets"][0]
+        asset.pop("digest")
+        self.assertTrue(self.inspect()["verified"])
+        self.assertIn(self.stem + ".oxv.zst", {row[1] for row in self.client.downloads})
+
+    def test_missing_and_draft_are_not_verified_and_download_nothing(self):
+        self.fixture()
+        self.client.releases["vectors-v41"]["draft"] = True
+        self.assertEqual(self.inspect()["status"], "draft")
+        self.client.releases.clear()
+        self.assertEqual(self.inspect()["status"], "missing")
+        self.assertEqual(self.client.downloads, [])
+
+    def test_identity_versions_target_failed_skipped_missing_and_extra_evidence_fail_closed(self):
+        edits = [
+            lambda: self.manifest["identity"]["model"].update(max_tokens=64),
+            lambda: self.manifest.update(toLibraryVersion=40),
+            lambda: self.manifest.update(fromLibraryVersion=False),
+            lambda: self.client.releases["vectors-v41"].update(target_commitish="b" * 40),
+            lambda: self.gates["gates"][0].update(status="failed"),
+            lambda: self.gates["gates"].pop(),
+            lambda: self.validation.update(skipped=["G6"]),
+            lambda: self.validation["gates"][-1].update(status="skipped"),
+            lambda: self.validation["gates"][-1]["metrics"].update(queries=0),
+            lambda: self.validation["gates"][-1]["metrics"].update(recallAt10=0.95),
+            lambda: self.validation["set"].update(libraryVersion=40),
+            lambda: self.client.put("vectors-v41", self.stem + ".oxv.zst", b"wrong payload"),
+            lambda: self.client.put("vectors-v41", "extra.json", b"extra"),
+            lambda: self.manifest["files"].append(copy.deepcopy(self.manifest["files"][0])),
+            lambda: self.manifest["files"][0].update(uncompressedSha256="0" * 64),
+        ]
+        for edit in edits:
+            with self.subTest(edit=edit):
+                self.fixture()
+                edit()
+                self.sync_reports()
+                with self.assertRaises(ValueError):
+                    self.inspect()
+                self.assertEqual(self.mutations(), [])
+
+    def test_current_recall_passage_and_codec_policy_are_checked(self):
+        self.fixture()
+        for expected in ({"min_recall_10": 1.0}, {"passage_package": "0" * 64},
+                         {"codec_params_sha256": "0" * 64}, {"min_recall_50": float("nan")}):
+            with self.subTest(expected=expected):
+                with self.assertRaises(ValueError):
+                    self.inspect(**expected)
+
+    def test_metadata_download_corruption_is_not_trusted_even_with_matching_api_name(self):
+        self.fixture()
+        self.client.data["vectors-v41", "gates.json"] = b"{}"
+        with self.assertRaisesRegex(ValueError, "size"):
+            self.inspect()
+
+
+class GitHubContracts(unittest.TestCase):
+    def test_transient_and_timeout_retry_but_authentication_does_not(self):
+        success = types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
+        transient = types.SimpleNamespace(returncode=1, stdout="", stderr="HTTP 503 service unavailable")
+        forbidden = types.SimpleNamespace(returncode=1, stdout="", stderr="HTTP 403 forbidden")
+        for first, retries in ((transient, 2), (subprocess.TimeoutExpired("gh", 1), 2), (forbidden, 1)):
+            with self.subTest(first=first), mock.patch.object(rt.time, "sleep"):
+                with mock.patch.object(rt.subprocess, "run", side_effect=[first, success]) as execute:
+                    if retries == 1:
+                        with self.assertRaisesRegex(RuntimeError, "403"):
+                            rt.GitHub("o/r").call(["api", "repos/o/r"])
+                    else:
+                        self.assertEqual(rt.GitHub("o/r").call(["api", "repos/o/r"]), "[]")
+                    self.assertEqual(execute.call_count, retries)
+
+    def test_release_assets_use_explicit_pagination_and_encode_tag_path(self):
+        client = rt.GitHub("o/r")
+        with mock.patch.object(client, "call", side_effect=[
+                json.dumps({"id": 17, "assets": []}), json.dumps([{"name": f"a{i}"} for i in range(100)]),
+                json.dumps([{"name": "last"}])]) as call:
+            result = client.release("family/v41")
+        self.assertEqual(len(result["assets"]), 101)
+        self.assertTrue(result["_assets_complete"])
+        self.assertIn("family%2Fv41", call.call_args_list[0].args[0][1])
+        self.assertIn("page=2", call.call_args_list[-1].args[0][1])
+
+
+if __name__ == "__main__":
+    unittest.main()
