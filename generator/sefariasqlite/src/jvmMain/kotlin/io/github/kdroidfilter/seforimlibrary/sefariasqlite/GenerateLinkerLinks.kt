@@ -29,6 +29,9 @@ import java.sql.DriverManager
  * For each artifact record `(book_key, line_index, start, end, target_ref)`:
  *  • target ← `resolveLinkerTarget(target_ref)` → an exact segment or proven section;
  *    its (path, lineIndex) maps to a lineId via the sidecar → `targetLineId`.
+ *    A versioned local-heading ref instead selects one exact content hash in the
+ *    source BookKey, with source/context/direction guards and no stored target ID.
+ *    Its preview range ends before the next same-or-higher heading or at book end.
  *  • source ← `BookKey(source_name, canonical_he_title)` → `bookId` (built from the DB:
  *    `source.name` + `COALESCE(book.heRef, book.title)`), then `(bookId, line_index)` → lineId.
  *  • write `link(source→target, LINKER)` (stable id via the allocator) + a `link_anchor`
@@ -168,11 +171,15 @@ fun main(args: Array<String>) = runBlocking {
 
         // ── DB identity maps: BookKey→bookId and (bookId,lineIndex)→lineId ──
         val bookIdByKey = HashMap<Pair<String, String>, Long>()
+        val ambiguousBookKeys = HashSet<Pair<String, String>>()
         driver.executeQuery(null,
             "SELECT b.id, s.name, COALESCE(b.heRef, b.title) FROM book b JOIN source s ON b.sourceId = s.id",
             { c ->
                 while (c.next().value) {
-                    bookIdByKey[(c.getString(1) ?: "") to (c.getString(2) ?: "")] = c.getLong(0)!!
+                    val key = (c.getString(1) ?: "") to (c.getString(2) ?: "")
+                    val id = c.getLong(0)!!
+                    val previous = bookIdByKey.put(key, id)
+                    if (previous != null && previous != id) ambiguousBookKeys.add(key)
                 }
                 QueryResult.Value(Unit)
             }, 0)
@@ -285,6 +292,61 @@ fun main(args: Array<String>) = runBlocking {
             return cachedSourceLine
         }
 
+        // Only books actually cited through the local namespace need a heading
+        // lookup. Stream one indexed book query and retain its headings only; do
+        // not build a second corpus-sized line/content map. Artifact files are
+        // per book, so a single-book cache covers consecutive local citations.
+        val localHeadingSql = if (lineContentSplit) {
+            "SELECT l.id, l.lineIndex, lc.content FROM line l JOIN line_content lc ON lc.id = l.id " +
+                "WHERE l.bookId = ? ORDER BY l.lineIndex"
+        } else {
+            "SELECT l.id, l.lineIndex, l.content FROM line l WHERE l.bookId = ? ORDER BY l.lineIndex"
+        }
+        data class LocalHeadingScope(val firstLineId: Long, val lastLineId: Long)
+        data class PendingHeading(val level: Int, val lineId: Long, val contentHash: String)
+        var cachedHeadingBookId = Long.MIN_VALUE
+        var cachedHeadingScopes: Map<String, LocalHeadingScope?> = emptyMap()
+        fun localHeadingScope(bookId: Long, contentHash: String): LocalHeadingScope? {
+            if (bookId != cachedHeadingBookId) {
+                val byHash = HashMap<String, LocalHeadingScope?>()
+                val openHeadings = ArrayList<PendingHeading>()
+                var previousLineId: Long? = null
+                fun closeHeading(lastLineId: Long) {
+                    val heading = openHeadings.removeAt(openHeadings.lastIndex)
+                    // A repeated heading hash is ambiguous, even if one
+                    // occurrence happens to be in the requested direction.
+                    byHash[heading.contentHash] = if (byHash.containsKey(heading.contentHash)) null else
+                        LocalHeadingScope(heading.lineId, lastLineId)
+                }
+                sourceLineDb.prepareStatement(localHeadingSql).use { statement ->
+                    statement.setLong(1, bookId)
+                    statement.executeQuery().use { result ->
+                        while (result.next()) {
+                            val id = result.getLong(1)
+                            val stored = result.getString(3).orEmpty()
+                            if (localHeadingLevel(stored) != null) {
+                                val content = if (hasLineNotes) {
+                                    sourceLineFor(bookId, result.getInt(2))?.takeIf { it.id == id }?.content
+                                } else stored
+                                val level = content?.let(::localHeadingLevel)
+                                if (content != null && level != null) {
+                                    while (openHeadings.lastOrNull()?.let { it.level >= level } == true) {
+                                        closeHeading(checkNotNull(previousLineId))
+                                    }
+                                    openHeadings.add(PendingHeading(level, id, linkerContentHash(content)))
+                                }
+                            }
+                            previousLineId = id
+                        }
+                    }
+                }
+                previousLineId?.let { last -> while (openHeadings.isNotEmpty()) closeHeading(last) }
+                cachedHeadingBookId = bookId
+                cachedHeadingScopes = byHash
+            }
+            return cachedHeadingScopes[contentHash]
+        }
+
         // ── walk artifacts → links + anchors ──
         val json = Json { ignoreUnknownKeys = true }
         val linkBatch = ArrayList<Link>()
@@ -344,23 +406,60 @@ fun main(args: Array<String>) = runBlocking {
                     // Contract check FIRST, before any skip path (unresolved target,
                     // self-link) can hide a hash-less record from -PlinkerStrict.
                     if (rec.source_hash == null) missingSourceHash++
+                    val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
+                    val srcBookId = bookIdByKey[sourceKey]
+                    val isLocalTarget = rec.target_ref.startsWith(LOCAL_HEADING_NAMESPACE)
+                    val localTarget = if (isLocalTarget) parseLocalHeadingTarget(rec.target_ref) else null
+                    if (isLocalTarget && (localTarget == null || srcBookId == null || sourceKey in ambiguousBookKeys ||
+                            sourceKey != (localTarget.sourceName to localTarget.canonicalHeTitle) ||
+                            rec.source_hash == null || rec.context_ref.isNullOrBlank() || rec.relative_direction == null)) {
+                        unresolvedTarget++
+                        continue
+                    }
                     // Never widen an unavailable explicit address to its parent chapter.
-                    val target = resolveLinkerTarget(rec.target_ref, refsByCanonical, sections) { ambiguousTarget++ }
+                    // Unknown local versions must not fall through to this resolver.
+                    val target = if (isLocalTarget) null else
+                        resolveLinkerTarget(rec.target_ref, refsByCanonical, sections) { ambiguousTarget++ }
                     val tgtEntry = target?.first
-                    val tgtLineId = tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+                    val localScope = if (localTarget != null) {
+                        srcBookId?.let { localHeadingScope(it, localTarget.contentHash) }
+                    } else null
+                    val tgtLineId = if (localTarget != null) {
+                        localScope?.firstLineId
+                    } else tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
                     val tgtMeta = tgtLineId?.let { lineMeta[it] }
                     if (tgtLineId == null || tgtMeta == null) { unresolvedTarget++; continue }
-                    val expectedTargetKey = stableBookKeyByPath[tgtEntry.path]
-                    val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
-                    if (!targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
-                        targetIdentityMismatch++
-                        continue
+                    if (localTarget != null) {
+                        val inDirection = when (rec.relative_direction) {
+                            "above" -> tgtMeta.lineIndex < rec.line_index
+                            "below" -> tgtMeta.lineIndex > rec.line_index
+                            else -> false
+                        }
+                        if (tgtMeta.bookId != srcBookId || !inDirection) {
+                            targetIdentityMismatch++
+                            continue
+                        }
+                    } else {
+                        val expectedTargetKey = tgtEntry?.let { stableBookKeyByPath[it.path] }
+                        val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
+                        if (tgtEntry == null ||
+                            !targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
+                            targetIdentityMismatch++
+                            continue
+                        }
                     }
                     // Validate the complete requested scope BEFORE allocating or writing
                     // anything. A stale/missing end must not leave a shortened start link.
                     val endEntry = target?.last
-                    val endLineId = endEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+                    val endLineId = if (localScope != null) {
+                        localScope.lastLineId.takeIf { it != tgtLineId }
+                    } else endEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
                     val endMeta = endLineId?.let { lineMeta[it] }
+                    if (localScope != null && endLineId != null &&
+                        (endMeta == null || endMeta.bookId != srcBookId || endMeta.lineIndex < tgtMeta.lineIndex)) {
+                        targetIdentityMismatch++
+                        continue
+                    }
                     if (endEntry != null) {
                         val expectedEndKey = stableBookKeyByPath[endEntry.path]
                         val expectedEndBookId = expectedEndKey?.let { bookIdByKey[it] }
@@ -372,7 +471,6 @@ fun main(args: Array<String>) = runBlocking {
                         }
                     }
                     // source: BookKey → bookId → (bookId, line_index) → lineId
-                    val srcBookId = bookIdByKey[rec.book_key.source_name to rec.book_key.canonical_he_title]
                     val srcLine = srcBookId?.let { sourceLineFor(it, rec.line_index) }
                     val srcLineId = srcLine?.id
                     if (srcBookId == null || srcLine == null || srcLineId == null) { unmappedSource++; continue }
