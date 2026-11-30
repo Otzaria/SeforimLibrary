@@ -233,48 +233,10 @@ internal fun parseCategoryRenames(lines: List<String>): List<CategoryRename> =
 // Fields are kept verbatim (no trim) so rules can exact-match DB values that
 // carry edge spaces.
 internal fun parseRequiredCsvRows(lines: List<String>, sourceName: String, minFields: Int): List<List<String>> =
-    lines.mapIndexedNotNull { index, line ->
-        val fields = parseForDbCsvLine(line)
-        if (fields.all { it.isBlank() }) return@mapIndexedNotNull null
-        require(fields.size >= minFields && fields.take(minFields).none { it.isBlank() }) {
-            "$sourceName row ${index + 1} is malformed: $line"
-        }
-        fields
-    }
+    io.github.kdroidfilter.seforimlibrary.common.fordb.parseRequiredCsvRows(lines, sourceName, minFields)
 
-internal fun parseForDbCsvLine(line: String): List<String> {
-    val result = mutableListOf<String>()
-    val sb = StringBuilder()
-    var inQuotes = false
-    var i = 0
-    while (i < line.length) {
-        val c = line[i]
-        if (inQuotes) {
-            if (c == '"') {
-                if (i + 1 < line.length && line[i + 1] == '"') {
-                    sb.append('"')
-                    i++
-                } else {
-                    inQuotes = false
-                }
-            } else {
-                sb.append(c)
-            }
-        } else {
-            when (c) {
-                '"' -> if (sb.isEmpty()) inQuotes = true else sb.append(c)
-                ',' -> {
-                    result += sb.toString()
-                    sb.setLength(0)
-                }
-                else -> sb.append(c)
-            }
-        }
-        i++
-    }
-    result += sb.toString()
-    return result
-}
+internal fun parseForDbCsvLine(line: String): List<String> =
+    io.github.kdroidfilter.seforimlibrary.common.fordb.parseForDbCsvLine(line)
 
 /**
  * Splits CSV text into logical records, honoring RFC-4180 quoted fields that may
@@ -751,50 +713,9 @@ internal fun renameBookTitle(
     newTitle: String,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
-): Int {
-    val ids = findBookIdsByTitle(conn, oldTitle)
-    if (ids.isEmpty()) {
-        val alreadyRenamed = findBookIdsByTitle(conn, newTitle)
-        if (alreadyRenamed.isNotEmpty()) {
-            logger.i { "Book rename '$oldTitle' -> '$newTitle' already applied (${alreadyRenamed.size} row(s))" }
-            return 0
-        }
-        if (checkRestoredQuoteTitles) {
-            val gainedQuotes = allBookTitles(conn).filter { it != oldTitle && CategoryLabels.onlyAddsQuoteMarks(it, oldTitle) }
-            check(gainedQuotes.isEmpty()) {
-                "Book rename '$oldTitle' -> '$newTitle': the book is now titled ${gainedQuotes.joinToString { "'$it'" }}; " +
-                    "update book_renames.csv to that title"
-            }
-        }
-        logger.w { "Book rename: '$oldTitle' not found; no rows changed" }
-        return 0
-    }
-    require(ids.size == 1) {
-        "Book rename '$oldTitle' -> '$newTitle' matched ${ids.size} books"
-    }
-    val n = conn.prepareStatement("UPDATE book SET title = ? WHERE id = ?").use { stmt ->
-        stmt.setString(1, newTitle)
-        stmt.setLong(2, ids.single())
-        stmt.executeUpdate()
-    }
-    logger.i { "Renamed book '$oldTitle' -> '$newTitle' ($n rows)" }
-    return n
-}
-
-private fun findBookIdsByTitle(conn: Connection, title: String): List<Long> =
-    conn.prepareStatement("SELECT id FROM book WHERE title = ?").use { stmt ->
-        stmt.setString(1, title)
-        stmt.executeQuery().use { rs ->
-            buildList {
-                while (rs.next()) add(rs.getLong(1))
-            }
-        }
-    }
-
-private fun allBookTitles(conn: Connection): List<String> =
-    conn.createStatement().use { st ->
-        st.executeQuery("SELECT title FROM book").use { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
-    }
+): Int = io.github.kdroidfilter.seforimlibrary.common.fordb.renameBookTitle(
+    conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles,
+)
 
 internal data class BookMove(val name: String, val sourcePath: String, val destPath: String)
 
