@@ -898,6 +898,7 @@ internal class SefariaBookPayloadReader(
             val indexOffsets = readIndexOffsets(schemaObj, depth)
             recursiveSections(
                 sectionNames = sectionNames,
+                headingSectionNames = headingSectionNames(schemaObj, bookEnTitle, sectionNames),
                 text = textElement,
                 depth = depth,
                 level = 1,
@@ -1403,6 +1404,7 @@ internal class SefariaBookPayloadReader(
     }
 
     private fun headingSectionNames(node: JsonObject, bookEnTitle: String, sourceNames: List<String?>): List<String?> {
+        if (bookEnTitle.startsWith("Yachin on ")) return yachinHeadingSectionNames(node, sourceNames)
         if (bookEnTitle != "Siftei Kohen on Shulchan Arukh, Yoreh De'ah" &&
             bookEnTitle != "Siftei Kohen on Shulchan Arukh, Choshen Mishpat") return sourceNames
         if (node["key"]?.stringOrNull() != "default" || node["depth"]?.jsonPrimitive?.intOrNull != 3) return sourceNames
@@ -1412,6 +1414,19 @@ internal class SefariaBookPayloadReader(
         }
         // These are the commentary's own numbers; base se'if groups come from COMMENTARY links.
         return listOf("סימן", "סעיף קטן", "פסקה")
+    }
+
+    /**
+     * Tiferet Yisrael's Yachin numbers its comments by the printed letter (אות), not by
+     * a se'if of the mishna: "סעיף י" would read as a mishna number (Otzaria/otzaria#5791).
+     */
+    private fun yachinHeadingSectionNames(node: JsonObject, sourceNames: List<String?>): List<String?> {
+        if (node["depth"]?.jsonPrimitive?.intOrNull != 3) return sourceNames
+        val englishNames = node["sectionNames"]?.jsonArray?.map { it.jsonPrimitive.contentOrNull }
+        if (englishNames != listOf("Chapter", "Seif", "Comment") || sourceNames != listOf("פרק", "סעיף", "פירוש")) {
+            return sourceNames
+        }
+        return listOf("פרק", "אות", "פירוש")
     }
 
     private fun selectNodeText(node: JsonObject, text: JsonElement?): JsonElement? {
