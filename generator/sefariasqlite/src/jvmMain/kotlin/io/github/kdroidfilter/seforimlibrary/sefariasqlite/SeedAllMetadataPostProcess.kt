@@ -73,10 +73,9 @@ fun main(args: Array<String>) = runBlocking {
     val categoryOverrides = parseCategoryDescriptionOverrides(
         downloadRequiredForDbFile(CATEGORY_DESCRIPTIONS_FILE, logger),
     )
-    val bookInfo = loadBookInfo(logger)?.let { bookInfoExtensions(it, logger) }
-    if (bookInfo == null) logger.w { "$BOOK_INFO_FILE is not in this ForDB archive; no book-info fields to apply" }
-
     val retitledBooks = DriverManager.getConnection("jdbc:sqlite:$dbPath").use(::loadRetitledBooks)
+    val bookInfo = loadBookInfo(logger)?.let { bookInfoExtensions(it, logger, retitledBooks) }
+    if (bookInfo == null) logger.w { "$BOOK_INFO_FILE is not in this ForDB archive; no book-info fields to apply" }
     val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
     val repository = SeforimRepository(dbPath.toString(), driver)
     // The repository init downgrades the GLOBAL kermit severity to Assert;
@@ -366,13 +365,15 @@ internal suspend fun applyMetadata(
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
 ): MetadataResult {
+    val resolvedBulk = expandSplitForDbValues(bulk, retitledBooks)
+    val resolvedDescriptions = expandSplitForDbValues(descriptions, retitledBooks)
     // Keys on both sides are trimmed: the CSV/JSON parsers trim every title, but a
     // Sefaria heTitle can arrive with a trailing space (one v28 book did), and an
     // untrimmed DB key could then never match its own ForDB row.
     val bookIdsByTitle = repository.getAllBookTitleIds().groupBy({ it.second.trim() }, { it.first })
     // Before any write: this stage has no transaction to roll back.
-    requireForDbUsesDisplayTitles(ALL_METADATA_FILE, bulk.keys, bookIdsByTitle.keys, retitledBooks, checkRestoredQuoteTitles)
-    requireForDbUsesDisplayTitles(METADATA_CHANGES_FILE, descriptions.keys, bookIdsByTitle.keys, retitledBooks, checkRestoredQuoteTitles)
+    requireForDbUsesDisplayTitles(ALL_METADATA_FILE, resolvedBulk.keys, bookIdsByTitle.keys, retitledBooks, checkRestoredQuoteTitles)
+    requireForDbUsesDisplayTitles(METADATA_CHANGES_FILE, resolvedDescriptions.keys, bookIdsByTitle.keys, retitledBooks, checkRestoredQuoteTitles)
 
     var updated = 0
     // Names, not just a count: `unmatched=1116` (24.5% of the ForDB metadata
@@ -383,7 +384,7 @@ internal suspend fun applyMetadata(
     // build-to-build.
     val unmatchedTitles = ArrayList<String>()
 
-    for (title in bulk.keys + descriptions.keys) {
+    for (title in resolvedBulk.keys + resolvedDescriptions.keys) {
         val ids = bookIdsByTitle[title]
         if (ids == null) {
             unmatchedTitles += title
@@ -394,8 +395,8 @@ internal suspend fun applyMetadata(
             continue
         }
         val bookId = ids.single()
-        val meta = bulk[title]
-        val description = descriptions[title]
+        val meta = resolvedBulk[title]
+        val description = resolvedDescriptions[title]
 
         if (description != null) {
             val longDescription = if (description.longEdit == DescriptionEdit.Keep) null else

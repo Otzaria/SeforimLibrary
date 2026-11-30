@@ -69,10 +69,15 @@ internal fun parseBookInfoExtension(
  * One [BookInfoExtension] per title. The fields belong to the book, so every row of a
  * title should carry the same values; on a conflict the first non-empty value wins, with a warning.
  */
-internal fun bookInfoExtensions(records: List<BookInfoRecord>, logger: Logger): Map<String, BookInfoExtension> {
+internal fun bookInfoExtensions(
+    records: List<BookInfoRecord>,
+    logger: Logger,
+    retitledBooks: List<RetitledBook> = emptyList(),
+): Map<String, BookInfoExtension> {
     val merged = LinkedHashMap<String, BookInfoExtension>()
     val conflicts = LinkedHashSet<String>()
-    for (record in records) {
+    val resolved = expandSplitForDbRows(records, retitledBooks, { it.bookName }) { row, title -> row.copy(bookName = title) }
+    for (record in resolved) {
         val next = record.extension
         val current = merged[record.bookName]
         if (current == null) {
@@ -114,7 +119,7 @@ internal suspend fun applyBookInfoExtensions(
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
 ): BookInfoExtensionResult {
-    val writable = extensions.filterValues {
+    val writable = expandSplitForDbValues(extensions, retitledBooks).filterValues {
         it.topics.isNotEmpty() || it.pubDate != null || it.pubPlace != null || it.description != null
     }
     if (writable.isEmpty()) return BookInfoExtensionResult(0, 0)

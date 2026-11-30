@@ -180,7 +180,8 @@ fun main(args: Array<String>) {
                 renameBookTitle(conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles)
             }
 
-            val booksMoved = runSection("Book moves", bookMoves, logger) { move ->
+            val resolvedBookMoves = expandSplitBookMoves(conn, bookMoves)
+            val booksMoved = runSection("Book moves", resolvedBookMoves, logger) { move ->
                 applyBookMove(conn, move, logger, leafIds)
             }
 

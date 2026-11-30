@@ -1,6 +1,8 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.core.refs.RefKey
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
@@ -285,12 +287,176 @@ class SefariaPeriMegadimSplitTest {
         }
     }
 
+    @Test
+    fun legacyForDbRowsApplyBeforeAndAfterTheVerifiedSplit() = runBlocking {
+        for (split in listOf(false, true)) withImported { fixture ->
+            val conn = fixture.connection
+            val result = if (split) assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator)) else null
+            val ids = result?.let { listOf(it.sourceBookId, it.eshelBookId) } ?: listOf(fixture.bookId)
+            val lines = conn.rows("SELECT id,bookId,lineIndex,content FROM line ORDER BY id")
+            val logger = Logger.withTag("PeriMegadimForDbTest")
+            val retitled = loadRetitledBooks(conn)
+            val bindings = IdAllocatorBindings(fixture.allocator, fixture.repository)
+            val generation = applyGenerations(conn, listOf(PERI_MEGADIM_SOURCE_TITLE to "אחרונים"), logger)
+            assertEquals(ids.size, generation.linksCreated)
+            assertEquals(0, generation.unmatched)
+            val metadata = applyMetadata(
+                fixture.repository, bindings,
+                mapOf(PERI_MEGADIM_SOURCE_TITLE to BulkMetadata(listOf(1877), "ורשה")),
+                mapOf(PERI_MEGADIM_SOURCE_TITLE to Description(shortEdit = DescriptionEdit.Replace("shared description"))),
+                retitled, logger,
+            )
+            assertEquals(ids.size, metadata.updated)
+            assertEquals(emptyList(), metadata.unmatchedTitles)
+            val extension = applyBookInfoExtensions(
+                fixture.repository, bindings,
+                mapOf(PERI_MEGADIM_SOURCE_TITLE to BookInfoExtension(topics = listOf("הלכה"), description = "site description")),
+                retitled, logger,
+            )
+            assertEquals(BookInfoExtensionResult(ids.size, 0), extension)
+            for (id in ids) {
+                assertEquals(listOf(listOf("shared description", "site description")), conn.rows("SELECT heShortDesc,heDesc FROM book WHERE id=?", id))
+                assertEquals(listOf(listOf("אחרונים")), conn.rows("SELECT g.name FROM generation g JOIN book_generation b ON b.generationId=g.id WHERE b.bookId=?", id))
+                assertEquals(listOf(listOf("הלכה")), conn.rows("SELECT t.name FROM topic t JOIN book_topic b ON b.topicId=t.id WHERE b.bookId=?", id))
+                assertEquals(listOf(listOf("1877")), conn.rows("SELECT p.date FROM pub_date p JOIN book_pub_date b ON b.pubDateId=p.id WHERE b.bookId=?", id))
+            }
+
+            val state = fixture.root.resolve("fordb-build-state.db")
+            fixture.allocator.snapshotTo(state, emptyMap())
+            conn.execute("ATTACH DATABASE ? AS $BOOK_MOVE_STATE_SCHEMA", state.toString())
+            val leafIds = BookMoveLeafIds(conn)
+            val moves = listOf(BookMove(PERI_MEGADIM_SOURCE_TITLE, "בדיקה", "בדיקה/פרי מגדים"))
+            conn.autoCommit = false
+            try {
+                assertTrue(collectForDbRuleFailures(conn, emptyList(), emptyList(), emptyList(), moves, logger).isEmpty())
+                conn.rollback()
+                assertEquals(0L, conn.number("SELECT COUNT(*) FROM category WHERE title='פרי מגדים'"))
+                val resolved = expandSplitBookMoves(conn, moves)
+                assertEquals(ids.size, resolved.sumOf { applyBookMove(conn, it, logger, leafIds) })
+                assertEquals(0, resolved.sumOf { applyBookMove(conn, it, logger, leafIds) })
+                conn.commit()
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+            val category = conn.number("SELECT id FROM category WHERE title='פרי מגדים'")
+            for (id in ids) assertEquals(category, conn.number("SELECT categoryId FROM book WHERE id=?", id))
+            assertEquals(lines, conn.rows("SELECT id,bookId,lineIndex,content FROM line ORDER BY id"))
+            assertEquals(0, applyGenerations(conn, listOf(PERI_MEGADIM_SOURCE_TITLE to "אחרונים"), logger).linksCreated)
+        }
+    }
+
+    @Test
+    fun explicitForDbPartRowsOverrideInheritedSourceRowsWithoutMergingValues() = runBlocking {
+        withImported { fixture ->
+            val conn = fixture.connection
+            val result = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
+            val logger = Logger.withTag("PeriMegadimForDbTest")
+            val retitled = loadRetitledBooks(conn)
+            val bindings = IdAllocatorBindings(fixture.allocator, fixture.repository)
+            applyGenerations(conn, listOf(PERI_MEGADIM_SOURCE_TITLE to "אחרונים", PERI_MEGADIM_ESHEL_TITLE to "אחרונים בדיקה"), logger)
+            assertEquals(listOf(listOf("אחרונים")), conn.rows("SELECT g.name FROM generation g JOIN book_generation b ON b.generationId=g.id WHERE b.bookId=?", result.sourceBookId))
+            assertEquals(listOf(listOf("אחרונים בדיקה")), conn.rows("SELECT g.name FROM generation g JOIN book_generation b ON b.generationId=g.id WHERE b.bookId=?", result.eshelBookId))
+            applyMetadata(
+                fixture.repository, bindings,
+                mapOf(PERI_MEGADIM_SOURCE_TITLE to BulkMetadata(listOf(1877), null), PERI_MEGADIM_ESHEL_TITLE to BulkMetadata(listOf(1900), null)),
+                mapOf(PERI_MEGADIM_SOURCE_TITLE to Description(shortEdit = DescriptionEdit.Replace("shared")),
+                    PERI_MEGADIM_ESHEL_TITLE to Description(shortEdit = DescriptionEdit.Replace("specific"))),
+                retitled, logger,
+            )
+            assertEquals(listOf(listOf("shared")), conn.rows("SELECT heShortDesc FROM book WHERE id=?", result.sourceBookId))
+            assertEquals(listOf(listOf("specific")), conn.rows("SELECT heShortDesc FROM book WHERE id=?", result.eshelBookId))
+            assertEquals(listOf(listOf("1900")), conn.rows("SELECT p.date FROM pub_date p JOIN book_pub_date b ON b.pubDateId=p.id WHERE b.bookId=?", result.eshelBookId))
+            val sourceRecord = BookInfoRecord(PERI_MEGADIM_SOURCE_TITLE, "", "", "", "", "", BookInfoExtension(description = "inherited"))
+            val records = listOf(sourceRecord,
+                sourceRecord.copy(bookName = PERI_MEGADIM_ESHEL_TITLE, extension = BookInfoExtension(description = "part")),
+                sourceRecord.copy(bookName = PERI_MEGADIM_MISHBEZOT_TITLE, extension = BookInfoExtension()))
+            val fields = bookInfoExtensions(records, logger, retitled)
+            assertEquals(setOf(PERI_MEGADIM_ESHEL_TITLE), fields.keys)
+            applyBookInfoExtensions(fixture.repository, bindings, fields, retitled, logger)
+            assertNull(conn.rows("SELECT heDesc FROM book WHERE id=?", result.sourceBookId).single().single())
+            assertEquals(listOf(listOf("part")), conn.rows("SELECT heDesc FROM book WHERE id=?", result.eshelBookId))
+
+            val moves = listOf(BookMove(PERI_MEGADIM_SOURCE_TITLE, "בדיקה", "בדיקה/משותף"),
+                BookMove(PERI_MEGADIM_ESHEL_TITLE, "בדיקה", "בדיקה/מיוחד"))
+            val resolved = expandSplitBookMoves(conn, moves)
+            assertEquals(listOf(moves[0].copy(name = PERI_MEGADIM_MISHBEZOT_TITLE), moves[1]), resolved)
+            conn.autoCommit = false
+            try {
+                assertTrue(collectForDbRuleFailures(conn, emptyList(), emptyList(), emptyList(), moves, logger).isEmpty())
+                assertEquals("משותף", conn.rows("SELECT c.title FROM category c JOIN book b ON b.categoryId=c.id WHERE b.id=?", result.sourceBookId).single().single())
+                assertEquals("מיוחד", conn.rows("SELECT c.title FROM category c JOIN book b ON b.categoryId=c.id WHERE b.id=?", result.eshelBookId).single().single())
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+        }
+    }
+
+    @Test
+    fun forDbInheritanceRejectsChangedSourceOrLineIdentityBeforeWriting() = runBlocking {
+        for (change in listOf("hash", "source", "title")) withImported { fixture ->
+            val conn = fixture.connection
+            val result = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
+            when (change) {
+                "hash" -> conn.execute("UPDATE schema_meta SET value=? WHERE key=?", result.copy(sourceLineIdsSha256 = "0".repeat(64)).metadata(), PERI_MEGADIM_SPLIT_KEY)
+                "source" -> conn.execute("UPDATE book SET heRef='another source' WHERE id=?", result.eshelBookId)
+                "title" -> conn.execute("UPDATE book SET title='another display title' WHERE id=?", result.eshelBookId)
+            }
+            val before = conn.snapshot()
+            assertFailsWith<IllegalStateException> {
+                applyGenerations(conn, listOf(PERI_MEGADIM_SOURCE_TITLE to "אחרונים"), Logger.withTag("test"))
+            }
+            assertEquals(before, conn.snapshot())
+        }
+    }
+
+    @Test
+    fun forDbSourceNameAloneDoesNotGrantSplitInheritance() = runBlocking {
+        withImported { fixture ->
+            val conn = fixture.connection
+            splitPeriMegadimOrachChayim(conn, fixture.allocator)
+            conn.execute("DELETE FROM schema_meta WHERE key=?", PERI_MEGADIM_SPLIT_KEY)
+            val before = conn.snapshot()
+            assertFailsWith<IllegalStateException> {
+                applyGenerations(conn, listOf(PERI_MEGADIM_SOURCE_TITLE to "אחרונים"), Logger.withTag("test"))
+            }
+            assertEquals(before, conn.snapshot())
+        }
+    }
+
+    @Test
+    fun inheritedMovesKeepStrictMissingPathAndUnrelatedBookFailures() = runBlocking {
+        withImported { fixture ->
+            val conn = fixture.connection
+            splitPeriMegadimOrachChayim(conn, fixture.allocator)
+            val before = conn.snapshot()
+            conn.autoCommit = false
+            try {
+                val failures = collectForDbRuleFailures(conn, emptyList(), emptyList(), emptyList(), listOf(
+                    BookMove(PERI_MEGADIM_SOURCE_TITLE, "missing", "בדיקה/חדש"),
+                    BookMove("unrelated missing book", "בדיקה", "בדיקה/חדש"),
+                ), Logger.withTag("test"))
+                assertEquals(3, failures.size)
+                assertEquals(setOf(PERI_MEGADIM_MISHBEZOT_TITLE, PERI_MEGADIM_ESHEL_TITLE),
+                    failures.take(2).map { it.rule.substringAfter("'").substringBefore("'") }.toSet())
+                assertTrue(failures.last().message.contains("not found"))
+                conn.rollback()
+            } finally {
+                conn.rollback()
+                conn.autoCommit = true
+            }
+            assertEquals(before, conn.snapshot())
+        }
+    }
+
     private data class Fixture(
         val root: Path,
         val connection: Connection,
         val allocator: InMemoryIdAllocator,
         val bookId: Long,
         val baseId: Long,
+        val repository: SeforimRepository,
     )
 
     private fun Fixture.lineId(token: String): Long =
@@ -317,6 +483,7 @@ class SefariaPeriMegadimSplitTest {
             body(Fixture(root, conn, allocator,
                 conn.number("SELECT id FROM book WHERE title=?", PERI_MEGADIM_SOURCE_TITLE),
                 conn.number("SELECT id FROM book WHERE title='בסיס בדיקת הפיצול'"),
+                activeRepository,
             ))
         } finally {
             try {

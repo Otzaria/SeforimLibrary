@@ -88,7 +88,8 @@ internal fun collectForDbRuleFailures(
         section("book_renames.csv", bookRenames, { "'${it.first}' -> '${it.second}'" }) {
             renameBookTitle(conn, it.first, it.second, logger, checkRestoredQuoteTitles)
         }
-        section("book_moves.csv", bookMoves, { "'${it.name}': '${it.sourcePath}' -> '${it.destPath}'" }) {
+        val resolvedBookMoves = expandSplitBookMoves(conn, bookMoves)
+        section("book_moves.csv", resolvedBookMoves, { "'${it.name}': '${it.sourcePath}' -> '${it.destPath}'" }) {
             applyBookMove(conn, it, logger)
         }
         val unresolved = mergeConflicts.failures(conn, descriptionOverridesByPath)
@@ -133,7 +134,7 @@ fun main(args: Array<String>) {
     // generations/metadata file can therefore never pass this gate merely because
     // the rename/move subset was valid.
     val generations = loadGenerationRows(logger)
-    val bookInfoFields = loadBookInfo(logger)?.let { bookInfoExtensions(it, logger) }.orEmpty()
+    val bookInfoRecords = loadBookInfo(logger).orEmpty()
     val bulkMetadata = parseBulkMetadata(downloadRequiredForDbFile("all_metadata.json", logger))
     val descriptionOverrides = parseDescriptionOverrides(
         downloadRequiredForDbFile("sefaria_metadata_changes.csv", logger),
@@ -202,13 +203,14 @@ fun main(args: Array<String>) {
             check(replayFailures.isEmpty()) { "rename/move replay unexpectedly diverged on the validation copy" }
             lostCategories = libraryTrees?.let { (base, candidate) ->
                 findCategoriesLostWithLibraryFolders(
-                    conn, base, candidate, categoryRenames, bookRenames, categoryMoves, bookMoves,
+                    conn, base, candidate, categoryRenames, bookRenames, categoryMoves, expandSplitBookMoves(conn, bookMoves),
                 )
             }.orEmpty()
             applyGenerations(conn, generations, logger, checkRestoredQuoteTitles)
             conn.commit()
         }
         val retitledBooks = DriverManager.getConnection("jdbc:sqlite:$tempDb").use(::loadRetitledBooks)
+        val bookInfoFields = bookInfoExtensions(bookInfoRecords, logger, retitledBooks)
         runBlocking {
             val driver = JdbcSqliteDriver("jdbc:sqlite:$tempDb")
             val repository = SeforimRepository(tempDb.toString(), driver)

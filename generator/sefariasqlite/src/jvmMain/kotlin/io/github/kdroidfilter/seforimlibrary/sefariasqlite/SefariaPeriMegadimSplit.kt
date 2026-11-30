@@ -111,27 +111,10 @@ private fun splitPeriMegadimInTransaction(
     check(sources.size == 1) { "Ambiguous Peri Megadim source book" }
     val source = sources.single()
     val sourceId = source.long("id")
-    val stored = conn.splitRows("SELECT value FROM schema_meta WHERE key=?", PERI_MEGADIM_SPLIT_KEY)
-        .singleOrNull()?.get("value") as String?
+    val stored = loadVerifiedPeriMegadimSplit(conn)
     if (stored != null) {
-        val metadata = Json.parseToJsonElement(stored).jsonObject
-        val parts = metadata.getValue("parts").jsonArray
-        check(metadata.getValue("version").jsonPrimitive.int == 1 && parts.size == 2)
-        val retained = parts[0].jsonObject
-        val moved = parts[1].jsonObject
-        val result = PeriMegadimSplitResult(
-            metadata.getValue("sourceBookId").jsonPrimitive.long,
-            moved.getValue("bookId").jsonPrimitive.long,
-            moved.getValue("sourceStart").jsonPrimitive.int,
-            metadata.getValue("sourceLineCount").jsonPrimitive.int,
-            metadata.getValue("sourceLineIdsSha256").jsonPrimitive.content,
-            retained.getValue("lineIdsSha256").jsonPrimitive.content,
-            moved.getValue("lineIdsSha256").jsonPrimitive.content,
-            alreadyApplied = true,
-        )
-        check(result.sourceBookId == sourceId && result.eshelBookId != sourceId)
-        check(retained.getValue("bookId").jsonPrimitive.long == sourceId)
-        check(Json.parseToJsonElement(result.metadata()) == metadata) { "Unknown Peri Megadim split metadata" }
+        val result = stored
+        check(result.sourceBookId == sourceId)
         validatePeriMegadimResult(conn, result)
         return result
     }
@@ -241,7 +224,40 @@ private fun splitPeriMegadimInTransaction(
     return result
 }
 
-private fun validatePeriMegadimResult(conn: Connection, result: PeriMegadimSplitResult) {
+/**
+ * Reads the versioned split only when both actual books still have the reviewed
+ * source identity and complete ordered line IDs. Later ForDB stages use this
+ * proof to inherit the old source row; a matching display name alone is not an
+ * alias. Databases released before the split keep their existing exact matching.
+ */
+internal fun loadVerifiedPeriMegadimSplit(conn: Connection): PeriMegadimSplitResult? {
+    if (conn.splitRows("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").isEmpty()) return null
+    val stored = conn.splitRows("SELECT value FROM schema_meta WHERE key=?", PERI_MEGADIM_SPLIT_KEY)
+        .singleOrNull()?.get("value") as String? ?: return null
+    val metadata = Json.parseToJsonElement(stored).jsonObject
+    val parts = metadata.getValue("parts").jsonArray
+    check(metadata.getValue("version").jsonPrimitive.int == 1 && parts.size == 2)
+    val retained = parts[0].jsonObject
+    val moved = parts[1].jsonObject
+    val result = PeriMegadimSplitResult(
+        metadata.getValue("sourceBookId").jsonPrimitive.long,
+        moved.getValue("bookId").jsonPrimitive.long,
+        moved.getValue("sourceStart").jsonPrimitive.int,
+        metadata.getValue("sourceLineCount").jsonPrimitive.int,
+        metadata.getValue("sourceLineIdsSha256").jsonPrimitive.content,
+        retained.getValue("lineIdsSha256").jsonPrimitive.content,
+        moved.getValue("lineIdsSha256").jsonPrimitive.content,
+        alreadyApplied = true,
+    )
+    check(result.sourceBookId > 0 && result.eshelBookId > 0 && result.eshelBookId != result.sourceBookId)
+    check(result.eshelStart in 1 until result.originalLineCount)
+    check(retained.getValue("bookId").jsonPrimitive.long == result.sourceBookId)
+    check(Json.parseToJsonElement(result.metadata()) == metadata) { "Unknown Peri Megadim split metadata" }
+    validatePeriMegadimIdentity(conn, result)
+    return result
+}
+
+private fun validatePeriMegadimIdentity(conn: Connection, result: PeriMegadimSplitResult) {
     checkDenseLines(conn, result.sourceBookId, result.eshelStart)
     checkDenseLines(conn, result.eshelBookId, result.eshelLineCount)
     val retainedIds = conn.periMegadimLineIds(result.sourceBookId)
@@ -255,9 +271,19 @@ private fun validatePeriMegadimResult(conn: Connection, result: PeriMegadimSplit
         Triple(result.sourceBookId, PERI_MEGADIM_MISHBEZOT_TITLE, result.eshelStart),
         Triple(result.eshelBookId, PERI_MEGADIM_ESHEL_TITLE, result.eshelLineCount),
     )) {
-        val book = conn.splitRows("SELECT title,totalLines FROM book WHERE id=?", id).single()
+        val book = conn.splitRows(
+            "SELECT b.title,b.totalLines,b.heRef,s.name AS sourceName FROM book b JOIN source s ON s.id=b.sourceId WHERE b.id=?", id,
+        ).single()
         check(book["title"] == title && book.long("totalLines") == count.toLong())
+        check(book["sourceName"] == "Sefaria" && book["heRef"] ==
+            if (id == result.sourceBookId) PERI_MEGADIM_SOURCE_TITLE else "$PERI_MEGADIM_SOURCE_TITLE, אשל אברהם") {
+            "Peri Megadim split no longer identifies the reviewed Sefaria books"
+        }
     }
+}
+
+private fun validatePeriMegadimResult(conn: Connection, result: PeriMegadimSplitResult) {
+    validatePeriMegadimIdentity(conn, result)
     check(conn.scalarLong(
         "SELECT COUNT(*) AS n FROM link k JOIN line a ON a.id=k.sourceLineId JOIN line z ON z.id=k.targetLineId " +
             "WHERE (k.sourceBookId IN (?,?) OR k.targetBookId IN (?,?)) " +
