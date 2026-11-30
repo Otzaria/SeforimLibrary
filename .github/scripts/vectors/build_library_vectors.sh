@@ -126,7 +126,7 @@ if [ -n "$RESUME" ]; then
   if [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = meivin-qa491-complete-notes-onnx ]; then
     [[ "$MODE" = dry-run || "$MODE" = base ]] || { echo "::error::complete-notes recovery supports dry-run or base"; exit 64; }
   else
-    [ "$MODE" = base ] && [ "${#NAMES[@]}" -eq 1 ] && [[ "${NAMES[0]}" = pardesqa491-windows-onnx || "${NAMES[0]}" = berel-qa387-windows-onnx ]] \
+    [ "$MODE" = base ] && [ "${#NAMES[@]}" -eq 1 ] && [[ "${NAMES[0]}" = pardesqa491-windows-onnx || "${NAMES[0]}" = berel-qa387-windows-onnx || "${NAMES[0]}" = daas-p256-windows-onnx ]] \
       || { echo "::error::--resume supports compact Pardes/BEREL in mode base, or complete-notes in dry-run/base"; exit 64; }
   fi
 fi
@@ -289,7 +289,7 @@ if [ "$MODE" != dry-run ]; then
   echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
   echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
 fi
-if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* || " ${NAMES[*]} " == *" berel-qa387-windows-onnx "* ]] \
+if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* || " ${NAMES[*]} " == *" berel-qa387-windows-onnx "* || " ${NAMES[*]} " == *" daas-p256-windows-onnx "* ]] \
   && [ -d "$WORK" ] && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   [ -n "$RESUME" ] || die "retained candidate vector work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
 fi
@@ -301,10 +301,11 @@ if [ -n "$RESUME" ]; then
   select_model_profile "${NAMES[0]}"
   REPLAN=""
   recovery_helper=resume_compact.py; recovery_args=()
-  if [ "${NAMES[0]}" = berel-qa387-windows-onnx ]; then
+  if [[ "${NAMES[0]}" = berel-qa387-windows-onnx || "${NAMES[0]}" = daas-p256-windows-onnx ]]; then
     recovery_helper=resume_berel.py; recovery_args=(--inputs-receipt-sha "${MODEL_INPUTS_RECEIPT_SHA256:-}" --cli "$CLI")
     [ -f "$WORK/${NAMES[0]}/plan/plan-manifest.json" ] || REPLAN=1
   fi
+  if [ "${NAMES[0]}" = daas-p256-windows-onnx ]; then recovery_helper=resume_daas.py; fi
   if [ -n "$COMPLETE_NOTES" ]; then recovery_helper=resume_complete_notes.py; recovery_args=(--cli "$CLI"); fi
   recovery_receipt=$("$PY" "$HERE/$recovery_helper" --work "$WORK" --tag "$TAG" \
     --model "$STATE/bin/families/${NAMES[0]}/model.json" --package "$PASSAGE_PACKAGE_CHECKSUM" \
@@ -312,7 +313,7 @@ if [ -n "$RESUME" ]; then
     ${recovery_args[@]+"${recovery_args[@]}"})
   echo "$recovery_receipt"
   BEREL_IMPORTED_RECOVERY=""
-  if [ "$recovery_helper" = resume_berel.py ] && jq -e '.status == "VERIFIED_BEREL_IMPORTED_RESUME"' <<< "$recovery_receipt" >/dev/null; then
+  if [[ "$recovery_helper" = resume_berel.py || "$recovery_helper" = resume_daas.py ]] && jq -e '.status == "VERIFIED_BEREL_IMPORTED_RESUME" or .status == "VERIFIED_DAAS_IMPORTED_RESUME"' <<< "$recovery_receipt" >/dev/null; then
     BEREL_IMPORTED_RECOVERY=1
   fi
   select_model_profile ""
@@ -715,11 +716,11 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
   local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor
   local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY="" RELEASE_FILES_DIR=""
-  if [ -n "$RESUME" ] && { [ "$name" = meivin-qa491-complete-notes-onnx ] || { [ "$name" = berel-qa387-windows-onnx ] && [ -n "${BEREL_IMPORTED_RECOVERY:-}" ]; }; }; then
+  if [ -n "$RESUME" ] && { [ "$name" = meivin-qa491-complete-notes-onnx ] || { [[ "$name" = berel-qa387-windows-onnx || "$name" = daas-p256-windows-onnx ]] && [ -n "${BEREL_IMPORTED_RECOVERY:-}" ]; }; }; then
     COMPLETE_RECOVERY=1; RETAINED_PLAN=$FW/plan
     # A failed assembly remains available byte-for-byte. Every recovery gets
     # its own fresh i8 output directory and reports.
-    if [ "$name" = berel-qa387-windows-onnx ] && [ -n "${VECTORS_RECOVERY_ROOT:-}" ]; then
+    if [[ "$name" = berel-qa387-windows-onnx || "$name" = daas-p256-windows-onnx ]] && [ -n "${VECTORS_RECOVERY_ROOT:-}" ]; then
       # An opt-in ext4 scratch tree avoids slow mmap over WSL's Windows drive bridge.
       # Keep two full segments plus at least17GiB physical C headroom; downloads stayD.
       local segment_bytes free_kb required
@@ -794,7 +795,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
         --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" --plan "$PLAN"
         --cache "$STATE/model-cache" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --graph "$MODEL_GRAPH"
         --remote-graph "${MODEL_REMOTE_GRAPH:-}" --token-env OTZARIA_HF_TOKEN)
-      if [ "$name" = berel-qa387-windows-onnx ] && [[ "${MODEL_DEVICE:-cuda}" = cuda* ]]; then
+      if [[ "$name" = berel-qa387-windows-onnx || "$name" = daas-p256-windows-onnx ]] && [[ "${MODEL_DEVICE:-cuda}" = cuda* ]]; then
         # Keep the atomic window size and every per-shard GPU parity gate. One process
         # retains the model/tokenizer and immutable CPU reference vectors between windows.
         # The recovery helper above verified every retained manifest before it can be skipped.
@@ -839,7 +840,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
       else
         skip=0; n=0
         while [ "$skip" -lt "$TO_EMBED" ]; do
-          if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ]; then need_free_space; fi
+          if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ] || [ "$name" = daas-p256-windows-onnx ]; then need_free_space; fi
           shard="$FW/shards/$(printf 's%03d' "$n")"
           if [ -n "$RESUME" ] && [ -f "$shard/shard-manifest.json" ]; then
             echo "resume: keeping verified shard $(basename "$shard") ($skip onward), no inference"
@@ -853,12 +854,12 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     fi
     endgroup
     group "4 warehouse ($name): add the shards, held to the plan"
-    if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ]; then need_free_space; fi
+    if [ "$name" = pardesqa491-windows-onnx ] || [ "$name" = berel-qa387-windows-onnx ] || [ "$name" = daas-p256-windows-onnx ]; then need_free_space; fi
     CREATE=()
     [ -z "$FRESH" ] || CREATE=(--create --model "$FAMILY" --passage-quantization "$PASSAGE_QUANTIZATION")
     "$CLI" warehouse-add --warehouse "$WAREHOUSE" ${CREATE[@]+"${CREATE[@]}"} --plan "$PLAN" --shards "$FW/shards"
     # Keep compact shards even after import; a recovery must never destroy completed work.
-    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx ]] || rm -rf "$FW/shards"
+    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx || "$name" = daas-p256-windows-onnx ]] || rm -rf "$FW/shards"
     endgroup
   fi
 
@@ -933,7 +934,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
 
   if [ "$MODE" = dry-run ]; then
     # Kept for inspection: the plan, the release, the files and the logs; the rest (the validator's set) goes.
-    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx ]] || find "$FW" -mindepth 1 -maxdepth 1 ! -name plan ! -name release ! -name files ! -name '*.log' ! -name rotation.bin -exec rm -rf {} +
+    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx || "$name" = daas-p256-windows-onnx ]] || find "$FW" -mindepth 1 -maxdepth 1 ! -name plan ! -name release ! -name files ! -name '*.log' ! -name rotation.bin -exec rm -rf {} +
     echo "dry run: built and verified $STEM ($name); nothing published, the ledger is not persisted; $(du -sh "$FW" | cut -f1) kept in $FW"
     return 0
   fi
@@ -1081,7 +1082,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     fi
     endgroup
   fi
-  [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx ]] || rm -rf "$FW"
+  [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx || "$name" = berel-qa387-windows-onnx || "$name" = daas-p256-windows-onnx ]] || rm -rf "$FW"
 }
 
 PUBLISHED=()
@@ -1096,7 +1097,7 @@ for i in "${!NAMES[@]}"; do
   fi
   [ "$MODE" = dry-run ] || PUBLISHED+=("${PREFIXES[$i]}-$TAG")
 done
-if [ "${LIBRARY_VECTORS_DRAFT:-false}" = true ] || [ "$MODE" = dry-run ] || [ -n "$COMPLETE_NOTES" ] || [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* || " ${NAMES[*]} " == *" berel-qa387-windows-onnx "* ]]; then
+if [ "${LIBRARY_VECTORS_DRAFT:-false}" = true ] || [ "$MODE" = dry-run ] || [ -n "$COMPLETE_NOTES" ] || [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* || " ${NAMES[*]} " == *" berel-qa387-windows-onnx "* || " ${NAMES[*]} " == *" daas-p256-windows-onnx "* ]]; then
   echo "work directory kept: $WORK"
 else
   rm -rf "$WORK"

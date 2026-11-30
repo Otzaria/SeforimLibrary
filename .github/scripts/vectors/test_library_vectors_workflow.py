@@ -97,6 +97,7 @@ CHUNKING_IDENTITY = {"meivin-round2-onnx": 2685558872390372738, "meivin-round2-w
 CHUNKING_IDENTITY.update({"meivin-qa491-onnx": 2685558872390372738, "meivin-qa491-windows-onnx": 320260894818558297})
 CHUNKING_IDENTITY["berel-qa387-windows-onnx"] = 14986947946731269408
 CHUNKING_IDENTITY["pardesqa491-windows-onnx"] = 13334152532150206612
+CHUNKING_IDENTITY["daas-p256-windows-onnx"] = 5649720201833056504
 CHUNKING_IDENTITY["meivin-qa491-complete-notes-onnx"] = 12470596585207933847
 
 
@@ -216,7 +217,7 @@ class Workflow(unittest.TestCase):
 
     def test_only_manual_recovery_can_run_the_gate_on_the_local_runner(self):
         self.assertEqual(self.gate["runs-on"],
-                         "${{ github.event_name == 'workflow_dispatch' && (inputs.resume || inputs.family == 'berel-qa387-windows-onnx') && "
+                         "${{ github.event_name == 'workflow_dispatch' && (inputs.resume || inputs.family == 'berel-qa387-windows-onnx' || inputs.family == 'daas-p256-windows-onnx') && "
                          "fromJSON('[\"self-hosted\",\"otzaria-db\",\"amd-gpu\"]') || 'ubuntu-latest' }}")
         self.assertFalse(any("uses" in step for step in self.gate["steps"]))
         self.assertEqual(self.gate["timeout-minutes"], 5)
@@ -248,20 +249,20 @@ class Workflow(unittest.TestCase):
         for name, job in self.doc["jobs"].items():
             if name == "vectors":
                 self.assertEqual(job.get("timeout-minutes"),
-                                 "${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'berel-qa387-windows-onnx') && 4320 || 720 }}")
+                                 "${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'berel-qa387-windows-onnx' || inputs.family == 'daas-p256-windows-onnx') && 4320 || 720 }}")
             else:
                 self.assertIsInstance(job.get("timeout-minutes"), int, name)
 
     def test_the_workflow_is_thin_and_the_driver_does_the_work(self):
         runs = [s for s in self.job["steps"] if "run" in s]
-        self.assertEqual(len(runs), 4)
+        self.assertEqual(len(runs), 5)
         receipt = next(s for s in self.job["steps"] if s.get("name") == "Record persistent BEREL run completion")
         self.assertIn("always()", receipt["if"])
         self.assertIn("workflow-receipts", receipt["run"])
         self.assertNotIn("GH_TOKEN", receipt["run"])
         # a changed pin is built on the machine before the driver's preflight checks it
         self.assertIn("bash .github/scripts/vectors/bootstrap_runner.sh", runs[0]["run"])
-        self.assertIn("bash .github/scripts/vectors/build_library_vectors.sh", runs[2]["run"])
+        self.assertIn("bash .github/scripts/vectors/build_library_vectors.sh", runs[3]["run"])
         self.assertTrue(DRIVER.exists() and os.access(DRIVER, os.X_OK))
 
     def test_untrusted_values_never_reach_the_shell_as_expressions(self):
@@ -275,7 +276,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(env["OTZARIA_HF_TOKEN"], "${{ secrets.OTZARIA_HF_TOKEN }}")
 
     def test_a_publish_is_a_prerelease_unless_the_repository_says_otherwise(self):
-        self.assertEqual(self.job["env"]["LIBRARY_VECTORS_PRERELEASE"], "${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}")
+        self.assertEqual(self.job["env"]["LIBRARY_VECTORS_PRERELEASE"], "${{ inputs.family == 'daas-p256-windows-onnx' && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}")
 
     def test_a_prerelease_stays_out_of_the_release_manifest_and_the_history(self):
         # Why the default is a prerelease: every published release that is not one starts
@@ -338,7 +339,7 @@ printf '%s %s %s %s %s\\n' "$PASSAGE_PACKAGE_CHECKSUM" "$QUERY_GRAPH" "$MODEL_RE
     def test_the_family_released_applications_install_is_built_first_under_its_own_tag(self):
         self.assertEqual(CONFIGURED_FAMILIES, [("meivin-qa491-onnx", "vectors-qa491"),
                                     ("meivin-qa491-windows-onnx", "vectors-qa491-windows")])
-        self.assertEqual(OPT_IN_FAMILIES, [("pardesqa491-windows-onnx", "vectors-pardesqa491-windows"), ("berel-qa387-windows-onnx", "vectors-berel-qa387-windows")])
+        self.assertEqual(OPT_IN_FAMILIES, [("pardesqa491-windows-onnx", "vectors-pardesqa491-windows"), ("berel-qa387-windows-onnx", "vectors-berel-qa387-windows"), ("daas-p256-windows-onnx", "vectors-daas-p256-windows")])
         self.assertEqual(len({name for name, _ in CONFIGURED_FAMILIES}), len(CONFIGURED_FAMILIES))
         for _, prefix in CONFIGURED_FAMILIES[1:]:
             self.assertIsNone(re.match(r"^v(\d+)-", f"{prefix}-{TAG}"))
@@ -2591,7 +2592,7 @@ if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <des
   url=${@: -2:1}; dest=${@: -1}
   mkdir -p "$dest"
   case "$url" in *otzaria-semantic-search*)
-    for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx berel-qa387-windows-onnx; do
+    for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx berel-qa387-windows-onnx daas-p256-windows-onnx; do
       mkdir -p "$dest/config/models/$family"
       echo "{\"family_id\":\"$family\"}" > "$dest/config/models/$family/model.json"
       echo '{"chunking_version":1}' > "$dest/config/models/$family/chunking.json"

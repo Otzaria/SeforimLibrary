@@ -83,7 +83,7 @@ def parse_args(argv=None):
                     help=f"texts in the parity certificate, golden texts included (at least {vector_shard.PARITY_MIN_SAMPLES})")
     ap.add_argument("--parity-procs", type=int, default=0,
                     help="ONNX Runtime reference processes (0: automatic; BEREL at most 4, other models at most 16)")
-    ap.add_argument("--model-kind", default="meivin", choices=("meivin", "pardesqa491", "berelqa387"))
+    ap.add_argument("--model-kind", default="meivin", choices=("meivin", "pardesqa491", "berelqa387", "daasp256"))
     ap.add_argument("--cpu-procs", type=int, default=8, help="persistent exact ONNX CPU processes for compact Pardes")
     ap.add_argument("--cpu-threads", type=int, default=2, help="intra-op threads per exact ONNX CPU process")
     ap.add_argument("--audit-tokens", action="store_true",
@@ -103,7 +103,7 @@ def parse_args(argv=None):
         ap.error("--chunk, --token-budget and --max-batch must be positive; --parity-procs cannot be negative")
     if a.shard_jobs is not None and (a.skip != 0 or a.take is not None or a.model_kind == "pardesqa491"):
         ap.error("--shard-jobs supplies its own windows and is supported by the GPU worker only")
-    if a.model_kind == "berelqa387" and a.parity_procs == 0:
+    if a.model_kind in ("berelqa387", "daasp256") and a.parity_procs == 0:
         # Each ORT process loads the large graph independently: BEREL's word
         # table alone is 375 MiB. This reference is now computed only once per
         # session, so bound peak memory instead of creating up to 16 copies.
@@ -170,7 +170,7 @@ def main(argv=None) -> int:
     a = parse_args(argv)
     t0 = time.monotonic()
     sources = ("plan_reader.py", "vector_shard.py", "embed_worker.py", "gpu_autotune.py",
-               "worker_session.py", "reference.py", "torch_bert.py", "torch_berel.py", "model_package.py")
+               "worker_session.py", "reference.py", "torch_bert.py", "torch_berel.py", "torch_daas.py", "model_package.py")
     # Snapshot before importing/loading the backend or running qualification:
     # an overlay during that work must not mislabel old code with new hashes.
     inputs = worker_session.ImmutableInputs([a.plan / vector_shard.EMBED_PLAN_FILE,
@@ -222,17 +222,23 @@ def main(argv=None) -> int:
     import reference
     import torch_bert
     torch.backends.cuda.matmul.allow_tf32 = False
-    cap = 512 if a.model_kind == "berelqa387" else MAX_TOKENS
-    if a.model_kind == "berelqa387":
+    cap = 512 if a.model_kind in ("berelqa387", "daasp256") else MAX_TOKENS
+    if a.model_kind in ("berelqa387", "daasp256"):
         # This large immutable plan is verified once while building the seek
         # index. Keep all per-record checks and the same 1,000 parity samples.
         os.environ["OTZARIA_INDEXED_PLAN_READS"] = "1"
     tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), cap)
-    if a.model_kind == "berelqa387":
-        if plan["model"]["family_id"] != "otzaria/BEREL-QA387-native768":
-            raise vector_shard.ContractError("BEREL requires its isolated native768 family")
-        import torch_berel
-        model = torch_berel.create(graph, mode=a.mode, device=a.device)
+    if a.model_kind in ("berelqa387", "daasp256"):
+        if a.model_kind == "daasp256":
+            if plan["model"]["family_id"] != "otzaria/Daas-P256-v1":
+                raise vector_shard.ContractError("Daas requires its isolated P256 family")
+            import torch_daas
+            model=torch_daas.create(graph,mode=a.mode,device=a.device)
+        else:
+            if plan["model"]["family_id"] != "otzaria/BEREL-QA387-native768":
+                raise vector_shard.ContractError("BEREL requires its isolated native768 family")
+            import torch_berel
+            model = torch_berel.create(graph, mode=a.mode, device=a.device)
     else:
         model = torch_bert.MeivinTorch(torch_bert.load_weights(graph), mode=a.mode, device=a.device)
     model_package.check_family(root, a.graph, plan["model"], package, model.dim, POOLING, cap)
@@ -255,7 +261,7 @@ def main(argv=None) -> int:
 
     cpu_reference = worker_session.CpuReference(load_reference, len(sample_ids), model.dim, inputs)
     tuning = None
-    if a.model_kind == "berelqa387" and a.device.startswith("cuda"):
+    if a.model_kind in ("berelqa387", "daasp256") and a.device.startswith("cuda"):
         import gpu_autotune
         tune_ids, tune_reference = sample_ids, cpu_reference
         if len(sample_ids) != 1000:
@@ -279,7 +285,7 @@ def main(argv=None) -> int:
               "device": (torch.cuda.get_device_name(0) if on_gpu else "cpu"),
               "ep": ("rocm" if getattr(torch.version, "hip", None) else "cuda") if on_gpu else "cpu",
               "mode": f"torch-{a.mode}", "model_kind": a.model_kind}
-    if a.model_kind == "berelqa387":
+    if a.model_kind in ("berelqa387", "daasp256"):
         worker.update(version="1.4", plan_reader="sha256-verified-sparse-jsonl-v1",
                       plan_reader_sha256=source_sha256["plan_reader.py"],
                       reader_source_sha256=source_sha256)
