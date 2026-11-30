@@ -308,18 +308,14 @@ The plugin loader experiment used 10,000 synthetic documents, two segments, debu
 
 ## 8. Tests and evidence to attach to the PR
 
-The change-scoped [vectors-performance-ci.yml](../../workflows/vectors-performance-ci.yml) runs on hosted runners with read-only repository permissions. Python 3.12 uses exact NumPy/ONNX/ORT/tokenizer pins and a CPU PyTorch 2.9.1 wheel; it discovers every `test_*.py` in this directory and fails on zero tests, skips or failures. This exercises real small ONNX/PyTorch contracts without claiming ROCm qualification. Rust CI applies the exact patches to clean pinned sources, runs mock semantic/distribution tests, and checks production feature builds with bounded Cargo jobs.
+The change-scoped [vectors-performance-ci.yml](../../workflows/vectors-performance-ci.yml) runs on hosted runners with read-only repository permissions. Python 3.12 uses exact NumPy/ONNX/ORT/tokenizer pins and a CPU PyTorch 2.9.1 wheel. The guarded, file-backed [run_test_suites.py](run_test_suites.py) entry point discovers every `test_*.py` in this directory, verifies that all discovered tests ran, and fails on zero tests, skips, errors or failures. Its `FINAL_GATE` JSON reports overall and per-class test counts and timings. The file entry and `if __name__ == "__main__"` guard are required by the real ONNX tests' multiprocessing spawn path; do not substitute inline discovery from standard input. This exercises real small ONNX/PyTorch contracts without claiming ROCm qualification. Rust CI applies the exact patches to clean pinned sources, runs mock semantic/distribution tests, and checks production feature builds with bounded Cargo jobs.
+
+Only this test workflow cancels superseded checks with `cancel-in-progress: true`. The production vector workflow retains `cancel-in-progress: false`, `queue: max` and its state lock; test cancellation does not change paid-build recovery or publication semantics.
 
 For local numerical testing, use an environment containing the same test dependencies plus PyYAML and zstd. A minimal system Python may skip optional numerical tests; that is not equivalent to the strict CI gate.
 
 ```bash
-python - <<'PY'
-import unittest
-suite = unittest.defaultTestLoader.discover('.github/scripts/vectors', pattern='test_*.py')
-result = unittest.TextTestRunner(verbosity=2).run(suite)
-if not result.testsRun or result.skipped or not result.wasSuccessful():
-    raise SystemExit(1)
-PY
+python .github/scripts/vectors/run_test_suites.py
 
 CHECK_DIR=$(mktemp -d)
 bash .github/scripts/vectors/ci_dependencies.sh "$CHECK_DIR"

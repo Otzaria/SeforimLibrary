@@ -294,4 +294,3 @@ if __name__ == "__main__":
     except (vs.ContractError, OSError, ValueError, KeyError, TypeError) as error:
         print(f"shard recovery refused (committed work preserved): {error}", file=__import__("sys").stderr)
         raise SystemExit(2)
-

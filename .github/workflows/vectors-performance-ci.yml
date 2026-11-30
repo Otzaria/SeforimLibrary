@@ -21,6 +21,12 @@ on:
 permissions:
   contents: read
 
+# Superseded PR checks may stop; production vector publication uses its own
+# serialized, non-cancelling workflow and is never affected by this group.
+concurrency:
+  group: vectors-performance-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   pipeline:
     name: Real ONNX numerics and pipeline recovery
@@ -49,15 +55,7 @@ jobs:
             sudo apt-get install -y -qq zstd
           fi
       - name: Run every vector suite without numerical skips
-        run: |
-          python - <<'PY'
-          import sys, unittest
-          suite = unittest.defaultTestLoader.discover('.github/scripts/vectors', pattern='test_*.py')
-          result = unittest.TextTestRunner(verbosity=2).run(suite)
-          print(f'tests: vector pipeline {result.testsRun} run, {len(result.skipped)} skipped')
-          if not result.testsRun or result.skipped or not result.wasSuccessful():
-              raise SystemExit(1)
-          PY
+        run: python .github/scripts/vectors/run_test_suites.py
 
   rust:
     name: Patched Rust dependencies and production feature builds
@@ -73,7 +71,7 @@ jobs:
           rustup toolchain install 1.92.0 --profile minimal
           rustup override set 1.92.0
       # Keep downloaded sources rather than many GB of transient debug targets.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/cache

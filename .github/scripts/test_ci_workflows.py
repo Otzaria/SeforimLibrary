@@ -46,6 +46,7 @@ RUN_CEILING = 19000
 # an action below one of these. Read off each action's own action.yml
 # (`runs.using`) at the major tag on 2026-09-08, not from memory.
 NODE24_MAJOR = {
+    "actions/cache": 5,
     "actions/checkout": 5,
     "actions/download-artifact": 7,
     "actions/setup-java": 5,
@@ -261,6 +262,10 @@ class CiWorkflowTest(unittest.TestCase):
     def test_vector_numerical_ci_is_hosted_read_only_and_scoped_to_pipeline_changes(self):
         doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
         self.assertEqual(doc["permissions"], {"contents": "read"})
+        self.assertEqual(doc["concurrency"], {"group": "vectors-performance-${{ github.ref }}", "cancel-in-progress": True})
+        production = yaml.safe_load((WORKFLOWS / "build-library-vectors.yml").read_text())
+        self.assertFalse(production["jobs"]["vectors"]["concurrency"]["cancel-in-progress"])
+        self.assertNotEqual(doc["concurrency"]["group"], production["jobs"]["vectors"]["concurrency"]["group"])
         for trigger in ("push", "pull_request"):
             self.assertEqual(doc[True][trigger]["branches"], [TRUNK])
             paths = doc[True][trigger]["paths"]
@@ -349,12 +354,23 @@ class CiWorkflowTest(unittest.TestCase):
     def test_vector_discovery_gate_really_refuses_skips_failures_and_zero_tests(self):
         doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
         body = named_step(doc, "Run every vector suite without numerical skips")["run"]
-        self.assertIn("discover('.github/scripts/vectors', pattern='test_*.py')", body)
+        self.assertEqual(body.strip(), "python .github/scripts/vectors/run_test_suites.py")
+        runner = Path(__file__).parent / "vectors/run_test_suites.py"
         cases = {
             "pass": ("def test_ok(self): self.assertEqual(2 + 2, 4)", 0),
             "skip": ("@unittest.skip('dependency missing')\n    def test_skip(self): pass", 1),
             "failure": ("def test_failure(self): self.fail('broken contract')", 1),
             "empty": (None, 1),
+            "spawn": ("def test_spawn(self):\n"
+                      "        child = multiprocessing.get_context('spawn').Process(target=os.getpid)\n"
+                      "        try:\n"
+                      "            child.start()\n"
+                      "            child.join(5)\n"
+                      "            self.assertFalse(child.is_alive())\n"
+                      "            self.assertEqual(child.exitcode, 0)\n"
+                      "        finally:\n"
+                      "            if child.is_alive(): child.terminate(); child.join(1)", 0),
+            "unrun": ("def run(self, result=None): return result\n    def test_not_executed(self): pass", 1),
         }
         with tempfile.TemporaryDirectory() as tmp:
             for case, (method, expected) in cases.items():
@@ -364,15 +380,19 @@ class CiWorkflowTest(unittest.TestCase):
                     suites.mkdir(parents=True)
                     if method is not None:
                         (suites / "test_fixture.py").write_text(
-                            "import unittest\nclass Fixture(unittest.TestCase):\n    " + method + "\n")
-                    # Execute the real workflow gate; only point the shell's
-                    # `python` command at the interpreter running this suite.
-                    body_for_test = body.replace("python - <<'PY'", "\"$FIXTURE_PYTHON\" - <<'PY'", 1)
-                    result = subprocess.run(["bash", "-c", body_for_test], cwd=root,
-                                            env={**os.environ, "FIXTURE_PYTHON": sys.executable},
-                                            capture_output=True, text=True)
+                            "import multiprocessing, os, unittest\nclass Fixture(unittest.TestCase):\n    " + method + "\n")
+                    # Execute the actual guarded file, so a spawned child can
+                    # import __main__ without <stdin> or recursive discovery.
+                    result = subprocess.run([sys.executable, str(runner), str(suites), "--verbosity", "0"],
+                                            cwd=root, capture_output=True, text=True, timeout=15)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
                     self.assertIn("tests: vector pipeline", result.stdout)
+                    final = [line for line in result.stdout.splitlines() if line.startswith("FINAL_GATE ")]
+                    self.assertEqual(len(final), 1, result.stdout)
+                    summary = json.loads(final[0].removeprefix("FINAL_GATE "))
+                    self.assertEqual(summary["discovered"], 0 if case == "empty" else 1)
+                    self.assertEqual(summary["tests"], 0 if case in ("empty", "unrun") else 1)
+                    self.assertEqual(summary["skipped"], int(case == "skip"))
 
     def test_vector_rust_ci_tests_patched_sources_and_real_production_feature_sets(self):
         doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))

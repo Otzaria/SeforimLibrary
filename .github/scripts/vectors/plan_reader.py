@@ -150,4 +150,3 @@ def read_positions(plan_dir, manifest, positions):
     if _signature(source) != index["source"]:
         raise ValueError("embedding plan changed while reading indexed samples")
     return out
-

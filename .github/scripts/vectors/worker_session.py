@@ -173,4 +173,3 @@ class Progress:
 
     def commit(self, records):
         self.committed += records
-
