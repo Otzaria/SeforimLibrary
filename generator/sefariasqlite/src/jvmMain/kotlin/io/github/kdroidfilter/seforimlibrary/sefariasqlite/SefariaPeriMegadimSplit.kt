@@ -120,7 +120,7 @@ private fun splitPeriMegadimInTransaction(
         )
         check(result.sourceBookId == sourceId && result.eshelBookId != sourceId)
         check(retained.getValue("bookId").jsonPrimitive.long == sourceId)
-        check(result.metadata() == stored) { "Unknown Peri Megadim split metadata" }
+        check(Json.parseToJsonElement(result.metadata()) == metadata) { "Unknown Peri Megadim split metadata" }
         validatePeriMegadimResult(conn, result)
         return result
     }
@@ -156,6 +156,9 @@ private fun splitPeriMegadimInTransaction(
     }
     check(conn.scalarLong("SELECT COUNT(*) AS n FROM line_ref WHERE bookId=?", sourceId) == 0L) {
         "Peri Megadim split must precede line-ref indexing"
+    }
+    check(conn.scalarLong("SELECT COUNT(*) AS n FROM line_dh WHERE bookId=?", sourceId) == 0L) {
+        "Peri Megadim split must precede dibbur-hamatchil indexing"
     }
     val eshelPrefix = "$PERI_MEGADIM_SOURCE_TITLE, אשל אברהם"
     val references = conn.splitRows(
@@ -197,6 +200,7 @@ private fun splitPeriMegadimInTransaction(
     // A previous default selected the whole commentary; keep both separated parts.
     conn.copySplitRows("default_commentator", "commentatorBookId", sourceId, mapOf("commentatorBookId" to eshelId))
     conn.copySplitRows("default_targum", "targumBookId", sourceId, mapOf("targumBookId" to eshelId))
+    conn.copySplitRows("book_base_text", "baseBookId", sourceId, mapOf("baseBookId" to eshelId))
 
     conn.splitExecute("UPDATE line SET bookId=?, lineIndex=lineIndex-? WHERE bookId=? AND lineIndex>=?", eshelId, start, sourceId, start)
     conn.splitExecute("UPDATE tocEntry SET bookId=?, level=level-1 WHERE bookId=? AND lineId IN (SELECT id FROM line WHERE bookId=?)", eshelId, sourceId, eshelId)
@@ -235,6 +239,27 @@ private fun validatePeriMegadimResult(conn: Connection, result: PeriMegadimSplit
             "AND (k.sourceBookId<>a.bookId OR k.targetBookId<>z.bookId OR k.targetLineIndex<>z.lineIndex)",
         result.sourceBookId, result.eshelBookId, result.sourceBookId, result.eshelBookId,
     ) == 0L) { "Peri Megadim links disagree with their preserved line targets" }
+    check(conn.scalarLong(
+        "SELECT COUNT(*) AS n FROM link_range r JOIN line z ON z.id=r.endLineId " +
+            "WHERE z.bookId IN (?,?) AND r.endLineIndex<>z.lineIndex",
+        result.sourceBookId, result.eshelBookId,
+    ) == 0L) { "Peri Megadim range ends disagree with their preserved line targets" }
+    check(conn.scalarLong(
+        "SELECT COUNT(*) AS n FROM tocEntry t JOIN line l ON l.id=t.lineId " +
+            "LEFT JOIN tocEntry p ON p.id=t.parentId WHERE t.bookId IN (?,?) " +
+            "AND (t.bookId<>l.bookId OR (p.id IS NOT NULL AND p.bookId<>t.bookId))",
+        result.sourceBookId, result.eshelBookId,
+    ) == 0L) { "Peri Megadim TOC still points across the split" }
+    check(conn.scalarLong(
+        "SELECT COUNT(*) AS n FROM line_toc m JOIN line l ON l.id=m.lineId " +
+            "JOIN tocEntry t ON t.id=m.tocEntryId WHERE l.bookId IN (?,?) AND l.bookId<>t.bookId",
+        result.sourceBookId, result.eshelBookId,
+    ) == 0L) { "Peri Megadim line-to-TOC ownership changed" }
+    check(conn.scalarLong(
+        "SELECT COUNT(*) AS n FROM version_line v JOIN book_version b ON b.id=v.versionId " +
+            "JOIN line l ON l.id=v.lineId WHERE l.bookId IN (?,?) AND b.bookId<>l.bookId",
+        result.sourceBookId, result.eshelBookId,
+    ) == 0L) { "Peri Megadim edition text still belongs to the unsplit book" }
     check(conn.splitRows("PRAGMA foreign_key_check").isEmpty()) { "Peri Megadim split broke a foreign key" }
 }
 

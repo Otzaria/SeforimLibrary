@@ -14,6 +14,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.sql.DriverManager
 
 /**
  * One-step conversion: Sefaria export -> SQLite (direct import, sans Otzaria intermédiaire).
@@ -130,6 +131,18 @@ fun main(args: Array<String>) = runBlocking {
             logger.i { "Persisting in-memory DB to $persistDbPath via VACUUM INTO..." }
             repository.executeRawQuery("VACUUM INTO '$escaped'")
             logger.i { "In-memory DB persisted to $persistDbPath" }
+        }
+
+        // Keep the complete source's allocator keys and imported link identities.
+        // Only persisted ownership/indices change; this must precede both the
+        // allocator snapshot and the later metadata/reference-index stages.
+        DriverManager.getConnection("jdbc:sqlite:$persistedDbPath").use { connection ->
+            splitPeriMegadimOrachChayim(connection, allocator)?.let { split ->
+                logger.i {
+                    "Peri Megadim split: ${split.sourceBookId} retains ${split.eshelStart} lines; " +
+                        "${split.eshelBookId} receives ${split.eshelLineCount} existing lines"
+                }
+            }
         }
 
         // Machine-checkable per-type link-import metrics, written as a sibling of
