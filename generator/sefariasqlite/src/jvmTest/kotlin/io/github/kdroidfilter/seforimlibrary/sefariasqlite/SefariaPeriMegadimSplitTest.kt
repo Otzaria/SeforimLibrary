@@ -50,6 +50,10 @@ class SefariaPeriMegadimSplitTest {
             assertEquals(immutable, conn.immutableRows())
             assertEquals(oldLines.size, result.originalLineCount)
             assertTrue(result.eshelStart > 0)
+            val identityBytes = oldLines.joinToString("") { "${it[0]}\n" }.toByteArray(Charsets.UTF_8)
+            assertEquals(java.util.HexFormat.of().formatHex(
+                java.security.MessageDigest.getInstance("SHA-256").digest(identityBytes),
+            ), result.sourceLineIdsSha256)
             for (line in oldLines) {
                 val oldIndex = line[1]!!.toInt()
                 val moved = oldIndex >= result.eshelStart
@@ -265,6 +269,22 @@ class SefariaPeriMegadimSplitTest {
         }
     }
 
+    @Test
+    fun changedLineIdentityInTheMigrationRecordIsRejected() = runBlocking {
+        withImported { fixture ->
+            val result = assertNotNull(splitPeriMegadimOrachChayim(fixture.connection, fixture.allocator))
+            fixture.connection.execute(
+                "UPDATE schema_meta SET value=? WHERE key=?",
+                result.copy(sourceLineIdsSha256 = "0".repeat(64)).metadata(), PERI_MEGADIM_SPLIT_KEY,
+            )
+            val before = fixture.connection.snapshot()
+            assertFailsWith<IllegalStateException> {
+                splitPeriMegadimOrachChayim(fixture.connection, fixture.allocator)
+            }
+            assertEquals(before, fixture.connection.snapshot())
+        }
+    }
+
     private data class Fixture(
         val root: Path,
         val connection: Connection,
@@ -282,20 +302,26 @@ class SefariaPeriMegadimSplitTest {
         body: suspend (Fixture) -> Unit,
     ) {
         val root = Files.createTempDirectory("peri-megadim-split")
-        val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
-        SeforimDb.Schema.create(driver)
-        val repository = SeforimRepository(":memory:", driver)
+        var driver: JdbcSqliteDriver? = null
+        var repository: SeforimRepository? = null
         try {
+            val activeDriver = JdbcSqliteDriver("jdbc:sqlite::memory:")
+            driver = activeDriver
+            SeforimDb.Schema.create(activeDriver)
+            val activeRepository = SeforimRepository(":memory:", activeDriver)
+            repository = activeRepository
             writeBooks(root, versions)
             writeLinks(root)
-            SefariaDirectImporter(root, repository, allocator).import()
-            val conn = driver.getConnection()
+            SefariaDirectImporter(root, activeRepository, allocator).import()
+            val conn = activeDriver.getConnection()
             body(Fixture(root, conn, allocator,
                 conn.number("SELECT id FROM book WHERE title=?", PERI_MEGADIM_SOURCE_TITLE),
                 conn.number("SELECT id FROM book WHERE title='בסיס בדיקת הפיצול'"),
             ))
         } finally {
-            try { repository.close() } finally {
+            try {
+                if (repository != null) repository.close() else driver?.close()
+            } finally {
                 Files.walk(root).use { it.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) }
             }
         }

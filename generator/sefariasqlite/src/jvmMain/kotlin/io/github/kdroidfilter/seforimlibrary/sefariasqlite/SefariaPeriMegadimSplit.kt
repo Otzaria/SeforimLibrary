@@ -11,7 +11,9 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import java.security.MessageDigest
 import java.sql.Connection
+import java.util.HexFormat
 
 internal const val PERI_MEGADIM_SPLIT_KEY = "otzaria.book_split.peri_megadim_oc.v1"
 internal const val PERI_MEGADIM_SOURCE_TITLE = "פרי מגדים על אורח חיים"
@@ -33,6 +35,9 @@ internal data class PeriMegadimSplitResult(
     val eshelBookId: Long,
     val eshelStart: Int,
     val originalLineCount: Int,
+    val sourceLineIdsSha256: String,
+    val retainedLineIdsSha256: String,
+    val eshelLineIdsSha256: String,
     val alreadyApplied: Boolean,
 ) {
     val eshelLineCount: Int get() = originalLineCount - eshelStart
@@ -43,18 +48,21 @@ internal data class PeriMegadimSplitResult(
         put("sourceBookId", sourceBookId)
         put("sourceTitle", PERI_MEGADIM_SOURCE_TITLE)
         put("sourceLineCount", originalLineCount)
+        put("sourceLineIdsSha256", sourceLineIdsSha256)
         put("parts", buildJsonArray {
             add(buildJsonObject {
                 put("bookId", sourceBookId)
                 put("title", PERI_MEGADIM_MISHBEZOT_TITLE)
                 put("sourceStart", 0)
                 put("lineCount", eshelStart)
+                put("lineIdsSha256", retainedLineIdsSha256)
             })
             add(buildJsonObject {
                 put("bookId", eshelBookId)
                 put("title", PERI_MEGADIM_ESHEL_TITLE)
                 put("sourceStart", eshelStart)
                 put("lineCount", eshelLineCount)
+                put("lineIdsSha256", eshelLineIdsSha256)
             })
         })
     }.toString()
@@ -116,6 +124,9 @@ private fun splitPeriMegadimInTransaction(
             moved.getValue("bookId").jsonPrimitive.long,
             moved.getValue("sourceStart").jsonPrimitive.int,
             metadata.getValue("sourceLineCount").jsonPrimitive.int,
+            metadata.getValue("sourceLineIdsSha256").jsonPrimitive.content,
+            retained.getValue("lineIdsSha256").jsonPrimitive.content,
+            moved.getValue("lineIdsSha256").jsonPrimitive.content,
             alreadyApplied = true,
         )
         check(result.sourceBookId == sourceId && result.eshelBookId != sourceId)
@@ -185,7 +196,14 @@ private fun splitPeriMegadimInTransaction(
     check(conn.scalarLong("SELECT COUNT(*) AS n FROM book WHERE id=? OR title=?", eshelId, PERI_MEGADIM_ESHEL_TITLE) == 0L) {
         "Eshel Avraham destination already exists without a split record"
     }
-    val result = PeriMegadimSplitResult(sourceId, eshelId, start, originalCount, alreadyApplied = false)
+    val originalLineIds = conn.periMegadimLineIds(sourceId)
+    val result = PeriMegadimSplitResult(
+        sourceId, eshelId, start, originalCount,
+        lineIdsSha256(originalLineIds),
+        lineIdsSha256(originalLineIds.take(start)),
+        lineIdsSha256(originalLineIds.drop(start)),
+        alreadyApplied = false,
+    )
     conn.copySplitRows("book", "id", sourceId, mapOf(
         "id" to eshelId,
         "title" to PERI_MEGADIM_ESHEL_TITLE,
@@ -226,6 +244,13 @@ private fun splitPeriMegadimInTransaction(
 private fun validatePeriMegadimResult(conn: Connection, result: PeriMegadimSplitResult) {
     checkDenseLines(conn, result.sourceBookId, result.eshelStart)
     checkDenseLines(conn, result.eshelBookId, result.eshelLineCount)
+    val retainedIds = conn.periMegadimLineIds(result.sourceBookId)
+    val eshelIds = conn.periMegadimLineIds(result.eshelBookId)
+    check(lineIdsSha256(retainedIds) == result.retainedLineIdsSha256 &&
+        lineIdsSha256(eshelIds) == result.eshelLineIdsSha256 &&
+        lineIdsSha256(retainedIds + eshelIds) == result.sourceLineIdsSha256) {
+        "Peri Megadim split metadata no longer identifies the original ordered lines"
+    }
     for ((id, title, count) in listOf(
         Triple(result.sourceBookId, PERI_MEGADIM_MISHBEZOT_TITLE, result.eshelStart),
         Triple(result.eshelBookId, PERI_MEGADIM_ESHEL_TITLE, result.eshelLineCount),
@@ -261,6 +286,16 @@ private fun validatePeriMegadimResult(conn: Connection, result: PeriMegadimSplit
         result.sourceBookId, result.eshelBookId,
     ) == 0L) { "Peri Megadim edition text still belongs to the unsplit book" }
     check(conn.splitRows("PRAGMA foreign_key_check").isEmpty()) { "Peri Megadim split broke a foreign key" }
+}
+
+private fun Connection.periMegadimLineIds(bookId: Long): List<Long> =
+    splitRows("SELECT id FROM line WHERE bookId=? ORDER BY lineIndex", bookId).map { it.long("id") }
+
+// The reader uses exactly UTF-8 decimal IDs followed by one LF, including the last.
+private fun lineIdsSha256(ids: List<Long>): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    for (id in ids) digest.update("$id\n".toByteArray(Charsets.UTF_8))
+    return HexFormat.of().formatHex(digest.digest())
 }
 
 private fun checkDenseLines(conn: Connection, bookId: Long, expected: Int) {
