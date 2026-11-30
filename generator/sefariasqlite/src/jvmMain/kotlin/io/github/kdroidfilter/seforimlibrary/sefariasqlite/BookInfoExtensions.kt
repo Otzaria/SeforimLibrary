@@ -151,7 +151,10 @@ internal suspend fun applyBookInfoExtensions(
             repository.deleteBookPubPlaces(bookId)
             repository.linkPubPlaceToBook(bindings.upsertPubPlace(place), bookId)
         }
-        ext.description?.let { repository.updateBookMetadata(bookId, heShortDesc = null, heDesc = it) }
+        ext.description?.let {
+            val description = SefariaKetubotSourceCompletion.preserveAttribution(repository, bookId, title, it)
+            repository.updateBookMetadata(bookId, heShortDesc = null, heDesc = description)
+        }
         updated++
     }
     if (unmatched.isNotEmpty()) {

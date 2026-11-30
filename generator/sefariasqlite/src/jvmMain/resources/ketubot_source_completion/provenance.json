@@ -1,0 +1,66 @@
+{
+  "issue": "https://github.com/Otzaria/otzaria/issues/6006",
+  "book": "Shita Mekubetzet on Ketubot",
+  "input_library_version": 41,
+  "sefaria_export": "2026-11-26_17-15-45846886986-1",
+  "source_segment_sha256": {
+    "8b:3": "0f4a550477bbcdd5c49e138518b4bc924f7c3de50dc39bf5fc521f3d7b517e72",
+    "9a:1": "586a79566b07b071ad35838da329e47ccb68b73fc1306ce93a37eb8fe845c266"
+  },
+  "relocated_original_tail": {
+    "from": "8b:3 after the gap notice",
+    "to": "9a:1 before the original text",
+    "wikisource_revision": 1055144,
+    "paragraph_zero_based": 28,
+    "utf16_units": 319,
+    "sha256": "11f18579ed46de697230318eca00a7b7d71191f2348dce13aff3be4960e23deb"
+  },
+  "original_9a1_utf16_units": 501,
+  "completed_9a1": {
+    "sha256": "705b70e782eb7afb29bd6f051156ffc1da76376e9a7874931ff8d443741b0986",
+    "utf16_units": 20819,
+    "inserted_prefix_utf16_units": 20318,
+    "inserted_prefix_visible_units": 20046,
+    "prefix_sha256": "6cdb29ba9ce4ee50ba7ea92821ecd357e50aea9e620da3374cb4043f29f184b7"
+  },
+  "attribution": "Wikisource contributors",
+  "license": "CC BY-SA 4.0",
+  "license_url": "https://creativecommons.org/licenses/by-sa/4.0/",
+  "chapter_source_statement": "https://he.wikisource.org/w/index.php?oldid=1126065",
+  "sources": [
+    {
+      "revision": 1055143,
+      "url": "https://he.wikisource.org/w/index.php?oldid=1055143",
+      "amud": "8b",
+      "paragraph_start_zero_based": 4,
+      "paragraph_end_exclusive": 19,
+      "paragraph_count": 15,
+      "revision_wikitext_sha256": "ca94e5648a2c56bfe40f4d06d35e60f195040e15d8ed31a2eba0ca4a490bc386",
+      "selected_wikitext_sha256": "a75a3ed2c4ddd331216aa60adb13add4b1f45fa57fd0badca038e5bf85ecee57",
+      "html_file": "8b-tail.html",
+      "html_sha256": "2cbda161ad6832464595d91774e0ec07a43320d371d263ed92c19ea691c57dca",
+      "html_characters": 5898
+    },
+    {
+      "revision": 1055144,
+      "url": "https://he.wikisource.org/w/index.php?oldid=1055144",
+      "amud": "9a",
+      "paragraph_start_zero_based": 0,
+      "paragraph_end_exclusive": 28,
+      "paragraph_count": 28,
+      "revision_wikitext_sha256": "cca474bc9d5d338a5d9a30ccb2649f70a4cb0c540879a3db712581910eb6f0ee",
+      "selected_wikitext_sha256": "54c1afd290c824ae61db970ce7576ec92346af7774dedeb9bae64e3ce8c63ff9",
+      "html_file": "9a-prefix.html",
+      "html_sha256": "1f94c9091fda8123d9fec16e538d74ed63e34bff6b1da5ac6c64aaf51fd5d560",
+      "html_characters": 19995
+    }
+  ],
+  "transformation": [
+    "Remove section boundary markers only.",
+    "Render wiki bold as b, the קטן template as small, and internal links as their display labels.",
+    "Collapse source whitespace inside each paragraph; join paragraphs with br.",
+    "Keep existing 8b prefix and 9a:1 text byte-for-byte; move the existing tail after the gap notice from 8b:3 to immediately before 9a:1.",
+    "Apply the existing same-tractate display cleanup to added text before computing the UTF-16 prefix shift."
+  ],
+  "scope": "Two existing canonical segments; no new segment, heading, ref or line index."
+}

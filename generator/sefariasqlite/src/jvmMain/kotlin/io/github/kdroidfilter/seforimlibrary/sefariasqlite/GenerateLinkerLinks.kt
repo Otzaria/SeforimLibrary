@@ -19,8 +19,10 @@ import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.HexFormat
 
 /**
  * Phase-2 LINKER importer (stage 5): turns LinkerToOtzaria's ref-based artifacts into
@@ -485,7 +487,10 @@ fun main(args: Array<String>) = runBlocking {
                     if (isHeadingContent(content)) { headingSource++; continue }
                     // The offsets index the text the linker was handed (LinkerInputView), not
                     // necessarily the stored line; the hash says which of the two it was.
-                    val shift = linkerOffsetShift(rec.book_key.source_name, content, rec.source_hash)
+                    val shift = linkerOffsetShift(
+                        rec.book_key.source_name, content, rec.source_hash,
+                        rec.book_key.canonical_he_title, srcLine.contextRef,
+                    )
                     if (shift == null) { staleSource++; continue }
                     if (rec.context_ref != null && srcLine.contextRef != rec.context_ref) { staleContext++; continue }
                     val start = rec.start + shift
@@ -682,14 +687,48 @@ fun main(args: Array<String>) = runBlocking {
  * was, so the book's view needs no second decision here. A record made before any
  * view (a whole-line hash) still indexes the stored line and is taken as is. A
  * record with no hash cannot be checked: it is read as a Sefaria line's plain view
- * and as the whole line elsewhere; -PlinkerStrict counts it.
+ * and as the whole line elsewhere; -PlinkerStrict counts it. The completed
+ * Ketubot segment requires a hash to distinguish original from current offsets.
  */
-internal fun linkerOffsetShift(sourceName: String, content: String, sourceHash: String?): Int? {
+internal fun linkerOffsetShift(
+    sourceName: String,
+    content: String,
+    sourceHash: String?,
+    bookTitle: String? = null,
+    contextRef: String? = null,
+): Int? {
+    val completedPrefix = ketubotCompletionPrefixLength(sourceName, bookTitle, contextRef, content)
     if (sourceHash == null) {
+        if (completedPrefix != null) return null
         val mode = if (sourceName == "Sefaria") LinkerInputView.Mode.PLAIN else LinkerInputView.Mode.NONE
         return LinkerInputView.strippedPrefixLength(mode, content)
     }
-    return LinkerInputView.offsetShift(content) { linkerContentHash(it) == sourceHash }
+    LinkerInputView.offsetShift(content) { linkerContentHash(it) == sourceHash }?.let { return it }
+    if (completedPrefix == null) return null
+    // Historical records still hash the intact suffix; new records hash the completed line above.
+    val suffix = content.substring(completedPrefix)
+    return LinkerInputView.offsetShift(suffix) { linkerContentHash(it) == sourceHash }?.plus(completedPrefix)
+}
+
+/**
+ * The historical 9a:1 suffix is usable only inside these exact completed bytes.
+ * The SHA covers the supplement, moved tail and original suffix together; the
+ * source/roundtrip fixtures reproduce the full hash and UTF-16 prefix length.
+ * Keep this verifier in the recovery-overlaid Phase-2 file: an older pinned
+ * payload need not contain the new completion reader or its resources.
+ */
+private fun ketubotCompletionPrefixLength(
+    sourceName: String,
+    bookTitle: String?,
+    contextRef: String?,
+    content: String,
+): Int? {
+    if (sourceName != "Sefaria" || bookTitle != "שיטה מקובצת על כתובות" ||
+        contextRef != "שיטה מקובצת על כתובות, ט., א" || content.length != 20_819
+    ) return null
+    val hash = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(content.toByteArray(Charsets.UTF_8)))
+    if (hash != "705b70e782eb7afb29bd6f051156ffc1da76376e9a7874931ff8d443741b0986") return null
+    return 20_318
 }
 
 /**

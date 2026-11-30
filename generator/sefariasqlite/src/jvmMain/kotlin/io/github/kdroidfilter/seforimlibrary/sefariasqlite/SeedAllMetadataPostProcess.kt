@@ -398,12 +398,16 @@ internal suspend fun applyMetadata(
         val description = descriptions[title]
 
         if (description != null) {
+            val longDescription = if (description.longEdit == DescriptionEdit.Keep) null else
+                SefariaKetubotSourceCompletion.preserveAttribution(
+                    repository, bookId, title, (description.longEdit as? DescriptionEdit.Replace)?.value,
+                )
             repository.updateBookMetadata(
                 bookId = bookId,
                 heShortDesc = (description.shortEdit as? DescriptionEdit.Replace)?.value,
-                heDesc = (description.longEdit as? DescriptionEdit.Replace)?.value,
+                heDesc = longDescription,
                 clearShortDesc = description.shortEdit == DescriptionEdit.Clear,
-                clearDesc = description.longEdit == DescriptionEdit.Clear,
+                clearDesc = description.longEdit == DescriptionEdit.Clear && longDescription == null,
             )
         }
 
