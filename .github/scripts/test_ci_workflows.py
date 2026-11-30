@@ -278,6 +278,74 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn("pyyaml $PY_PINS", install)
         self.assertIn("zstd", install)
 
+    def test_vector_job_environment_does_not_use_runner_context_before_runner_assignment(self):
+        # GitHub rejects this workflow before any job starts if runner.temp is
+        # used in jobs.<job_id>.env. Step-level contexts remain valid.
+        doc = yaml.safe_load((WORKFLOWS / "build-library-vectors.yml").read_text())
+        for name, job in doc["jobs"].items():
+            for variable, value in job.get("env", {}).items():
+                for expression in re.findall(r"\$\{\{(.*?)\}\}", str(value), re.S):
+                    self.assertIsNone(re.search(r"\brunner\s*(?:\.|\[)", expression),
+                                      f"jobs.{name}.env.{variable} uses unavailable runner context")
+
+    def test_vector_bootstrap_exports_and_persists_metrics_before_measuring(self):
+        doc = yaml.safe_load((WORKFLOWS / "build-library-vectors.yml").read_text())
+        body = named_step(doc, "Bring the build machine to the pins")["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / ".github/scripts/vectors"
+            scripts.mkdir(parents=True)
+            runtime = root / "runner temp with spaces"
+            runtime.mkdir()
+            log, exported = root / "fixture.json", root / "github env"
+            (scripts / "pipeline_state.py").write_text(
+                "import json,os,pathlib,subprocess,sys\n"
+                "report=sys.argv[sys.argv.index('--report')+1]\n"
+                "assert os.environ.get('VECTORS_METRICS') == report, 'metrics path was not exported'\n"
+                "assert not pathlib.Path(report).exists(), 'stale metrics were not removed before measurement'\n"
+                "assert ('VECTORS_METRICS='+report+'\\n') in pathlib.Path(os.environ['GITHUB_ENV']).read_text(), 'metrics path was not persisted before measurement'\n"
+                "pathlib.Path(os.environ['FIXTURE_LOG']).write_text(json.dumps({'report':report,'phase':sys.argv[sys.argv.index('--name')+1]}))\n"
+                "raise SystemExit(subprocess.run(sys.argv[sys.argv.index('--')+1:]).returncode)\n")
+            (scripts / "bootstrap_runner.sh").write_text(
+                '#!/usr/bin/env bash\nset -euo pipefail\n'
+                '[ "$VECTORS_METRICS" = "$RUNNER_TEMP/vector-metrics.jsonl" ]\n'
+                'exit "$FIXTURE_BOOTSTRAP_EXIT"\n')
+            for expected in (0, 17):
+                with self.subTest(bootstrap_exit=expected):
+                    exported.write_text("")
+                    metrics = runtime / "vector-metrics.jsonl"
+                    metrics.write_text("stale prior attempt\n")
+                    environment = {**os.environ, "RUNNER_TEMP": str(runtime), "GITHUB_ENV": str(exported),
+                                   "FIXTURE_LOG": str(log), "FIXTURE_BOOTSTRAP_EXIT": str(expected)}
+                    environment.pop("VECTORS_METRICS", None)
+                    result = subprocess.run(["bash", "-c", body], cwd=root, env=environment,
+                                            capture_output=True, text=True)
+                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                    self.assertEqual(json.loads(log.read_text()), {"report": str(metrics), "phase": "bootstrap"})
+                    self.assertEqual(exported.read_text(), f"VECTORS_METRICS={metrics}\n")
+
+    def test_vector_failure_summary_resolves_metrics_without_bootstrap_environment(self):
+        doc = yaml.safe_load((WORKFLOWS / "build-library-vectors.yml").read_text())
+        step = named_step(doc, "Summarize stage measurements")
+        self.assertEqual(step["if"], "always()")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / ".github/scripts/vectors"
+            scripts.mkdir(parents=True)
+            log = root / "summary-args.json"
+            (scripts / "metrics_summary.py").write_text(
+                "import json,os,pathlib,sys\npathlib.Path(os.environ['FIXTURE_LOG']).write_text(json.dumps(sys.argv[1:]))\n")
+            runtime = root / "runner temp with spaces"
+            environment = {**os.environ, "RUNNER_TEMP": str(runtime), "RELEASE_TAG": "v30-fixture",
+                           "GITHUB_STEP_SUMMARY": str(root / "step summary"), "FIXTURE_LOG": str(log)}
+            environment.pop("VECTORS_METRICS", None)
+            environment.pop("VECTORS_WORK_PATH", None)
+            result = subprocess.run(["bash", "-c", step["run"]], cwd=root, env=environment,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            arguments = json.loads(log.read_text())
+            self.assertEqual(arguments[arguments.index("--metrics") + 1], str(runtime / "vector-metrics.jsonl"))
+
     def test_vector_discovery_gate_really_refuses_skips_failures_and_zero_tests(self):
         doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
         body = named_step(doc, "Run every vector suite without numerical skips")["run"]

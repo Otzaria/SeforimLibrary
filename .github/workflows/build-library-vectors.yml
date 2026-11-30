@@ -176,7 +176,6 @@ jobs:
       FAMILY: ${{ inputs.family }}
       RESUME: ${{ inputs.resume }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
-      VECTORS_METRICS: ${{ runner.temp }}/vector-metrics.jsonl
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).
@@ -188,6 +187,10 @@ jobs:
       - name: Bring the build machine to the pins
         run: |
           set -euo pipefail
+          # runner context is unavailable in job-level env. Initialize this
+          # on the runner, and persist it for the following build/summary steps.
+          export VECTORS_METRICS="$RUNNER_TEMP/vector-metrics.jsonl"
+          echo "VECTORS_METRICS=$VECTORS_METRICS" >> "$GITHUB_ENV"
           rm -f "$VECTORS_METRICS"
           [ ! -d "$HOME/.cargo/bin" ] || export PATH="$HOME/.cargo/bin:$PATH"
           python3 .github/scripts/vectors/pipeline_state.py measure --name bootstrap --report "$VECTORS_METRICS" \
@@ -226,7 +229,7 @@ jobs:
       - name: Summarize stage measurements
         if: always()
         run: |
-          python3 .github/scripts/vectors/metrics_summary.py --metrics "$VECTORS_METRICS" \
+          python3 .github/scripts/vectors/metrics_summary.py --metrics "${VECTORS_METRICS:-$RUNNER_TEMP/vector-metrics.jsonl}" \
             --work "${VECTORS_WORK_PATH:-$HOME/otzaria-vectors/work/$RELEASE_TAG}" \
             --out "$RUNNER_TEMP/vector-diagnostics" --summary "$GITHUB_STEP_SUMMARY"
 
