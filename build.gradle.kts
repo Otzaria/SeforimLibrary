@@ -181,6 +181,7 @@ project(":generator-common").tasks.matching { it.name == "buildDibburAnchors" }.
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
 }
 
 // Commentary-side anchors read the base-side anchors and the full line text, so they follow
@@ -194,6 +195,7 @@ project(":generator-common").tasks.matching { it.name == "buildCommentarySideAnc
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
 }
 
 // line_note moves footnote bodies out of line text (link_anchor keeps counting them),
@@ -371,6 +373,7 @@ project(":sefariasqlite").tasks.matching { it.name == "buildInlineMarkerAltToc" 
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
     mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
