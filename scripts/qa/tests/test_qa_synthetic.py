@@ -81,6 +81,8 @@ def _make_db(path, books=(), bbt=(), links=(), conn_types=(), lines=(),
             targetBookId INTEGER, sourceLineId INTEGER, targetLineId INTEGER,
             connectionTypeId INTEGER, baseProvenance INTEGER);
         CREATE TABLE book_acronym(bookId INTEGER NOT NULL, term TEXT NOT NULL);
+        CREATE TABLE book_alias_rule(id INTEGER PRIMARY KEY NOT NULL, kind TEXT NOT NULL,
+            pattern TEXT NOT NULL, replacement TEXT NOT NULL DEFAULT '');
     """)
     conn.executemany("INSERT INTO source VALUES(?,?)", sources)
     conn.executemany("INSERT INTO book_acronym VALUES(?,?)", acronyms)
@@ -673,9 +675,14 @@ def test_check8_schema6_line_content():
         _check("check8 schema 6 line_content יתום → FAIL", rc != 0)
 
 
-def _make_acronymizer(path, entries):
-    # entries: (title, [acronym, ...]) — סכמת SeforimAcronymizer
+def _make_acronymizer(path, entries, rules=None):
+    # entries: (title, [acronym, ...]) — סכמת SeforimAcronymizer; rules: שורות AliasRules
     conn = sqlite3.connect(path)
+    if rules is not None:
+        conn.execute("CREATE TABLE AliasRules(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, "
+                     "pattern TEXT NOT NULL, replacement TEXT NOT NULL DEFAULT '', "
+                     "UNIQUE(kind, pattern, replacement))")
+        conn.executemany("INSERT INTO AliasRules VALUES(?,?,?,?)", rules)
     conn.executescript("""
         CREATE TABLE Books(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
         CREATE TABLE Acronyms(id INTEGER PRIMARY KEY, acronym TEXT NOT NULL UNIQUE);
@@ -715,9 +722,10 @@ def test_check9_acronyms():
         acr = os.path.join(d, "acronymizer.db")
         # ניקוי: ניקוד/גרשיים מוסרים, כפילות אחרי ניקוי נופלת, שם הספר עצמו נופל;
         # ספר 3 נמצא בכתיב בלי מירכאות; לספר 2 אין רשומה (כינוי משינוי שם).
-        _make_acronymizer(acr, [("משנה ברורה", ["מ״ב", "מב", "מִ״ב", "משנה ברורה"]),
-                                ("קיצור שוע", ["קשו״ע"]),
-                                ("ספר שאינו בספרייה", ["ספש"])])
+        acr_entries = [("משנה ברורה", ["מ״ב", "מב", "מִ״ב", "משנה ברורה"]),
+                       ("קיצור שוע", ["קשו״ע"]),
+                       ("ספר שאינו בספרייה", ["ספש"])]
+        _make_acronymizer(acr, acr_entries)
         cases = {"ok": good,
                  "missing": [t for t in good if t != (3, "קשוע")],
                  "extra": good + [(1, "זבל")],
@@ -747,6 +755,20 @@ def test_check9_acronyms():
         rc, out = _run("check9_acronyms.py", "--db", paths["ok"], "--acronym-db", acr,
                        env_extra={"QA_DRIFT_MAX_SHRINK_PCT": "2"})
         _check("check9 שער סחיפה פעיל לא משפיע → PASS", rc == 0, out)
+        # כללי הכינויים: זהים ל-AliasRules שורה בשורה, ובלי טבלה במקור — ריקים
+        rules = [(3, "collective", "שולחן ערוך", "שוע"), (7, "novellae_prefix", "חידושי", "")]
+        acr_rules = os.path.join(d, "acronymizer_rules.db")
+        _make_acronymizer(acr_rules, acr_entries, rules=rules)
+        rc, out = _run("check9_acronyms.py", "--db", paths["ok"], "--acronym-db", acr_rules)
+        _check("check9 book_alias_rule ריקה מול AliasRules מלאה → FAIL", rc != 0 and "שוע" in out, out)
+        conn = sqlite3.connect(paths["ok"])
+        conn.executemany("INSERT INTO book_alias_rule VALUES(?,?,?,?)", rules)
+        conn.commit()
+        conn.close()
+        rc, out = _run("check9_acronyms.py", "--db", paths["ok"], "--acronym-db", acr_rules)
+        _check("check9 book_alias_rule זהה ל-AliasRules → PASS", rc == 0, out)
+        rc, out = _run("check9_acronyms.py", "--db", paths["ok"], "--acronym-db", acr)
+        _check("check9 כללים ב-DB בלי AliasRules במקור → FAIL", rc != 0, out)
 
 
 def main():

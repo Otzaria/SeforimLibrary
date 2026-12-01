@@ -1,0 +1,12 @@
+-- Queries for the general book-alias rules (book_alias_rule, see Database.sq)
+
+selectAll:
+SELECT * FROM book_alias_rule
+ORDER BY id;
+
+insert:
+INSERT INTO book_alias_rule (id, kind, pattern, replacement)
+VALUES (?, ?, ?, ?);
+
+deleteAll:
+DELETE FROM book_alias_rule;

@@ -600,6 +600,7 @@ class DatabaseGenerator(
                 assertAllHearotMergesApplied()
                 logger.i { bookImportSummary("Otzaria book import") }
                 carryAcronymsAcrossRenames()
+                copyAliasRules()
 
                 // Process links
                 processLinks()
@@ -734,6 +735,7 @@ class DatabaseGenerator(
                 checkPlannedBooksImported()
                 logger.i { bookImportSummary("Otzaria book import (phase 1)") }
                 carryAcronymsAcrossRenames()
+                copyAliasRules()
 
                 // Build category closure after categories insertion
                 logger.i { "Building category_closure table (phase 1)..." }
@@ -2693,6 +2695,18 @@ class DatabaseGenerator(
             }
         }
         logger.i { "Backfill complete: added $insertedCount acronyms to $touchedBooks books" }
+    }
+
+    /** Copies the Acronymizer's AliasRules into book_alias_rule verbatim; an older Acronymizer leaves it empty. */
+    private suspend fun copyAliasRules() {
+        val lookup = acronymizer() ?: return
+        val rules = try {
+            lookup.aliasRules()
+        } catch (e: java.sql.SQLException) {
+            throw IllegalStateException("Acronymizer DB at $acronymDbPath has an unreadable AliasRules table", e)
+        }
+        repository.replaceBookAliasRules(rules)
+        logger.i { "Alias rules: copied ${rules.size} rows from the Acronymizer" }
     }
 
     /**

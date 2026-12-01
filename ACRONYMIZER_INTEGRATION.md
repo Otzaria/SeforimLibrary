@@ -86,6 +86,15 @@ another book's title or that two books would inherit. The build log lists the
 refused renames whose old title had acronyms. If the book really is the same, add
 its new title to Otzaria/SeforimAcronymizer.
 
+### 6. General Alias Rules
+
+The Acronymizer's `AliasRules` table (rules that derive aliases from a title, such as a
+collective name or a section abbreviation) is copied verbatim into `book_alias_rule`, with
+the same ids, by `copyAliasRules()` after the book import. The strings are already
+normalized there. An Acronymizer release without the table leaves `book_alias_rule` empty.
+Readers ignore unknown `kind` values. QA check 9 requires the two tables to match row for
+row. Deltas ship the table whole when it changes (DELTA_UPDATE_WORKFLOW.md, 1.6).
+
 ## Usage
 
 ### Generate Database with Acronyms

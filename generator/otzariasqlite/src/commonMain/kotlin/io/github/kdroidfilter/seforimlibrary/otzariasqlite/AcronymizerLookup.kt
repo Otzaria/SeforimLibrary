@@ -1,10 +1,12 @@
 package io.github.kdroidfilter.seforimlibrary.otzariasqlite
 
+import io.github.kdroidfilter.seforimlibrary.core.models.BookAliasRule
 import io.github.kdroidfilter.seforimlibrary.core.text.HebrewTextUtils
 import java.sql.Connection
 
 /**
- * Reads book acronyms from the SeforimAcronymizer DB (Books, Acronyms, BookAcronyms).
+ * Reads book acronyms (Books, Acronyms, BookAcronyms) and the general alias rules
+ * (AliasRules) from the SeforimAcronymizer DB.
  *
  * The Acronymizer keys a book by its exact title, tried in a few spellings
  * ([lookupVariants]); the first spelling that has any rows wins.
@@ -40,6 +42,21 @@ internal class AcronymizerLookup(private val conn: Connection) {
 
     /** The terms a book called [title] gets: sanitized, de-duplicated, without the title itself. */
     fun termsFor(title: String): List<String> = clean(rawTerms(title), title)
+
+    /** The AliasRules rows as stored (already normalized there); empty when an older release lacks the table. */
+    fun aliasRules(): List<BookAliasRule> {
+        val hasTable = conn.prepareStatement(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'AliasRules'"
+        ).use { ps -> ps.executeQuery().use { it.next() } }
+        if (!hasTable) return emptyList()
+        return conn.prepareStatement("SELECT id, kind, pattern, replacement FROM AliasRules ORDER BY id").use { ps ->
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) add(BookAliasRule(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4)))
+                }
+            }
+        }
+    }
 
     companion object {
         fun lookupVariants(title: String): List<String> = buildList {

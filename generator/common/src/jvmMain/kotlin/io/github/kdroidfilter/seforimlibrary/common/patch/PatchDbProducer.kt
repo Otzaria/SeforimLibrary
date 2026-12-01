@@ -43,6 +43,9 @@ import java.sql.DriverManager
  * **Indexes removed from the schema.** An explicit index that prev has and new
  * lacks ships as `DROP INDEX IF EXISTS main."<name>"` through the same
  * `migrations` channel, so patch-updated clients converge with full downloads.
+ *
+ * **Snapshot tables.** A [SNAPSHOT_MIGRATION_TABLES] table is outside the contract and
+ * the hash; when its definition or rows differ, the same channel replaces it whole.
  */
 class PatchDbProducer(
     private val logger: Logger = Logger.withTag("PatchDbProducer"),
@@ -122,7 +125,8 @@ class PatchDbProducer(
             var dropVersion = (preDropMigrations.maxOfOrNull { it.first } ?: 0) + 1
             val dropIndexMigrations = planDroppedIndexMigrations(conn, targetTables)
                 .map { dropVersion++ to it }
-            writeMigrations(conn, preDropMigrations + dropIndexMigrations)
+            val snapshotMigrations = planSnapshotTableMigrations(conn).map { dropVersion++ to it }
+            writeMigrations(conn, preDropMigrations + dropIndexMigrations + snapshotMigrations)
             if (dropIndexMigrations.isNotEmpty()) {
                 logger.i { "Emitting ${dropIndexMigrations.size} DROP INDEX migration(s)" }
             }
@@ -534,6 +538,63 @@ class PatchDbProducer(
         }
     }
 
+    /** Replaces each [SNAPSHOT_MIGRATION_TABLES] table whose definition or rows differ from prev. */
+    private fun planSnapshotTableMigrations(conn: Connection): List<String> {
+        val out = ArrayList<String>()
+        for (name in SNAPSHOT_MIGRATION_TABLES) {
+            val createSql = readCreateSql(conn, "new", "table", name) ?: continue
+            if (readCreateSql(conn, "prev", "table", name) == createSql && sameRows(conn, name)) continue
+            val statements = buildList {
+                add("DROP TABLE IF EXISTS main.\"$name\"")
+                add(createSql)
+                addAll(readIndexSqlForTable(conn, "new", name))
+                addAll(snapshotInserts(conn, name))
+            }
+            logger.i { "Table '$name' changed — shipping it whole in ${statements.size} migration(s)" }
+            out += statements
+        }
+        return out
+    }
+
+    private fun sameRows(conn: Connection, table: String): Boolean {
+        fun anyMissing(from: String, other: String): Boolean = conn.createStatement().use { st ->
+            st.executeQuery("SELECT 1 FROM (SELECT * FROM $from.\"$table\" EXCEPT SELECT * FROM $other.\"$table\") LIMIT 1")
+                .use { it.next() }
+        }
+        return !anyMissing("new", "prev") && !anyMissing("prev", "new")
+    }
+
+    /** The rows of new.[table] as self-contained INSERT statements of at most [SNAPSHOT_ROWS_PER_INSERT] rows. */
+    private fun snapshotInserts(conn: Connection, table: String): List<String> {
+        val out = ArrayList<String>()
+        conn.createStatement().use { st ->
+            st.executeQuery("SELECT * FROM new.\"$table\" ORDER BY rowid").use { rs ->
+                val n = rs.metaData.columnCount
+                val cols = (1..n).joinToString(",") { "\"${rs.metaData.getColumnName(it)}\"" }
+                val rows = ArrayList<String>()
+                fun flush() {
+                    if (rows.isEmpty()) return
+                    out += "INSERT INTO main.\"$table\" ($cols) VALUES ${rows.joinToString(",")}"
+                    rows.clear()
+                }
+                while (rs.next()) {
+                    rows += (1..n).joinToString(",", "(", ")") { sqlLiteral(rs.getObject(it)) }
+                    if (rows.size == SNAPSHOT_ROWS_PER_INSERT) flush()
+                }
+                flush()
+            }
+        }
+        return out
+    }
+
+    private fun sqlLiteral(value: Any?): String = when (value) {
+        null -> "NULL"
+        is Int, is Long -> value.toString()
+        is Double, is Float -> value.toString()
+        is ByteArray -> value.joinToString("", "X'", "'") { "%02x".format(it) }
+        else -> "'" + value.toString().replace("'", "''") + "'"
+    }
+
     private fun readCreateSql(conn: Connection, schemaAlias: String, type: String, name: String): String? {
         conn.prepareStatement(
             "SELECT sql FROM $schemaAlias.sqlite_master WHERE type=? AND name=? AND sql IS NOT NULL",
@@ -773,5 +834,7 @@ class PatchDbProducer(
         /** Defaults SQLite evaluates per row — never valid in `ADD COLUMN`. */
         private val NON_CONSTANT_DEFAULT_KEYWORDS =
             setOf("CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME")
+
+        private const val SNAPSHOT_ROWS_PER_INSERT = 500
     }
 }

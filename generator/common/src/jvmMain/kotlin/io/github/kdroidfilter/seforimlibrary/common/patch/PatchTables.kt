@@ -118,6 +118,13 @@ internal val PATCH_TABLES_IN_FK_ORDER: List<PatchTable> = listOf(
     PatchTable("schema_meta",        listOf("key"),      updatable = true),
 )
 
+/**
+ * Small tables outside every patch-table contract and logical hash. When one differs, a
+ * delta replaces it whole through its migrations (DROP, CREATE, INSERT), which every
+ * released applier runs verbatim, so no schema bump strands older apps.
+ */
+internal val SNAPSHOT_MIGRATION_TABLES: List<String> = listOf("book_alias_rule")
+
 /** Tables schema 7 added; a 6 -> 7 delta creates them through its migrations. */
 internal val SCHEMA_7_TABLES: Set<String> =
     setOf("banner", "book_banner", "book_protection", "line_divine_name", "line_note", "line_note_divine_name")

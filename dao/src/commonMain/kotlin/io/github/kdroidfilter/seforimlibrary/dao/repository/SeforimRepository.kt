@@ -11,6 +11,7 @@ import io.github.kdroidfilter.seforimlibrary.core.models.AltTocEntry
 import io.github.kdroidfilter.seforimlibrary.core.models.AltTocStructure
 import io.github.kdroidfilter.seforimlibrary.core.models.Author
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
+import io.github.kdroidfilter.seforimlibrary.core.models.BookAliasRule
 import io.github.kdroidfilter.seforimlibrary.core.models.Category
 import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 import io.github.kdroidfilter.seforimlibrary.core.models.DefaultCommentatorPosition
@@ -3130,6 +3131,20 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
     suspend fun bulkInsertBookAcronyms(bookId: Long, terms: Collection<String>) = withContext(Dispatchers.IO) {
         if (terms.isEmpty()) return@withContext
         for (t in terms) database.acronymQueriesQueries.insert(bookId, t)
+    }
+
+    /** Replaces every row of book_alias_rule with [rules], keeping their ids. */
+    suspend fun replaceBookAliasRules(rules: Collection<BookAliasRule>) = withContext(Dispatchers.IO) {
+        database.aliasRuleQueriesQueries.transaction {
+            database.aliasRuleQueriesQueries.deleteAll()
+            for (r in rules) database.aliasRuleQueriesQueries.insert(r.id, r.kind, r.pattern, r.replacement)
+        }
+    }
+
+    /** All general alias rules, by id. */
+    suspend fun getBookAliasRules(): List<BookAliasRule> = withContext(Dispatchers.IO) {
+        database.aliasRuleQueriesQueries.selectAll().executeAsList()
+            .map { BookAliasRule(it.id, it.kind, it.pattern, it.replacement) }
     }
 
     /**
