@@ -235,12 +235,14 @@ internal fun applyGenerations(
         }
     }
     val exactMap = books.groupBy({ it.second }, { it.first })
+    val retitledBooks = loadRetitledBooks(conn)
+    val resolvedRows = expandSplitForDbRows(rows, retitledBooks, { it.first }) { row, title -> title to row.second }
     // Before any write: a row keyed by a renamed book's former title must not be dropped.
-    requireForDbUsesDisplayTitles("generation rows", rows.map { it.first }, exactMap.keys, loadRetitledBooks(conn), checkRestoredQuoteTitles)
+    requireForDbUsesDisplayTitles("generation rows", resolvedRows.map { it.first }, exactMap.keys, retitledBooks, checkRestoredQuoteTitles)
 
     var generationsCreated = 0
     conn.prepareStatement("INSERT OR IGNORE INTO generation(name) VALUES (?)").use { stmt ->
-        for (name in rows.map { it.second }.distinct()) {
+        for (name in resolvedRows.map { it.second }.distinct()) {
             stmt.setString(1, name)
             generationsCreated += stmt.executeUpdate()
         }
@@ -256,7 +258,7 @@ internal fun applyGenerations(
     var linksCreated = 0
     val unmatchedTitles = mutableListOf<String>()
     conn.prepareStatement("INSERT OR IGNORE INTO book_generation(bookId, generationId) VALUES (?, ?)").use { linkStmt ->
-        for ((bookTitle, genName) in rows) {
+        for ((bookTitle, genName) in resolvedRows) {
             val genId = nameToId[genName] ?: continue
             val bookId = findBookIdForGeneration(exactMap, bookTitle, logger)
             if (bookId == null) {
