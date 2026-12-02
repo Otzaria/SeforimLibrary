@@ -287,6 +287,9 @@ fun main(args: Array<String>) = runBlocking {
                 bookRenames,
                 logger,
                 checkRestoredQuoteTitles = TITLE_ACRONYMS_FILE in forDbFiles,
+                reconcileResolvedBooks = { connection, bookIds ->
+                    reconcileRenamedBookAcronyms(connection, bookIds, Paths.get(acronymDbPath))
+                },
             )
             DbPublish.publishPreparedPair(
                 databaseTarget = publishedDbPath,

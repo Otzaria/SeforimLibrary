@@ -64,6 +64,50 @@ class BookTitleRenamesTest {
         assertFailsWith<IllegalArgumentException> { parseBookTitleRenames(listOf("Old,   ")) }
     }
 
+    @Test
+    fun dependentRowsSeeEachChainedBookOnceWithItsFinalTitleAndRollBackTogether() = database { path, conn ->
+        conn.createStatement().use { it.execute("INSERT INTO book(id,title) VALUES (1,'Old'), (2,'Untouched')") }
+        var calls = 0
+        assertFailsWith<IllegalStateException> {
+            renameBookTitlesInDatabase(path, listOf("Old" to "Intermediate", "Intermediate" to "Final"), logger) { candidate, ids ->
+                calls++
+                assertEquals(setOf(1L), ids)
+                assertEquals("Final", bookTitle(candidate, 1))
+                candidate.createStatement().use { it.execute("INSERT INTO line VALUES (1,1,'ref','dependent edit')") }
+                error("dependent data cannot be finalized")
+            }
+        }
+        assertEquals(1, calls)
+        assertEquals("Old", bookTitle(conn, 1))
+        assertEquals("Untouched", bookTitle(conn, 2))
+        assertEquals(emptyList(), canonicalRows(conn).getValue("line"))
+    }
+
+    @Test
+    fun alreadyAppliedRulesStillReconcileEachResolvedBookOnce() = database { path, conn ->
+        conn.createStatement().use { it.execute("INSERT INTO book(id,title) VALUES (1,'Final'), (2,'Untouched')") }
+        var calls = 0
+        val changed = renameBookTitlesInDatabase(path, listOf("Old" to "Final", "Old" to "Final"), logger) { candidate, ids ->
+            calls++
+            assertEquals(setOf(1L), ids)
+            assertEquals("Final", bookTitle(candidate, 1))
+        }
+        assertEquals(0, changed)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun anAmbiguousAlreadyAppliedTargetCannotReconcileUnrelatedBooks() = database { path, conn ->
+        conn.createStatement().use { it.execute("INSERT INTO book(id,title) VALUES (1,'Final'), (2,'Final')") }
+        var reconciled = false
+        assertFailsWith<IllegalArgumentException> {
+            renameBookTitlesInDatabase(path, listOf("Old" to "Final"), logger) { _, _ -> reconciled = true }
+        }
+        assertEquals(false, reconciled)
+        assertEquals("Final", bookTitle(conn, 1))
+        assertEquals("Final", bookTitle(conn, 2))
+    }
+
     private fun bookTitle(conn: Connection, id: Long): String =
         conn.prepareStatement("SELECT title FROM book WHERE id=?").use { statement ->
             statement.setLong(1, id)

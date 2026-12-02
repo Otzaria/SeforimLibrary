@@ -68,13 +68,26 @@ fun renameBookTitle(
     newTitle: String,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
-): Int {
+): Int = applyBookTitleRename(conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles).changed
+
+private data class BookTitleRenameResult(val bookIds: List<Long>, val changed: Int)
+
+private fun applyBookTitleRename(
+    conn: Connection,
+    oldTitle: String,
+    newTitle: String,
+    logger: Logger,
+    checkRestoredQuoteTitles: Boolean,
+): BookTitleRenameResult {
     val ids = findBookIdsByTitle(conn, oldTitle)
     if (ids.isEmpty()) {
         val alreadyRenamed = findBookIdsByTitle(conn, newTitle)
         if (alreadyRenamed.isNotEmpty()) {
+            require(alreadyRenamed.size == 1) {
+                "Book rename '$oldTitle' -> '$newTitle': target title matched ${alreadyRenamed.size} books"
+            }
             logger.i { "Book rename '$oldTitle' -> '$newTitle' already applied (${alreadyRenamed.size} row(s))" }
-            return 0
+            return BookTitleRenameResult(alreadyRenamed, changed = 0)
         }
         if (checkRestoredQuoteTitles) {
             val gainedQuotes = allBookTitles(conn).filter { it != oldTitle && CategoryLabels.onlyAddsQuoteMarks(it, oldTitle) }
@@ -84,7 +97,7 @@ fun renameBookTitle(
             }
         }
         logger.w { "Book rename: '$oldTitle' not found; no rows changed" }
-        return 0
+        return BookTitleRenameResult(emptyList(), changed = 0)
     }
     require(ids.size == 1) {
         "Book rename '$oldTitle' -> '$newTitle' matched ${ids.size} books"
@@ -99,8 +112,9 @@ fun renameBookTitle(
         stmt.setLong(2, ids.single())
         stmt.executeUpdate()
     }
+    check(n == 1) { "Book ${ids.single()} disappeared during rename '$oldTitle' -> '$newTitle'" }
     logger.i { "Renamed book '$oldTitle' -> '$newTitle' ($n rows)" }
-    return n
+    return BookTitleRenameResult(ids, changed = n)
 }
 
 private fun findBookIdsByTitle(conn: Connection, title: String): List<Long> =
@@ -126,20 +140,31 @@ private fun allBookTitles(conn: Connection): List<String> =
  * also sees newly appended books, before phase-2 links and downstream ForDB
  * metadata consume the finished titles. The caller publishes DB and allocator
  * together only after this transaction and their normal verification succeed.
+ *
+ * [reconcileResolvedBooks] runs inside the same transaction after all rules,
+ * with each resolved book id once and its final title already stored. Already
+ * applied rules are included because preceding import stages may have changed
+ * dependent data. A reconciliation failure rolls back the entire pass.
  */
 fun renameBookTitlesInDatabase(
     database: Path,
     rules: List<Pair<String, String>>,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
+    reconcileResolvedBooks: (Connection, Set<Long>) -> Unit = { _, _ -> },
 ): Int {
     check(Files.isRegularFile(database)) { "Book rename candidate does not exist: $database" }
     return DriverManager.getConnection("jdbc:sqlite:$database").use { conn ->
         conn.autoCommit = false
         try {
-            val changed = rules.sumOf { (oldTitle, newTitle) ->
-                renameBookTitle(conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles)
+            val resolvedBookIds = LinkedHashSet<Long>()
+            var changed = 0
+            for ((oldTitle, newTitle) in rules) {
+                val result = applyBookTitleRename(conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles)
+                resolvedBookIds += result.bookIds
+                changed += result.changed
             }
+            if (resolvedBookIds.isNotEmpty()) reconcileResolvedBooks(conn, resolvedBookIds)
             conn.commit()
             logger.i { "Post-append book display titles renamed=$changed" }
             changed

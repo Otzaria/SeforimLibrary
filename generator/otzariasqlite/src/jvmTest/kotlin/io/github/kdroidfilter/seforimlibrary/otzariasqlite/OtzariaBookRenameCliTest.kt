@@ -62,6 +62,58 @@ class OtzariaBookRenameCliTest {
     fun freshMemoryAppendRenamesOnlyDisplayTitlesAndKeepsIdentityAndLinks() = freshAppend(inMemory = true)
 
     @Test
+    fun finalDisplayTitleAcronymsAreReconciledBeforeDiskPublication() = renamedAcronyms(inMemory = false)
+
+    @Test
+    fun finalDisplayTitleAcronymsAreReconciledBeforeMemoryPublication() = renamedAcronyms(inMemory = true)
+
+    private fun renamedAcronyms(inMemory: Boolean) {
+        val intermediate = "אהל משה (שם ביניים)"
+        val newOnly = books[1]
+        val changed = books[2]
+        val thirdHistorical = books[3]
+        // The three final-title aliases are observed in Acronymizer 20261201.80.
+        // Other entries exercise changed terms and canonical-source fallback.
+        val entries = mapOf(
+            reportedTitle to listOf("פירוש", renamedTitle),
+            newOnly.renamed to listOf("אהל משה", newOnly.renamed),
+            changed.display to listOf("כינוי ישן"),
+            changed.renamed to listOf("אהל משה (הורוביץ) חלק א", changed.renamed),
+            thirdHistorical.renamed to listOf("שות אהל משה", thirdHistorical.renamed),
+            controlTitle to listOf("ביקורת"),
+        )
+        fixture(acronymEntries = entries) { root, source ->
+            val db = root.resolve("renamed-acronyms.db")
+            emptyDatabase(db)
+            seedState(db, source)
+            val baseline = archive(root, "baseline-acronyms", emptyList())
+            succeeds(cli(root, db, source, baseline, "GenerateLinesKt", inMemory))
+            succeeds(cli(root, db, source, baseline, "GenerateLinksKt", inMemory))
+            val before = snapshot(db).filterKeys { it != "book_acronym" }
+            // One id passes through two rules; aliases must use only its final title.
+            val rules = books.filter { it.renamed != it.display }.map {
+                if (it == newOnly) it.copy(renamed = intermediate) else it
+            } + newOnly.copy(display = intermediate)
+            val renamed = archive(root, "renamed-acronyms", rules)
+            val expected = mapOf(
+                renamedTitle to setOf("פירוש"),
+                newOnly.renamed to setOf("אהל משה"),
+                changed.renamed to setOf("אהל משה (הורוביץ) חלק א"),
+                thirdHistorical.renamed to setOf("שות אהל משה"),
+                controlTitle to setOf("ביקורת"),
+            )
+            repeat(2) {
+                succeeds(cli(root, db, source, renamed, "GenerateLinesKt", inMemory))
+                succeeds(cli(root, db, source, renamed, "GenerateLinksKt", inMemory))
+                assertEquals(expected, acronyms(db))
+                assertEquals(before, snapshot(db).filterKeys { it != "book_acronym" })
+                assertCanonicalIdentity(db)
+                assertAuthoredLinks(db)
+            }
+        }
+    }
+
+    @Test
     fun conflictingDisplayTitleDoesNotPublishEitherMemberOfThePair() = fixture(conflict = true) { root, source ->
         val db = root.resolve("published.db")
         emptyDatabase(db)
@@ -191,7 +243,11 @@ class OtzariaBookRenameCliTest {
 
     private fun statePath(db: Path): Path = Path.of("$db.buildstate")
 
-    private fun fixture(conflict: Boolean = false, action: (Path, Path) -> Unit) {
+    private fun fixture(
+        conflict: Boolean = false,
+        acronymEntries: Map<String, List<String>> = mapOf(reportedTitle to listOf("פירוש")),
+        action: (Path, Path) -> Unit,
+    ) {
         val root = Files.createTempDirectory("otzaria-book-renames-")
         try {
             val source = Files.createDirectories(root.resolve("source"))
@@ -228,12 +284,26 @@ class OtzariaBookRenameCliTest {
                     statement.execute("CREATE TABLE Books (id INTEGER PRIMARY KEY, title TEXT NOT NULL UNIQUE)")
                     statement.execute("CREATE TABLE Acronyms (id INTEGER PRIMARY KEY, acronym TEXT NOT NULL UNIQUE)")
                     statement.execute("CREATE TABLE BookAcronyms (book_id INTEGER NOT NULL, acronym_id INTEGER NOT NULL)")
-                    statement.execute("INSERT INTO Acronyms VALUES (1, 'פירוש')")
-                    statement.execute("INSERT INTO BookAcronyms VALUES (1, 1)")
                 }
-                conn.prepareStatement("INSERT INTO Books VALUES (1, ?)").use { statement ->
-                    statement.setString(1, CategoryLabels.bookTitle(reportedTitle))
-                    statement.executeUpdate()
+                var nextTermId = 1
+                for ((index, entry) in acronymEntries.entries.withIndex()) {
+                    conn.prepareStatement("INSERT INTO Books VALUES (?, ?)").use { statement ->
+                        statement.setInt(1, index + 1)
+                        statement.setString(2, entry.key)
+                        statement.executeUpdate()
+                    }
+                    for (term in entry.value) {
+                        conn.prepareStatement("INSERT INTO Acronyms VALUES (?, ?)").use { statement ->
+                            statement.setInt(1, nextTermId)
+                            statement.setString(2, term)
+                            statement.executeUpdate()
+                        }
+                        conn.prepareStatement("INSERT INTO BookAcronyms VALUES (?, ?)").use { statement ->
+                            statement.setInt(1, index + 1)
+                            statement.setInt(2, nextTermId++)
+                            statement.executeUpdate()
+                        }
+                    }
                 }
             }
             val links = Files.createDirectories(source.resolve("links"))
@@ -269,6 +339,19 @@ class OtzariaBookRenameCliTest {
         conn.createStatement().use { statement ->
             statement.executeQuery("SELECT id, title FROM book ORDER BY id").use { rows ->
                 buildMap { while (rows.next()) put(rows.getLong(1), rows.getString(2)) }
+            }
+        }
+    }
+
+    private fun acronyms(db: Path): Map<String, Set<String>> = DriverManager.getConnection("jdbc:sqlite:$db").use { conn ->
+        conn.createStatement().use { statement ->
+            statement.executeQuery("SELECT b.title, a.term FROM book b LEFT JOIN book_acronym a ON a.bookId=b.id ORDER BY b.id, a.term").use { rows ->
+                val result = linkedMapOf<String, MutableSet<String>>()
+                while (rows.next()) {
+                    val terms = result.getOrPut(rows.getString(1)) { linkedSetOf() }
+                    rows.getString(2)?.let(terms::add)
+                }
+                result
             }
         }
     }

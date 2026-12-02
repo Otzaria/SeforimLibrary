@@ -49,7 +49,17 @@ includes books that did not exist when the earlier Sefaria/category pass ran.
 The category pass keeps its original position because append relies on its
 allocated category leaves.
 
-Only `book.title` changes. The source filename, allocator key, book and line
+The pass changes `book.title` and reconciles that book's `book_acronym` rows
+against its final display title in the same transaction. A curated Acronymizer
+entry under the final title replaces earlier terms; when it has no terms, the
+verified canonical-source terms already imported are retained. Both paths remove
+an alias equal to the final title. A missing or unreadable Acronymizer aborts the
+pass before either member of the DB/allocator pair is published.
+Already applied rules are reconciled too: a repeated import can repopulate
+canonical-title terms before this final pass. Chained rules resolve each book
+once, against its final title.
+
+The source filename, allocator key, book and line
 IDs, canonical `heRef` values, text, content hashes, links and other metadata
 stay unchanged. Phase-2 links continue to resolve the canonical source keys.
 An already applied rule is harmless; an ambiguous old title or a target owned
@@ -85,6 +95,10 @@ disk modes, a repeated build, authored links in both directions, and a title
 conflict before pair publication are covered. The fixture uses real source
 names and rename rules with small synthetic book bodies and metadata; it is
 not a rebuild of the full released corpus.
+The alias regressions cover the three historical final-title entries observed
+in Acronymizer `20261201.80`, current-title precedence, canonical-source fallback,
+self-alias removal, chained rules and repeated imports in both storage modes.
+Separate tests require rollback when the Acronymizer is missing or unreadable.
 
 ```sh
 ./gradlew :otzariasqlite:jvmTest --tests '*OtzariaBookRenameCliTest*' \
