@@ -65,6 +65,7 @@ tasks.register("generateSeforimDb") {
     dependsOn(":sefariasqlite:inheritChaptersAltToc")
     dependsOn(":sefariasqlite:buildInlineMarkerAltToc")
     dependsOn(":sefariasqlite:buildGemaraDafAltToc")
+    dependsOn(":sefariasqlite:buildTiferetYisraelAltToc")
     dependsOn(":packaging:writeReleaseInfo")
     dependsOn(":packaging:downloadLexicalDb")
     // Stamps schema_meta.db_version into the produced seforim.db so the
@@ -93,6 +94,7 @@ val lineContentWriters = listOf(
     ":sefariasqlite:inheritChaptersAltToc",
     ":sefariasqlite:buildInlineMarkerAltToc",
     ":sefariasqlite:buildGemaraDafAltToc",
+    ":sefariasqlite:buildTiferetYisraelAltToc",
     ":generator-common:buildLineRefIndex",
     ":generator-common:buildLineDhIndex",
     ":sefariasqlite:buildLineDivineNameIndex",
@@ -223,6 +225,7 @@ project(":generator-common").tasks.matching { it.name == "buildLineRefIndex" }.c
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
     mustRunAfter(":sefariasqlite:buildInlineMarkerAltToc")
     mustRunAfter(":sefariasqlite:buildGemaraDafAltToc")
+    mustRunAfter(":sefariasqlite:buildTiferetYisraelAltToc")
 }
 
 // line_dh is derived from line.content, so it must be rebuilt after every
@@ -256,6 +259,7 @@ project(":sefariasqlite").tasks.matching { it.name == "buildLineDivineNameIndex"
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
     mustRunAfter(":sefariasqlite:buildInlineMarkerAltToc")
     mustRunAfter(":sefariasqlite:buildGemaraDafAltToc")
+    mustRunAfter(":sefariasqlite:buildTiferetYisraelAltToc")
     mustRunAfter(":generator-common:buildLineRefIndex")
     mustRunAfter(":generator-common:buildLineDhIndex")
 }
@@ -359,6 +363,22 @@ project(":sefariasqlite").tasks.matching { it.name == "buildInlineMarkerAltToc" 
 project(":sefariasqlite").tasks.matching { it.name == "buildGemaraDafAltToc" }.configureEach {
     mustRunAfter(":sefariasqlite:buildInlineMarkerAltToc")
 }
+// buildTiferetYisraelAltToc reads COMMENTARY links and owns the Seifim/Topic keys of
+// Yachin and Boaz, so it follows every link writer and every other alt-TOC writer.
+project(":sefariasqlite").tasks.matching { it.name == "buildTiferetYisraelAltToc" }.configureEach {
+    mustRunAfter(":generator-common:buildLineNoteIndex")
+    mustRunAfter(":otzariasqlite:appendOtzaria")
+    mustRunAfter(":otzariasqlite:generateHavroutaLinks")
+    mustRunAfter(":sefariasqlite:renameCategories")
+    mustRunAfter(":sefariasqlite:seedGenerations")
+    mustRunAfter(":sefariasqlite:seedAllMetadata")
+    mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
+    mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
+    mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
+    mustRunAfter(":sefariasqlite:buildInlineMarkerAltToc")
+    mustRunAfter(":sefariasqlite:buildGemaraDafAltToc")
+}
 project(":catalog").tasks.matching { it.name == "buildCatalog" }.configureEach {
     mustRunAfter(":generator-common:buildLineNoteIndex")
     mustRunAfter(":otzariasqlite:generateHavroutaLinks")
@@ -370,6 +390,7 @@ project(":catalog").tasks.matching { it.name == "buildCatalog" }.configureEach {
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
     mustRunAfter(":sefariasqlite:buildInlineMarkerAltToc")
     mustRunAfter(":sefariasqlite:buildGemaraDafAltToc")
+    mustRunAfter(":sefariasqlite:buildTiferetYisraelAltToc")
     mustRunAfter(":generator-common:buildLineDhIndex")
     mustRunAfter(":sefariasqlite:buildLineDivineNameIndex")
 }
