@@ -3224,6 +3224,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_prefetch_patch_anchors",
             "test_split_full_db",
             "test_merge_private_books",
+            "test_validate_linker_corrections_report",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))

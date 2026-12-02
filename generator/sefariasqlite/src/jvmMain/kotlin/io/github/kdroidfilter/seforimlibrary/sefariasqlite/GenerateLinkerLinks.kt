@@ -65,15 +65,24 @@ fun main(args: Array<String>) = runBlocking {
         ?: error("linkerArtifacts (unpacked artifacts/ dir) is required")
     val sidecarPath = prop("linkerSidecar", null)
         ?: error("linkerSidecar (TSV from the Sefaria import) is required")
+    val correctionsReportPath = Path.of(prop("linkerCorrectionsReport", null) ?: (dbPath + ".linker-corrections-report.json"))
+    Files.deleteIfExists(correctionsReportPath)
+    // An unrecognized flag must fail before opening or writing any build input.
+    val linkerStrict = parseStrictFlag("linkerStrict", prop("linkerStrict", null))
+    val corrections = ApprovedLinkerTargetCorrections(loadApprovedLinkerCorrections(
+        prop("linkerCorrections", null), prop("linkerCorrectionsSha256", null),
+    ))
+    // Invalid inputs and early preflight failures cannot leave an old successful
+    // report behind. A malformed registry has no valid report to write at all.
+    corrections.writeReport(correctionsReportPath, importCompleted = false)
+    var importCompleted = false
+    var importError: Exception? = null
     // Phase-2 REPLACES LINKER by type, so the inputs are validated before any destructive
     // work: a missing/empty artifacts dir must fail loudly, not rebuild the type to zero.
     val artifactsRoot = File(artifactsDir)
     check(artifactsRoot.isDirectory) { "linkerArtifacts is not a directory: $artifactsDir" }
     val artifactFiles = artifactsRoot.walkTopDown().filter { it.isFile && it.extension == "jsonl" }.toList()
     check(artifactFiles.isNotEmpty()) { "linkerArtifacts contains no .jsonl artifact files: $artifactsDir" }
-    // The lineage gate below is opt-in, so its flag is parsed before any destructive work:
-    // an unrecognized value must fail the build, never disable the gate in silence.
-    val linkerStrict = parseStrictFlag("linkerStrict", prop("linkerStrict", null))
 
     // Probe the payload before opening the repository or changing the persisted id allocator.
     // Historical recovery builds can have an empty pre-extraction line_note table whose
@@ -149,28 +158,6 @@ fun main(args: Array<String>) = runBlocking {
         val sections = SectionRefIndex.build(allRefs)
         logger.i { "Sidecar: ${allRefs.size} refs, ${refsByCanonical.size} canonical keys" }
 
-        // LINKER is a generated, type-owned projection. Replace it by type so
-        // links that the engine intentionally stopped emitting (especially old
-        // heading links) cannot survive forever through upserts.
-        var replacedLinks = 0L
-        driver.executeQuery(
-            null,
-            "SELECT COUNT(*) FROM link WHERE connectionTypeId = ?",
-            { cursor ->
-                if (cursor.next().value) replacedLinks = cursor.getLong(0) ?: 0L
-                QueryResult.Value(Unit)
-            },
-            1,
-        ) { bindLong(0, linkerTypeId) }
-        if (replacedLinks > 0) {
-            val linkerIds = "SELECT id FROM link WHERE connectionTypeId = $linkerTypeId"
-            repository.executeRawQuery("DELETE FROM link_anchor WHERE linkId IN ($linkerIds)")
-            repository.executeRawQuery("DELETE FROM link_range WHERE linkId IN ($linkerIds)")
-            repository.executeRawQuery("DELETE FROM link_coverage WHERE linkId IN ($linkerIds)")
-            repository.executeRawQuery("DELETE FROM link WHERE connectionTypeId = $linkerTypeId")
-            logger.i { "Removed $replacedLinks existing LINKER links before deterministic rebuild" }
-        }
-
         // ── DB identity maps: BookKey→bookId and (bookId,lineIndex)→lineId ──
         val bookIdByKey = HashMap<Pair<String, String>, Long>()
         val ambiguousBookKeys = HashSet<Pair<String, String>>()
@@ -221,14 +208,14 @@ fun main(args: Array<String>) = runBlocking {
         val sourceLineSql = if (lineContentSplit) {
             """
             SELECT l.id, lc.content,
-                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title))
+                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title)), l.heRef
             FROM line l JOIN book b ON l.bookId = b.id JOIN line_content lc ON lc.id = l.id
             WHERE l.bookId = ? AND l.lineIndex = ?
             """.trimIndent()
         } else {
             """
             SELECT l.id, l.content,
-                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title))
+                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title)), l.heRef
             FROM line l JOIN book b ON l.bookId = b.id
             WHERE l.bookId = ? AND l.lineIndex = ?
             """.trimIndent()
@@ -238,6 +225,7 @@ fun main(args: Array<String>) = runBlocking {
             val id: Long,
             val content: String,
             val contextRef: String,
+            val semanticRef: String?,
             val structuralMarkers: List<LinkerInputView.TurSeifMarker> = emptyList(),
         )
         // One persistent read-only connection: outside a transaction the driver opens a new
@@ -262,6 +250,7 @@ fun main(args: Array<String>) = runBlocking {
                             id = rs.getLong(1),
                             content = rs.getString(2) ?: "",
                             contextRef = rs.getString(3) ?: "",
+                            semanticRef = rs.getString(4)?.takeIf { it.isNotBlank() },
                         )
                     }
                 }
@@ -378,6 +367,211 @@ fun main(args: Array<String>) = runBlocking {
         var missingSourceHash = 0
         var recordsParsed = 0L
 
+        data class ResolvedArtifactTarget(
+            val lineId: Long,
+            val meta: TargetLineMeta,
+            val endLineId: Long?,
+            val endMeta: TargetLineMeta?,
+        )
+
+        // Correction preflight and ordinary import share every target guard.
+        fun resolveArtifactTarget(rec: ArtifactRecord, countFailures: Boolean = true): ResolvedArtifactTarget? {
+            val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
+            val srcBookId = bookIdByKey[sourceKey]
+            val isLocalTarget = rec.target_ref.startsWith(LOCAL_HEADING_NAMESPACE)
+            val localTarget = if (isLocalTarget) parseLocalHeadingTarget(rec.target_ref) else null
+            if (isLocalTarget && (localTarget == null || srcBookId == null || sourceKey in ambiguousBookKeys ||
+                    sourceKey != (localTarget.sourceName to localTarget.canonicalHeTitle) ||
+                    rec.source_hash == null || rec.context_ref.isNullOrBlank() || rec.relative_direction == null)) {
+                if (countFailures) unresolvedTarget++
+                return null
+            }
+            // Never widen an unavailable explicit address to its parent chapter.
+            // Unknown local versions must not fall through to this resolver.
+            val target = if (isLocalTarget) null else
+                resolveLinkerTarget(rec.target_ref, refsByCanonical, sections) { if (countFailures) ambiguousTarget++ }
+            val tgtEntry = target?.first
+            val localScope = if (localTarget != null) {
+                srcBookId?.let { localHeadingScope(it, localTarget.contentHash) }
+            } else null
+            val tgtLineId = if (localTarget != null) {
+                localScope?.firstLineId
+            } else tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+            val tgtMeta = tgtLineId?.let { lineMeta[it] }
+            if (tgtLineId == null || tgtMeta == null) { if (countFailures) unresolvedTarget++; return null }
+            if (localTarget != null) {
+                val inDirection = when (rec.relative_direction) {
+                    "above" -> tgtMeta.lineIndex < rec.line_index
+                    "below" -> tgtMeta.lineIndex > rec.line_index
+                    else -> false
+                }
+                if (tgtMeta.bookId != srcBookId || !inDirection) {
+                    if (countFailures) targetIdentityMismatch++
+                    return null
+                }
+            } else {
+                val expectedTargetKey = tgtEntry?.let { stableBookKeyByPath[it.path] }
+                val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
+                if (tgtEntry == null ||
+                    !targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
+                    if (countFailures) targetIdentityMismatch++
+                    return null
+                }
+            }
+            // Validate the complete requested scope BEFORE allocating or writing
+            // anything. A stale/missing end must not leave a shortened start link.
+            val endEntry = target?.last
+            val endLineId = if (localScope != null) {
+                localScope.lastLineId.takeIf { it != tgtLineId }
+            } else endEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+            val endMeta = endLineId?.let { lineMeta[it] }
+            if (localScope != null && endLineId != null &&
+                (endMeta == null || endMeta.bookId != srcBookId || endMeta.lineIndex < tgtMeta.lineIndex)) {
+                if (countFailures) targetIdentityMismatch++
+                return null
+            }
+            if (endEntry != null) {
+                val expectedEndKey = stableBookKeyByPath[endEntry.path]
+                val expectedEndBookId = expectedEndKey?.let { bookIdByKey[it] }
+                if (endLineId == null || endMeta == null ||
+                    !targetIdentityMatches(endEntry, endMeta.bookId, endMeta.lineIndex, endMeta.heRef, expectedEndBookId)
+                ) {
+                    if (countFailures) targetIdentityMismatch++
+                    return null
+                }
+            }
+            return ResolvedArtifactTarget(tgtLineId, tgtMeta, endLineId, endMeta)
+        }
+
+        fun correctionSourceEligible(
+            rec: ArtifactRecord,
+            requireVisibleAnchor: Boolean = true,
+            requireSourceHash: Boolean = true,
+        ): Boolean {
+            val key = rec.book_key.source_name to rec.book_key.canonical_he_title
+            val bookId = bookIdByKey[key] ?: return false
+            if (key in ambiguousBookKeys || (requireSourceHash && rec.source_hash == null) || rec.line_index_base != 0 ||
+                rec.start < 0 || rec.end <= rec.start ||
+                (rec.context_ref == null) != (rec.relative_direction == null) ||
+                (rec.relative_direction != null && rec.relative_direction !in setOf("above", "below"))) return false
+            val line = sourceLineFor(bookId, rec.line_index) ?: return false
+            if (isHeadingContent(line.content) ||
+                (rec.context_ref != null && rec.context_ref != line.contextRef)) return false
+            val shift = linkerOffsetShift(key.first, line.content, rec.source_hash, key.second, line.contextRef)
+                ?: return false
+            val start = rec.start.toLong() + shift
+            val end = rec.end.toLong() + shift
+            if (end > line.content.length || start < 0 ||
+                line.structuralMarkers.any { start < it.end && end > it.start }) return false
+            return !requireVisibleAnchor ||
+                countVisibleChars(line.content, end.toInt()) > countVisibleChars(line.content, start.toInt())
+        }
+
+        fun correctionSourceLookup(selector: ApprovedLinkerCorrectionSource): CorrectionSourceLookup {
+            val key = selector.book_key.source_name to selector.book_key.canonical_he_title
+            val bookId = bookIdByKey[key] ?: return CorrectionSourceLookup(emptyList(), "source_book_missing")
+            if (key in ambiguousBookKeys) return CorrectionSourceLookup(emptyList(), ambiguous = true)
+            val matches = ArrayList<CorrectionSourceLocation>(2)
+            // A line index is never a tie breaker, even when its value has not moved.
+            // Check ALL book lines, including identical paragraphs with no NER record.
+            sourceLineDb.prepareStatement("SELECT lineIndex FROM line WHERE bookId = ? ORDER BY lineIndex").use { statement ->
+                statement.setLong(1, bookId)
+                statement.executeQuery().use { result ->
+                    while (result.next()) {
+                        val index = result.getInt(1)
+                        val line = sourceLineFor(bookId, index) ?: continue
+                        if (selector.source_ref != null && selector.source_ref != line.semanticRef) continue
+                        if (selector.context_ref != null && selector.context_ref != line.contextRef) continue
+                        if (linkerOffsetShift(key.first, line.content, selector.source_hash, key.second, line.contextRef) == null) continue
+                        matches.add(CorrectionSourceLocation(selector.book_key, index, line.id))
+                        if (matches.size == 2) break
+                    }
+                }
+            }
+            if (matches.size != 1) return CorrectionSourceLookup(matches)
+            val selected = matches.single()
+            val probe = ArtifactRecord(selector.book_key, selected.lineIndex, selector.start, selector.end,
+                target_ref = "", source_hash = selector.source_hash)
+            if (!correctionSourceEligible(probe)) return CorrectionSourceLookup(emptyList(), "source_anchor_guard_rejected")
+            return CorrectionSourceLookup(matches)
+        }
+
+        fun correctionScope(
+            rec: ArtifactRecord,
+            requireVisibleAnchor: Boolean = true,
+            requireSourceHash: Boolean = true,
+        ): CorrectionTargetScope? {
+            if (!correctionSourceEligible(rec, requireVisibleAnchor, requireSourceHash)) return null
+            val target = resolveArtifactTarget(rec, countFailures = false) ?: return null
+            val key = rec.book_key.source_name to rec.book_key.canonical_he_title
+            val source = bookIdByKey[key]?.let { sourceLineFor(it, rec.line_index) } ?: return null
+            if (source.id == target.lineId) return null
+            return CorrectionTargetScope(target.lineId, target.endLineId ?: target.lineId)
+        }
+
+        fun deterministicTurScopes(location: CorrectionSourceLocation): List<CorrectionTargetScope> {
+            if (location.bookKey != ArtifactBookKey("Sefaria", "טור") || turBookId == null) return emptyList()
+            val sourceEntries = allRefs.asSequence().filter {
+                stableBookKeyByPath[it.path] == ("Sefaria" to "טור") &&
+                    lineIdByRefKey[it.path to it.lineIndex] == location.lineId
+            }.distinctBy { canonicalCitation(it.ref) }.toList()
+            val entry = sourceEntries.singleOrNull() ?: return emptyList()
+            val sourceMeta = lineMeta[location.lineId] ?: return emptyList()
+            if (!targetIdentityMatches(entry, sourceMeta.bookId, sourceMeta.lineIndex, sourceMeta.heRef, turBookId) ||
+                refsByCanonical[canonicalCitation(entry.ref)].orEmpty().distinctBy { it.path to it.lineIndex }.size != 1) return emptyList()
+            val source = sourceLineFor(turBookId, location.lineIndex) ?: return emptyList()
+            if (isHeadingContent(source.content)) return emptyList()
+            return turSeifTargets(entry.ref, source.content).mapNotNull { marker ->
+                val target = refsByCanonical[canonicalCitation(marker.ref)].orEmpty()
+                    .distinctBy { it.path to it.lineIndex }.singleOrNull() ?: return@mapNotNull null
+                val id = lineIdByRefKey[target.path to target.lineIndex] ?: return@mapNotNull null
+                val meta = lineMeta[id] ?: return@mapNotNull null
+                val expectedBook = stableBookKeyByPath[target.path]?.let { bookIdByKey[it] }
+                if (id == source.id || !targetIdentityMatches(target, meta.bookId, meta.lineIndex, meta.heRef, expectedBook)) null
+                else CorrectionTargetScope(id, id)
+            }
+        }
+
+        corrections.prepare(
+            sourceLookup = ::correctionSourceLookup,
+            records = sequence {
+                if (!corrections.isEmpty) for (file in artifactFiles) {
+                    file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        for (line in lines) if (line.isNotBlank()) yield(json.decodeFromString<ArtifactRecord>(line))
+                    }
+                }
+            },
+            validSource = { correctionSourceEligible(it) },
+            targetScope = { correctionScope(it) },
+            additionalScopes = ::deterministicTurScopes,
+            // Legacy records without a hash still produce links in non-strict
+            // imports. Include their scopes so a reviewed range cannot silently
+            // widen an unreviewed peer. The correction itself always needs a hash.
+            automaticScope = { correctionScope(it, requireVisibleAnchor = false, requireSourceHash = false) },
+        )
+
+        // LINKER is a generated, type-owned projection. Replace it by type so
+        // links that the engine intentionally stopped emitting (especially old
+        // heading links) cannot survive forever through upserts.
+        var replacedLinks = 0L
+        driver.executeQuery(
+            null,
+            "SELECT COUNT(*) FROM link WHERE connectionTypeId = ?",
+            { cursor ->
+                if (cursor.next().value) replacedLinks = cursor.getLong(0) ?: 0L
+                QueryResult.Value(Unit)
+            },
+            1,
+        ) { bindLong(0, linkerTypeId) }
+        if (replacedLinks > 0) {
+            val linkerIds = "SELECT id FROM link WHERE connectionTypeId = $linkerTypeId"
+            repository.executeRawQuery("DELETE FROM link_anchor WHERE linkId IN ($linkerIds)")
+            repository.executeRawQuery("DELETE FROM link_range WHERE linkId IN ($linkerIds)")
+            repository.executeRawQuery("DELETE FROM link_coverage WHERE linkId IN ($linkerIds)")
+            repository.executeRawQuery("DELETE FROM link WHERE connectionTypeId = $linkerTypeId")
+            logger.i { "Removed $replacedLinks existing LINKER links before deterministic rebuild" }
+        }
+
         suspend fun flush() {
             if (linkBatch.isNotEmpty()) { repository.insertLinksBatch(linkBatch); linkBatch.clear() }
             if (anchorBatch.isNotEmpty()) { repository.insertLinkAnchorsBatch(anchorBatch); anchorBatch.clear() }
@@ -386,7 +580,8 @@ fun main(args: Array<String>) = runBlocking {
         logger.i { "Processing ${artifactFiles.size} artifact files…" }
         for (file in artifactFiles) {
             file.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                for ((rec, nextCitationStart) in boundedArtifactRecords(lines, json)) {
+                for ((originalRecord, nextCitationStart) in boundedArtifactRecords(lines, json)) {
+                    val rec = corrections.replace(originalRecord)
                     recordsParsed++
                     check((rec.context_ref == null) == (rec.relative_direction == null)) {
                         "Malformed contextual LINKER record in ${file.path}: context_ref and " +
@@ -410,68 +605,11 @@ fun main(args: Array<String>) = runBlocking {
                     if (rec.source_hash == null) missingSourceHash++
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
                     val srcBookId = bookIdByKey[sourceKey]
-                    val isLocalTarget = rec.target_ref.startsWith(LOCAL_HEADING_NAMESPACE)
-                    val localTarget = if (isLocalTarget) parseLocalHeadingTarget(rec.target_ref) else null
-                    if (isLocalTarget && (localTarget == null || srcBookId == null || sourceKey in ambiguousBookKeys ||
-                            sourceKey != (localTarget.sourceName to localTarget.canonicalHeTitle) ||
-                            rec.source_hash == null || rec.context_ref.isNullOrBlank() || rec.relative_direction == null)) {
-                        unresolvedTarget++
-                        continue
-                    }
-                    // Never widen an unavailable explicit address to its parent chapter.
-                    // Unknown local versions must not fall through to this resolver.
-                    val target = if (isLocalTarget) null else
-                        resolveLinkerTarget(rec.target_ref, refsByCanonical, sections) { ambiguousTarget++ }
-                    val tgtEntry = target?.first
-                    val localScope = if (localTarget != null) {
-                        srcBookId?.let { localHeadingScope(it, localTarget.contentHash) }
-                    } else null
-                    val tgtLineId = if (localTarget != null) {
-                        localScope?.firstLineId
-                    } else tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
-                    val tgtMeta = tgtLineId?.let { lineMeta[it] }
-                    if (tgtLineId == null || tgtMeta == null) { unresolvedTarget++; continue }
-                    if (localTarget != null) {
-                        val inDirection = when (rec.relative_direction) {
-                            "above" -> tgtMeta.lineIndex < rec.line_index
-                            "below" -> tgtMeta.lineIndex > rec.line_index
-                            else -> false
-                        }
-                        if (tgtMeta.bookId != srcBookId || !inDirection) {
-                            targetIdentityMismatch++
-                            continue
-                        }
-                    } else {
-                        val expectedTargetKey = tgtEntry?.let { stableBookKeyByPath[it.path] }
-                        val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
-                        if (tgtEntry == null ||
-                            !targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
-                            targetIdentityMismatch++
-                            continue
-                        }
-                    }
-                    // Validate the complete requested scope BEFORE allocating or writing
-                    // anything. A stale/missing end must not leave a shortened start link.
-                    val endEntry = target?.last
-                    val endLineId = if (localScope != null) {
-                        localScope.lastLineId.takeIf { it != tgtLineId }
-                    } else endEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
-                    val endMeta = endLineId?.let { lineMeta[it] }
-                    if (localScope != null && endLineId != null &&
-                        (endMeta == null || endMeta.bookId != srcBookId || endMeta.lineIndex < tgtMeta.lineIndex)) {
-                        targetIdentityMismatch++
-                        continue
-                    }
-                    if (endEntry != null) {
-                        val expectedEndKey = stableBookKeyByPath[endEntry.path]
-                        val expectedEndBookId = expectedEndKey?.let { bookIdByKey[it] }
-                        if (endLineId == null || endMeta == null ||
-                            !targetIdentityMatches(endEntry, endMeta.bookId, endMeta.lineIndex, endMeta.heRef, expectedEndBookId)
-                        ) {
-                            targetIdentityMismatch++
-                            continue
-                        }
-                    }
+                    val resolvedTarget = resolveArtifactTarget(rec) ?: continue
+                    val tgtLineId = resolvedTarget.lineId
+                    val tgtMeta = resolvedTarget.meta
+                    val endLineId = resolvedTarget.endLineId
+                    val endMeta = resolvedTarget.endMeta
                     // source: BookKey → bookId → (bookId, line_index) → lineId
                     val srcLine = srcBookId?.let { sourceLineFor(it, rec.line_index) }
                     val srcLineId = srcLine?.id
@@ -526,6 +664,7 @@ fun main(args: Array<String>) = runBlocking {
                     val ce = countVisibleChars(content, closeDanglingBrackets(content, start, end, anchorLimit))
                     if (ce > cs) {
                         anchorBatch.add(LinkAnchor(linkId = linkId, side = 0, charStart = cs, charEnd = ce))
+                        corrections.imported(originalRecord, linkId, cs, ce)
                     }
 
                     // Multi-line citation scope (whole amud/section or dashed range) →
@@ -647,6 +786,28 @@ fun main(args: Array<String>) = runBlocking {
             }
             flush()
         }
+        sourceLineDb.prepareStatement(
+            "SELECT COUNT(*) FROM link l " +
+                "JOIN line s ON s.id=l.sourceLineId AND s.bookId=l.sourceBookId " +
+                "JOIN line t ON t.id=l.targetLineId AND t.bookId=l.targetBookId AND t.lineIndex=l.targetLineIndex " +
+                "LEFT JOIN link_range r ON r.linkId=l.id AND r.side=1 " +
+                "JOIN line e ON e.id=COALESCE(r.endLineId,l.targetLineId) AND e.bookId=l.targetBookId " +
+                "AND e.lineIndex=COALESCE(r.endLineIndex,l.targetLineIndex) " +
+                "JOIN link_anchor a ON a.linkId=l.id AND a.side=0 " +
+                "WHERE l.id=? AND l.sourceLineId=? AND l.targetLineId=? AND l.connectionTypeId=? " +
+                "AND COALESCE(r.endLineId,l.targetLineId)=? AND a.charStart=? AND a.charEnd=?",
+        ).use { statement ->
+            corrections.verifyImportedProjection { projection ->
+                statement.setLong(1, projection.linkId)
+                statement.setLong(2, projection.sourceLineId)
+                statement.setLong(3, projection.targetLineId)
+                statement.setLong(4, linkerTypeId)
+                statement.setLong(5, projection.endLineId)
+                statement.setInt(6, projection.charStart)
+                statement.setInt(7, projection.charEnd)
+                statement.executeQuery().use { rows -> rows.next() && rows.getInt(1) == 1 }
+            }
+        }
         sourceLineDb.close()
         logger.i { "Tur se'if links: $turAnchors deterministic anchors, $turUnresolved unproven source/target identities" }
 
@@ -663,17 +824,38 @@ fun main(args: Array<String>) = runBlocking {
         repository.executeRawQuery("PRAGMA synchronous = NORMAL")
         repository.executeRawQuery("PRAGMA journal_mode = WAL")
         allocator.commit(extraMeta = mapOf("generator" to "linkerlinks"))
+        importCompleted = true
         logger.i {
             "Disk-backed stable link IDs: reused=${allocator.reusedCount}, fresh=${allocator.freshCount}"
         }
         Unit
     } catch (e: Exception) {
+        importError = e
         logger.e(e) { "Error generating LINKER links" }
         throw e
     } finally {
         sourceLineConnection?.let { runCatching { it.close() } }
-        allocator.close()
-        repository.close()
+        var cleanupError: Exception? = null
+        for (close in listOf<() -> Unit>({ allocator.close() }, { repository.close() })) {
+            try { close() } catch (error: Exception) {
+                importCompleted = false
+                if (importError != null) importError.addSuppressed(error)
+                else if (cleanupError != null) cleanupError.addSuppressed(error)
+                else cleanupError = error
+            }
+        }
+        try {
+            val report = corrections.writeReport(correctionsReportPath, importCompleted)
+            logger.i { "Approved LINKER corrections: " + report.counts + "; registry=" + report.registry_sha256 }
+            if (report.needs_review > 0) {
+                logger.w { "Approved LINKER corrections need review: " + report.needs_review + "; report=" + correctionsReportPath }
+            }
+        } catch (reportError: Exception) {
+            if (importError != null) importError.addSuppressed(reportError)
+            else if (cleanupError != null) cleanupError.addSuppressed(reportError)
+            else throw reportError
+        }
+        if (cleanupError != null) throw cleanupError
     }
 }
 
@@ -1055,10 +1237,10 @@ private fun boundedArtifactRecords(lines: Sequence<String>, json: Json): Sequenc
 }
 
 @Serializable
-private data class ArtifactBookKey(val source_name: String, val canonical_he_title: String)
+internal data class ArtifactBookKey(val source_name: String, val canonical_he_title: String)
 
 @Serializable
-private data class ArtifactRecord(
+internal data class ArtifactRecord(
     val book_key: ArtifactBookKey,
     val line_index: Int,
     val start: Int,
