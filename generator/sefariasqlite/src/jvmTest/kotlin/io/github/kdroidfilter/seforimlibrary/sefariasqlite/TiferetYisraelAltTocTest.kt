@@ -25,6 +25,8 @@ import java.sql.DriverManager
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -332,6 +334,123 @@ class TiferetYisraelAltTocIntegrationTest {
             assertEquals(entries, snapshot())
             assertEquals(lineOwners, owners())
             assertTrue(entries.any { (it[0] as Number).toLong() == other && it[2] == "Remez" })
+        }
+    }
+
+    @Test
+    fun `empty plans remove owned structures and restoring links restores their stable ids`() {
+        seed()
+        val other = runBlocking {
+            val line = yachinKelim.lineIds.values.first()
+            val structure = repo.upsertAltTocStructure(
+                AltTocStructure(bookId = yachinKelim.bookId, key = "Remez", title = "Remez", heTitle = "רמזים"),
+            )
+            val entry = repo.insertAltTocEntry(AltTocEntry(structureId = structure, text = "רמז", level = 0, lineId = line))
+            repo.upsertLineAltToc(line, structure, entry)
+            structure
+        }
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            attachEmptyBuildState(conn)
+            fun rerun() = writeTiferetYisraelAltTocs(conn, AttachedBuildStateIds(conn))
+            val first = rerun()
+            val books = listOf(boazKelim.bookId to SEIFIM_STRUCTURE_KEY, yachinKelim.bookId to TOPIC_STRUCTURE_KEY)
+            val initialEntries = books.associateWith { (book, key) -> entries(conn, book, key) }
+            val initialStructures = runBlocking {
+                books.associateWith { (book, key) -> repo.getAltTocStructuresForBook(book).single { it.key == key } }
+            }
+            val initialMappings = runBlocking {
+                initialStructures.mapValues { (_, structure) -> repo.getLineAltTocMappings(structure.id) }
+            }
+            val otherEntries = runBlocking { repo.getAltTocEntriesForStructure(other) }
+            val otherMappings = runBlocking { repo.getLineAltTocMappings(other) }
+
+            conn.createStatement().use { st ->
+                st.executeUpdate(
+                    "CREATE TEMP TABLE saved_links AS SELECT * FROM link " +
+                        "WHERE targetBookId IN (${boazKelim.bookId}, ${yachinKelim.bookId})",
+                )
+                st.executeUpdate("DELETE FROM link WHERE id IN (SELECT id FROM saved_links)")
+            }
+            val emptied = rerun()
+            for ((book, key) in books) {
+                assertEquals(emptyList(), entries(conn, book, key))
+                val structure = initialStructures.getValue(book to key)
+                runBlocking {
+                    assertTrue(repo.getAltTocStructuresForBook(book).none { it.key == key }, "no empty structure for $key")
+                    assertEquals(emptyList(), repo.getAltTocEntriesForStructure(structure.id))
+                    assertEquals(emptyList(), repo.getLineAltTocMappings(structure.id))
+                }
+            }
+            runBlocking {
+                assertFalse(repo.getBook(boazKelim.bookId)!!.hasAltStructures)
+                assertTrue(repo.getBook(yachinKelim.bookId)!!.hasAltStructures)
+                assertEquals(otherEntries, repo.getAltTocEntriesForStructure(other))
+                assertEquals(otherMappings, repo.getLineAltTocMappings(other))
+            }
+            assertEquals(emptied, rerun())
+
+            conn.createStatement().use { it.executeUpdate("INSERT INTO link SELECT * FROM saved_links") }
+            assertEquals(first, rerun())
+            for ((book, key) in books) {
+                assertEquals(initialEntries.getValue(book to key), entries(conn, book, key))
+                runBlocking {
+                    val restored = repo.getAltTocStructuresForBook(book).single { it.key == key }
+                    assertEquals(initialStructures.getValue(book to key), restored)
+                    assertEquals(initialMappings.getValue(book to key), repo.getLineAltTocMappings(restored.id))
+                    assertTrue(repo.getBook(book)!!.hasAltStructures)
+                }
+            }
+            conn.createStatement().use { st ->
+                st.executeQuery("PRAGMA foreign_key_check").use { assertFalse(it.next()) }
+            }
+        }
+    }
+
+    @Test
+    fun `a later failure rolls back empty-plan cleanup together with the other writes`() {
+        seed()
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            writeTiferetYisraelAltTocs(conn)
+            val original = entries(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY)
+            val originalMappings = runBlocking {
+                val structure = repo.getAltTocStructuresForBook(boazKelim.bookId).single()
+                repo.getLineAltTocMappings(structure.id)
+            }
+            conn.createStatement().use { st ->
+                st.executeUpdate("DELETE FROM link WHERE targetBookId = ${boazKelim.bookId}")
+                // The Boaz pass clears its empty structure before the Yachin pass rejects this ambiguity.
+                st.executeUpdate(
+                    "INSERT INTO book_base_text (bookId, baseBookId) VALUES (${yachinKelim.bookId}, ${yachinBerakhot.bookId})",
+                )
+            }
+            assertFailsWith<IllegalArgumentException> { writeTiferetYisraelAltTocs(conn) }
+            assertTrue(conn.autoCommit)
+            assertEquals(original, entries(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY))
+            runBlocking {
+                assertTrue(repo.getBook(boazKelim.bookId)!!.hasAltStructures)
+                val structure = repo.getAltTocStructuresForBook(boazKelim.bookId).single()
+                assertEquals(originalMappings, repo.getLineAltTocMappings(structure.id))
+            }
+        }
+    }
+
+    @Test
+    fun `a book outside the declared-base selector keeps its source structures`() {
+        seed()
+        val sourceStructure = runBlocking {
+            val structure = repo.upsertAltTocStructure(
+                AltTocStructure(bookId = yachinKelim.bookId, key = TOPIC_STRUCTURE_KEY, title = "Topic", heTitle = "נושאים מהמקור"),
+            )
+            repo.insertAltTocEntry(
+                AltTocEntry(structureId = structure, text = "נושא מהמקור", level = 0, lineId = yachinKelim.lineIds.values.first()),
+            )
+            structure
+        }
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            conn.createStatement().use { it.executeUpdate("DELETE FROM book_base_text WHERE bookId = ${yachinKelim.bookId}") }
+            val before = runBlocking { repo.getAltTocEntriesForStructure(sourceStructure) }
+            writeTiferetYisraelAltTocs(conn)
+            runBlocking { assertEquals(before, repo.getAltTocEntriesForStructure(sourceStructure)) }
         }
     }
 

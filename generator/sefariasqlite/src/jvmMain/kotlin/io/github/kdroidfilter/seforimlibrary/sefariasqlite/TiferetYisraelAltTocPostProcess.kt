@@ -246,7 +246,7 @@ internal fun writeTiferetYisraelAltTocs(
     }
 }
 
-/** Replaces the book's [key] structure; returns the number of leaves (0 = nothing written). */
+/** Replaces the book's [key] structure, or removes it when no leaf is verified. */
 private fun writeGroupedStructure(
     conn: Connection,
     bookId: Long,
@@ -256,7 +256,6 @@ private fun writeGroupedStructure(
     lines: List<TyLine>,
     stableIds: AttachedBuildStateIds?,
 ): Int {
-    if (leaves.isEmpty()) return 0
     val planned = planChapterGroupedEntries(leaves, readMarkerToc(conn, bookId))
     // A chapter heading line belongs to its chapter, not to the previous chapter's last leaf.
     val owners = planned.associate { it.lineIndex to it.path }

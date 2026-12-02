@@ -256,9 +256,32 @@ internal fun readMarkerToc(conn: Connection, bookId: Long): List<MarkerTocRow> =
         }
     }
 
+/** Removes only the owned [structureKey]; the caller's transaction also covers its replacement. */
+internal fun clearMarkerStructure(conn: Connection, bookId: Long, structureKey: String) {
+    for (sql in listOf(
+        "DELETE FROM line_alt_toc WHERE structureId IN (SELECT id FROM alt_toc_structure WHERE bookId = ? AND key = ?)",
+        "DELETE FROM alt_toc_entry WHERE structureId IN (SELECT id FROM alt_toc_structure WHERE bookId = ? AND key = ?)",
+        "DELETE FROM alt_toc_structure WHERE bookId = ? AND key = ?",
+    )) {
+        conn.prepareStatement(sql).use { st ->
+            st.setLong(1, bookId)
+            st.setString(2, structureKey)
+            st.executeUpdate()
+        }
+    }
+    conn.prepareStatement(
+        "UPDATE book SET hasAltStructures = EXISTS (SELECT 1 FROM alt_toc_structure WHERE bookId = ?) WHERE id = ?",
+    ).use { st ->
+        st.setLong(1, bookId)
+        st.setLong(2, bookId)
+        st.executeUpdate()
+    }
+}
+
 /**
- * Replaces the book's structure of [structureKey] with [planned]. Each line belongs to
- * its entry in [ownerPathByLineIndex], or the preceding entry when [carryOwner] is set.
+ * Replaces the book's structure of [structureKey] with [planned], removing it when empty.
+ * Each line belongs to its entry in [ownerPathByLineIndex], or the preceding entry when
+ * [carryOwner] is set. The caller owns the transaction for deletion and replacement.
  */
 internal fun writeMarkerStructure(
     conn: Connection,
@@ -272,17 +295,8 @@ internal fun writeMarkerStructure(
     ownerPathByLineIndex: Map<Int, String> = planned.filter { it.isMarker }.associate { it.lineIndex to it.path },
     carryOwner: Boolean = true,
 ): Int {
-    for (sql in listOf(
-        "DELETE FROM line_alt_toc WHERE structureId IN (SELECT id FROM alt_toc_structure WHERE bookId = ? AND key = ?)",
-        "DELETE FROM alt_toc_entry WHERE structureId IN (SELECT id FROM alt_toc_structure WHERE bookId = ? AND key = ?)",
-        "DELETE FROM alt_toc_structure WHERE bookId = ? AND key = ?",
-    )) {
-        conn.prepareStatement(sql).use { st ->
-            st.setLong(1, bookId)
-            st.setString(2, structureKey)
-            st.executeUpdate()
-        }
-    }
+    clearMarkerStructure(conn, bookId, structureKey)
+    if (planned.isEmpty()) return 0
     val structureId = stableIds?.altTocStructureId(bookId, structureKey)
         ?: (queryMaxId(conn, "alt_toc_structure") + 1)
     conn.prepareStatement(
