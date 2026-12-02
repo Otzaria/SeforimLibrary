@@ -405,7 +405,10 @@ internal data class AltNodePayload(
     val children: List<AltNodePayload>,
     // True when a `match_templates` entry has scope "any"/"alone" — Sefaria's
     // own predicate for "this node can be cited on its own" (a whole perek).
-    val referenceableAlone: Boolean = false
+    val referenceableAlone: Boolean = false,
+    // Sefaria's `numeric_equivalent`: a "Chapters" node's chapter number, also when a
+    // commentary's struct skips chapters.
+    val numericEquivalent: Int? = null,
 )
 
 @Serializable

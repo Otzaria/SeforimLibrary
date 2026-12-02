@@ -107,6 +107,7 @@ internal class SefariaAltTocBuilder(
 
         structures.forEach { structure ->
             val isPsalms30DayCycle = structure.key == "30 Day Cycle"
+            val isChaptersStructure = structure.key == CHAPTERS_STRUCTURE_KEY
             val structureId = bindings.upsertAltTocStructureStable(
                 AltTocStructure(
                     bookId = bookId,
@@ -491,6 +492,7 @@ internal class SefariaAltTocBuilder(
                 var currentParent = parentId
                 var currentPath = parentPath
                 var containerId: Long? = null
+                var ownEntryId: Long? = null
                 var inserted = false
 
                 if (!hasOwnRefs && node.children.isNotEmpty() && hasTitle) {
@@ -540,6 +542,7 @@ internal class SefariaAltTocBuilder(
                     val (tocId, tocPath) = addEntry(node, level, parentId, position, parentPath)
                     if (tocId != 0L) {
                         entriesByParent.getOrPut(parentId) { mutableListOf() }.add(tocId)
+                        ownEntryId = tocId
                         inserted = true
                         if (node.children.isNotEmpty()) {
                             currentParent = tocId
@@ -566,6 +569,7 @@ internal class SefariaAltTocBuilder(
                 if (containerId != null) {
                     val hasChildren = entriesByParent[containerId].orEmpty().isNotEmpty()
                     if (hasChildren) {
+                        ownEntryId = containerId
                         repository.updateAltTocEntryHasChildren(containerId, true)
                         updateParentLineIfMissing(containerId)
                         if (entryLineInfo[containerId]?.second != null) {
@@ -577,6 +581,12 @@ internal class SefariaAltTocBuilder(
                         entriesByParent[parentId]?.remove(containerId)
                         entryLineInfo.remove(containerId)
                     }
+                }
+
+                // Without Sefaria's numeric_equivalent, the node's place in the list (Sefaria's
+                // chapter order) is its number; a node that yields no entry still holds its place.
+                if (isChaptersStructure && parentId == null && position != null && ownEntryId != null) {
+                    repository.setAltTocEntryNumber(ownEntryId, node.numericEquivalent ?: (position + 1))
                 }
 
                 return inserted || childInserted

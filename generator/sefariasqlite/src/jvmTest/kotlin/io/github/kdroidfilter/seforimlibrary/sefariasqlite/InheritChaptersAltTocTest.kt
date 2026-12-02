@@ -793,6 +793,31 @@ class InheritChaptersAltTocIntegrationTest {
     }
 
     @Test
+    fun `inherited chapters keep the base chapter numbers when an earlier chapter is dropped`() = runBlocking {
+        val seeded = seed()
+        val baseEntries = entries(seeded.baseId)
+        baseEntries.forEachIndexed { i, entry -> repo.setAltTocEntryNumber(entry.id, i + 1) }
+        val base = repo.getBook(seeded.baseId)!!
+        val laterId = repo.insertBook(Book(categoryId = base.categoryId, sourceId = base.sourceId, title = "חידושים על ברכות", heRef = "חידושים על ברכות"))
+        val laterLines = (0 until 5).map { repo.insertLine(Line(bookId = laterId, lineIndex = it, content = "חידוש $it")) }
+        listOf(1 to "דף ג.", 3 to "דף ד.").forEach { (i, text) -> repo.insertTocEntry(TocEntry(bookId = laterId, text = text, level = 1, lineId = laterLines[i])) }
+        run()
+
+        suspend fun numbers(bookId: Long) = entries(bookId).filter { it.parentId == null }.map { it.text to repo.getAltTocEntryNumber(it.id) }
+        assertEquals(listOf("היה קורא" to 2, "מי שמתו" to 3), numbers(laterId))
+        assertEquals(listOf("מאימתי" to 1, "היה קורא" to 2, "מי שמתו" to 3), numbers(seeded.linkedId))
+        // Daf entries below the chapters carry no number.
+        assertTrue(entries(seeded.linkedId).filter { it.parentId != null }.all { repo.getAltTocEntryNumber(it.id) == null })
+    }
+
+    @Test
+    fun `an unnumbered base leaves its inherited chapters unnumbered`() = runBlocking {
+        val seeded = seed()
+        run()
+        assertTrue(entries(seeded.linkedId).all { repo.getAltTocEntryNumber(it.id) == null })
+    }
+
+    @Test
     fun `a link winner with different pagination cannot donate daf boundaries`() = runBlocking {
         val seeded = seed()
         val base = repo.getBook(seeded.baseId)!!
