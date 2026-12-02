@@ -6,8 +6,11 @@ import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.db.SEFORIM_DB_PAGE_SIZE_PRAGMA
+import io.github.kdroidfilter.seforimlibrary.common.fordb.BOOK_RENAMES_FILE
 import io.github.kdroidfilter.seforimlibrary.common.fordb.TITLE_ACRONYMS_FILE
 import io.github.kdroidfilter.seforimlibrary.common.fordb.forDbArchiveFiles
+import io.github.kdroidfilter.seforimlibrary.common.fordb.parseBookTitleRenames
+import io.github.kdroidfilter.seforimlibrary.common.fordb.renameBookTitlesInDatabase
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.IdTable
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
@@ -230,6 +233,11 @@ fun main(args: Array<String>) = runBlocking {
             ?.toIntOrNull()
             ?: (System.currentTimeMillis() / 1000).toInt()
 
+        val forDbFiles = forDbArchiveFiles(logger)
+        val bookRenames = parseBookTitleRenames(
+            forDbFiles[BOOK_RENAMES_FILE]
+                ?: error("ForDB release archive is missing required file $BOOK_RENAMES_FILE"),
+        )
         val generator = DatabaseGenerator(
             sourceDirectory = Paths.get(sourceDir),
             repository = repository,
@@ -237,7 +245,7 @@ fun main(args: Array<String>) = runBlocking {
             allocator = allocator,
             buildVersion = buildVersion,
             allowBookIdLoss = (System.getProperty("allowBookIdLoss") ?: System.getenv("ALLOW_BOOK_ID_LOSS")) == "true",
-            titleAcronyms = forDbArchiveFiles(logger)[TITLE_ACRONYMS_FILE],
+            titleAcronyms = forDbFiles[TITLE_ACRONYMS_FILE],
         )
         generator.generateLinesOnly()
         // Build both members beside their targets, verify the candidate state
@@ -270,6 +278,19 @@ fun main(args: Array<String>) = runBlocking {
             // ordering keeps the publish boundary uniform for in-memory output.
             repository.close()
             repositoryClosed = true
+            // renameCategories precedes append, so its book rules could not see
+            // Otzaria books. Change display titles on this finished candidate,
+            // after canonical IDs/refs/metadata were written, before publishing
+            // either member of the pair or running phase-2 links.
+            renameBookTitlesInDatabase(
+                DbPublish.candidatePath(publishedDbPath),
+                bookRenames,
+                logger,
+                checkRestoredQuoteTitles = TITLE_ACRONYMS_FILE in forDbFiles,
+                reconcileResolvedBooks = { connection, bookIds ->
+                    reconcileRenamedBookAcronyms(connection, bookIds, Paths.get(acronymDbPath))
+                },
+            )
             DbPublish.publishPreparedPair(
                 databaseTarget = publishedDbPath,
                 buildStateTarget = buildStatePath,
