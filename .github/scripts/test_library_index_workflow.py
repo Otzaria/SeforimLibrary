@@ -195,6 +195,37 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         self.assertIn('> "$WORK/books/תלמוד בבלי/.version"', run)
         self.assertIn("talmudBavliSha256: $talmudBavliSha256", run)
 
+    def test_optional_vector_catalog_is_produced_before_provenance_and_uploaded_with_inputs(self):
+        steps = steps_of(self.index)
+        names = [step.get("name") for step in steps]
+        catalog = names.index("Prepare an authenticated vector source catalog when available")
+        package = names.index("Pack, describe and split the index")
+        upload = names.index("Attach the index to the library release")
+        self.assertLess(catalog, package)
+        self.assertLess(package, upload)
+        self.assertEqual(steps[catalog]["run"], 'bash .github/scripts/vectors/index_handoff.sh catalog "$WORK" "$RELEASE_TAG"')
+        pack = steps[package]["run"]
+        self.assertIn('--slurpfile sourceCatalog "$WORK/vector-catalog-metadata.json"', pack)
+        self.assertIn('} + $sourceCatalog[0]', pack)
+        self.assertIn('seforimDbUncompressedBytes: $seforimDbUncompressedBytes', pack)
+        self.assertIn('$(stat -c %s "$WORK/books/seforim.db")', pack)
+        self.assertIn('schemaVersion: 1', pack)
+        self.assertIn('"$WORK/parts"/*', steps[upload]["run"])
+
+    def test_verified_local_vector_handoff_runs_after_upload_before_cleanup(self):
+        steps = steps_of(self.index)
+        names = [step.get("name") for step in steps]
+        uploaded = names.index("Attach the index to the library release")
+        retained = names.index("Retain verified local inputs for the vector build")
+        cleaned = names.index("Release the work directory")
+        self.assertLess(uploaded, retained)
+        self.assertLess(retained, cleaned)
+        self.assertEqual(steps[retained]["run"], 'bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"')
+        self.assertEqual(steps[cleaned]["if"], "always()")
+        # The producer may be absent; the helper owns optional local acceleration.
+        # An index runner does not bootstrap a separate Rust/GPU environment.
+        self.assertNotIn("bootstrap_runner.sh", body(self.index))
+
     def test_the_display_is_brought_up_on_an_observable_condition(self):
         # Comments are stripped: this asserts on what runs, and the step's
         # comments name the wrapper they exist to explain the absence of.

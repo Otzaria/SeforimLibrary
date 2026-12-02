@@ -31,10 +31,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from collections import OrderedDict
 from typing import Dict, Iterable, List, Optional, Tuple
 
 MANIFEST_VERSION = "otzaria-onnx-package-v1"
 TOKENIZER_FILE = "tokenizer.json"
+_FILE_DIGESTS = OrderedDict()
+_MAX_FILE_DIGESTS = 16
 DEFAULT_TOKEN_ENV = "OTZARIA_HF_TOKEN"
 
 
@@ -64,13 +67,27 @@ class PackageError(Exception):
 
 def file_entry(root: Path, relpath: str) -> Tuple[str, int, str]:
     path = Path(root) / relpath
+    stat = path.stat()
+    signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    key = (str(path.resolve()), signature)
+    if key in _FILE_DIGESTS:
+        _FILE_DIGESTS.move_to_end(key)
+        size, digest = _FILE_DIGESTS[key]
+        return relpath, size, digest
     h = hashlib.sha256()
     size = 0
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 24), b""):
             h.update(block)
             size += len(block)
-    return relpath, size, h.hexdigest()
+    after = path.stat()
+    if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) != signature:
+        raise PackageError(f"package file changed while hashing: {path}")
+    digest = h.hexdigest()
+    _FILE_DIGESTS[key] = (size, digest)
+    while len(_FILE_DIGESTS) > _MAX_FILE_DIGESTS:
+        _FILE_DIGESTS.popitem(last=False)
+    return relpath, size, digest
 
 
 def checksum_of_entries(entries: Iterable[Tuple[str, int, str]]) -> str:

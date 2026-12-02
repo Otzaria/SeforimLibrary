@@ -50,7 +50,7 @@ on:
           - meivin-qa491-windows-onnx
           - pardesqa491-windows-onnx
       resume:
-        description: 'Resume retained Pardes embedding (base); verify and reuse completed vectors'
+        description: 'Verify and resume retained checkpoints (all families and stages)'
         type: boolean
         required: false
         default: false
@@ -60,11 +60,6 @@ permissions:
 
 # One build at a time, never cancelled: the warehouse and the ledger are shared state, and a
 # run already embedding holds GPU work a newer trigger would throw away.
-concurrency:
-  group: seforim-library-vectors
-  cancel-in-progress: false
-  queue: max
-
 jobs:
   gate:
     name: Accept only a stored index of a database release
@@ -119,11 +114,10 @@ jobs:
               FAMILIES=$(gh api "repos/$GITHUB_REPOSITORY/contents/.github/scripts/vectors/pins.env?ref=$GITHUB_SHA" \
                 -H "Accept: application/vnd.github.raw" | sed -n 's/^FAMILY_CONFIGS="\([^"]*\)".*/\1/p')
               [ -n "$FAMILIES" ] || { echo "::error::pins.env at $GITHUB_SHA names no FAMILY_CONFIGS"; exit 1; }
-              FIRST=${FAMILIES%% *}; FIRST=${FIRST#*:}; FIRST=${FIRST%%:*}   # <dir>:<prefix>[:<codec>]
-              # A draft a failed publish left goes on to the driver, which says how to retry it.
-              if [ "$(gh release view "$FIRST-$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
-                INCOMPLETE=""
-                for family in $FAMILIES; do
+              # Every required family must be complete. A published anchor never
+              # hides a missing later family or an interrupted draft/backup.
+              INCOMPLETE=""
+              for family in $FAMILIES; do
                   family_prefix=${family#*:}
                   family_tag="${family_prefix%%:*}-$TAG"
                   family_draft=$(gh release view "$family_tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null) || family_draft=missing
@@ -137,9 +131,14 @@ jobs:
                   if [ "$(gh release view "$delta_tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)" = true ]; then
                     INCOMPLETE="$INCOMPLETE $delta_tag (draft)"
                   fi
-                done
-                echo "::notice::$FIRST-$TAG is published already, so this index rebuild embeds nothing.${INCOMPLETE:+ Incomplete:$INCOMPLETE — delete any draft, then dispatch this workflow with the affected family to build it.}"
-                echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+              done
+              if ! gh release view "vectors-ledger-$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+                INCOMPLETE="$INCOMPLETE vectors-ledger-$TAG (missing)"
+              fi
+              if [ -z "$INCOMPLETE" ]; then
+                echo "::notice::Every required tag exists; the driver will verify exact identities, assets and gates before skipping."
+              else
+                echo "::notice::Continue incomplete work:$INCOMPLETE. The driver rechecks under its state lock."
               fi
             fi
           fi
@@ -154,6 +153,12 @@ jobs:
     name: Embed, assemble, verify, validate and publish the vectors
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
+    # Cheap classification runs before this queue. Only a real state-mutating
+    # vector job consumes its slot; active work is never cancelled by a trigger.
+    concurrency:
+      group: seforim-library-vectors
+      cancel-in-progress: false
+      queue: max
     # The build machine: the label the index workflow's local runner carries, and its GPU.
     runs-on: [self-hosted, otzaria-db, amd-gpu]
     # On a runner with no warehouse yet, the first build plans and embeds the whole library
@@ -181,15 +186,58 @@ jobs:
       # The runner service does not source ~/.cargo/env, so cargo is put on PATH here.
       - name: Bring the build machine to the pins
         run: |
+          set -euo pipefail
+          # runner context is unavailable in job-level env. Initialize this
+          # on the runner, and persist it for the following build/summary steps.
+          export VECTORS_METRICS="$RUNNER_TEMP/vector-metrics.jsonl"
+          echo "VECTORS_METRICS=$VECTORS_METRICS" >> "$GITHUB_ENV"
+          rm -f "$VECTORS_METRICS"
           [ ! -d "$HOME/.cargo/bin" ] || export PATH="$HOME/.cargo/bin:$PATH"
-          bash .github/scripts/vectors/bootstrap_runner.sh
+          python3 .github/scripts/vectors/pipeline_state.py measure --name bootstrap --report "$VECTORS_METRICS" \
+            -- bash .github/scripts/vectors/bootstrap_runner.sh
 
       - name: Build the vectors
         run: |
+          set -euo pipefail
           WORK_ARGS=()
+          WORK_PATH="$HOME/otzaria-vectors/work/$RELEASE_TAG"
           if [ "${FAMILY:-all}" = pardesqa491-windows-onnx ]; then
             # A new model gets its own scratch tree; preserve the cancelled P107 shards.
             WORK_ARGS=(--work "$HOME/otzaria-vectors/work/$RELEASE_TAG-pardesqa491-int8-v1")
+            WORK_PATH="$HOME/otzaria-vectors/work/$RELEASE_TAG-pardesqa491-int8-v1"
           fi
+          echo "VECTORS_WORK_PATH=$WORK_PATH" >> "$GITHUB_ENV"
           if [ "${RESUME:-false}" = true ]; then WORK_ARGS+=(--resume); fi
-          bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" --family "${FAMILY:-all}" --repo "$GITHUB_REPOSITORY" "${WORK_ARGS[@]}"
+          # Observe compute and publication descendants together as well as
+          # their individual phases. Nested phase durations must not be summed
+          # into this end-to-end wall time or aggregate sampled RSS.
+          export VECTORS_RESOURCE_PATHS
+          VECTORS_RESOURCE_PATHS=$(python3 - "$HOME/otzaria-vectors" "$WORK_PATH" <<'PY'
+          import json, os, sys
+          from pathlib import Path
+          paths = {"state": sys.argv[1], "work": sys.argv[2]}
+          for label, variable in (("host", "VECTORS_HOST_FREE_PATH"), ("work_host", "VECTORS_WORK_HOST_FREE_PATH"), ("state_host", "VECTORS_STATE_HOST_FREE_PATH")):
+              if os.environ.get(variable): paths[label] = os.environ[variable]
+          if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower() and not any(label.endswith("host") for label in paths):
+              paths["host"] = "/mnt/c"
+          print(json.dumps(paths))
+          PY
+          )
+          python3 .github/scripts/vectors/pipeline_state.py measure --name whole-run --report "$VECTORS_METRICS" \
+            -- bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" --family "${FAMILY:-all}" --repo "$GITHUB_REPOSITORY" "${WORK_ARGS[@]}"
+
+      - name: Summarize stage measurements
+        if: always()
+        run: |
+          python3 .github/scripts/vectors/metrics_summary.py --metrics "${VECTORS_METRICS:-$RUNNER_TEMP/vector-metrics.jsonl}" \
+            --work "${VECTORS_WORK_PATH:-$HOME/otzaria-vectors/work/$RELEASE_TAG}" \
+            --out "$RUNNER_TEMP/vector-diagnostics" --summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain vector diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vector-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vector-diagnostics
+          retention-days: 14
+          if-no-files-found: warn

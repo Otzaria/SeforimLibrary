@@ -1,0 +1,2462 @@
+diff --git a/benches/vector_search.rs b/benches/vector_search.rs
+index c6b1ac6..ac695f9 100644
+--- a/benches/vector_search.rs
++++ b/benches/vector_search.rs
+@@ -4,6 +4,7 @@
+ //! cargo bench
+ //! cargo bench -- --vectors 1000000 --dim 256
+ //! cargo bench -- --store oxv --vectors 1000000 --dim 256 --threads 8
++//! cargo bench -- --store oxv --vectors 4000000 --dim 256 --batch 12
+ //! ```
+ //!
+ //! Measures [`VectorStore`] directly, or with `--store oxv` the vector store's int8
+@@ -48,6 +49,8 @@ struct Options {
+     /// For `--store oxv`: `i8-sym-vec` (the default), `i8-sym-dim` or `f32`.
+     codec: String,
+     threads: usize,
++    /// For `--store oxv`: also scan this many queries at once, against one at a time.
++    batch: Option<usize>,
+     dir: Option<std::path::PathBuf>,
+ }
+ 
+@@ -63,6 +66,7 @@ impl Default for Options {
+             store: "memory".to_string(),
+             codec: "i8-sym-vec".to_string(),
+             threads: std::thread::available_parallelism().map_or(1, |cores| cores.get()),
++            batch: None,
+             dir: None,
+         }
+     }
+@@ -86,6 +90,11 @@ fn parse_options() -> Options {
+             "--top-k" => options.top_k = parsed("--top-k"),
+             "--queries" => options.queries = parsed("--queries"),
+             "--threads" => options.threads = parsed("--threads"),
++            "--batch" => {
++                let size = parsed("--batch");
++                assert!(size > 0, "--batch needs a positive integer");
++                options.batch = Some(size);
++            }
+             "--store" => options.store = value.cloned().unwrap_or_default(),
+             "--codec" => options.codec = value.cloned().unwrap_or_default(),
+             "--dir" => options.dir = value.map(std::path::PathBuf::from),
+@@ -182,7 +191,9 @@ fn oxv(options: Options) {
+     use otzaria_semantic_search::distribution::package::PackageKind;
+     use otzaria_semantic_search::semantic::chunk_key::ChunkKey;
+     use otzaria_semantic_search::semantic::oxv::reader::Segment;
+-    use otzaria_semantic_search::semantic::oxv::scan::{scan_segments, ScanRequest};
++    use otzaria_semantic_search::semantic::oxv::scan::{
++        scan_segments, scan_segments_many, ScanRequest,
++    };
+     use otzaria_semantic_search::semantic::oxv::writer::{SegmentBuilder, SegmentSpec};
+     use otzaria_semantic_search::semantic::resolve::BookSet;
+ 
+@@ -192,6 +203,7 @@ fn oxv(options: Options) {
+         top_k,
+         queries,
+         threads,
++        batch,
+         dir,
+         codec,
+         ..
+@@ -290,6 +302,64 @@ fn oxv(options: Options) {
+     let filtered = run(threads, Some(&filter));
+     println!("scan, 5% of the books: {filtered}");
+ 
++    if let Some(size) = batch {
++        for (label, books) in [("all books", None), ("5% of the books", Some(&filter))] {
++            let request = ScanRequest {
++                top_k,
++                books,
++                threads,
++                window_penalty: 0.0,
++            };
++            let rounds = queries.div_ceil(size).max(8);
++            let mut separate_times = Vec::with_capacity(rounds);
++            let mut batch_times = Vec::with_capacity(rounds);
++            for round in 0..=rounds {
++                let batch: Vec<_> = (0..size).map(|i| unit(1_000 + round * size + i)).collect();
++                let views: Vec<_> = batch.iter().map(Vec::as_slice).collect();
++                let separate = || {
++                    let start = Instant::now();
++                    let hits = views
++                        .iter()
++                        .map(|query| {
++                            scan_segments(&[&segment], query, &request, &cancel).expect("scan")
++                        })
++                        .collect::<Vec<_>>();
++                    (start.elapsed(), hits)
++                };
++                let batched = || {
++                    let start = Instant::now();
++                    let hits = scan_segments_many(&[&segment], &views, &request, &cancel)
++                        .expect("scan many");
++                    (start.elapsed(), hits)
++                };
++
++                // Alternate the order to reduce the effect of which path warmed the cache.
++                let ((separate_time, separate_hits), (batch_time, batch_hits)) = if round % 2 == 0 {
++                    let separate = separate();
++                    (separate, batched())
++                } else {
++                    let batched = batched();
++                    (separate(), batched)
++                };
++                assert_eq!(separate_hits, batch_hits);
++                if round != 0 {
++                    separate_times.push(separate_time);
++                    batch_times.push(batch_time);
++                }
++            }
++
++            let separate = summarize(separate_times);
++            let batched = summarize(batch_times);
++            println!("{size} queries, {label}, {threads} threads");
++            println!("  separate: {separate}");
++            println!("  batched:  {batched}");
++            println!(
++                "  median speedup: {:.2}×",
++                separate.median.as_secs_f64() / batched.median.as_secs_f64()
++            );
++        }
++    }
++
+     drop(segment);
+     let _ = std::fs::remove_dir_all(&dir);
+ }
+diff --git a/src/cancellation.rs b/src/cancellation.rs
+index d40fcc7..8726e1b 100644
+--- a/src/cancellation.rs
++++ b/src/cancellation.rs
+@@ -104,16 +104,21 @@ impl CancellationToken {
+         Ok(())
+     }
+ 
+-    /// A checkpoint inside a vector scan, `scanned` records in. The scan calls it before
+-    /// its first record and then every [`SCAN_CHECK_INTERVAL`] records.
+     #[inline]
+-    pub(crate) fn scan_checkpoint(&self, scanned: usize) -> Result<(), VectorStoreError> {
+-        probe::observe(scanned);
++    pub(crate) fn check_scan_cancelled(&self) -> Result<(), VectorStoreError> {
+         if self.is_cancelled() {
+             return Err(VectorStoreError::Cancelled);
+         }
+         Ok(())
+     }
++
++    /// A checkpoint inside a vector scan, `scanned` records in. The scan calls it before
++    /// its first record and then every [`SCAN_CHECK_INTERVAL`] records.
++    #[inline]
++    pub(crate) fn scan_checkpoint(&self, scanned: usize) -> Result<(), VectorStoreError> {
++        probe::observe(scanned);
++        self.check_scan_cancelled()
++    }
+ }
+ 
+ impl fmt::Debug for CancellationToken {
+diff --git a/src/distribution/alias.rs b/src/distribution/alias.rs
+index 9f9e533..8bfb39b 100644
+--- a/src/distribution/alias.rs
++++ b/src/distribution/alias.rs
+@@ -132,9 +132,33 @@ pub(crate) fn decide_with(
+         return Ok(Aliases::none());
+     }
+     let (mut a, mut b) = (vec![0f32; dim], vec![0f32; dim]);
++    let mut current_source = None;
++    // Neighbours repeat across nearby short lines. Keep eight decoded candidates,
++    // independent of corpus/book size, and reuse the source across its four choices.
++    let mut neighbours: std::collections::VecDeque<([u8; 32], Vec<f32>)> =
++        std::collections::VecDeque::new();
+     let mut cosine = |one: &[u8; 32], other: &[u8; 32]| -> Option<f64> {
+-        if !(vector(one, &mut a) && vector(other, &mut b)) {
+-            return None;
++        if current_source != Some(*one) {
++            if !vector(one, &mut a) {
++                return None;
++            }
++            current_source = Some(*one);
++        }
++        if let Some(at) = neighbours.iter().position(|(key, _)| key == other) {
++            let cached = neighbours.remove(at).expect("cached neighbour");
++            b.copy_from_slice(&cached.1);
++            neighbours.push_back(cached);
++        } else {
++            if !vector(other, &mut b) {
++                return None;
++            }
++            let mut cached = if neighbours.len() == 8 {
++                neighbours.pop_front().expect("full neighbour cache").1
++            } else {
++                vec![0f32; dim]
++            };
++            cached.copy_from_slice(&b);
++            neighbours.push_back((*other, cached));
+         }
+         let (mut ab, mut aa, mut bb) = (0f64, 0f64, 0f64);
+         for (x, y) in a.iter().zip(&b) {
+@@ -259,6 +283,24 @@ mod tests {
+             .collect()
+     }
+ 
++    #[test]
++    fn a_source_is_decoded_once_for_its_four_neighbour_choices() {
++        let lines: Vec<Line> = (8..=12)
++            .map(|n| (0, n, n == 10, n as u8, [1.0, 0.0, 0.0, 0.0]))
++            .collect();
++        let (_, records, _dir) = decide_on(&lines, Some(0.99));
++        let mut loads = HashMap::<u8, usize>::new();
++        let aliases = decide_with(&records, Some(0.99), 4, |sha, out| {
++            *loads.entry(sha[0]).or_default() += 1;
++            out.copy_from_slice(&[1.0, 0.0, 0.0, 0.0]);
++            true
++        })
++        .unwrap();
++        assert_eq!(loads[&10], 1);
++        assert_eq!(loads.values().sum::<usize>(), 5);
++        assert_eq!(targets(&aliases, &records), [(2, 9)]);
++    }
++
+     /// A short line takes its neighbour's vector only within its book, only from a line that
+     /// is not short, and only past the threshold; the same plan decides the same way twice.
+     #[test]
+diff --git a/src/distribution/assemble.rs b/src/distribution/assemble.rs
+index 46d034d..c6d3f73 100644
+--- a/src/distribution/assemble.rs
++++ b/src/distribution/assemble.rs
+@@ -36,8 +36,10 @@ use crate::distribution::plan::{EmbedManifest, Plan, PlanRecords, EMBED_MANIFEST
+ use crate::distribution::warehouse::Warehouse;
+ use crate::errors::PackError;
+ use crate::semantic::chunk_key::ChunkKey;
+-use crate::semantic::oxv::codec::{Codec, CodecSpec};
+-use crate::semantic::oxv::format::{default_format_version, key_len, SEGMENT_FORMAT_VERSION};
++use crate::semantic::oxv::codec::{Codec, CodecSpec, ROT_I8I4_NAME};
++use crate::semantic::oxv::format::{
++    default_format_version, key_len, SEGMENT_FORMAT_V3, SEGMENT_FORMAT_VERSION,
++};
+ use crate::semantic::oxv::reader::Segment;
+ use crate::semantic::oxv::writer::{SegmentBuilder, SegmentSpec, VectorSink, WrittenSegment};
+ use crate::semantic::segment_set::{ReleaseFile, ReleaseManifest};
+@@ -107,10 +109,28 @@ pub struct AssembleReport {
+ /// its `store.vector_precision` and the format it is written in as its
+ /// `store.store_format_version`.
+ pub fn release_identity(plan_identity: &IndexVersion, codec: &Codec) -> IndexVersion {
++    release_identity_for_codec_name(plan_identity, codec.name()).expect("a supported codec name")
++}
++
++/// Derive the exact release identity before calibration/inference. Codec parameters
++/// identify an epoch separately; only codec name and format affect IndexVersion.
++pub fn release_identity_for_codec_name(
++    plan_identity: &IndexVersion,
++    codec_name: &str,
++) -> Result<IndexVersion, PackError> {
++    let format = match codec_name {
++        "f32" | "i8-sym-vec" | "i8-sym-dim" => SEGMENT_FORMAT_VERSION,
++        ROT_I8I4_NAME => SEGMENT_FORMAT_V3,
++        _ => {
++            return Err(malformed(format!(
++                "unsupported release codec {codec_name:?}"
++            )))
++        }
++    };
+     let mut identity = plan_identity.clone();
+-    identity.store.vector_precision = codec.name().to_string();
+-    identity.store.store_format_version = default_format_version(codec);
+-    identity
++    identity.store.vector_precision = codec_name.to_string();
++    identity.store.store_format_version = format;
++    Ok(identity)
+ }
+ 
+ /// Refuse a release in a format that stores `key_len` bytes of a key when two distinct keys
+@@ -624,9 +644,10 @@ fn write_vectors(
+         for (record, at) in &order {
+             warehouse.vector(*record, &mut window[at * dim..][..dim]);
+         }
+-        for vector in window[..chunk.len() * dim].chunks_exact(dim) {
+-            sink.push_f32(vector)?;
+-        }
++        sink.push_f32_batch(
++            &window[..chunk.len() * dim],
++            crate::distribution::execution::vector_threads(),
++        )?;
+     }
+     sink.finish()
+ }
+diff --git a/src/distribution/assemble_tests.rs b/src/distribution/assemble_tests.rs
+index 4e5740f..f6ff6da 100644
+--- a/src/distribution/assemble_tests.rs
++++ b/src/distribution/assemble_tests.rs
+@@ -175,6 +175,24 @@ impl Machine {
+ 
+ const NEW: EpochChoice = EpochChoice::New(CodecSpec::I8SymVec);
+ 
++#[test]
++fn parallel_content_check_preserves_every_counter_and_sample_bit() {
++    let machine = Machine::new("parallel-content");
++    let indexes: Vec<_> = (0..1203).collect();
++    let plan = machine.plan("plan", 1, &[(A, &indexes)], None);
++    let built = machine.assemble(&plan, PackageKind::Base, None, NEW, "base");
++    let segment = Segment::open(&built.out_dir.join(SEGMENT_FILE)).unwrap();
++    let warehouse = Warehouse::open_snapshot(&machine.warehouse).unwrap();
++    assert!(segment.slot_count() > 1024);
++    let serial = content_pass(&segment, &warehouse, 37, None, 1);
++    for threads in [0, 2, 8, usize::MAX] {
++        assert_eq!(
++            serial,
++            content_pass(&segment, &warehouse, 37, None, threads)
++        );
++    }
++}
++
+ fn v1() -> Vec<(&'static str, &'static [usize])> {
+     // Text 2 twice in one book; text 1 in two books.
+     vec![(A, &[1, 2, 3, 2, 4]), (B, &[5, 1, 6, 7]), (C, &[8, 11])]
+@@ -1022,6 +1040,197 @@ fn the_exact_reference_finds_a_vector_itself() {
+     assert_eq!(recall(&keys[..1], &keys), 1.0 / 3.0);
+ }
+ 
++/// A full sorted oracle, independent of the heap/tiled implementation: ties, k=0,
++/// oversized k and a query tail after two complete tiles on a live delta set.
++#[test]
++fn exact_many_matches_full_sort_for_ties_deleted_keys_and_query_tiles() {
++    let machine = Machine::new("exact_many_oracle");
++    let p1 = machine.plan("p1", 1, &v1(), None);
++    let base = machine.assemble(&p1, PackageKind::Base, None, NEW, "base");
++    let ledger = Ledger::open(&base.out_dir, Some(1)).unwrap();
++    let p2 = machine.plan("p2", 2, &v2(), Some(&ledger));
++    let delta = machine.assemble(
++        &p2,
++        PackageKind::Delta,
++        Some(&ledger),
++        EpochChoice::Previous,
++        "delta",
++    );
++    let set = simulate_device(
++        &machine.dir.join("device"),
++        &[&base.out_dir, &delta.out_dir],
++    )
++    .unwrap();
++    let warehouse = Warehouse::open_snapshot(&machine.warehouse).unwrap();
++    let exact = ExactReference::new(&set, &warehouse).unwrap();
++    let queries: Vec<Vec<f32>> = (0..67)
++        .map(|i| {
++            (0..warehouse.dim())
++                .map(|j| {
++                    if i % 7 == 0 {
++                        0.0
++                    } else {
++                        ((i * 137 + j * 31) % 41) as f32 / 41.0 - 0.5
++                    }
++                })
++                .collect()
++        })
++        .collect();
++    let refs: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
++    for k in [0, 1, 3, 100] {
++        let expected: Vec<_> = queries
++            .iter()
++            .map(|query| {
++                let mut scored = Vec::new();
++                let mut vector = vec![0f32; warehouse.dim()];
++                for (s, segment) in set.segments().iter().enumerate() {
++                    for slot in 0..segment.slot_count() {
++                        if set.deleted()[s].is_set(slot) {
++                            continue;
++                        }
++                        let key = segment.key(slot);
++                        warehouse.vector(
++                            warehouse
++                                .find_key_prefix(&key.0[..segment.key_len()])
++                                .unwrap(),
++                            &mut vector,
++                        );
++                        let mut lanes = [0f32; 8];
++                        for (j, (a, b)) in vector.iter().zip(query).enumerate() {
++                            lanes[j % 8] += a * b;
++                        }
++                        scored.push((key, lanes.into_iter().sum::<f32>()));
++                    }
++                }
++                scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
++                scored.truncate(k);
++                scored
++            })
++            .collect();
++        for threads in [0, 1, 2, 8, usize::MAX] {
++            assert_eq!(
++                exact.top_k_many(&refs, k, threads),
++                expected,
++                "k={k}, threads={threads}"
++            );
++        }
++    }
++    assert!(exact.top_k_many(&[], 50, 8).is_empty());
++}
++
++#[test]
++fn plan_size_bounds_contain_actual_bases_and_only_proven_impossibility_rejects() {
++    use super::estimate::estimate_base;
++    let machine = Machine::new("estimate_actual");
++    let p = machine.plan("p", 1, &v1(), None);
++    for spec in [
++        CodecSpec::F32,
++        CodecSpec::I8SymVec,
++        CodecSpec::I8SymDim { clip_q: 1.0 },
++    ] {
++        let base = machine.assemble(
++            &p,
++            PackageKind::Base,
++            None,
++            EpochChoice::New(spec),
++            spec.name(),
++        );
++        let estimate = estimate_base(&p, spec.name(), None, None).unwrap();
++        let preflight_identity =
++            release_identity_for_codec_name(&p.manifest.identity, spec.name()).unwrap();
++        assert_eq!(preflight_identity, base.manifest.identity);
++        assert_eq!(
++            preflight_identity.identity_digest_hex(),
++            base.manifest.identity_digest
++        );
++        assert!(estimate.base_lower_bytes <= base.manifest.segment.size);
++        assert!(estimate.base_upper_bytes >= base.manifest.segment.size);
++        assert_eq!(
++            estimate_base(&p, spec.name(), None, Some(estimate.base_lower_bytes - 1))
++                .unwrap()
++                .verdict,
++            "impossible"
++        );
++        assert_eq!(
++            estimate_base(&p, spec.name(), None, Some(estimate.base_lower_bytes))
++                .unwrap()
++                .verdict,
++            "uncertain"
++        );
++        assert_eq!(
++            estimate_base(&p, spec.name(), None, Some(estimate.base_upper_bytes))
++                .unwrap()
++                .verdict,
++            "fits_upper_bound"
++        );
++    }
++    assert!(estimate_base(&p, "unknown", None, None).is_err());
++    assert!(release_identity_for_codec_name(&p.manifest.identity, "unknown").is_err());
++    assert!(estimate_base(&p, "i8-sym-vec", Some(0.99), None).is_err());
++    assert!(estimate_base(&p, "rot192-i8i4", Some(f32::NAN), None).is_err());
++}
++
++#[test]
++fn ledger_size_bounds_cover_hex_rotation_and_json_escaped_book_names() {
++    use super::estimate::estimate_base;
++    use super::ledger::manifest_file_name;
++    let dimension = super::testing::DIM as usize;
++    let mut rotation = vec![0.0; dimension * dimension];
++    for index in 0..dimension {
++        rotation[index * dimension + index] = 1.0;
++    }
++    let codec = Codec::rot_i8i4(
++        dimension,
++        dimension,
++        0,
++        vec![1.0; dimension],
++        vec![],
++        vec![],
++        rotation,
++    )
++    .unwrap();
++    // Each case independently exceeded the old ledger bound: long control-byte
++    // names expand sixfold in JSON, while a full rotation is stored as hex.
++    let escaped = format!("otzaria/{}.txt", "\u{1}".repeat(30_000));
++    for (label, name, codec_name, epoch) in [
++        (
++            "escaped-books",
++            escaped.as_str(),
++            "f32",
++            EpochChoice::New(CodecSpec::F32),
++        ),
++        ("hex-rotation", A, "rot192-i8i4", EpochChoice::Given(codec)),
++    ] {
++        let machine = Machine::new(label);
++        let plan = machine.plan("plan", 1, &[(name, &[0])], None);
++        let release = machine.assemble(&plan, PackageKind::Base, None, epoch, "base");
++        let estimate = estimate_base(&plan, codec_name, None, None).unwrap();
++        let mut names = vec![
++            release.ledger.keys.file.clone(),
++            release.ledger.pairs.file.clone(),
++            manifest_file_name(1),
++        ];
++        if let Some(occurrences) = &release.ledger.occurrences {
++            names.push(occurrences.file.clone());
++        }
++        let actual_ledger: u64 = names
++            .iter()
++            .map(|name| std::fs::metadata(release.out_dir.join(name)).unwrap().len())
++            .sum();
++        let ledger_upper =
++            (estimate.assembly_additional_upper_bytes - 3 * estimate.base_upper_bytes) / 2;
++        assert!(
++            ledger_upper >= actual_ledger,
++            "{label}: {ledger_upper} < {actual_ledger}"
++        );
++        assert!(estimate.base_upper_bytes >= release.manifest.segment.size);
++        assert!(
++            estimate.assembly_additional_upper_bytes
++                >= 3 * release.manifest.segment.size + 2 * actual_ledger
++        );
++    }
++}
++
+ /// A vector bit flipped after a base was assembled: assembly, the gates and G6's exact
+ /// reference refuse the warehouse, naming the batch.
+ #[test]
+@@ -1819,6 +2028,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
+     assert_eq!((base.alias_records, base.alias_keys), (2, 2));
+     assert!(base.alias_min_cosine.unwrap() > 0.99);
+     assert_eq!(base.ledger.alias_threshold, Some(0.99));
++    assert_eq!(
++        release_identity_for_codec_name(&p1.manifest.identity, "rot192-i8i4").unwrap(),
++        base.manifest.identity
++    );
++    let estimate = super::estimate::estimate_base(&p1, "rot192-i8i4", Some(0.99), None).unwrap();
++    assert_eq!(estimate.slots_lower, p1.manifest.counts.unique - 3);
++    assert_eq!(estimate.slots_upper, p1.manifest.counts.unique);
++    let actual = std::fs::metadata(base.out_dir.join(SEGMENT_FILE))
++        .unwrap()
++        .len();
++    assert!(estimate.base_lower_bytes <= actual && actual <= estimate.base_upper_bytes);
+     let shorts: Vec<ChunkKey> = p1
+         .records
+         .iter()
+diff --git a/src/distribution/estimate.rs b/src/distribution/estimate.rs
+new file mode 100644
+index 0000000..e890a62
+--- /dev/null
++++ b/src/distribution/estimate.rs
+@@ -0,0 +1,137 @@
++//! Conservative, plan-only feasibility bounds. No warehouse vectors or model are read.
++//! A build is impossible only when its proved lower bound exceeds the format budget;
++//! exceeding an upper bound is uncertainty, never a reason to reject valid aliases.
++
++use crate::distribution::files::malformed;
++use crate::distribution::gates::G7_MAX_BASE_BYTES;
++use crate::distribution::plan::Plan;
++use crate::errors::PackError;
++use crate::semantic::oxv::codec::{Codec, ROT_I8I4_NAME};
++use serde::Serialize;
++
++#[derive(Debug, Clone, Serialize)]
++pub struct Estimate {
++    pub schema_version: u32,
++    pub codec: String,
++    pub dimension: u32,
++    pub slots_lower: u64,
++    pub slots_upper: u64,
++    pub base_lower_bytes: u64,
++    pub base_upper_bytes: u64,
++    pub max_base_bytes: u64,
++    pub verdict: &'static str,
++    pub vectors_to_embed: u64,
++    pub shard_bytes: u64,
++    pub warehouse_append_bytes: u64,
++    /// Additional scratch for three base-sized files (assembly, G8, installed set)
++    /// and two conservative ledger copies. Inputs, retained shards, existing warehouse
++    /// and compressed output are deliberately separate; the driver budgets volumes.
++    pub assembly_additional_upper_bytes: u64,
++}
++
++fn bytes(value: u128) -> Result<u64, PackError> {
++    u64::try_from(value).map_err(|_| malformed("feasibility byte count exceeds u64"))
++}
++
++pub fn estimate_base(
++    plan: &Plan,
++    codec: &str,
++    alias_threshold: Option<f32>,
++    max_base_bytes: Option<u64>,
++) -> Result<Estimate, PackError> {
++    let dim = plan.manifest.identity.model.embedding_dim;
++    if dim == 0 {
++        return Err(malformed("zero-dimensional model"));
++    }
++    Codec::f32(dim as usize).map_err(malformed)?;
++    let d = u128::from(dim);
++    let (vector_min, vector_max, key, scale, params) = match codec {
++        "f32" => (d * 4, d * 4, 16u128, 0u128, 8u128),
++        "i8-sym-vec" => (d, d, 16, 4, 8),
++        "i8-sym-dim" => (d, d, 16, 0, 12 + d * 4),
++        // The codec name also permits custom head/tail layouts. Without loading its
++        // rotation, never assume the default 128+64 shape: zero vector payload is
++        // a deliberately weak minimum; full dimensional int8 is a safe maximum.
++        ROT_I8I4_NAME => (0, d, 8, 4, 20 + d * 8 + d * d * 4),
++        _ => return Err(malformed(format!("unknown estimate codec {codec:?}"))),
++    };
++    if alias_threshold.is_some_and(|n| !n.is_finite() || !(0.0..=1.0).contains(&n)) {
++        return Err(malformed("alias threshold must be finite and in [0,1]"));
++    }
++    let aliasing = alias_threshold.is_some_and(|n| n > 0.0);
++    if aliasing && codec != ROT_I8I4_NAME {
++        return Err(malformed("aliasing requires the rotated segment format"));
++    }
++    let counts = plan.manifest.counts;
++    if counts.records != plan.records.len()
++        || counts.books != plan.books.len() as u64
++        || counts.unique > counts.records
++        || counts.to_embed > counts.unique
++    {
++        return Err(malformed(
++            "inconsistent plan counts for feasibility estimate",
++        ));
++    }
++    // A short occurrence can remove at most one distinct slot. Counting occurrences
++    // rather than distinct short keys deliberately weakens the lower bound. It does
++    // not assume that a short vector will pass the cosine gate before inference.
++    let potential_aliases = if aliasing && plan.records.is_windowed() {
++        plan.records
++            .iter()
++            .filter(|r| r.short && r.window == 0)
++            .count() as u64
++    } else {
++        0
++    };
++    let slots_lower = counts.unique.saturating_sub(potential_aliases);
++    let slots_upper = counts.unique;
++    let lower = 4096 + u128::from(slots_lower) * (vector_min + key + 4 + scale);
++    let names: u128 = (0..plan.books.len())
++        .map(|i| plan.books.name(i as u32).len() as u128)
++        .sum();
++    // Every record may contribute an extra+index and an occurrence. This overcounts
++    // duplicate/primary records and alias removals, but never understates a base.
++    let metadata =
++        u128::from(counts.records) * (12 + 2 * key + 12) + u128::from(counts.books) * 48 + names;
++    let payload = u128::from(slots_upper) * (vector_max + key + 4 + scale + 1) + metadata + params;
++    // At most 32 sections, each padded by at most 4095 bytes; CRC words per MiB
++    // plus one partial block per section. All known base formats fit this bound.
++    let upper = 4096 + payload + 32 * 4095 + 4 * (payload.div_ceil(1 << 20) + 32);
++    let base_lower_bytes = bytes(lower)?;
++    let base_upper_bytes = bytes(upper)?;
++    let max_base_bytes = max_base_bytes.unwrap_or(G7_MAX_BASE_BYTES);
++    let verdict = if base_lower_bytes > max_base_bytes {
++        "impossible"
++    } else if base_upper_bytes <= max_base_bytes {
++        "fits_upper_bound"
++    } else {
++        "uncertain"
++    };
++    let to_embed = u128::from(counts.to_embed);
++    // Full SHA keys in shard/warehouse, and one 40-byte warehouse index record.
++    let shard_bytes = bytes(to_embed * (u128::from(dim) * 4 + 32))?;
++    let warehouse_append_bytes = bytes(to_embed * (u128::from(dim) * 4 + 32 + 40))?;
++    // LedgerCodec stores binary parameters as hexadecimal, and JSON may escape
++    // one control byte in a book name as six ASCII bytes. The segment above
++    // stores both in binary; its sizes cannot be reused for the ledger JSON.
++    let ledger_upper = u128::from(counts.records) * 128
++        + u128::from(counts.books) * 128
++        + names * 6
++        + params * 2
++        + 4096;
++    Ok(Estimate {
++        schema_version: 1,
++        codec: codec.to_string(),
++        dimension: dim,
++        slots_lower,
++        slots_upper,
++        base_lower_bytes,
++        base_upper_bytes,
++        max_base_bytes,
++        verdict,
++        vectors_to_embed: counts.to_embed,
++        shard_bytes,
++        warehouse_append_bytes,
++        assembly_additional_upper_bytes: bytes(3 * upper + 2 * ledger_upper)?,
++    })
++}
+diff --git a/src/distribution/execution.rs b/src/distribution/execution.rs
+new file mode 100644
+index 0000000..814dfbf
+--- /dev/null
++++ b/src/distribution/execution.rs
+@@ -0,0 +1,9 @@
++//! A single explicit budget for independent build-side vector operations.
++pub(crate) fn vector_threads() -> usize {
++    let available = std::thread::available_parallelism().map_or(1, usize::from);
++    let requested = match std::env::var("OTZARIA_VECTOR_THREADS") {
++        Ok(value) => value.parse::<usize>().unwrap_or(1).max(1),
++        Err(_) => 8,
++    };
++    requested.min(available).max(1)
++}
+diff --git a/src/distribution/gates.rs b/src/distribution/gates.rs
+index 1d435e3..8760a55 100644
+--- a/src/distribution/gates.rs
++++ b/src/distribution/gates.rs
+@@ -147,6 +147,7 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+         request.warehouse,
+         request.samples,
+         alias_threshold,
++        crate::distribution::execution::vector_threads(),
+     );
+     let gates = vec![
+         g1(&manifest, &segment, &content),
+@@ -164,7 +165,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+ 
+ /// What one pass over every slot found: each slot's codes against its warehouse vector's
+ /// encoding, the clipped components, and the cosines of the sample.
+-struct Content {
++#[derive(Debug, PartialEq)]
++pub(super) struct Content {
+     slots: u64,
+     tombstones: u64,
+     foreign: u64,
+@@ -180,23 +182,21 @@ struct Content {
+     alias_min: Option<f64>,
+ }
+ 
+-fn content_pass(
++pub(super) fn content_pass(
+     segment: &Segment,
+     warehouse: &Warehouse,
+     samples: usize,
+     alias_threshold: Option<f32>,
++    threads: usize,
+ ) -> Content {
+     let codec = segment.codec();
+     let dim = codec.dim();
+     let slots = segment.slot_count();
+     let step = (slots as usize).div_ceil(samples.max(1)).max(1);
+-    let (mut original, mut decoded) = (vec![0f32; dim], vec![0f32; dim]);
+-    let mut encoded = vec![0u8; codec.bytes_per_vector()];
+-    let counts = segment.counts();
+-    let mut content = Content {
+-        slots: u64::from(slots),
+-        tombstones: counts.tombstones,
+-        foreign: counts.foreign,
++    let empty = || Content {
++        slots: 0,
++        tombstones: 0,
++        foreign: 0,
+         without_vector: 0,
+         mismatched: 0,
+         bad_scales: 0,
+@@ -206,29 +206,71 @@ fn content_pass(
+         alias_faults: 0,
+         alias_min: None,
+     };
+-    for slot in 0..slots {
+-        let scale = segment.vector_scale(slot);
+-        if scale.is_some_and(|scale| !(scale.is_finite() && scale > 0.0)) {
+-            content.bad_scales += 1;
+-        }
+-        let key = segment.key(slot);
+-        let Some(record) = warehouse.find_key_prefix(&key.0[..segment.key_len()]) else {
+-            content.without_vector += 1;
+-            continue;
+-        };
+-        warehouse.vector(record, &mut original);
+-        let again = codec.encode(&original, &mut encoded);
+-        content.clipped += again.clipped as u64;
+-        if encoded != segment.vector(slot)
+-            || again.scale.map(f32::to_bits) != scale.map(f32::to_bits)
+-        {
+-            content.mismatched += 1;
++    let scan = |start: u32, end: u32| {
++        let mut content = empty();
++        content.slots = u64::from(end - start);
++        let (mut original, mut decoded) = (vec![0f32; dim], vec![0f32; dim]);
++        let mut encoded = vec![0u8; codec.bytes_per_vector()];
++        for slot in start..end {
++            let scale = segment.vector_scale(slot);
++            if scale.is_some_and(|scale| !(scale.is_finite() && scale > 0.0)) {
++                content.bad_scales += 1;
++            }
++            let key = segment.key(slot);
++            let Some(record) = warehouse.find_key_prefix(&key.0[..segment.key_len()]) else {
++                content.without_vector += 1;
++                continue;
++            };
++            warehouse.vector(record, &mut original);
++            let again = codec.encode(&original, &mut encoded);
++            content.clipped += again.clipped as u64;
++            if encoded != segment.vector(slot)
++                || again.scale.map(f32::to_bits) != scale.map(f32::to_bits)
++            {
++                content.mismatched += 1;
++            }
++            if (slot as usize).is_multiple_of(step) {
++                codec.decode(segment.vector(slot), scale, &mut decoded);
++                content.cosines.push(cosine(&original, &decoded));
++            }
+         }
+-        if (slot as usize).is_multiple_of(step) {
+-            codec.decode(segment.vector(slot), scale, &mut decoded);
+-            content.cosines.push(cosine(&original, &decoded));
++        content
++    };
++    let workers = if slots < 1024 {
++        1
++    } else {
++        threads
++            .max(1)
++            .min(slots as usize)
++            .min(std::thread::available_parallelism().map_or(1, usize::from))
++    };
++    let size = (slots as usize).div_ceil(workers).max(1) as u32;
++    let parts = std::thread::scope(|scope| {
++        let mut handles = Vec::new();
++        for worker in 0..workers {
++            let start = (worker as u32 * size).min(slots);
++            let end = start.saturating_add(size).min(slots);
++            let scan = &scan;
++            handles.push(scope.spawn(move || scan(start, end)));
+         }
++        handles
++            .into_iter()
++            .map(|handle| handle.join().expect("a content check thread"))
++            .collect::<Vec<_>>()
++    });
++    let mut content = empty();
++    // Concatenate in slot-range order, preserving the serial G5 sample population.
++    for part in parts {
++        content.slots += part.slots;
++        content.without_vector += part.without_vector;
++        content.mismatched += part.mismatched;
++        content.bad_scales += part.bad_scales;
++        content.clipped += part.clipped;
++        content.cosines.extend(part.cosines);
+     }
++    content.tombstones = segment.counts().tombstones;
++    content.foreign = segment.counts().foreign;
++    let (mut original, mut decoded) = (vec![0f32; dim], vec![0f32; dim]);
+     let width = segment.key_len();
+     for row in segment.occurrences().filter(|row| row.is_alias()) {
+         content.aliases += 1;
+@@ -795,42 +837,94 @@ impl<'a> ExactReference<'a> {
+     /// The `top_k` keys whose vectors' dot product with `query` is highest, best first,
+     /// ties by key; on `threads` threads.
+     pub fn top_k(&self, query: &[f32], top_k: usize, threads: usize) -> Vec<(ChunkKey, f32)> {
+-        let dim = self.warehouse.dim();
+-        let chunk = self.entries.len().div_ceil(threads.max(1)).max(1);
+-        let best = |entries: &[(u64, ChunkKey)]| {
+-            let mut heap: BinaryHeap<Reverse<Scored>> = BinaryHeap::with_capacity(top_k + 1);
+-            let mut vector = vec![0f32; dim];
+-            for (record, key) in entries {
+-                self.warehouse.vector(*record, &mut vector);
+-                let score = dot(&vector, query);
+-                heap.push(Reverse(Scored(score, *key)));
+-                if heap.len() > top_k {
+-                    heap.pop();
++        self.top_k_many(&[query], top_k, threads)
++            .pop()
++            .unwrap_or_default()
++    }
++
++    /// Exact top-k for several queries, in input order. Each warehouse vector is decoded
++    /// once per bounded query tile rather than once per query. Worker threads and their
++    /// decode buffers live for the whole call. Dot products retain the scalar reference's
++    /// component accumulation and the score/key tie order; this is not an ANN scan.
++    ///
++    /// Besides the returned query-count × k results, scratch is bounded by the worker
++    /// count × tile size × k. No matrix of the warehouse's vectors is materialized.
++    pub fn top_k_many(
++        &self,
++        queries: &[&[f32]],
++        top_k: usize,
++        threads: usize,
++    ) -> Vec<Vec<(ChunkKey, f32)>> {
++        let k = top_k.min(self.entries.len());
++        if k == 0 || queries.is_empty() {
++            return vec![Vec::new(); queries.len()];
++        }
++        let available = std::thread::available_parallelism().map_or(1, usize::from);
++        let workers = threads.max(1).min(available).min(self.entries.len());
++        let chunk = self.entries.len().div_ceil(workers);
++        // Keep per-worker heaps near 8 MiB in aggregate for usual k; one query is
++        // unavoidable when the caller explicitly asks for a very large result set.
++        let tile =
++            (8 * 1024 * 1024usize / std::mem::size_of::<Scored>() / workers / k).clamp(1, 32);
++        let mut merged: Vec<BinaryHeap<Reverse<Scored>>> =
++            (0..queries.len()).map(|_| BinaryHeap::new()).collect();
++        std::thread::scope(|scope| {
++            let (send, receive) = std::sync::mpsc::sync_channel(workers);
++            let mut handles = Vec::new();
++            for entries in self.entries.chunks(chunk) {
++                let send = send.clone();
++                handles.push(scope.spawn(move || {
++                    let mut vector = vec![0f32; self.warehouse.dim()];
++                    for (batch, queries) in queries.chunks(tile).enumerate() {
++                        let mut heaps: Vec<BinaryHeap<Reverse<Scored>>> =
++                            (0..queries.len()).map(|_| BinaryHeap::new()).collect();
++                        for (record, key) in entries {
++                            self.warehouse.vector(*record, &mut vector);
++                            for (query, heap) in queries.iter().zip(&mut heaps) {
++                                retain_best(heap, Scored(dot(&vector, query), *key), k);
++                            }
++                        }
++                        if send.send((batch * tile, heaps)).is_err() {
++                            return;
++                        }
++                    }
++                }));
++            }
++            drop(send);
++            for (start, heaps) in receive {
++                for (index, heap) in heaps.into_iter().enumerate() {
++                    for Reverse(value) in heap {
++                        retain_best(&mut merged[start + index], value, k);
++                    }
+                 }
+             }
+-            heap.into_iter()
+-                .map(|Reverse(scored)| scored)
+-                .collect::<Vec<_>>()
+-        };
+-        let mut all: Vec<Scored> = std::thread::scope(|scope| {
+-            let workers: Vec<_> = self
+-                .entries
+-                .chunks(chunk)
+-                .map(|entries| scope.spawn(move || best(entries)))
+-                .collect();
+-            workers
+-                .into_iter()
+-                .flat_map(|worker| worker.join().expect("a scan thread"))
+-                .collect()
++            for handle in handles {
++                handle.join().expect("an exact scan thread");
++            }
+         });
+-        all.sort_unstable_by(|a, b| b.cmp(a));
+-        all.truncate(top_k);
+-        all.into_iter()
+-            .map(|Scored(score, key)| (key, score))
++        merged
++            .into_iter()
++            .map(|heap| {
++                let mut found: Vec<_> = heap.into_iter().map(|Reverse(value)| value).collect();
++                found.sort_unstable_by(|a, b| b.cmp(a));
++                found
++                    .into_iter()
++                    .map(|Scored(score, key)| (key, score))
++                    .collect()
++            })
+             .collect()
+     }
+ }
+ 
++/// Keep only competitive candidates: most scanned vectors require no heap mutation.
++fn retain_best(heap: &mut BinaryHeap<Reverse<Scored>>, value: Scored, k: usize) {
++    if heap.len() < k {
++        heap.push(Reverse(value));
++    } else if heap.peek().is_some_and(|Reverse(worst)| value > *worst) {
++        *heap.peek_mut().expect("a full heap") = Reverse(value);
++    }
++}
++
+ /// A score and its key, ordered by score and then by key, reversed — so the better of two
+ /// equal scores is the lower key.
+ #[derive(Debug, Clone, Copy, PartialEq)]
+diff --git a/src/distribution/mod.rs b/src/distribution/mod.rs
+index bbdebe0..835a646 100644
+--- a/src/distribution/mod.rs
++++ b/src/distribution/mod.rs
+@@ -23,6 +23,8 @@ pub mod alias;
+ pub mod assemble;
+ pub mod builder;
+ pub mod corpus;
++pub mod estimate;
++pub(crate) mod execution;
+ pub(crate) mod files;
+ pub mod gates;
+ pub mod importer;
+diff --git a/src/distribution/warehouse.rs b/src/distribution/warehouse.rs
+index 514b22e..1340a1b 100644
+--- a/src/distribution/warehouse.rs
++++ b/src/distribution/warehouse.rs
+@@ -174,20 +174,35 @@ pub struct Warehouse {
+ }
+ 
+ /// The lock an append holds on its warehouse, for as long as the value lives.
+-struct AppendLock(File);
++struct AppendLock {
++    file: File,
++    shared: bool,
++}
+ 
+ impl AppendLock {
+     fn take(dir: &Path) -> Result<Self, PackError> {
++        Self::acquire(dir, false)
++    }
++
++    fn shared(dir: &Path) -> Result<Self, PackError> {
++        Self::acquire(dir, true)
++    }
++
++    fn acquire(dir: &Path, shared: bool) -> Result<Self, PackError> {
+         let lock = OpenOptions::new()
+             .create(true)
+             .truncate(false)
+             .write(true)
+             .open(dir.join(LOCK))
+             .map_err(io_error(format!("opening {}", dir.join(LOCK).display())))?;
+-        match lock.try_lock() {
+-            Ok(()) => Ok(Self(lock)),
++        match if shared {
++            lock.try_lock_shared()
++        } else {
++            lock.try_lock()
++        } {
++            Ok(()) => Ok(Self { file: lock, shared }),
+             Err(std::fs::TryLockError::WouldBlock) => Err(malformed(format!(
+-                "{} is being added to by another process",
++                "{} is locked by another reader or writer",
+                 dir.display()
+             ))),
+             Err(std::fs::TryLockError::Error(source)) => Err(PackError::Io {
+@@ -202,7 +217,7 @@ impl Drop for AppendLock {
+     /// Unlocked, not only closed: a process spawned meanwhile shares the descriptor until it
+     /// execs, and closing ours would leave the lock held by its copy.
+     fn drop(&mut self) {
+-        let _ = self.0.unlock();
++        let _ = self.file.unlock();
+     }
+ }
+ 
+@@ -254,6 +269,18 @@ impl Warehouse {
+         }
+     }
+ 
++    /// Open a stable read session. The shared warehouse lock excludes cooperating
++    /// appends/repair until this value is dropped. Checksums are still verified on the
++    /// first use and are reused only within this process; no persistent trust receipt
++    /// or mtime-based shortcut is introduced. Use one session for assembly, G8 and
++    /// several validation topologies.
++    pub fn open_snapshot(dir: &Path) -> Result<Self, PackError> {
++        let lock = AppendLock::shared(dir)?;
++        let mut warehouse = Self::open(dir)?;
++        warehouse._lock = Some(lock);
++        Ok(warehouse)
++    }
++
+     fn unmapped(dir: &Path, manifest: WarehouseManifest) -> Self {
+         Self {
+             dir: dir.to_path_buf(),
+@@ -611,7 +638,7 @@ impl Warehouse {
+         policy: &ShardPolicy,
+         added_at: String,
+     ) -> Result<AddReport, PackError> {
+-        if self._lock.is_none() {
++        if self._lock.as_ref().is_none_or(|lock| lock.shared) {
+             return Err(malformed("a warehouse is added to through open_for_append"));
+         }
+         let shards = verify_shards(plan_dir, dirs, policy)?;
+@@ -635,7 +662,6 @@ impl Warehouse {
+         // Nothing maps a file this appends to: Windows refuses to resize a mapped one.
+         self.vectors = None;
+         self.keys = None;
+-        self.verified = OnceLock::new();
+         let result = self.append(&shards, width);
+         let (entries, vectors_sha256, keys_sha256, records) = match result {
+             Ok(appended) => appended,
+@@ -647,6 +673,20 @@ impl Warehouse {
+         };
+         let added = entries.len() as u64;
+         let total = first + added;
++        // A resumed import may find every key already committed. Keep its manifest,
++        // index and batch history byte-identical; an empty batch would only make later
++        // verification and backups more expensive. Shards have still been verified.
++        if added == 0 {
++            self.map_data()?;
++            return Ok(AddReport {
++                shards: shards.len(),
++                records,
++                added,
++                held: records,
++                total,
++            });
++        }
++        self.verified = OnceLock::new();
+ 
+         // The new index: the old one and the new entries, merged as they stream; the old
+         // one is unmapped only once the new one is written, to rename over it.
+@@ -1021,7 +1061,7 @@ mod tests {
+         let work = TempDir::new("warehouse_lock_shared");
+         let held = AppendLock::take(work.path()).unwrap();
+         // What a process spawned while the lock is held keeps until it execs.
+-        let inherited = held.0.try_clone().unwrap();
++        let inherited = held.file.try_clone().unwrap();
+         drop(held);
+         assert!(AppendLock::take(work.path()).is_ok());
+         drop(inherited);
+diff --git a/src/distribution/warehouse_tests.rs b/src/distribution/warehouse_tests.rs
+index 227e515..c2d82d5 100644
+--- a/src/distribution/warehouse_tests.rs
++++ b/src/distribution/warehouse_tests.rs
+@@ -20,6 +20,24 @@ const POLICY: ShardPolicy = ShardPolicy {
+     allow_non_semantic: true,
+ };
+ 
++#[test]
++fn read_snapshots_exclude_append_until_the_last_reader_drops() {
++    let f = fixture("warehouse_snapshot", &TEXTS);
++    let dir = f.warehouse();
++    let mut first = Warehouse::open_snapshot(&dir).unwrap();
++    let second = Warehouse::open_snapshot(&dir).unwrap();
++    assert_eq!(first.verify().unwrap(), first.verify().unwrap());
++    assert!(first.add_shards(None, &[], &POLICY, "now".into()).is_err());
++    assert!(Warehouse::open_for_append(&dir).is_err());
++    drop(first);
++    assert!(Warehouse::open_for_append(&dir).is_err());
++    drop(second);
++    let writer = Warehouse::open_for_append(&dir).unwrap();
++    assert!(Warehouse::open_snapshot(&dir).is_err());
++    drop(writer);
++    assert!(Warehouse::open_snapshot(&dir).is_ok());
++}
++
+ struct Fixture {
+     dir: TempDir,
+     plan: PathBuf,
+@@ -143,15 +161,28 @@ fn a_warehouse_takes_each_vector_once_and_finds_it_by_its_digest() {
+     }
+     assert!(warehouse.find(&sha256(b"not embedded")).is_none());
+ 
++    let before: Vec<_> = ["warehouse.json", "index.bin", "vectors.f32", "keys.bin"]
++        .iter()
++        .map(|name| std::fs::read(at.join(name)).unwrap())
++        .collect();
++
+     let again = warehouse
+         .add_shards(Some(&fixture.plan), &shards, &POLICY, "later".into())
+         .unwrap();
+     assert_eq!((again.added, again.held, again.total), (0, 4, 4));
++    let after: Vec<_> = ["warehouse.json", "index.bin", "vectors.f32", "keys.bin"]
++        .iter()
++        .map(|name| std::fs::read(at.join(name)).unwrap())
++        .collect();
++    assert_eq!(
++        before, after,
++        "a resumed complete import changes no committed bytes"
++    );
+     drop(warehouse);
+ 
+     let reopened = Warehouse::open(&at).unwrap();
+     assert_eq!(reopened.len(), 4);
+-    assert_eq!(reopened.manifest().batches.len(), 2);
++    assert_eq!(reopened.manifest().batches.len(), 1);
+     let model_path = fixture.dir.join("model").join("model.onnx");
+     let warm = fixture.dir.join("warm");
+     let counts = plan_from_corpus(
+@@ -206,6 +237,15 @@ fn a_warehouse_repairs_a_crash_refuses_another_package_and_imports_without_a_pla
+     let mut repaired = Warehouse::open_for_append(&at).unwrap();
+     assert_eq!(repaired.len(), 4);
+     assert!(repaired.find(&sha256(TEXTS[3].as_bytes())).is_some());
++    let reimported = repaired
++        .add_shards(Some(&fixture.plan), &shards, &POLICY, "after-crash".into())
++        .unwrap();
++    assert_eq!(
++        (reimported.added, reimported.held, reimported.total),
++        (0, 4, 4)
++    );
++    assert_eq!(repaired.manifest().batches.len(), 1);
++    assert!(repaired.verify().is_ok());
+ 
+     // Another package of the same family.
+     let other = fixture.dir.join("other");
+diff --git a/src/main.rs b/src/main.rs
+index e1df908..5181c63 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -53,6 +53,8 @@ Commands:
+   warehouse-add [options]             Check shards and add their vectors to a warehouse.
+   warehouse-verify [options]          Re-hash a warehouse against its digests and check its
+                                       index; with --repair, rebuild a bad index.
++  estimate [options]                  Bound base size and additional build storage from a
++                                      verified plan, before loading an embedding model.
+   fit-rotation [options]              Fit the rot192-i8i4 codec epoch on a warehouse's
+                                       vectors, for a base assembled with --rotation.
+   assemble [options]                  Assemble a base or a delta from a plan and the
+@@ -155,6 +157,16 @@ Options for 'warehouse-verify':
+                              and rebuild an index that is not the verified keys'. Data
+                              that fails its digests is never repaired
+ 
++Options for 'estimate':
++  --plan <dir>               Verified plan directory
++  --codec <name>             i8-sym-vec (default), i8-sym-dim, f32 or rot192-i8i4
++  --alias-threshold <x>      Potential aliases for a windowed rotated base, in [0,1]
++  --max-base-bytes <N>       Format budget (default: 4000000000)
++  --report <path>            Also save the JSON report printed to stdout
++                             Exit 2 only when the proven lower bound exceeds the budget.
++                             Unknown rotation shape and possible aliases weaken the bound;
++                             an upper bound above budget is uncertainty, not rejection.
++
+ Options for 'fit-rotation':
+   --warehouse <dir>          The warehouse to fit on
+   --sample <N>               Vectors to fit on, evenly spaced (default: 200000)
+@@ -238,6 +250,7 @@ fn main() {
+ 
+     let command = args[1].to_lowercase();
+     match command.as_str() {
++        "estimate" => run_estimate(&args),
+         "version" | "-v" | "--version" => {
+             println!("otzaria-semantic-search CLI {}", env!("CARGO_PKG_VERSION"));
+             println!("Engine: Hybrid Tantivy + Local Vector Engine (ONNX models)");
+@@ -969,6 +982,36 @@ fn run_fit_rotation(args: &[String]) {
+     println!("Epoch SHA-256:   {digest}");
+ }
+ 
++/// Plan-only preflight: stdout is machine-readable and no inference is performed.
++fn run_estimate(args: &[String]) {
++    use otzaria_semantic_search::distribution::estimate::estimate_base;
++    use otzaria_semantic_search::distribution::plan::Plan;
++    let plan = Plan::open(Path::new(&require_arg(args, "--plan")))
++        .unwrap_or_else(|error| exit_with("Could not open the plan", error));
++    let codec = parse_arg(args, "--codec").unwrap_or_else(|| "i8-sym-vec".to_string());
++    let threshold = parse_arg(args, "--alias-threshold").map(|value| {
++        value
++            .parse::<f32>()
++            .unwrap_or_else(|_| exit_with("--alias-threshold", "not a number"))
++    });
++    let budget = parse_arg(args, "--max-base-bytes").map(|value| {
++        value
++            .parse::<u64>()
++            .unwrap_or_else(|_| exit_with("--max-base-bytes", "not an unsigned integer"))
++    });
++    let report = estimate_base(&plan, &codec, threshold, budget)
++        .unwrap_or_else(|error| exit_with("Could not estimate base", error));
++    let json = serde_json::to_string_pretty(&report).expect("estimate serializes");
++    if let Some(path) = parse_arg(args, "--report") {
++        // The report is disposable; it certifies no reusable build stage.
++        std::fs::write(path, &json).unwrap_or_else(|error| exit_with("Writing estimate", error));
++    }
++    println!("{json}");
++    if report.verdict == "impossible" {
++        process::exit(2);
++    }
++}
++
+ fn run_assemble(args: &[String]) {
+     use otzaria_semantic_search::distribution::assemble::{
+         assemble, read_rotation, AssembleRequest, EpochChoice, RELEASE_FILE,
+@@ -986,7 +1029,7 @@ fn run_assemble(args: &[String]) {
+     let out = PathBuf::from(require_arg(args, "--out"));
+     let plan = Plan::open(Path::new(&require_arg(args, "--plan")))
+         .unwrap_or_else(|error| exit_with("Could not open the plan", error));
+-    let warehouse = Warehouse::open(Path::new(&require_arg(args, "--warehouse")))
++    let warehouse = Warehouse::open_snapshot(Path::new(&require_arg(args, "--warehouse")))
+         .unwrap_or_else(|error| exit_with("Could not open the warehouse", error));
+     print_verified(&warehouse);
+     let previous = parse_arg(args, "--previous").map(|dir| {
+diff --git a/src/semantic/official_index.rs b/src/semantic/official_index.rs
+index d9cc26d..08fd3d5 100644
+--- a/src/semantic/official_index.rs
++++ b/src/semantic/official_index.rs
+@@ -506,6 +506,32 @@ impl OfficialSemanticIndex {
+         )?)
+     }
+ 
++    /// The same hits as [`Self::search_hits_with`] with no additional slots, for each query
++    /// vector in input order. See [`SegmentSet::scan_many`].
++    pub fn search_hits_many(
++        &self,
++        query_vectors: &[&[f32]],
++        top_k: usize,
++        books: Option<&BookSet>,
++        window_penalty: f32,
++        cancel: &CancellationToken,
++    ) -> Result<Vec<Vec<VectorHit>>, SemanticSearchError> {
++        Ok(self.set.scan_many_with_penalties(
++            query_vectors,
++            &ScanRequest {
++                top_k,
++                books,
++                threads: self.scan_threads,
++                window_penalty,
++            },
++            ScanPenalties {
++                window: window_penalty,
++                alias: window_penalty,
++            },
++            cancel,
++        )?)
++    }
++
+     /// Embed a query separately, so the coordinator can cache the vector.
+     pub(crate) fn embed_query(&self, query: &str) -> Result<Vec<f32>, SemanticSearchError> {
+         // The same recipe the stored vectors were built under. A query embedded from raw
+diff --git a/src/semantic/oxv/occurrence_tests.rs b/src/semantic/oxv/occurrence_tests.rs
+index 5e9bf56..73cb820 100644
+--- a/src/semantic/oxv/occurrence_tests.rs
++++ b/src/semantic/oxv/occurrence_tests.rs
+@@ -207,6 +207,25 @@ fn alias_penalty_selects_top_k_role_before_the_heap_and_restores_the_actual_pena
+     assert_eq!(alias_costlier[0].window, 0);
+     assert_eq!(alias_costlier[0].applied_penalty, 0.0);
+ 
++    let queries = [
++        query.clone(),
++        PreparedQuery::new(&[0.0, 1.0], segment.codec()).unwrap(),
++    ];
++    let cancel = CancellationToken::new();
++    for (request, alias) in [(request, 0.01), (costlier_request, 0.2)] {
++        let penalties = ScanPenalties {
++            window: request.window_penalty,
++            alias,
++        };
++        let batch = super::scan::scan_many(&set, &queries, &request, penalties, &cancel).unwrap();
++        assert_eq!(batch.len(), queries.len());
++        for (query, batched) in queries.iter().zip(batch) {
++            let alone =
++                scan_with_penalties(&set, query, &request, &[], penalties, &cancel).unwrap();
++            assert_eq!(batched, alone);
++        }
++    }
++
+     let unfiltered_request = ScanRequest {
+         books: None,
+         top_k: 2,
+diff --git a/src/semantic/oxv/scan.rs b/src/semantic/oxv/scan.rs
+index 1b5780d..004314c 100644
+--- a/src/semantic/oxv/scan.rs
++++ b/src/semantic/oxv/scan.rs
+@@ -24,6 +24,7 @@
+ use crate::cancellation::{CancellationToken, SCAN_CHECK_INTERVAL};
+ use crate::errors::VectorStoreError;
+ use crate::semantic::chunk_key::ChunkKey;
++use crate::semantic::oxv::codec::Codec;
+ use crate::semantic::oxv::kernel::{
+     dot_f32, ordered, select, select_nibbles, unordered, DotKernel, NibbleKernel, PreparedQuery,
+ };
+@@ -35,7 +36,22 @@ use std::collections::{BinaryHeap, HashSet};
+ use std::sync::atomic::AtomicUsize;
+ 
+ /// Below this many slots a share is not worth a thread of its own.
+-const MIN_SLOTS_PER_THREAD: usize = 4096;
++pub(super) const MIN_SLOTS_PER_THREAD: usize = 4096;
++
++/// Keep the per-worker heaps bounded as the number of queries grows. The common
++/// passage search (up to twelve windows) fits in one pass.
++pub(super) const QUERIES_PER_PASS: usize = 16;
++
++/// Soft budget for the per-worker heaps and one query's merge buffer. A request
++/// whose single-query heaps exceed it still gets the top-k it asked for.
++const BATCH_CANDIDATE_BUDGET: usize = 32 * 1024 * 1024;
++
++pub(super) fn queries_per_pass(candidates_per_query: usize) -> usize {
++    let bytes = candidates_per_query.saturating_mul(size_of::<Candidate>());
++    (BATCH_CANDIDATE_BUDGET / bytes.max(1))
++        .saturating_sub(1)
++        .clamp(1, QUERIES_PER_PASS)
++}
+ 
+ /// A foreign record whose key no older segment of the set holds live.
+ pub(crate) const LINK_UNRESOLVED: u16 = 1;
+@@ -169,6 +185,54 @@ pub fn scan_segments(
+     scan(&set, &prepared, request, cancel)
+ }
+ 
++/// The same hits as [`scan_segments`] for each query, in input order. Large batches are
++/// processed in groups to bound the working memory.
++pub fn scan_segments_many(
++    segments: &[&Segment],
++    queries: &[&[f32]],
++    request: &ScanRequest<'_>,
++    cancel: &CancellationToken,
++) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
++    let Some(first) = segments.first() else {
++        return Ok(vec![Vec::new(); queries.len()]);
++    };
++    if let Some(other) = segments
++        .iter()
++        .find(|segment| segment.codec_params_sha256() != first.codec_params_sha256())
++    {
++        return Err(VectorStoreError::SearchFailed {
++            reason: format!(
++                "{} and {} are of different codec epochs, and their scores do not compare",
++                first.path().display(),
++                other.path().display()
++            ),
++        });
++    }
++    let prepared = prepare_queries(queries, first.codec(), cancel)?;
++    let views: Vec<ScanSegment<'_>> = segments
++        .iter()
++        .map(|segment| ScanSegment {
++            segment,
++            deleted: &[],
++            links: &[],
++        })
++        .collect();
++    let set = ScanSet {
++        segments: &views,
++        reverse_links: &[],
++    };
++    scan_many(
++        &set,
++        &prepared,
++        request,
++        ScanPenalties {
++            window: request.window_penalty,
++            alias: request.window_penalty,
++        },
++        cancel,
++    )
++}
++
+ /// Scan `set` for the `top_k` best vectors under `request`.
+ pub(crate) fn scan(
+     set: &ScanSet<'_>,
+@@ -250,37 +314,11 @@ fn scan_all(
+     progress: Option<&[AtomicUsize]>,
+ ) -> Result<Vec<VectorHit>, VectorStoreError> {
+     cancel.scan_checkpoint(0)?;
+-    if !request.window_penalty.is_finite() || request.window_penalty < 0.0 {
+-        return Err(VectorStoreError::SearchFailed {
+-            reason: "window penalty must be finite and nonnegative".to_string(),
+-        });
+-    }
+-    if !penalties.window.is_finite() || penalties.window < 0.0 {
+-        return Err(VectorStoreError::SearchFailed {
+-            reason: "window penalty must be finite and nonnegative".to_string(),
+-        });
+-    }
+-    if penalties.window != request.window_penalty {
+-        return Err(VectorStoreError::SearchFailed {
+-            reason: "scan penalties must match the request's window penalty".to_string(),
+-        });
+-    }
+-    if !penalties.alias.is_finite() || penalties.alias < 0.0 {
+-        return Err(VectorStoreError::SearchFailed {
+-            reason: "alias penalty must be finite and nonnegative".to_string(),
+-        });
+-    }
++    check_penalties(request, penalties)?;
+     if request.top_k == 0 {
+         return Ok(Vec::new());
+     }
+-    for segment in set.segments {
+-        if segment.segment.codec().dim() != query.dim() {
+-            return Err(VectorStoreError::DimensionMismatch {
+-                store_dim: segment.segment.codec().dim() as u32,
+-                vector_dim: query.dim() as u32,
+-            });
+-        }
+-    }
++    check_dim(set, query)?;
+     let work = Work::plan(set, request.books);
+     // No more candidates than there are slots to visit, so a `top_k` sized for "all of
+     // them" allocates for what exists.
+@@ -347,6 +385,215 @@ fn scan_all(
+     }
+ }
+ 
++fn check_penalties(
++    request: &ScanRequest<'_>,
++    penalties: ScanPenalties,
++) -> Result<(), VectorStoreError> {
++    if !request.window_penalty.is_finite() || request.window_penalty < 0.0 {
++        return Err(VectorStoreError::SearchFailed {
++            reason: "window penalty must be finite and nonnegative".to_string(),
++        });
++    }
++    if !penalties.window.is_finite() || penalties.window < 0.0 {
++        return Err(VectorStoreError::SearchFailed {
++            reason: "window penalty must be finite and nonnegative".to_string(),
++        });
++    }
++    if penalties.window != request.window_penalty {
++        return Err(VectorStoreError::SearchFailed {
++            reason: "scan penalties must match the request's window penalty".to_string(),
++        });
++    }
++    if !penalties.alias.is_finite() || penalties.alias < 0.0 {
++        return Err(VectorStoreError::SearchFailed {
++            reason: "alias penalty must be finite and nonnegative".to_string(),
++        });
++    }
++    Ok(())
++}
++
++fn check_dim(set: &ScanSet<'_>, query: &PreparedQuery) -> Result<(), VectorStoreError> {
++    for segment in set.segments {
++        if segment.segment.codec().dim() != query.dim() {
++            return Err(VectorStoreError::DimensionMismatch {
++                store_dim: segment.segment.codec().dim() as u32,
++                vector_dim: query.dim() as u32,
++            });
++        }
++    }
++    Ok(())
++}
++
++/// Prepare a batch for one codec, checking cancellation between queries.
++pub(crate) fn prepare_queries(
++    queries: &[&[f32]],
++    codec: &Codec,
++    cancel: &CancellationToken,
++) -> Result<Vec<PreparedQuery>, VectorStoreError> {
++    cancel.check_scan_cancelled()?;
++    queries
++        .iter()
++        .map(|query| {
++            cancel.check_scan_cancelled()?;
++            PreparedQuery::new(query, codec)
++        })
++        .collect()
++}
++
++/// The same ordered hits as [`scan_all`] for each query, without additional slots.
++/// Queries in a group share the scan plan and reuse each vector while it is in cache.
++/// Each query keeps its own ranking, and a slot's role is resolved on demand once per group.
++pub(crate) fn scan_many(
++    set: &ScanSet<'_>,
++    queries: &[PreparedQuery],
++    request: &ScanRequest<'_>,
++    penalties: ScanPenalties,
++    cancel: &CancellationToken,
++) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
++    if let [query] = queries {
++        return scan_all(set, query, request, &[], penalties, cancel, None).map(|hits| vec![hits]);
++    }
++
++    cancel.scan_checkpoint(0)?;
++    check_penalties(request, penalties)?;
++    if request.top_k == 0 || queries.is_empty() {
++        return Ok(vec![Vec::new(); queries.len()]);
++    }
++    for query in queries {
++        check_dim(set, query)?;
++    }
++    let work = Work::plan(set, request.books);
++    cancel.check_scan_cancelled()?;
++    if work.total == 0 {
++        return Ok(vec![Vec::new(); queries.len()]);
++    }
++    let top_k = request.top_k.min(work.total);
++    let threads = request
++        .threads
++        .max(1)
++        .min(work.total.div_ceil(MIN_SLOTS_PER_THREAD).max(1));
++    // Work shares have equal sizes to within one slot. Each holds at most top_k.
++    let group_size = queries_per_pass(top_k.saturating_mul(threads).min(work.total));
++    let shares = work.split(threads);
++    let config = ScanConfig { request, penalties };
++    let mixed = || VectorStoreError::SearchFailed {
++        reason: "queries prepared for different codecs cannot be scanned together".to_string(),
++    };
++
++    fn finish<S: Scorer>(
++        set: &ScanSet<'_>,
++        scorers: &[S],
++        config: ScanConfig<'_, '_>,
++        top_k: usize,
++        group_size: usize,
++        shares: &[Vec<Piece>],
++        cancel: &CancellationToken,
++    ) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
++        let mut hits_by_query = Vec::with_capacity(scorers.len());
++        for group in scorers.chunks(group_size) {
++            cancel.check_scan_cancelled()?;
++            let mut workers = run_shares_many(set, group, config, top_k, shares, cancel)?;
++            for scorer in group {
++                cancel.check_scan_cancelled()?;
++                let heap_len: usize = workers
++                    .iter()
++                    .map(|worker| worker.as_slice()[0].top.heap.len())
++                    .sum();
++                let mut heaps = workers.iter_mut().map(|worker| {
++                    worker
++                        .next()
++                        .expect("each worker has a heap per query")
++                        .top
++                        .heap
++                });
++                // Reuse the first heap's backing storage. Materialize one query at a time
++                // so the other heaps need no duplicate candidate storage.
++                let mut found = heaps.next().expect("at least one worker").into_vec();
++                found.reserve_exact(heap_len - found.len());
++                for heap in heaps {
++                    found.extend(heap.into_vec());
++                }
++                let found = best_of(found, top_k);
++                cancel.check_scan_cancelled()?;
++                hits_by_query.push(hits(set, found, config.request, config.penalties, scorer));
++            }
++        }
++        cancel.check_scan_cancelled()?;
++        Ok(hits_by_query)
++    }
++
++    match &queries[0] {
++        PreparedQuery::Int8 { .. } => {
++            let (kernel, _) = select();
++            let scorers = queries
++                .iter()
++                .map(|query| match query {
++                    PreparedQuery::Int8 { q16, inv_scale } => Ok(Int8 {
++                        q16,
++                        inv_scale: *inv_scale,
++                        kernel,
++                    }),
++                    _ => Err(mixed()),
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            finish(set, &scorers, config, top_k, group_size, &shares, cancel)
++        }
++        PreparedQuery::Int8PerVector { .. } => {
++            let (kernel, _) = select();
++            let scorers = queries
++                .iter()
++                .map(|query| match query {
++                    PreparedQuery::Int8PerVector { q16, inv_scale } => Ok(Int8PerVector {
++                        q16,
++                        inv_scale: *inv_scale,
++                        kernel,
++                    }),
++                    _ => Err(mixed()),
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            finish(set, &scorers, config, top_k, group_size, &shares, cancel)
++        }
++        PreparedQuery::Rotated { .. } => {
++            let (dot, nibbles) = (select().0, select_nibbles().0);
++            let scorers = queries
++                .iter()
++                .map(|query| match query {
++                    PreparedQuery::Rotated {
++                        head,
++                        inv_head,
++                        tail_lo,
++                        tail_hi,
++                        inv_tail,
++                        constant,
++                        ..
++                    } => Ok(Rotated {
++                        head,
++                        inv_head: *inv_head,
++                        tail_lo,
++                        tail_hi,
++                        inv_tail: *inv_tail,
++                        constant: *constant,
++                        dot,
++                        nibbles,
++                    }),
++                    _ => Err(mixed()),
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            finish(set, &scorers, config, top_k, group_size, &shares, cancel)
++        }
++        PreparedQuery::Float { .. } => {
++            let scorers = queries
++                .iter()
++                .map(|query| match query {
++                    PreparedQuery::Float { q } => Ok(Float { q }),
++                    _ => Err(mixed()),
++                })
++                .collect::<Result<Vec<_>, _>>()?;
++            finish(set, &scorers, config, top_k, group_size, &shares, cancel)
++        }
++    }
++}
++
+ /// How one codec turns a stored vector — and its own scale, for a codec with one — into a
+ /// rank, and a rank back into a score.
+ trait Scorer: Sync {
+@@ -614,13 +861,48 @@ fn run_shares(
+     for result in results {
+         all.extend(result?.heap.into_vec());
+     }
++    Ok(best_of(all, k))
++}
++
++/// The best `k` of the threads' candidates, in the scan's order, one per key.
++fn best_of(mut all: Vec<Candidate>, k: usize) -> Vec<Candidate> {
+     all.sort_unstable_by(Candidate::best_first);
+     // One vector per key: a set holds a key live once, and if it ever held it twice the
+     // better-ranked copy stands for both.
+     let mut seen = HashSet::with_capacity(all.len());
+     all.retain(|candidate| seen.insert(candidate.key));
+     all.truncate(k);
+-    Ok(all)
++    all
++}
++
++/// [`run_shares`] for several queries: each thread keeps a best `k` per query.
++fn run_shares_many<S: Scorer>(
++    set: &ScanSet<'_>,
++    scorers: &[S],
++    config: ScanConfig<'_, '_>,
++    k: usize,
++    shares: &[Vec<Piece>],
++    cancel: &CancellationToken,
++) -> Result<Vec<std::vec::IntoIter<BatchTop>>, VectorStoreError> {
++    std::thread::scope(|scope| {
++        let handles: Vec<_> = shares
++            .iter()
++            .skip(1)
++            .map(|share| {
++                scope.spawn(move || scan_share_many(set, scorers, config, k, share, cancel))
++            })
++            .collect();
++        let mut results = vec![scan_share_many(set, scorers, config, k, &shares[0], cancel)];
++        results.extend(
++            handles
++                .into_iter()
++                .map(|handle| handle.join().expect("a scan thread must not panic")),
++        );
++        results
++            .into_iter()
++            .map(|result| result.map(Vec::into_iter))
++            .collect()
++    })
+ }
+ 
+ /// `found` — the scan's winners, best first — with the slots of `also` it did not return
+@@ -738,6 +1020,134 @@ fn scan_share(
+     Ok(top)
+ }
+ 
++/// [`scan_share`] for several queries that reuse the vectors in cache.
++fn scan_share_many<S: Scorer>(
++    set: &ScanSet<'_>,
++    scorers: &[S],
++    config: ScanConfig<'_, '_>,
++    k: usize,
++    share: &[Piece],
++    cancel: &CancellationToken,
++) -> Result<Vec<BatchTop>, VectorStoreError> {
++    cancel.check_scan_cancelled()?;
++    let share_slots: usize = share
++        .iter()
++        .map(|piece| (piece.end - piece.start) as usize)
++        .sum();
++    let mut tops: Vec<_> = scorers
++        .iter()
++        .map(|_| BatchTop {
++            top: TopK::new(k.min(share_slots)),
++            cutoff: i32::MIN,
++        })
++        .collect();
++    // Keep the interval proportional to scoring work as the group grows.
++    let checkpoint_mask = SCAN_CHECK_INTERVAL
++        .div_ceil(scorers.len())
++        .next_power_of_two()
++        - 1;
++    let mut visited = 0usize;
++    for piece in share {
++        let segment = &set.segments[piece.seg as usize];
++        let width = segment.segment.codec().bytes_per_vector();
++        let vectors = &segment.segment.vector_bytes()
++            [piece.start as usize * width..piece.end as usize * width];
++        let pass = PassMany {
++            set,
++            books: config.request.books,
++            segment,
++            scorers,
++            piece,
++            penalties: config.penalties,
++            cancel,
++            checkpoint_mask,
++        };
++        match segment.segment.vector_scale_bytes() {
++            Some(scales) => {
++                let scales = scales[piece.start as usize * 4..piece.end as usize * 4]
++                    .as_chunks::<4>()
++                    .0
++                    .iter()
++                    .map(|bytes| f32::from_le_bytes(*bytes));
++                pass.run(vectors.chunks_exact(width), scales, &mut tops, &mut visited)?;
++            }
++            None => pass.run(
++                vectors.chunks_exact(width),
++                std::iter::repeat(1.0),
++                &mut tops,
++                &mut visited,
++            )?,
++        }
++    }
++    Ok(tops)
++}
++
++/// Cache the cutoff so a rejected candidate needs no heap lookup.
++struct BatchTop {
++    top: TopK,
++    cutoff: i32,
++}
++
++/// One piece of a share, scanned for several queries.
++struct PassMany<'p, 's, S> {
++    set: &'p ScanSet<'s>,
++    books: Option<&'p BookSet>,
++    segment: &'p ScanSegment<'s>,
++    scorers: &'p [S],
++    piece: &'p Piece,
++    penalties: ScanPenalties,
++    cancel: &'p CancellationToken,
++    checkpoint_mask: usize,
++}
++
++impl<S: Scorer> PassMany<'_, '_, S> {
++    #[inline]
++    fn run<'v>(
++        &self,
++        vectors: impl Iterator<Item = &'v [u8]>,
++        scales: impl Iterator<Item = f32>,
++        tops: &mut [BatchTop],
++        visited: &mut usize,
++    ) -> Result<(), VectorStoreError> {
++        for (offset, (vector, scale)) in vectors.zip(scales).enumerate() {
++            if *visited & self.checkpoint_mask == 0 {
++                self.cancel.scan_checkpoint(*visited)?;
++            }
++            *visited += 1;
++            let slot = self.piece.start + offset as u32;
++            if self.segment.is_deleted(slot) {
++                continue;
++            }
++            // the slot's role, resolved once, for the first query it contends for
++            let mut role: Option<Option<u8>> = None;
++            for (scorer, top) in self.scorers.iter().zip(tops.iter_mut()) {
++                let mut rank = scorer.rank(vector, scale);
++                // A nonnegative penalty cannot promote this rank past the cutoff.
++                if rank < top.cutoff {
++                    continue;
++                }
++                let window = *role.get_or_insert_with(|| {
++                    effective_role(self.set, self.piece.seg, slot, self.books, self.penalties)
++                });
++                let Some(window) = window else {
++                    break;
++                };
++                let applied_penalty = penalty_for(window, self.penalties);
++                if applied_penalty != 0.0 {
++                    rank = scorer.penalize(rank, applied_penalty);
++                }
++                top.top.offer(rank, self.piece.seg, slot, window, || {
++                    self.segment.segment.key(slot)
++                });
++                if top.top.heap.len() == top.top.k {
++                    top.cutoff = top.top.heap.peek().expect("the heap is full").rank;
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
+ /// One piece of a share, scanned.
+ struct Pass<'p, 's, S> {
+     set: &'p ScanSet<'s>,
+diff --git a/src/semantic/oxv/scan_tests.rs b/src/semantic/oxv/scan_tests.rs
+index 09db978..cf0f558 100644
+--- a/src/semantic/oxv/scan_tests.rs
++++ b/src/semantic/oxv/scan_tests.rs
+@@ -5,8 +5,9 @@ use super::codec::Codec;
+ use super::kernel::{dot_f32, nibbles_scalar, select, PreparedQuery};
+ use super::reader::Segment;
+ use super::scan::{
+-    scan, scan_reporting, scan_with, Link, ReverseLink, ScanRequest, ScanSegment, ScanSet,
+-    LINK_UNRESOLVED,
++    queries_per_pass, scan, scan_many, scan_reporting, scan_with, scan_with_penalties, Link,
++    ReverseLink, ScanPenalties, ScanRequest, ScanSegment, ScanSet, LINK_UNRESOLVED,
++    MIN_SLOTS_PER_THREAD, QUERIES_PER_PASS,
+ };
+ use super::testing::{key, random_books, spec, write_segment, Random, TempDir, TestBook};
+ use crate::cancellation::{probe, CancellationToken, SCAN_CHECK_INTERVAL};
+@@ -1215,7 +1216,16 @@ fn a_full_width_224_32_rotation_round_trips_and_scans_every_dimension() {
+         segments: &segments,
+         reverse_links: &[],
+     };
+-    for (dimension, vector) in vectors.iter().enumerate() {
++    let request = ScanRequest {
++        top_k: 1,
++        books: None,
++        threads: 1,
++        window_penalty: 0.0,
++    };
++    let cancel = CancellationToken::new();
++    let batch = super::scan::scan_segments_many(&[&segment], &refs, &request, &cancel).unwrap();
++    assert_eq!(batch.len(), vectors.len());
++    for (dimension, (vector, batched)) in vectors.iter().zip(batch).enumerate() {
+         let query = PreparedQuery::new(vector, segment.codec()).unwrap();
+         let PreparedQuery::Rotated {
+             head,
+@@ -1227,18 +1237,8 @@ fn a_full_width_224_32_rotation_round_trips_and_scans_every_dimension() {
+             panic!("rotated query");
+         };
+         assert_eq!((head.len(), tail_lo.len(), tail_hi.len()), (224, 16, 16));
+-        let hits = scan(
+-            &set,
+-            &query,
+-            &ScanRequest {
+-                top_k: 1,
+-                books: None,
+-                threads: 1,
+-                window_penalty: 0.0,
+-            },
+-            &CancellationToken::new(),
+-        )
+-        .unwrap();
++        let hits = scan(&set, &query, &request, &cancel).unwrap();
++        assert_eq!(bits(&batched), bits(&hits));
+         assert_eq!(hits.len(), 1);
+         assert!(
+             hits[0].key.same_text(key(dimension as u64)),
+@@ -1251,3 +1251,228 @@ fn a_full_width_224_32_rotation_round_trips_and_scans_every_dimension() {
+         );
+     }
+ }
++
++/// Use enough work to exercise the actual worker/merge path, including with a book filter.
++/// Each query keeps its own ordering, even when one query ties every slot.
++#[test]
++fn parallel_batches_match_separate_scans_bit_for_bit() {
++    for (seed, codec) in [
++        (81u64, int8 as fn(&[&[f32]]) -> Codec),
++        (82, |v: &[&[f32]]| Codec::f32(v[0].len()).unwrap()),
++        (83, per_vector),
++        (84, rotated),
++    ] {
++        let fixture = Fixture::new(60, 300, seed, codec);
++        let segments = fixture.scan_segments();
++        let set = ScanSet {
++            segments: &segments,
++            reverse_links: &fixture.reverse,
++        };
++        let mut random = Random(seed + 11);
++        let raw = std::iter::once(vec![0.0; DIM]).chain((1..12).map(|_| random.unit(DIM)));
++        let queries: Vec<_> = raw
++            .map(|query| PreparedQuery::new(&query, fixture.segments[0].codec()).unwrap())
++            .collect();
++        let books: BookSet = (0..32).map(|book| format!("id:{book:05}")).collect();
++        let penalties = ScanPenalties {
++            window: 0.0,
++            alias: 0.0,
++        };
++        for books in [None, Some(&books)] {
++            for top_k in [1, 40, 5000] {
++                let request = ScanRequest {
++                    top_k,
++                    books,
++                    threads: 8,
++                    window_penalty: 0.0,
++                };
++                let token = CancellationToken::new();
++                let (batch, checkpoints) = probe::checkpoints_of(|| {
++                    scan_many(&set, &queries, &request, penalties, &token)
++                });
++                // The calling thread only scans its share. Both filters select more
++                // than two full shares, and each share is below this threshold.
++                assert!((1024..MIN_SLOTS_PER_THREAD).contains(checkpoints.last().unwrap()));
++                let batch = batch.unwrap();
++                assert_eq!(batch.len(), queries.len());
++                for (query, hits) in queries.iter().zip(&batch) {
++                    let alone = scan(&set, query, &request, &token).unwrap();
++                    assert_eq!(
++                        bits(hits),
++                        bits(&alone),
++                        "seed {seed}, {books:?}, k {top_k}"
++                    );
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn large_top_k_reduces_queries_per_pass() {
++    assert_eq!(queries_per_pass(40 * 8), QUERIES_PER_PASS);
++    assert_eq!(queries_per_pass(100_000 * 8), 1);
++    assert_eq!(queries_per_pass(usize::MAX), 1);
++}
++
++#[test]
++fn large_batches_preserve_input_order_across_groups_and_cancel_mid_scan() {
++    let fixture = Fixture::new(60, 100, 85, per_vector);
++    let segments = fixture.scan_segments();
++    let set = ScanSet {
++        segments: &segments,
++        reverse_links: &fixture.reverse,
++    };
++    let mut random = Random(86);
++    let queries: Vec<_> = (0..QUERIES_PER_PASS * 2 + 1)
++        .map(|_| PreparedQuery::new(&random.unit(DIM), fixture.segments[0].codec()).unwrap())
++        .collect();
++    let request = ScanRequest {
++        top_k: 10,
++        books: None,
++        threads: 1,
++        window_penalty: 0.0,
++    };
++    let penalties = ScanPenalties {
++        window: 0.0,
++        alias: 0.0,
++    };
++    let token = CancellationToken::new();
++    let batch = scan_many(&set, &queries, &request, penalties, &token).unwrap();
++    assert_eq!(batch.len(), queries.len());
++    for (query, hits) in queries.iter().zip(&batch) {
++        let alone = scan(&set, query, &request, &token).unwrap();
++        assert_eq!(bits(hits), bits(&alone));
++    }
++
++    let at = SCAN_CHECK_INTERVAL / QUERIES_PER_PASS;
++    let (cancelled, checkpoints) = probe::cancelling_at(&token, at, || {
++        scan_many(&set, &queries, &request, penalties, &token)
++    });
++    assert!(matches!(cancelled, Err(VectorStoreError::Cancelled)));
++    assert_eq!(checkpoints, [0, 0, at]);
++}
++
++#[test]
++fn many_queries_apply_the_same_window_penalty_as_separate_scans() {
++    let dir = TempDir::new("scan_many_penalty");
++    for (seed, codec) in [
++        (91u64, int8 as fn(&[&[f32]]) -> Codec),
++        (92, per_vector),
++        (93, rotated),
++        (94, |v: &[&[f32]]| Codec::f32(v[0].len()).unwrap()),
++    ] {
++        let [windowed, plain] = windowed_pair(&dir, seed, codec);
++        let views = [ScanSegment {
++            segment: &windowed,
++            deleted: &[],
++            links: &[],
++        }];
++        let set = ScanSet {
++            segments: &views,
++            reverse_links: &[],
++        };
++        let mut random = Random(seed * 5);
++        let queries: Vec<_> = (0..4)
++            .map(|_| PreparedQuery::new(&random.unit(DIM), plain.codec()).unwrap())
++            .collect();
++        let token = CancellationToken::new();
++        let penalties = ScanPenalties {
++            window: 0.04,
++            alias: 0.04,
++        };
++        for top_k in [10, 100, 1200] {
++            let request = ScanRequest {
++                top_k,
++                books: None,
++                threads: 1,
++                window_penalty: penalties.window,
++            };
++            let many = scan_many(&set, &queries, &request, penalties, &token).unwrap();
++            assert_eq!(many.len(), queries.len());
++            for (query, hits) in queries.iter().zip(&many) {
++                let alone =
++                    scan_with_penalties(&set, query, &request, &[], penalties, &token).unwrap();
++                assert_eq!(bits(hits), bits(&alone), "k {top_k}");
++            }
++        }
++    }
++}
++
++/// No queries, no hits; `k` 0, an empty list per query; queries of two codecs, or of
++/// another width, or a cancelled token, an error.
++#[test]
++fn a_batch_of_queries_is_checked_as_one_query_is() {
++    let fixture = Fixture::new(20, 20, 95, int8);
++    let segments = fixture.scan_segments();
++    let set = ScanSet {
++        segments: &segments,
++        reverse_links: &fixture.reverse,
++    };
++    let codec = fixture.segments[0].codec();
++    let mut random = Random(96);
++    let query = PreparedQuery::new(&random.unit(DIM), codec).unwrap();
++    let request = |top_k| ScanRequest {
++        top_k,
++        books: None,
++        threads: 2,
++        window_penalty: 0.0,
++    };
++    let none = ScanPenalties {
++        window: 0.0,
++        alias: 0.0,
++    };
++    let go = |queries: &[PreparedQuery], top_k, cancel: &CancellationToken| {
++        scan_many(&set, queries, &request(top_k), none, cancel)
++    };
++    assert!(go(&[], 10, &CancellationToken::new()).unwrap().is_empty());
++    let empty = go(
++        &[query.clone(), query.clone()],
++        0,
++        &CancellationToken::new(),
++    )
++    .unwrap();
++    assert_eq!(empty, vec![Vec::<VectorHit>::new(); 2]);
++
++    let float = Codec::f32(DIM).unwrap();
++    let other = PreparedQuery::new(&random.unit(DIM), &float).unwrap();
++    assert!(matches!(
++        go(&[query.clone(), other], 10, &CancellationToken::new()),
++        Err(VectorStoreError::SearchFailed { .. })
++    ));
++
++    let narrow = Codec::calibrate_i8_sym_dim(&[&random.unit(DIM / 2)[..]], 1.0).unwrap();
++    let narrow = PreparedQuery::new(&random.unit(DIM / 2), &narrow).unwrap();
++    assert!(matches!(
++        go(&[query.clone(), narrow], 10, &CancellationToken::new()),
++        Err(VectorStoreError::DimensionMismatch { .. })
++    ));
++
++    assert_eq!(
++        go(std::slice::from_ref(&query), 10, &CancellationToken::new()).unwrap(),
++        vec![scan(&set, &query, &request(10), &CancellationToken::new()).unwrap()],
++    );
++
++    let missing: BookSet = ["unknown"].into_iter().collect();
++    let request = ScanRequest {
++        books: Some(&missing),
++        ..request(10)
++    };
++    let queries = [query.clone(), query];
++    assert_eq!(
++        scan_many(&set, &queries, &request, none, &CancellationToken::new()).unwrap(),
++        vec![Vec::<VectorHit>::new(); 2],
++    );
++
++    let cancel = CancellationToken::new();
++    cancel.cancel();
++    assert!(matches!(
++        go(&queries, 10, &cancel),
++        Err(VectorStoreError::Cancelled)
++    ));
++    // A pre-cancelled request is stopped before preparing even its first query.
++    assert!(matches!(
++        super::scan::scan_segments_many(&[&fixture.segments[0]], &[&[]], &request, &cancel),
++        Err(VectorStoreError::Cancelled),
++    ));
++}
+diff --git a/src/semantic/oxv/tests.rs b/src/semantic/oxv/tests.rs
+index c2f91de..a958d57 100644
+--- a/src/semantic/oxv/tests.rs
++++ b/src/semantic/oxv/tests.rs
+@@ -18,6 +18,58 @@ use std::path::Path;
+ 
+ const DIM: usize = 16;
+ 
++#[test]
++fn parallel_rotated_encoding_preserves_every_byte_scale_clip_and_block_checksum() {
++    let dir = TempDir::new("parallel_encoded_bytes");
++    let dim = 256;
++    let mut rotation = vec![0f32; 192 * dim];
++    for i in 0..192 {
++        rotation[i * dim + i] = 1.0;
++    }
++    let codec = Codec::rot_i8i4(
++        dim,
++        128,
++        64,
++        vec![0.5; 128],
++        vec![-0.05; 64],
++        vec![0.05; 64],
++        rotation,
++    )
++    .unwrap();
++    let mut random = Random(925);
++    let vectors: Vec<Vec<f32>> = (0..617).map(|_| random.unit(dim)).collect();
++    let flat: Vec<f32> = vectors.iter().flatten().copied().collect();
++    let primary: Vec<_> = (0..vectors.len())
++        .map(|i| (key(i as u64 + 1), i as u32))
++        .collect();
++    let mut reference = None;
++    for threads in [1, 2, 8] {
++        let path = dir.join(&format!("t{threads}.oxv"));
++        let mut builder = SegmentBuilder::new(spec(PackageKind::Base, 0, 30), codec.clone());
++        builder.add_book("id:1", &primary, &[], &[]).unwrap();
++        let mut sink = builder.write(&path).unwrap();
++        assert!(sink
++            .push_f32_batch(&flat[..flat.len() - 1], threads)
++            .is_err());
++        sink.push_f32_batch(&flat, threads).unwrap();
++        let report = sink.finish().unwrap();
++        assert!(report.clipped_components > 0);
++        let observed = (
++            std::fs::read(&path).unwrap(),
++            report.clipped_components,
++            report.sha256,
++        );
++        if let Some(expected) = &reference {
++            assert_eq!(&observed, expected);
++        } else {
++            reference = Some(observed);
++        }
++        open(&path)
++            .verify_blocks(&CancellationToken::new(), |_| {})
++            .unwrap();
++    }
++}
++
+ /// A delta with every kind of record: three books, primaries in all of them, extras of a
+ /// key within its own book and across books, foreign records, tombstones.
+ fn delta_books(random: &mut Random) -> Vec<TestBook> {
+diff --git a/src/semantic/oxv/writer.rs b/src/semantic/oxv/writer.rs
+index 930f36a..6eaf3e9 100644
+--- a/src/semantic/oxv/writer.rs
++++ b/src/semantic/oxv/writer.rs
+@@ -8,9 +8,10 @@
+ //! and written at the segment format's width: format 3 keeps their first eight.
+ //!
+ //! [`SegmentBuilder::write`] lays the file out, writes those tables, and hands back a
+-//! [`VectorSink`] that takes the vectors in slot order through a 4 MiB buffer. Nothing holds
+-//! more than one vector at a time, so a build streams a library through it in bounded memory
+-//! and a compaction copies vectors straight out of the segments it merges.
++//! [`VectorSink`] that takes the vectors in slot order through a 4 MiB buffer. Individual
++//! pushes hold one vector; parallel batch encoding adds at most 8 MiB of scratch plus
++//! one encoded row, outside the caller's input batch. A build therefore streams a library
++//! in bounded memory, and a compaction copies codes straight out of the segments it merges.
+ //! [`VectorSink::finish`] writes the block checksums and the header, flushes the file, and
+ //! reads it back once for its SHA-256 — the digest a package declares for it.
+ //!
+@@ -19,7 +20,7 @@
+ 
+ use crate::distribution::package::{validate_release_tag, PackageCounts, PackageKind};
+ use crate::semantic::chunk_key::ChunkKey;
+-use crate::semantic::oxv::codec::Codec;
++use crate::semantic::oxv::codec::{Codec, Encoded};
+ use crate::semantic::oxv::format::{
+     align_up, default_format_version, foreign_len, key_len, occurrence_len, BookEntry,
+     DirectoryEntry, Header, SectionKind, BLOCK_SIZE, EXTRA_LEN, FLAG_HAS_FOREIGN,
+@@ -832,6 +833,64 @@ impl VectorSink {
+         pushed
+     }
+ 
++    /// Encode a flat batch with independent workers and commit vectors in original
++    /// order. The same codec operation is used for every vector; scales, clipping,
++    /// block checksums and output bytes match repeated `push_f32`. Additional scratch
++    /// is at most 8 MiB (plus one row), regardless of the input batch's length.
++    pub fn push_f32_batch(&mut self, vectors: &[f32], threads: usize) -> io::Result<()> {
++        let dim = self.codec.dim();
++        if !vectors.len().is_multiple_of(dim) {
++            return Err(invalid("a flat vector batch must contain complete vectors"));
++        }
++        let row_bytes = self.codec.bytes_per_vector();
++        let rows = (8 * 1024 * 1024 / (row_bytes + std::mem::size_of::<Encoded>())).max(1);
++        for input in vectors.chunks(rows * dim) {
++            let count = input.len() / dim;
++            // Cheap codecs do not benefit from thread startup for this small window.
++            if threads <= 1 || count < 256 || self.codec.rotated().is_none() {
++                for vector in input.chunks_exact(dim) {
++                    self.push_f32(vector)?;
++                }
++                continue;
++            }
++            let workers = threads
++                .min(count)
++                .min(std::thread::available_parallelism().map_or(1, usize::from));
++            let per_worker = count.div_ceil(workers);
++            let mut codes = vec![0u8; count * row_bytes];
++            let mut stats = vec![
++                Encoded {
++                    clipped: 0,
++                    scale: None
++                };
++                count
++            ];
++            let codec = &self.codec;
++            std::thread::scope(|scope| {
++                for ((input, output), stats) in input
++                    .chunks(per_worker * dim)
++                    .zip(codes.chunks_mut(per_worker * row_bytes))
++                    .zip(stats.chunks_mut(per_worker))
++                {
++                    scope.spawn(move || {
++                        for ((vector, output), stat) in input
++                            .chunks_exact(dim)
++                            .zip(output.chunks_exact_mut(row_bytes))
++                            .zip(stats)
++                        {
++                            *stat = codec.encode(vector, output);
++                        }
++                    });
++                }
++            });
++            for (code, stat) in codes.chunks_exact(row_bytes).zip(stats) {
++                self.push_encoded(code, stat.scale)?;
++                self.clipped += stat.clipped as u64;
++            }
++        }
++        Ok(())
++    }
++
+     /// Vectors pushed so far.
+     pub fn written(&self) -> u64 {
+         self.written
+diff --git a/src/semantic/segment_set/mod.rs b/src/semantic/segment_set/mod.rs
+index eaf79af..0de9500 100644
+--- a/src/semantic/segment_set/mod.rs
++++ b/src/semantic/segment_set/mod.rs
+@@ -384,8 +384,54 @@ impl SegmentSet {
+         cancel: &CancellationToken,
+     ) -> Result<Vec<VectorHit>, VectorStoreError> {
+         let prepared = PreparedQuery::new(query, self.codec())?;
+-        let views: Vec<ScanSegment<'_>> = self
+-            .segments
++        let views = self.scan_views();
++        let set = ScanSet {
++            segments: &views,
++            reverse_links: &self.reverse,
++        };
++        scan::scan_with_penalties(&set, &prepared, request, also, penalties, cancel)
++    }
++
++    /// The same ordered hits as [`Self::scan`] for each query. Scanning the vectors
++    /// together can save memory traffic when searching several windows of a long passage.
++    /// Large batches are split to bound working memory.
++    pub fn scan_many(
++        &self,
++        queries: &[&[f32]],
++        request: &ScanRequest<'_>,
++        cancel: &CancellationToken,
++    ) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
++        self.scan_many_with_penalties(
++            queries,
++            request,
++            ScanPenalties {
++                window: request.window_penalty,
++                alias: request.window_penalty,
++            },
++            cancel,
++        )
++    }
++
++    /// [`Self::scan_many`] with an independent alias penalty used during top-k selection.
++    pub(crate) fn scan_many_with_penalties(
++        &self,
++        queries: &[&[f32]],
++        request: &ScanRequest<'_>,
++        penalties: ScanPenalties,
++        cancel: &CancellationToken,
++    ) -> Result<Vec<Vec<VectorHit>>, VectorStoreError> {
++        let prepared = scan::prepare_queries(queries, self.codec(), cancel)?;
++        let views = self.scan_views();
++        let set = ScanSet {
++            segments: &views,
++            reverse_links: &self.reverse,
++        };
++        scan::scan_many(&set, &prepared, request, penalties, cancel)
++    }
++
++    /// The set's segments as the scan sees them.
++    fn scan_views(&self) -> Vec<ScanSegment<'_>> {
++        self.segments
+             .iter()
+             .zip(&self.deleted)
+             .zip(&self.links)
+@@ -394,12 +440,7 @@ impl SegmentSet {
+                 deleted: &deleted.words,
+                 links,
+             })
+-            .collect();
+-        let set = ScanSet {
+-            segments: &views,
+-            reverse_links: &self.reverse,
+-        };
+-        scan::scan_with_penalties(&set, &prepared, request, also, penalties, cancel)
++            .collect()
+     }
+ 
+     /// The newest entry for a book is authoritative, including an unknown hash.
+diff --git a/src/semantic/segment_set/tests.rs b/src/semantic/segment_set/tests.rs
+index 1de0a82..18c1251 100644
+--- a/src/semantic/segment_set/tests.rs
++++ b/src/semantic/segment_set/tests.rs
+@@ -1075,6 +1075,43 @@ fn a_filtered_scan_of_a_set_reaches_foreign_records() {
+     assert!(hits.iter().all(|hit| &*hit.records[0].book == "id:4"));
+ }
+ 
++/// A set scanned for several queries at once gives each query the hits a scan of its own
++/// gives it — across a base and a delta, foreign records and tombstones, with and without a
++/// filter.
++#[test]
++fn a_set_scans_several_queries_in_one_pass_as_one_by_one() {
++    let work = TempDir::new("set_scan_many");
++    let dir = work.join("vectors");
++    install(&dir, &release(&work, &v29(), None)).unwrap();
++    install(&dir, &release(&work, &v30(), Some(&v29()))).unwrap();
++    let set = SegmentSet::open(&dir).unwrap();
++    let queries: Vec<Vec<f32>> = (0..5).map(|seed| Random(40 + seed).unit(DIM)).collect();
++    let views: Vec<&[f32]> = queries.iter().map(Vec::as_slice).collect();
++    let books: BookSet = ["id:4", "id:1"].into_iter().collect();
++    for books in [None, Some(&books)] {
++        for (top_k, threads) in [(3, 1), (100, 2)] {
++            let request = ScanRequest {
++                top_k,
++                books,
++                threads,
++                window_penalty: 0.0,
++            };
++            let many = set
++                .scan_many(&views, &request, &CancellationToken::new())
++                .unwrap();
++            assert_eq!(many.len(), queries.len());
++            for (query, hits) in views.iter().zip(&many) {
++                assert_eq!(
++                    hits,
++                    &set.scan(query, &request, &CancellationToken::new())
++                        .unwrap(),
++                    "{books:?}, k {top_k}"
++                );
++            }
++        }
++    }
++}
++
+ /// Which slots of a generation are live is the set's to say: a tombstoned one is not, nor
+ /// one past a segment's end or in no segment. A scan weighs, besides the books it admits,
+ /// the live slots it is handed — at the score a full scan gives them — and passes over the
+diff --git a/tests/vector_build_cli.rs b/tests/vector_build_cli.rs
+index 3144d68..8b39b04 100644
+--- a/tests/vector_build_cli.rs
++++ b/tests/vector_build_cli.rs
+@@ -155,6 +155,51 @@ fn gates(release: &str) -> Vec<(String, bool)> {
+         .collect()
+ }
+ 
++#[test]
++fn estimate_cli_reports_json_and_rejects_only_proven_impossibility() {
++    let build = Build::new("estimate-cli");
++    let plan = build.step(1, &[("otzaria/a.txt", &[1, 2, 3])], None);
++    let report = build.work.path("estimate.json");
++    let output = ok(&[
++        "estimate", "--plan", &plan, "--codec", "f32", "--report", &report,
++    ]);
++    let value: serde_json::Value = serde_json::from_str(&output).unwrap();
++    assert_eq!(value["verdict"], "fits_upper_bound");
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(report).unwrap())
++            .unwrap(),
++        value
++    );
++    let lower = value["base_lower_bytes"].as_u64().unwrap();
++    let (code, json) = run(&[
++        "estimate",
++        "--plan",
++        &plan,
++        "--codec",
++        "f32",
++        "--max-base-bytes",
++        &(lower - 1).to_string(),
++    ]);
++    assert_eq!(code, 2);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&json).unwrap()["verdict"],
++        "impossible"
++    );
++    let json = ok(&[
++        "estimate",
++        "--plan",
++        &plan,
++        "--codec",
++        "f32",
++        "--max-base-bytes",
++        &lower.to_string(),
++    ]);
++    assert_eq!(
++        serde_json::from_str::<serde_json::Value>(&json).unwrap()["verdict"],
++        "uncertain"
++    );
++}
++
+ struct Build {
+     work: Work,
+     model: String,

@@ -301,6 +301,10 @@ class WorkerOnSmallPlans(unittest.TestCase):
                 mock.patch.dict(sys.modules, {"torch": torch, "torch_bert": torch_bert, "reference": reference}), \
                 mock.patch.object(embed_worker.model_package, "check_family", lambda *a: None):
             root = Path(t)
+            # The numerical backend is stood in for, but immutable session
+            # inputs are real files and must remain present/unchanged.
+            (root / mp.DEFAULT_GRAPH).write_bytes(b"fake graph")
+            (root / mp.TOKENIZER_FILE).write_text("{}")
             fam = family()
             vs.write_embed_plan(root / "plan", [f"[PASSAGE] text {i}" for i in range(texts)], fam, fam["query_packages"][1])
             err = io.StringIO()
@@ -608,6 +612,27 @@ class Reimplementation(unittest.TestCase):
         for b in batches:
             pad = -(-max(lengths[i] for i in b) // tb.PAD_L) * tb.PAD_L
             self.assertTrue(len(b) <= 3 and (len(b) == 1 or pad * len(b) <= 512))
+
+    def test_releasing_unused_linear_weights_preserves_fp32_bytes_and_refuses_mode_change(self):
+        import torch_bert as tb
+        model = tb.MeivinTorch(self.weights(), mode="fp32", device="cpu", heads=4)
+        ids = [[1, 2, 3], [4, 5]]
+        before = tb.embed_id_lists(model, ids)
+        self.assertGreater(model.release_unused_weights(), 0)
+        self.assertTrue(np.array_equal(before, tb.embed_id_lists(model, ids)))
+        self.assertNotIn("wh", model.layers[0]["qkv"])
+        model.mode = "mixed"
+        with self.assertRaisesRegex(ValueError, "reload and qualify"):
+            tb.embed_id_lists(model, ids)
+
+    def test_opt_in_sdpa_matches_small_fp32_eager_reference(self):
+        import torch_bert as tb
+        model = tb.MeivinTorch(self.weights(), mode="fp32", device="cpu", heads=4)
+        ids = [[1, 2, 3], [2] * 19, [4, 5]]
+        expected = tb.embed_id_lists(model, ids)
+        model.attention_kernel = "sdpa"
+        got = tb.embed_id_lists(model, ids)
+        self.assertTrue(np.allclose(got, expected, atol=1e-5))
 
     def test_a_mode_other_than_mixed_or_fp32_is_refused(self):
         import torch_bert as tb

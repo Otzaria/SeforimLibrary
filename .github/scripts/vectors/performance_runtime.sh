@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# Sourced after the driver's paths are set. Every reuse is digest checked, under
+# STATE/.lock. No shell source is loaded from a checkpoint or a remote response.
+CONTROL_PYTHON=${VECTORS_CONTROL_PYTHON:-python3}
+METRICS=${VECTORS_METRICS:-$STATE/metrics/$TAG.jsonl}
+JOURNAL=$WORK/checkpoints
+RUN_CONTEXT=$JOURNAL/run-context.json
+CONTEXT=$RUN_CONTEXT
+
+# The monitor records labels/device IDs only. Separate mounted work/state and
+# physical WSL volumes remain visible without leaking filesystem paths.
+if [ -z "${VECTORS_RESOURCE_PATHS+x}" ]; then
+  VECTORS_RESOURCE_PATHS=$("$CONTROL_PYTHON" - "$STATE" "$WORK" <<'PY'
+import json, os, sys
+from pathlib import Path
+paths = {"state": sys.argv[1], "work": sys.argv[2]}
+for label, variable in (("host", "VECTORS_HOST_FREE_PATH"), ("work_host", "VECTORS_WORK_HOST_FREE_PATH"), ("state_host", "VECTORS_STATE_HOST_FREE_PATH")):
+    if os.environ.get(variable):
+        paths[label] = os.environ[variable]
+try:
+    if "microsoft" in Path("/proc/sys/kernel/osrelease").read_text().lower() and not any(label.endswith("host") for label in paths):
+        paths["host"] = "/mnt/c"
+except OSError:
+    pass
+print(json.dumps(paths))
+PY
+  )
+  export VECTORS_RESOURCE_PATHS
+fi
+
+measure() {  # <phase> <program> [arguments...]
+  local phase=$1; shift
+  if [ -n "${BACKGROUND_STATUS:-}" ] && [ -f "$BACKGROUND_STATUS" ]; then
+    [ "$(jq -r .exit_code "$BACKGROUND_STATUS")" = 0 ] || {
+      echo "::error::the preceding family publisher failed; stop before $phase"; return 1;
+    }
+  fi
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" measure --name "${STAGE_SCOPE:-input}:$phase" --report "$METRICS" -- "$@"
+}
+
+stage_hit() {  # <stage> [--input path...]; verifies saved inputs AND outputs
+  local stage=$1; shift
+  if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" check --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$CONTEXT" "$@"; then
+    echo "checkpoint: ${STAGE_SCOPE:-input}:$stage verified; reuse"
+    "$CONTROL_PYTHON" "$HERE/pipeline_state.py" event --report "$METRICS" --name "${STAGE_SCOPE:-input}:$stage" --kind cache_hit
+    return 0
+  fi
+  return 1
+}
+
+stage_seal() {  # <stage> --input path... --output path...
+  local stage=$1; shift
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" seal --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$CONTEXT" "$@"
+}
+
+preserve_output() {  # Uncommitted/stale results stay available for diagnosis.
+  local path=$1 dest
+  [ -e "$path" ] || return 0
+  dest=$(mktemp -d "$WORK/retained.XXXXXXXX")
+  mv -- "$path" "$dest/"
+  echo "retained stale/incomplete output in $dest"
+}
+
+capacity() {  # <stage> [known remaining bytes], after estimate.json exists
+  [ -f "$FW/estimate.json" ] || return 0
+  local stage=$1 extra=() allocation_path=$WORK host_path=${VECTORS_WORK_HOST_FREE_PATH:-${VECTORS_HOST_FREE_PATH:-}}
+  case "$1" in
+    warehouse) allocation_path=$WAREHOUSE; host_path=${VECTORS_STATE_HOST_FREE_PATH:-${VECTORS_HOST_FREE_PATH:-}} ;;
+    persist) allocation_path=$LEDGERS; host_path=${VECTORS_STATE_HOST_FREE_PATH:-${VECTORS_HOST_FREE_PATH:-}} ;;
+    preflight) host_path=${VECTORS_HOST_FREE_PATH:-} ;;
+  esac
+  [ -z "$host_path" ] || extra+=(--host-path "$host_path")
+  [ $# -lt 2 ] || extra+=(--bytes "$2")
+  if [ "$stage" = preflight ]; then
+    local previous_bytes=0
+    [ -z "${PREV:-}" ] || previous_bytes=$(du -sb "$PREV" | cut -f1)
+    extra+=(--work-path "$WORK" --state-path "$STATE" --warehouse-path "$WAREHOUSE" --known-chain-bytes "$previous_bytes")
+    [ -z "${VECTORS_WORK_HOST_FREE_PATH:-}" ] || extra+=(--work-host-path "$VECTORS_WORK_HOST_FREE_PATH")
+    [ -z "${VECTORS_STATE_HOST_FREE_PATH:-}" ] || extra+=(--state-host-path "$VECTORS_STATE_HOST_FREE_PATH")
+  fi
+  if measure "capacity-$1" "$CONTROL_PYTHON" "$HERE/capacity.py" --estimate "$FW/estimate.json" \
+    --stage "$1" --path "$allocation_path" --reserve-gib "${VECTORS_CAPACITY_RESERVE_GIB:-2}" \
+    --backup-bytes "${LEDGER_BYTES:-0}" --pending-upload-bytes "${PENDING_UPLOAD_BYTES:-0}" \
+    --report "$FW/capacity-$1.json" "${extra[@]}"; then return 0; fi
+  if [ "${PENDING_UPLOAD_BYTES:-0}" -gt 0 ] && [ -n "${BACKGROUND_STATUS:-}" ]; then
+    echo "capacity: serialize $1 until the preceding publisher releases its reserved storage"
+    while [ ! -f "$BACKGROUND_STATUS" ]; do
+      kill -0 "$PUBLISH_PID" 2>/dev/null || { echo "::error::publisher exited without status"; return 1; }
+      sleep 1
+    done
+    [ "$(jq -r .exit_code "$BACKGROUND_STATUS")" = 0 ] || return 1
+    PENDING_UPLOAD_BYTES=0
+    capacity "$@"
+  else return 2; fi
+}
+
+checkpoint_release() {  # <stage> <release dir>: mutable validation files are separate stages.
+  local stage=$1 dir=$2 f outputs=()
+  for f in "$dir"/release.json "$dir"/segment.oxv "$dir"/gates.json \
+    "$dir"/ledger-v* "$dir"/pairs-v* "$dir"/occurrences-v*; do
+    [ ! -f "$f" ] || outputs+=(--output "$f")
+  done
+  stage_seal "$stage" --input "$PLAN/plan-manifest.json" "${outputs[@]}"
+}
+
+publication_budget() {  # <typed capsule>; actual immutable file sizes, including retained chains
+  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from publication_context import read
+from capacity import publication_budgets
+from pipeline_state import atomic_json
+body = read(Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[1]))
+v, arrays = body["values"], body["arrays"]
+work = Path(v["FW"])
+assets = [Path(p) for p in arrays["DATA"] + arrays["DELTA_DATA"]]
+assets += [work / "release" / name for name in ("gates.json", "validation.json")]
+assets.append(work / "files" / (v["STEM"] + ".manifest.json"))
+if v["DELTA"]:
+    assets += [work / "delta" / name for name in ("gates.json", "validation.json")]
+    assets.append(work / "files" / (v["DELTA_STEM"] + ".manifest.json"))
+    if (work / "delta/validation-chain.json").is_file(): assets.append(work / "delta/validation-chain.json")
+rotation = next((Path(p) for p in (v["ROTATION"], v["ROTATION_KEPT"]) if p and Path(p).is_file()), None)
+budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(),
+    previous_release=Path(v["PREV_RELEASE"]) if v["PREV_RELEASE"] else None,
+    previous_chain=Path(v["PREV"]) / "chain" if v["PREV"] else None,
+    delta=work / "delta" if v["DELTA"] else None, chain_count=len(arrays["CHAIN"]),
+    chain_limit=int(sys.argv[6]), rotation=rotation, upload_assets=assets)
+atomic_json(work / "capacity-publication-forecast.json", {
+    "format": "otzaria-vector-capacity-v1", "stage": "publication-forecast", "budgets": budget})
+PY
+}
+
+freeze_previous() {
+  local decision=$FW/previous-decision.json old=$PREV original_release=$PREV_RELEASE
+  if [ -n "$PREV" ]; then
+    local snapshot_bytes
+    snapshot_bytes=$(du -sb "$PREV" | cut -f1)
+    if [[ "$original_release" != "$PREV/"* ]]; then snapshot_bytes=$((snapshot_bytes + $(du -sb "$original_release" | cut -f1))); fi
+    measure snapshot-capacity "$CONTROL_PYTHON" "$HERE/capacity.py" --bytes "$snapshot_bytes" \
+      --stage snapshot --path "$WORK" --reserve-gib "${VECTORS_CAPACITY_RESERVE_GIB:-2}" --report "$FW/capacity-snapshot.json"
+    preserve_output "$FW/previous-ledger"
+    mkdir -p "$FW/previous-ledger"
+    measure previous-snapshot cp -a --reflink=auto -- "$PREV/." "$FW/previous-ledger/"
+    PREV=$FW/previous-ledger
+    if [[ "$original_release" == "$old/"* ]]; then
+      PREV_RELEASE=$PREV/${original_release#"$old/"}
+    else
+      measure previous-base-snapshot cp -a --reflink=auto -- "$original_release" "$PREV/previous-base"
+      PREV_RELEASE=$PREV/previous-base
+    fi
+    local i
+    for i in "${!CHAIN[@]}"; do CHAIN[$i]=$PREV/${CHAIN[$i]#"$old/"}; done
+  fi
+  local chain_json
+  chain_json=$(printf '%s\0' "${CHAIN[@]+${CHAIN[@]}}" | "$CONTROL_PYTHON" -c 'import json,sys; print(json.dumps([x for x in sys.stdin.buffer.read().decode().split("\0") if x]))')
+  jq -n --arg prev "$PREV" --arg version "$PV" --arg tag "$PREV_TAG" --arg release "$PREV_RELEASE" \
+    --arg from "${CHAIN_FROM:-}" --argjson chain "$chain_json" \
+    '{previous:$prev,version:$version,tag:$tag,release:$release,chain:$chain,chain_from:$from}' > "$decision"
+  local outputs=(--output "$decision")
+  [ -z "$PREV" ] || outputs+=(--output "$PREV")
+  stage_seal previous "${outputs[@]}"
+}
+
+restore_previous_decision() {
+  stage_hit previous || return 1
+  local decision=$FW/previous-decision.json
+  PREV=$(jq -r .previous "$decision"); PV=$(jq -r .version "$decision")
+  PREV_TAG=$(jq -r .tag "$decision"); PREV_RELEASE=$(jq -r .release "$decision")
+  CHAIN_FROM=$(jq -r .chain_from "$decision"); CHAIN=()
+  # JSON-to-NUL decoding preserves all filesystem path characters.
+  while IFS= read -r -d '' item; do CHAIN+=("$item"); done < <(
+    "$CONTROL_PYTHON" -c 'import json,sys; [sys.stdout.buffer.write(x.encode()+b"\0") for x in json.load(open(sys.argv[1]))["chain"]]' "$decision")
+}
+
+source_catalog() {  # A producer catalog is independent of the plan/validator caches.
+  SOURCE_CATALOG=$WORK/source-catalog.json
+  if ! stage_hit source-catalog --input "$WORK/input-identity.json"; then
+    preserve_output "$SOURCE_CATALOG"
+    local provenance=$WORK/dl/otzaria-library-index.provenance.json source_name source_sha patchset
+    source_name=$(jq -r '.sourceCatalogAsset // empty' "$provenance")
+    source_sha=$(jq -r '.sourceCatalogSha256 // empty' "$provenance")
+    patchset=$("$CONTROL_PYTHON" "$HERE/dependency_patches.py" identity)
+    if [ -z "${LEGACY_RESUME:-}" ] && [ "$source_name" = otzaria-library-index.source-catalog.json ] \
+      && [ "$(jq -r '.sourceCatalogPatchset // empty' "$provenance")" = "$patchset" ]; then
+      echo "$source_sha" | grep -Eqx '[0-9a-f]{64}' || die "producer catalog has no authenticated digest"
+      fetch "$source_name"
+      [ "$(sha256sum < "$WORK/dl/$source_name" | cut -d' ' -f1)" = "$source_sha" ] || die "producer source catalog digest mismatch"
+      cp "$WORK/dl/$source_name" "$SOURCE_CATALOG"
+    else
+      measure source-catalog "$EXPORT" --index "$INDEX" --seforim-db "$DB" \
+        --source-catalog-out "$SOURCE_CATALOG" --source-cache "$STATE/source-cache" \
+        --metrics "$WORK/source-catalog-metrics.json" > "$WORK/source-catalog-result.json"
+    fi
+    stage_seal source-catalog --input "$WORK/input-identity.json" --output "$SOURCE_CATALOG"
+  fi
+  SOURCE_CATALOG_SHA=$(sha256sum < "$SOURCE_CATALOG" | cut -d' ' -f1)
+}
+
+profile_context() {
+  # Stable across library tags, but never across model/code/codec changes.
+  # Only full independent validation can certify this profile for later runs.
+  local entry pinned="" rotation_sha="unfitted"
+  PILOT_ROTATION=""
+  if [ "${codec:-$DEFAULT_CODEC}" = rot192-i8i4 ] && [ -n "${PREV:-}" ]; then
+    # --keep-epoch takes the previous ledger's parameters even if a newer
+    # rotation was pinned meanwhile. Qualify exactly that retained epoch.
+    PILOT_ROTATION=$FW/profile-previous-rotation.bin
+    "$CONTROL_PYTHON" - "$PREV/ledger-v$PV.manifest.json" "$PREV_RELEASE/release.json" "$PILOT_ROTATION" <<'PY'
+import hashlib, json, os, re, sys, tempfile
+from pathlib import Path
+ledger, release, output = map(Path, sys.argv[1:])
+try:
+    if ledger.stat().st_size > 64 * 1024 ** 2:
+        raise ValueError("retained rotation metadata exceeds the qualification bound")
+    codec = json.loads(ledger.read_text())["codec"]
+    encoded, expected = codec["params"], codec["params_sha256"]
+    if not isinstance(encoded, str) or re.fullmatch(r"(?:[0-9a-f]{2})+", encoded) is None:
+        raise ValueError("retained codec parameters are not canonical hex")
+    data = bytes.fromhex(encoded)
+    if hashlib.sha256(data).hexdigest() != expected or expected != json.loads(release.read_text())["codecParamsSha256"]:
+        raise ValueError("retained rotation differs from its ledger/release epoch")
+    if not output.is_file() or output.read_bytes() != data:
+        fd, temporary = tempfile.mkstemp(prefix="profile-rotation-", dir=output.parent)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(data); stream.flush(); os.fsync(stream.fileno())
+            os.replace(temporary, output)
+        finally:
+            if os.path.exists(temporary): os.unlink(temporary)
+except (OSError, ValueError, KeyError, TypeError) as error:
+    raise SystemExit(f"cannot bind retained rotation qualification: {error}")
+PY
+    [ "$?" -eq 0 ] || return 2
+    rotation_sha=$(sha256sum < "$PILOT_ROTATION" | cut -d' ' -f1)
+  elif [ "${codec:-$DEFAULT_CODEC}" != rot192-i8i4 ]; then
+    rotation_sha="none"
+  else
+    for entry in ${ROTATIONS:-}; do [ "${entry%%=*}" != "$name" ] || pinned=${entry#*=}; done
+  fi
+  if [ -n "$pinned" ]; then
+    PILOT_ROTATION=$HERE/rotation/$name.bin
+    [ "$(sha256sum < "$PILOT_ROTATION" | cut -d' ' -f1)" = "$pinned" ] || die "pilot rotation differs from its pin"
+  elif [ "${codec:-$DEFAULT_CODEC}" = rot192-i8i4 ] && [ -z "$PILOT_ROTATION" ]; then
+    if [ -n "${ROTATION:-}" ] && [ -f "$ROTATION" ]; then PILOT_ROTATION=$ROTATION
+    elif [ -f "$ROTATION_KEPT" ]; then PILOT_ROTATION=$ROTATION_KEPT; fi
+  fi
+  [ -z "$PILOT_ROTATION" ] || rotation_sha=$(sha256sum < "$PILOT_ROTATION" | cut -d' ' -f1)
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$FW/profile-context.json" \
+    "${context_files[@]}" --file "$FAMILY" --value "codec=${codec:-$DEFAULT_CODEC}" \
+    --value "alias=$threshold" --value "rotation=$rotation_sha" --value "floors=${G6_FLOORS:-}" \
+    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
+}
+
+prepare_retrieval_pilot() {
+  PILOT_CONFIG=""
+  case "${VECTORS_RETRIEVAL_PILOT:-auto}" in
+    auto|true) ;;
+    false) return 0 ;;
+    *) die "VECTORS_RETRIEVAL_PILOT must be auto, true or false" ;;
+  esac
+  profile_context
+  if [ "${VECTORS_RETRIEVAL_PILOT:-auto}" = auto ]; then
+    local JOURNAL=$STATE/qualifications CONTEXT=$FW/profile-context.json
+    if stage_hit qualified-profile; then return 0; fi
+  fi
+  local r10=0.98 r50=0.99 entry values
+  [ "${codec:-$DEFAULT_CODEC}" != rot192-i8i4 ] || r50=0.98
+  for entry in ${G6_FLOORS:-}; do
+    if [ "${entry%%=*}" = "$name" ]; then values=${entry#*=}; r10=${values%,*}; r50=${values#*,}; fi
+  done
+  QPKG=$(measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
+    --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN "${CACHE_POLICY[@]}") \
+    || die "could not verify the pilot query package"
+  ORT=$(onnx_runtime) || die "the venv holds no ONNX Runtime library for the retrieval pilot"
+  PILOT_CONFIG=$FW/retrieval-pilot-config.json
+  jq -n --arg plan "$PLAN" --arg out "$FW/retrieval-pilot" --arg index "$INDEX" --arg db "$DB" \
+    --arg identity "$FAMILY" --arg query "$QPKG/$QUERY_GRAPH" --arg cli "$CLI" --arg validator "$VALIDATE" \
+    --arg context "$FW/profile-context.json" --arg codec "${codec:-$DEFAULT_CODEC}" --arg rotation "$PILOT_ROTATION" --arg runtime "$ORT" \
+    --argjson r10 "$r10" --argjson r50 "$r50" --argjson threads "$((VECTOR_THREADS < 8 ? VECTOR_THREADS : 8))" \
+    '{version:1,plan:$plan,out:$out,index:$index,seforim_db:$db,model_identity:$identity,query_model:$query,
+      sidecar:$cli,validator:$validator,context:$context,codec:$codec,onnx_runtime:$runtime,
+      min_recall_10:$r10,min_recall_50:$r50,threads:$threads,sample_queries:32,max_keys:1024}
+      + (if $rotation != "" then {rotation:$rotation} elif $codec == "rot192-i8i4" then {allow_sample_rotation:true} else {} end)' > "$PILOT_CONFIG"
+  echo "retrieval pilot: qualify this model/codec profile after the first bounded committed shard; full library gates remain required"
+}
+
+record_profile_qualification() {
+  if ! profile_context; then
+    echo "profile qualification not cached: the tested rotation could not be bound; full validation remains authoritative for this release"
+    return 0
+  fi
+  if [ "${codec:-$DEFAULT_CODEC}" = rot192-i8i4 ] \
+    && { [ -z "$PILOT_ROTATION" ] || [ "$(sha256sum < "$PILOT_ROTATION" | cut -d' ' -f1)" != "$(jq -r '.codecParamsSha256 // empty' "$FW/release/release.json")" ]; }; then
+    echo "profile qualification not cached: full validation used a different rotation epoch"
+    return 0
+  fi
+  local JOURNAL=$STATE/qualifications CONTEXT=$FW/profile-context.json
+  local evidence=$STATE/qualifications/evidence/$name.json
+  "$CONTROL_PYTHON" - "$HERE" "$FW/release/validation.json" "$evidence" <<'PY'
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from pipeline_state import atomic_json
+report = json.loads(Path(sys.argv[2]).read_text())
+if (report.get("tool") != "validate_semantic_vectors" or type(report.get("reportVersion")) is not int
+        or report.get("reportVersion") != 1 or report.get("skipped") != [] or report.get("passed") is not True):
+    raise SystemExit("an unsuccessful full validation cannot qualify a profile")
+gates = report.get("gates", [])
+if (not isinstance(gates, list) or len(gates) != 3 or any(not isinstance(g, dict) for g in gates)
+        or any(len([g for g in gates if g.get("gate") == name and g.get("status") == "passed"]) != 1 for name in ("G3", "G4", "G6"))):
+    raise SystemExit("full G3/G4/G6 must pass before qualifying a profile")
+atomic_json(Path(sys.argv[3]), report)
+PY
+  stage_seal qualified-profile --output "$evidence"
+}
+
+validate_candidates() {  # Independent topology reports; shared source/query preparation.
+  local candidates=$FW/candidates.json aggregate=$FW/validation-all.json floors=() entry r rc=0
+  for entry in ${G6_FLOORS:-}; do
+    [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; floors=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
+  done
+  local args=(--arg base "$FW/release" --arg report "$FW/release/validation.json")
+  jq -n "${args[@]}" '{version:1,candidates:[{name:"base",releases:[$base],report:$report}]}' > "$candidates"
+  if [ -n "$DELTA" ]; then
+    jq --arg previous "$PREV_RELEASE" --arg delta "$FW/delta" --arg report "$FW/delta/validation.json" \
+      '.candidates += [{name:"delta",releases:[$previous,$delta],report:$report}]' "$candidates" > "$candidates.next"
+    mv "$candidates.next" "$candidates"
+    if [ "${#CHAIN[@]}" -gt 0 ]; then
+      local chain_json
+      chain_json=$(printf '%s\0' "${CHAIN[@]}" | "$CONTROL_PYTHON" -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode().split("\0")[:-1]))')
+      jq --argjson chain "$chain_json" --arg delta "$FW/delta" --arg report "$FW/delta/validation-chain.json" \
+        '.candidates += [{name:"chain",releases:($chain+[$delta]),report:$report}]' "$candidates" > "$candidates.next"
+      mv "$candidates.next" "$candidates"
+    fi
+  fi
+  local validation_inputs=(--input "$candidates" --input "$PLAN/plan-manifest.json" --input "$FAMILY" --input "$FW/release/gates.json")
+  while IFS= read -r -d '' r; do validation_inputs+=(--input "$r/release.json"); done < <(
+    "$CONTROL_PYTHON" -c 'import json,sys; [sys.stdout.buffer.write(x.encode()+b"\0") for x in sorted({r for c in json.load(open(sys.argv[1]))["candidates"] for r in c["releases"]})]' "$candidates")
+  if ! stage_hit validation "${validation_inputs[@]}"; then
+    # Never let a validator startup error inherit a stale passing report.
+    preserve_output "$aggregate"
+    while IFS= read -r -d '' r; do preserve_output "$r"; done < <(
+      "$CONTROL_PYTHON" -c 'import json,sys; [sys.stdout.buffer.write(c["report"].encode()+b"\0") for c in json.load(open(sys.argv[1]))["candidates"]]' "$candidates")
+    # A failed candidate must not hide a successfully checked independent base.
+    measure validation env TMPDIR="$FW" "$VALIDATE" --index "$INDEX" --seforim-db "$DB" \
+      --candidates "$candidates" --plan "$PLAN" --warehouse "$WAREHOUSE" \
+      --model "$QPKG/$QUERY_GRAPH" --model-identity "$FAMILY" --onnx-runtime "$ORT" \
+      --threads "$VECTOR_THREADS" --query-batch "${VECTORS_QUERY_BATCH:-8}" \
+      --source-catalog "$SOURCE_CATALOG" --source-catalog-sha256 "$SOURCE_CATALOG_SHA" \
+      --source-cache "$STATE/source-cache" --report "$aggregate" \
+      --metrics "$FW/validation-metrics.json" "${floors[@]}" || rc=$?
+    jq -e '.passed == true' "$FW/release/validation.json" >/dev/null \
+      || { echo "::error::base validation failed (exit $rc); nothing is published"; return 2; }
+    local outputs=(--output "$aggregate" --output "$FW/release/validation.json")
+    for r in "$FW/delta/validation.json" "$FW/delta/validation-chain.json"; do
+      [ ! -f "$r" ] || outputs+=(--output "$r")
+    done
+    stage_seal validation "${validation_inputs[@]}" "${outputs[@]}"
+  fi
+  jq -c '{passed, candidates}' "$aggregate"
+  if [ -n "$DELTA" ] && ! jq -e '.passed == true' "$FW/delta/validation.json" >/dev/null; then
+    no_delta "the independently validated delta failed"; DELTA=""
+  fi
+  if [ -n "$DELTA" ] && [ "${#CHAIN[@]}" -gt 0 ] \
+    && ! jq -e '.passed == true' "$FW/delta/validation-chain.json" >/dev/null; then
+    no_delta "the independently validated chain failed"; DELTA=""
+  fi
+  for r in "$FW/release/validation.json" "$FW/delta/validation.json" "$FW/delta/validation-chain.json"; do
+    [ -f "$r" ] || continue
+    local recall
+    recall=$(jq -r '.gates[] | select(.gate=="G6") | .metrics | "recall@10 \(.recallAt10), recall@50 \(.recallAt50), \(.queries) queries"' "$r")
+    echo "$name (${r##*/}): $recall"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '\n- `%s`, %s: %s\n' "$name" "${r#"$FW/"}" "$recall" >> "$GITHUB_STEP_SUMMARY"
+  done
+}

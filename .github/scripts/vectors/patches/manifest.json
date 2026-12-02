@@ -1,0 +1,17 @@
+{
+  "dependencies": {
+    "plugin": {
+      "patch": "plugin.patch",
+      "repository": "Otzaria/otzaria_search_engine",
+      "revision": "ca822eb93da4e989d702079bcde0a3d3bc41390f",
+      "sha256": "d19b520c83b647e618dfa660307a70e68b546f64b04e631d7f6047e7485f1e7d"
+    },
+    "sidecar": {
+      "patch": "sidecar.patch",
+      "repository": "Otzaria/otzaria-semantic-search",
+      "revision": "3af594287f0dba1e858ac40937ea10615f923bba",
+      "sha256": "b0498daf549d0660de2bd3cbdea926365640f3c8ca66788b3195d0b2ef2b5991"
+    }
+  },
+  "format": "otzaria-vector-dependencies-v1"
+}

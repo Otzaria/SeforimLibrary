@@ -136,7 +136,9 @@ jobs:
   # skips anything else fails the job rather than reporting a hollow green.
   vectors:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Recovery now exercises real subprocess orchestration for interrupted
+    # shards, publication and pilot failures; the hosted suite exceeded 10m.
+    timeout-minutes: 20
     permissions:
       contents: read
 
@@ -156,8 +158,7 @@ jobs:
           set -euo pipefail
           for suite in test_library_vectors_workflow test_vectors_worker test_token_audit test_resume_complete_notes; do
             log="$RUNNER_TEMP/$suite.log"
-            if ! python ".github/scripts/vectors/$suite.py" -v > "$log" 2>&1; then
-              cat "$log"
+            if ! python ".github/scripts/vectors/$suite.py" -v 2>&1 | tee "$log"; then
               echo "::error::$suite failed — see its output above"
               exit 1
             fi

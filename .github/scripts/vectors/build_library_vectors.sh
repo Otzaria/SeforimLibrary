@@ -1,76 +1,38 @@
 #!/usr/bin/env bash
-# Build one library release's semantic vectors on the build machine, and publish them.
+# Build, independently validate and publish one library release's vectors.
 #
 #   build_library_vectors.sh --tag v<N>-<YYYYMMDDHHMMSS> [--mode auto|base|dry-run]
-#                            [--family all|NAME]... [--state DIR] [--work DIR] [--repo OWNER/NAME]
+#                            [--family all|NAME]... [--state DIR] [--work DIR]
+#                            [--repo OWNER/NAME] [--resume]
 #
-# Every family in FAMILY_CONFIGS (pins.env), in its order, or those --family names (a family is
-# its config directory's name), is built from one index and its passage package's warehouse:
+# Under one STATE lock: inspect published identities, verify/reuse the inputs,
+# produce a shared source catalog, then plan each requested family once. Full
+# content receipts resume planning, committed shards, import, assembly/gates,
+# independent validation, packaging and publication. A changed embedding
+# contract archives old shards intact; compatible paid inference is retained.
 #
-#   1 index     download the release's search index (split parts, sha256-checked) and expand it,
-#               once its provenance names this release, this archive and this release's DB;
-#               then that DB, held to the same digest: schema 5 keeps line text there
-# then for each family, under <work>/<family>:
-#   2 plan      export_semantic_plan v2 over it, with the family's model (its chunking_identity
-#               picks the recipe), split against the warehouse: embed.jsonl holds only the texts
-#               the warehouse has no vector for (every text, on a runner that has no warehouse
-#               yet); the preflight has run warehouse-verify --repair on it
-#   3 embed     those texts: fewer than CPU_EMBED_MAX on the CPU, with the sidecar's embed-shard
-#               (ONNX Runtime and the fp32 package — the reference, so no parity certificate); more
-#               on the GPU, with embed_worker.py — windows of EMBED_WINDOW records, each a v2 shard
-#               with its parity certificate
-#   4 warehouse warehouse-add --plan: the shards held to the plan, their vectors appended (the
-#               first add creates the warehouse)
-#   5 assemble  a base, then assemble --verify (the gates), then
-#               the plugin's validate_semantic_vectors on the release index: G3 coverage, G4
-#               resolution, G6 retrieval with the int8 query model; any exit but 0 stops the build
-#   6 files     the segment compressed (and split below GitHub's asset limit), release-files
-#   7 publish   (mode base or auto) a sibling release <prefix>-<tag> at the commit of <tag>, made a
-#               draft first: data, then gates.json and validation.json, the manifest last;
-#               once the draft holds exactly those files at their sizes it is published,
-#               --latest=false; then the family's ledger is persisted — only after a publish
+# Before new inference, estimate codec feasibility and conservative remaining
+# disk allocations. One persistent worker handles bounded atomic windows;
+# measured, identity-qualified policy chooses a backend when available. Exact
+# ONNX INT8 remains one text per model call. Warehouse import is idempotent.
 #
-# Mode auto is mode base, and for a family of DELTA_PREFIXES also a delta from the release it
-# published last, when that chain can be extended: the plan is split against that release's
-# ledger, the delta is assembled and gated, and validated installed after that release's base and
-# at the end of the chain of deltas a device may have applied (up to MAX_CHAIN, kept beside the
-# ledger); a delta that fails a gate or a validation is dropped with a warning. The base is
-# assembled in the ledger's codec epoch and alias threshold (--keep-epoch), published, and its
-# ledger persisted and backed up; then the delta is published, best-effort, as the prerelease
-# <prefix>-delta-<tag>. A base in a new epoch is built instead when there is no
-# ledger, it is not the last published release's, or the passage package, the codec, the alias
-# threshold or the plan's identity changed. Such a family keeps that base's assembly beside its
-# ledger, and backs the ledger up in the prerelease vectors-ledger-<tag> for a runner that lost
-# its own.
+# Build the full v1 base on every release. In auto mode a compatible previous
+# ledger additionally enables a bounded delta chain. Each base/delta/chain is
+# independently checked. Publishing follows those gates, uses immutable digest
+# reconciliation, resumes draft uploads, then commits the ledger and its
+# incremental backup. A failed backup/delta is retryable from the saved work.
+# Publication A may overlap computation B, with one ordered publisher at a
+# time and resource admission; all children remain under the same state lock.
 #
-# A new rot192-i8i4 epoch takes its rotation from rotation/<family>.bin when ROTATIONS pins its
-# SHA-256, else from the one this runner fitted before on this warehouse
-# (ledger/rotations/<family>.<warehouse>.bin, also restored with a ledger backup), else
-# fit-rotation fits one on the warehouse; a fitted one is kept after a publish and uploaded with
-# the ledger backup, to be committed and pinned. A chain's later bases keep the ledger's epoch.
-# Every validation prints G6's recall (and adds it to the job summary): a dry run of one family
-# measures a new codec before anything is published.
+# Dry-run retains verified work/warehouse without publishing or persisting a
+# ledger. Normal reruns also retain pending work; --resume additionally adopts
+# the supported historical Pardes/complete-notes recovery layouts. Automatic
+# retention collects only confirmed completed runs, never pending failures.
 #
-# A family that fails stops the build there and the families before it stay published; retry it
-# alone with --family NAME. The first family, which applications install, never waits on a later one.
-#
-# A warehouse (no recipe in its identity) is shared by families with the same passage package.
-# A new package's first build can embed millions
-# of texts; if needed, --family NAME --mode dry-run fills the warehouse beforehand (a dry run keeps them).
-#
-# LIBRARY_VECTORS_PRERELEASE (true unless "false") publishes each release as a prerelease:
-# like the lines-snapshot-sha256-* and pipeline-result-* releases it then stays out of
-# update-release-manifest.yml and the database history; a download by tag works the same.
-#
-# --mode dry-run stops after step 6: it publishes nothing and persists no ledger (the warehouse
-# keeps what it embedded, as in a base). The state directory (default
-# /home/runner/otzaria-vectors; see bootstrap_runner.sh) holds the binaries, the venv, the
-# model cache, the warehouse and the published ledgers, and is locked for the whole build.
-# --resume --mode base --family pardesqa491-windows-onnx reuses an interrupted
-# embedding phase: verifies retained plan/shards, archives uncommitted output intact,
-# and skips completed windows. Compact work remains on disk after publication.
-# Runs by hand on the build machine as it runs in the workflow. Tests replace the tools with
-# OTZARIA_SEMANTIC_CLI, EXPORT_SEMANTIC_PLAN, VALIDATE_SEMANTIC_VECTORS, VECTOR_PYTHON, GH and ZSTD.
+# See PERFORMANCE.md for task coverage, resource controls, recovery details,
+# measured limitations and self-hosted qualification. Test overrides are
+# OTZARIA_SEMANTIC_CLI, EXPORT_SEMANTIC_PLAN, VALIDATE_SEMANTIC_VECTORS,
+# VECTOR_PYTHON, GH and ZSTD.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=pins.env
@@ -122,14 +84,8 @@ for name in ${WANTED[@]+"${WANTED[@]}"}; do
   [[ " ${NAMES[*]} " == *" $name "* ]] || { echo "::error::--family '$name' is not a family of FAMILY_CONFIGS ($FAMILY_CONFIGS)"; exit 64; }
 done
 [ "${#NAMES[@]}" -gt 0 ] || { echo "::error::pins.env names no family in FAMILY_CONFIGS"; exit 64; }
-if [ -n "$RESUME" ]; then
-  if [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = meivin-qa491-complete-notes-onnx ]; then
-    [[ "$MODE" = dry-run || "$MODE" = base ]] || { echo "::error::complete-notes recovery supports dry-run or base"; exit 64; }
-  else
-    [ "$MODE" = base ] && [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = pardesqa491-windows-onnx ] \
-      || { echo "::error::--resume supports only compact Pardes in mode base, or complete-notes in dry-run/base"; exit 64; }
-  fi
-fi
+# Every family has digest-bound stage receipts. The old compact/complete-notes
+# adoption paths below are retained for work produced before these receipts.
 VERSION=${TAG#v}; VERSION=${VERSION%%-*}
 COMPLETE_NOTES=""
 if [[ " ${NAMES[*]} " == *" meivin-qa491-complete-notes-onnx "* ]]; then
@@ -148,6 +104,14 @@ ZSTD=${ZSTD:-zstd}
 LEDGERS=$STATE/ledger   # one ledger per family identity: ledger/<identityDigest[0:8]>
 PART_SIZE=1992294400
 export HSA_ENABLE_DXG_DETECTION=1
+# shellcheck source=performance_runtime.sh
+. "$HERE/performance_runtime.sh"
+VECTOR_THREADS=${VECTORS_THREADS:-$("$CONTROL_PYTHON" -c 'import sys; sys.path.insert(0,sys.argv[1]); from worker_metrics import available_cpus; print(available_cpus())' "$HERE")}
+[[ "$VECTOR_THREADS" =~ ^[1-9][0-9]*$ ]] || { echo "::error::VECTORS_THREADS must be positive"; exit 64; }
+export OTZARIA_VECTOR_THREADS=$VECTOR_THREADS
+export OMP_NUM_THREADS=$VECTOR_THREADS
+export MKL_NUM_THREADS=$VECTOR_THREADS
+export RAYON_NUM_THREADS=$VECTOR_THREADS
 
 T0=$(date +%s)
 group() { local t="[+$(( $(date +%s) - T0 ))s]"; if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::$* $t"; else echo "== $* $t"; fi; }
@@ -188,6 +152,7 @@ contains "$work_path" "$state_path" && die "--work $WORK contains the persistent
 # Scratch may be a child of state (the default), but must be disjoint from everything kept
 # across builds, including symlinked caches and custom tool paths outside state.
 PERSISTENT=("$STATE/bin" "$STATE/venv" "$STATE/model-cache" "$STATE/warehouse"
+  "$STATE/source-cache" "$STATE/plan-cache" "$STATE/input-cache" "$STATE/compiler-cache" "$STATE/metrics" "$STATE/qualifications"
   "$LEDGERS" "$LEDGERS.next" "$LEDGERS.prev" "$LEDGERS.migrating" "$STATE/.lock" "$CLI" "$EXPORT" "$VALIDATE" "$PY")
 # gh and zstd may be command names, or overridden executable paths.
 for tool in "$GH" "$ZSTD"; do case "$tool" in */*) PERSISTENT+=("$tool");; esac; done
@@ -221,6 +186,9 @@ if [ -z "${EXPORT_SEMANTIC_PLAN:-}${VALIDATE_SEMANTIC_VECTORS:-}" ]; then
   grep -qE -- '--features semantic( |$)' "$VALIDATE.build" 2>/dev/null \
     || die "$VALIDATE was built without --features semantic, so it cannot run G6 — run bootstrap_runner.sh"
 fi
+if [ -z "${OTZARIA_SEMANTIC_CLI:-}${EXPORT_SEMANTIC_PLAN:-}${VALIDATE_SEMANTIC_VECTORS:-}" ]; then
+  "$CONTROL_PYTHON" "$HERE/dependency_patches.py" check-installed --state "$STATE"
+fi
 for name in "${NAMES[@]}"; do
   [ -f "$STATE/bin/families/$name/model.json" ] || die "$STATE/bin/families/$name/model.json is missing — run bootstrap_runner.sh"
 done
@@ -240,6 +208,9 @@ for name in "${NAMES[@]}"; do
 done
 select_model_profile ""
 for tool in jq sha256sum split tar; do command -v "$tool" >/dev/null || die "$tool is required"; done
+"$CONTROL_PYTHON" "$HERE/cache_retention.py" --state "$STATE" --current-work "$WORK" \
+  --cache-gib "${VECTORS_CACHE_GIB:-24}" --work-gib "${VECTORS_RETAIN_WORK_GIB:-40}" \
+  --report "$STATE/metrics/retention-$TAG-start.json" || die "could not safely account for retained work"
 MIN_FREE_GB=${VECTORS_MIN_FREE_GB:-$MIN_FREE_GB}
 need_free_space
 # The warehouse, or none yet: then the first family plans every text and its add creates it. A
@@ -255,6 +226,15 @@ select_model_profile ""
 # The single ledger a build of one family kept in ledger/ itself moves under its family's
 # identity, which its published manifest's name carries.
 [ -e "$LEDGERS" ] || [ ! -d "$LEDGERS.migrating" ] || mv "$LEDGERS.migrating" "$LEDGERS"
+# Recover interrupted, content-sealed swaps before selecting a predecessor.
+for transaction in "$LEDGERS"/*.next "$LEDGERS"/*.prev; do
+  [ -d "$transaction" ] || continue
+  current=${transaction%.next}; current=${current%.prev}
+  [[ ${current##*/} =~ ^[0-9a-f]{8}$ ]] || continue
+  [ -f "$transaction/transaction.json" ] || continue
+  "$CONTROL_PYTHON" "$HERE/ledger_transaction.py" commit --ledger "$current" \
+    || die "ledger transaction at $transaction needs recovery; all generations were preserved"
+done
 if [ -f "$LEDGERS/published.json" ]; then
   id8=$(jq -r '.manifest // empty' "$LEDGERS/published.json" | sed -En 's/^otzaria-vectors-([0-9a-f]{8})-v[0-9]+-(base|v[0-9]+)\.manifest\.json$/\1/p') \
     || die "$LEDGERS/published.json is unreadable: its family is unknown"
@@ -267,29 +247,24 @@ echo "gh: $({ "$GH" --version 2>/dev/null || echo unavailable; } | head -n1)"
 if "$GH" auth status >/dev/null 2>&1; then GH_OK=1; else GH_OK=""; fi
 if [ "$MODE" != dry-run ]; then
   [ -n "$GH_OK" ] || die "mode $MODE publishes through gh, and gh is not authenticated"
-  for prefix in "${PREFIXES[@]}"; do
-    releases=("$prefix-$TAG")
-    if delta_family "$prefix"; then releases+=("$prefix-delta-$TAG"); fi
-    for release in "${releases[@]}"; do
-      if "$GH" release view "$release" --repo "$REPO" >/dev/null 2>&1; then
-        die "$release exists already (a draft a failed publish left counts too: delete it to retry, or build the other families with --family); a published vector release is never rebuilt in place"
-      fi
-    done
-  done
+  "$CONTROL_PYTHON" "$HERE/release_transport.py" preflight --repo "$REPO" --gh "$GH"
   # Each release is tagged at the commit <tag> names (an annotated tag resolves to its commit)
   TARGET=$("$GH" api "repos/$REPO/commits/$TAG" --jq .sha) || die "could not resolve the commit of $TAG"
   echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
   echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
 fi
-if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]] \
+if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]] && [ ! -f "$RUN_CONTEXT" ] \
   && [ -d "$WORK" ] && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   [ -n "$RESUME" ] || die "retained compact Pardes work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
 fi
-if [ -n "$COMPLETE_NOTES" ] && [ -d "$WORK" ] \
+if [ -n "$COMPLETE_NOTES" ] && [ ! -f "$RUN_CONTEXT" ] && [ -d "$WORK" ] \
   && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   [ -n "$RESUME" ] || die "retained complete-notes work exists at $WORK; use --resume to verify and retain completed work (refusing to erase it)"
 fi
-if [ -n "$RESUME" ]; then
+LEGACY_RESUME=""
+if [ -n "$RESUME" ] && [ ! -f "$RUN_CONTEXT" ] && [ -f "$WORK/library-release.json" ] \
+  && { [ -n "$COMPLETE_NOTES" ] || { [ "${#NAMES[@]}" -eq 1 ] && [ "${NAMES[0]}" = pardesqa491-windows-onnx ]; }; }; then
+  LEGACY_RESUME=1
   select_model_profile "${NAMES[0]}"
   recovery_helper=resume_compact.py; recovery_args=()
   if [ -n "$COMPLETE_NOTES" ]; then recovery_helper=resume_complete_notes.py; recovery_args=(--cli "$CLI"); fi
@@ -299,12 +274,60 @@ if [ -n "$RESUME" ]; then
     ${recovery_args[@]+"${recovery_args[@]}"}
   select_model_profile ""
 else
-  rm -rf "$WORK"; mkdir -p "$WORK/dl" "$WORK/index"
+  mkdir -p "$WORK/dl"
 fi
-if [ -z "$RESUME" ]; then
+mkdir -p "$JOURNAL"
+context_files=()
+while IFS= read -r -d '' source; do context_files+=(--file "$source"); done < <(
+  find "$HERE" -maxdepth 1 -type f \( -name '*.py' -o -name '*.sh' -o -name '*.env' \) ! -name 'test_*' -print0 | sort -z)
+[ ! -f "$HERE/patches/manifest.json" ] || context_files+=(--file "$HERE/patches/manifest.json")
+[ ! -d "$HERE/model-pins" ] || context_files+=(--file "$HERE/model-pins")
+for binary in "$CLI" "$EXPORT" "$VALIDATE"; do
+  for suffix in rev build patches; do [ ! -f "$binary.$suffix" ] || context_files+=(--file "$binary.$suffix"); done
+done
+"$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$RUN_CONTEXT.next" \
+  --value "tag=$TAG" --value "repository=$REPO" --value "sidecar=$SIDECAR_REV" --value "plugin=$PLUGIN_REV" \
+  "${context_files[@]}"
+# Keep the old context for diagnosis. A changed implementation invalidates the
+# receipts; it never grants permission to overwrite a committed shard/release.
+mv "$RUN_CONTEXT.next" "$RUN_CONTEXT"
+SKIP_FAMILIES=" "
+if [ "$MODE" != dry-run ]; then
+  # Authoritative recheck under STATE/.lock. Published bases are immutable; a
+  # missing later family still proceeds. Retained unfinished local work repairs
+  # its ledger/backup/delta even if its base is already visible.
+  for i in "${!NAMES[@]}"; do
+    name=${NAMES[$i]}; prefix=${PREFIXES[$i]}; codec=${CODECS[$i]}
+    select_model_profile "$name"
+    identity_file=$WORK/identity-$name.json
+    "$EXPORT" --identity-only --model "$STATE/bin/families/$name/model.json" \
+      --passage-quantization "$PASSAGE_QUANTIZATION" --codec "${codec:-$DEFAULT_CODEC}" > "$identity_file"
+    inspect_floors=()
+    for entry in ${G6_FLOORS:-}; do
+      [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; inspect_floors=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
+    done
+    "$CONTROL_PYTHON" "$HERE/release_transport.py" inspect --repo "$REPO" --gh "$GH" \
+      --tag "$prefix-$TAG" --target "$TARGET" --identity-file "$identity_file" \
+      --library-version "$VERSION" --library-release-tag "$TAG" --passage-package "$PASSAGE_PACKAGE_CHECKSUM" \
+      --result "$WORK/published-$name.json" "${inspect_floors[@]}" > /dev/null
+    if [ "$(jq -r .verified "$WORK/published-$name.json")" = true ] \
+      && { [ -f "$WORK/$name/completed.json" ] || [ ! -d "$WORK/$name/plan" ]; }; then
+      SKIP_FAMILIES="$SKIP_FAMILIES$name "
+      echo "published family $name: exact assets, identity and gates verified; skip computation"
+    fi
+  done
+  select_model_profile ""
+  remaining=0
+  for name in "${NAMES[@]}"; do [[ "$SKIP_FAMILIES" == *" $name "* ]] || remaining=$((remaining + 1)); done
+  [ "$remaining" -gt 0 ] || { echo "all requested families already verified and published"; exit 0; }
+fi
+# A successful older invocation cannot authorize collecting new unfinished
+# work in this same directory. Recreate this marker only after all work succeeds.
+if [ -f "$WORK/run-completed.json" ]; then mv "$WORK/run-completed.json" "$WORK/last-completed.json"; fi
+if [ -z "$LEGACY_RESUME" ]; then
 fetch() {  # <asset name>: into $WORK/dl, through gh, or anonymously from the public release URL
   if [ -n "$GH_OK" ]; then
-    "$GH" release download "$TAG" --repo "$REPO" --dir "$WORK/dl" --pattern "$1"
+    "$GH" release download "$TAG" --repo "$REPO" --dir "$WORK/dl" --pattern "$1" --clobber
   else
     curl -fsSL --retry 5 --retry-delay 10 -o "$WORK/dl/$1" "https://github.com/$REPO/releases/download/$TAG/$1"
   fi
@@ -325,7 +348,7 @@ for name in "${NAMES[@]}"; do
   [[ "$checked_warehouses" != *" $warehouse "* ]] || continue
   checked_warehouses="$checked_warehouses$warehouse "
   if [ -f "$warehouse/warehouse.json" ]; then
-    checked=$("$CLI" warehouse-verify --warehouse "$warehouse" --repair 2>&1) \
+    checked=$(measure warehouse-verify "$CLI" warehouse-verify --warehouse "$warehouse" --repair 2>&1) \
       || die "warehouse-verify --repair, before the plan: $checked"
     echo "$checked"
   fi
@@ -370,6 +393,18 @@ fi
 echo "$db_sha" | grep -Eqx '[0-9a-f]{64}' || die "$TAG publishes no sha256 of $db_name, so the index provenance's database cannot be checked"
 [ "$(prov .seforimDbZstSha256)" = "$db_sha" ] \
   || die "the index provenance names database sha256 '$(prov .seforimDbZstSha256)', not $db_name's $db_sha: this index was built from another database"
+"$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$WORK/input-identity.json" \
+  --value "tag=$TAG" --value "index=$archive_sha" --value "database=$db_sha" --value "created=$CREATED" --file "$provenance"
+INDEX=$WORK/index/index; DB=$WORK/seforim.db
+if stage_hit inputs --input "$WORK/input-identity.json"; then
+  echo "input: retained index and database content verified"
+elif "$CONTROL_PYTHON" "$HERE/input_handoff.py" restore --cache "$STATE/input-cache" --tag "$TAG" \
+    --provenance "$provenance" --out "$WORK/handoff"; then
+  preserve_output "$WORK/index"; preserve_output "$DB"
+  mv "$WORK/handoff/index" "$WORK/index"; mv "$WORK/handoff/seforim.db" "$DB"; rmdir "$WORK/handoff"
+  stage_seal inputs --input "$WORK/input-identity.json" --output "$INDEX" --output "$DB"
+else
+preserve_output "$WORK/index"; preserve_output "$DB"
 # The parts' paths in an array, never split on whitespace: --state and --work may hold any character.
 parts=()
 if [ -z "$manifest" ]; then
@@ -382,11 +417,10 @@ else
   done < <(jq -r '.parts[].name' "$manifest")
   [ "${#parts[@]}" -gt 0 ] || die "the index manifest lists no parts"
   for part in "${parts[@]}"; do fetch "${part##*/}"; done
-  jq -r '.parts[] | "\(.sha256)  \(.name)"' "$manifest" | (cd "$WORK/dl" && sha256sum -c --quiet -) || die "an index part does not hash to its manifest"
 fi
-whole=$(cat "${parts[@]}" | sha256sum | cut -d' ' -f1)
-[ "$whole" = "$archive_sha" ] || die "the index archive hashes to $whole, not the $archive_sha its manifest and provenance state"
-cat "${parts[@]}" | "$ZSTD" -dc --long=31 | tar -x -C "$WORK/index"
+unpack_args=(); for part in "${parts[@]}"; do unpack_args+=(--input "$part"); done
+[ -z "$manifest" ] || unpack_args+=(--manifest "$manifest")
+measure index-expand "$CONTROL_PYTHON" "$HERE/artifact_io.py" unpack "${unpack_args[@]}" --sha256 "$archive_sha" --tar --zstd "$ZSTD" --out "$WORK/index"
 rm -f "${parts[@]}"
 INDEX=$WORK/index/index
 [ -f "$INDEX/meta.json" ] || die "the archive holds no index/meta.json"
@@ -404,17 +438,18 @@ if [ -n "$(printf '%s' "$db" | jq -r '.manifest // empty')" ]; then
   done < <(jq -r '.parts[].name' "$db_manifest")
   [ "${#db_parts[@]}" -gt 0 ] || die "$db_name.manifest.json lists no parts"
   for part in "${db_parts[@]}"; do fetch "${part##*/}"; done
-  jq -r '.parts[] | "\(.sha256)  \(.name)"' "$db_manifest" | (cd "$WORK/dl" && sha256sum -c --quiet -) || die "a part of $db_name does not hash to its manifest"
 else
   db_parts=("$WORK/dl/$db_name")
   fetch "$db_name"
 fi
-whole=$(cat "${db_parts[@]}" | sha256sum | cut -d' ' -f1)
-[ "$whole" = "$db_sha" ] || die "$db_name hashes to $whole, not the $db_sha the release and the index provenance state"
-cat "${db_parts[@]}" | "$ZSTD" -dc --long=31 --memory=2048MB > "$DB" || die "could not expand $db_name"
+unpack_args=(); for part in "${db_parts[@]}"; do unpack_args+=(--input "$part"); done
+[ -z "$(printf '%s' "$db" | jq -r '.manifest // empty')" ] || unpack_args+=(--manifest "$db_manifest")
+measure database-expand "$CONTROL_PYTHON" "$HERE/artifact_io.py" unpack "${unpack_args[@]}" --sha256 "$db_sha" --zstd "$ZSTD" --out "$DB" || die "could not expand $db_name"
 rm -f "${db_parts[@]}"
 [ -s "$DB" ] || die "$db_name expanded to nothing"
 echo "database: $db_name, $(du -sh "$DB" | cut -f1)"
+stage_seal inputs --input "$WORK/input-identity.json" --output "$INDEX" --output "$DB"
+fi
 if [ -n "$COMPLETE_NOTES" ]; then
   # The released index supplies canonical book metadata/order only. Its old note
   # provenance cannot certify recipe 4: reconstruct all line text from this DB.
@@ -433,8 +468,11 @@ else
   INDEX=$WORK/index/index; DB=$WORK/seforim.db
   [ -z "$COMPLETE_NOTES" ] || INDEX=$WORK/complete-notes-index
   echo "resume: retained database, index and verified plan; no download or replanning"
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$WORK/input-identity.json" --value "tag=$TAG" \
+    --file "$WORK/dl/otzaria-library-index.provenance.json" --file "$INDEX" --file "$DB"
   endgroup
 fi
+source_catalog
 
 no_delta() { echo "::warning::$RELEASE_TAG is published as a base alone, with no delta: $*"; }
 
@@ -460,8 +498,21 @@ same_threshold() {  # <a> <b>: both none, or the same number
 }
 
 restore_ledger() {  # <prefix> <library tag>: the ledger backed up with that release, into $LEDGERS, and its rotation
-  local d=$FW/restore archive id8 r
+  local d=$FW/restore archive id8 r incremental=()
   rm -rf "$d"; mkdir -p "$d/x"
+  if "$GH" release download "$LEDGER_BACKUPS-$2" --repo "$REPO" --dir "$d" --pattern "$1-*.ledger-manifest.json" >/dev/null 2>&1; then
+    incremental=("$d/$1-"*.ledger-manifest.json)
+    [ "${#incremental[@]}" -eq 1 ] && [ -f "${incremental[0]}" ] || return 1
+    id8=${incremental[0]%.ledger-manifest.json}; id8=${id8##*-}
+    [[ $id8 =~ ^[0-9a-f]{8}$ ]] && [ ! -e "$LEDGERS/$id8" ] || return 1
+    measure ledger-restore "$CONTROL_PYTHON" "$HERE/ledger_backup.py" restore --manifest "${incremental[0]}" \
+      --repository "$REPO" --gh "$GH" --zstd "$ZSTD" --out "$d/x/$id8" --result "$d/restore-result.json" || return 1
+    # New backups keep the base state stable while a best-effort delta changes
+    # published.json. A restored runner can safely start from that exact base.
+    [ -f "$d/x/$id8/published.json" ] || cp "$d/x/$id8/base-state.json" "$d/x/$id8/published.json" || return 1
+    cp "${incremental[0]}" "$d/x/$id8/backup-manifest.json" || return 1
+  else
+  # Compatibility with pre-incremental backups; never require migration first.
   "$GH" release download "$LEDGER_BACKUPS-$2" --repo "$REPO" --dir "$d" --pattern "$1.ledger-*.tar.zst" >/dev/null 2>&1 || return 1
   archive=("$d"/*.tar.zst)
   [ "${#archive[@]}" -eq 1 ] && [ -f "${archive[0]}" ] || return 1
@@ -473,6 +524,7 @@ restore_ledger() {  # <prefix> <library tag>: the ledger backed up with that rel
   grep -qv '^[-d]' "$d/listing" && return 1
   grep -Evxq "$id8/?|$id8/[^/]+" "$d/names" && return 1
   tar -xf "$d/ledger.tar" -C "$d/x" --no-same-owner --no-same-permissions || return 1
+  fi
   mkdir -p "$LEDGERS" && mv "$d/x/$id8" "$LEDGERS/$id8" || return 1
   echo "ledger: restored $LEDGERS/$id8 from $LEDGER_BACKUPS-$2"
   # The rotation this runner had fitted, when the backup holds one for this warehouse
@@ -516,7 +568,7 @@ previous_base() {  # PREV_RELEASE: the assembled base of $PREV_TAG, kept beside 
 # unexpected failure stops the build.
 previous_chain() {  # <prefix> <codec> <alias threshold>
   local prefix=$1 tags latest pv ledger i
-  tags=$("$GH" release list --repo "$REPO" --limit 200 --json tagName,isDraft --jq '.[] | select(.isDraft | not) | .tagName') \
+  tags=$("$CONTROL_PYTHON" "$HERE/release_transport.py" tags --repo "$REPO" --gh "$GH") \
     || { no_delta "the published releases could not be listed"; return 0; }
   latest=$(printf '%s\n' "$tags" | awk -v p="$prefix-" 'index($0, p) == 1 { print substr($0, length(p) + 1) }' \
     | { grep -Ex 'v[0-9]+-[0-9]{14}' || true; } | { grep -vxF "$TAG" || true; } | sort -V | tail -n1)
@@ -566,10 +618,17 @@ epoch_rotation() {  # <name>: ROTATION, the rot192-i8i4 epoch a new base of the 
     echo "rotation: the one fitted here before on this warehouse, $ROTATION"
   else
     ROTATION=$FW/rotation.bin; ROTATION_FITTED=1
-    "$CLI" fit-rotation --warehouse "$WAREHOUSE" --out "$ROTATION" | tee "$FW/fit-rotation.log"
+    if stage_hit rotation --input "$PLAN/plan-manifest.json"; then
+      echo "rotation: retained fitted epoch verified, $ROTATION"
+      return 0
+    fi
+    preserve_output "$ROTATION"
+    preserve_output "$FW/fit-rotation.log"
+    measure fit-rotation "$CLI" fit-rotation --warehouse "$WAREHOUSE" --out "$ROTATION" | tee "$FW/fit-rotation.log"
     printed=$(sed -n 's/^Epoch SHA-256: *\([0-9a-f]\{64\}\)$/\1/p' "$FW/fit-rotation.log")
     [ -n "$printed" ] || die "fit-rotation printed no epoch SHA-256"
     [ "$(sha256sum < "$ROTATION" | cut -d' ' -f1)" = "$printed" ] || die "fit-rotation wrote no rotation that hashes to the epoch it printed"
+    stage_seal rotation --input "$PLAN/plan-manifest.json" --output "$ROTATION" --output "$FW/fit-rotation.log"
   fi
 }
 
@@ -580,11 +639,36 @@ make_plan() {  # $FW/plan, split against the warehouse and, with one, against $P
   local split=(--warehouse "$WAREHOUSE")
   if [ -n "$FRESH" ]; then split=(); echo "no warehouse yet at $WAREHOUSE: every text is planned"; fi
   [ -z "$PREV" ] || split+=(--previous-ledger "$PREV")
-  if [ -z "$RESUME" ]; then
-    rm -rf "$FW/plan"
-    "$EXPORT" --index "$INDEX" --seforim-db "$DB" --library-version "$VERSION" --release-tag "$TAG" \
+  if [ -z "$LEGACY_RESUME" ] && ! { stage_hit plan --input "$WORK/input-identity.json" --input "$FW/previous-decision.json" \
+      && "$CONTROL_PYTHON" "$HERE/pipeline_state.py" warehouse-extends --baseline "$FW/plan-warehouse.json" --current "$WAREHOUSE/warehouse.json"; }; then
+    # A codec/validator change does not invalidate passage embeddings. Keep the
+    # old embedding identity across failed replans and compare the exact new
+    # text/model/package contract before deciding whether to archive its shards.
+    if [ ! -f "$FW/shards-plan-manifest.json" ] && [ -f "$FW/plan/embed-manifest.json" ]; then
+      cp "$FW/plan/embed-manifest.json" "$FW/shards-plan-manifest.json"
+    fi
+    [ ! -d "$FW/plan" ] || preserve_output "$FW/plan"
+    if [ -f "$WAREHOUSE/warehouse.json" ]; then cp "$WAREHOUSE/warehouse.json" "$FW/plan-warehouse.json"
+    else echo '{"empty":true}' > "$FW/plan-warehouse.json"; fi
+    measure plan "$EXPORT" --index "$INDEX" --seforim-db "$DB" --library-version "$VERSION" --release-tag "$TAG" \
       --model "$FAMILY" --passage-quantization "$PASSAGE_QUANTIZATION" \
+      --plan-cache "$STATE/plan-cache" --source-cache "$STATE/source-cache" \
+      --source-catalog "$SOURCE_CATALOG" --source-catalog-sha256 "$SOURCE_CATALOG_SHA" \
+      --metrics "$FW/plan-metrics.json" \
       ${split[@]+"${split[@]}"} --created-at "$CREATED" --out "$FW/plan" | tee "$FW/plan.log"
+    if [ -f "$FW/shards-plan-manifest.json" ]; then
+      local old_embedding new_embedding
+      old_embedding=$(jq -cS '{model,passage_package,records,plan_sha256}' "$FW/shards-plan-manifest.json")
+      new_embedding=$(jq -cS '{model,passage_package,records,plan_sha256}' "$FW/plan/embed-manifest.json")
+      if [ "$old_embedding" != "$new_embedding" ]; then
+        preserve_output "$FW/shards"; mkdir -p "$FW/shards"
+        rm "$FW/shards-plan-manifest.json"
+      else echo "plan change preserves the exact embedding identity; retain and reverify existing shards"; fi
+    fi
+    PLAN_NEW=1
+  elif [ -n "$LEGACY_RESUME" ]; then
+    echo '{"empty":true}' > "$FW/plan-warehouse.json"
+    PLAN_NEW=1
   fi
   PLAN=${RETAINED_PLAN:-$FW/plan}
   jq -e '.format == "otzaria-vector-plan" and .version == 1' "$PLAN/plan-manifest.json" >/dev/null || die "the plan is not an otzaria-vector-plan version 1"
@@ -599,81 +683,43 @@ make_plan() {  # $FW/plan, split against the warehouse and, with one, against $P
   echo "to embed: $TO_EMBED"
 }
 
-verified() {  # <release dir>: assemble --verify on it, and VERIFIED its exit
-  set +e
-  "$CLI" assemble --verify --plan "$PLAN" --warehouse "$WAREHOUSE" ${PREVIOUS[@]+"${PREVIOUS[@]}"} --out "$1"
-  VERIFIED=$?
-  set -e
-  rm -rf "$1.g8"   # G8's assembly again, as large as the release
-  jq -c . "$1/gates.json" 2>/dev/null || true
-}
-
-validated() {  # <what> <report> <release>...: the set those releases install, validated on the index; VALIDATED its exit
-  # What assemble --verify cannot check, since it needs the index: the plugin's validator installs
-  # the releases as a device installs them (into a set under the work directory), and holds it to
-  # the index and the plan (G3, G4) and the recall of its scan with the int8 query model the
-  # application runs against the exact f32 scan of the warehouse (G6). Its report is published.
-  local what=$1 report=$2 releases=() floors=() r g6 entry
-  shift 2
-  for r in "$@"; do releases+=(--release "$r"); done
-  for entry in ${G6_FLOORS:-}; do
-    [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; floors=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
-  done
-  set +e
-  TMPDIR="$FW" "$VALIDATE" --index "$INDEX" --seforim-db "$DB" "${releases[@]}" --plan "$PLAN" \
-    --warehouse "$WAREHOUSE" --model "$QPKG/$QUERY_GRAPH" --model-identity "$FAMILY" --onnx-runtime "$ORT" \
-    --threads "$(getconf _NPROCESSORS_ONLN)" --report "$report" ${floors[@]+"${floors[@]}"}
-  VALIDATED=$?
-  set -e
-  jq -c '{passed, gates: [.gates[] | {gate, status}]}' "$report" 2>/dev/null || true
-  # G6's recall against its floors, also when it failed: what a dry run of a new codec measures
-  g6=$(jq -r '.gates[] | select(.gate == "G6") | .metrics | select(type == "object" and .recallAt10 != null) |
-    "G6 recall@10 \(.recallAt10) (floor \(.minRecallAt10)), recall@50 \(.recallAt50) (floor \(.minRecallAt50)), \(.queries) queries"' \
-    "$report" 2>/dev/null) || g6=""
-  if [ -n "$g6" ]; then
-    echo "$name, $what: $g6"
-    [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "- \`$name\` ($MODE), $what: $g6" >> "$GITHUB_STEP_SUMMARY"
-  fi
-  [ "$VALIDATED" -eq 0 ]
-}
-
 release_files() {  # <release dir> <log>: STEM, DATA and MANIFEST_SHA of its published files, in $FW/files
   local rel=$1/release.json size f
   STEM=$(jq -r '"otzaria-vectors-\(.identityDigest[0:8])-" + if .kind == "delta"
     then "v\(.fromLibraryVersion)-v\(.toLibraryVersion)" else "v\(.toLibraryVersion)-base" end' "$rel")
   echo "$STEM" | grep -Eqx 'otzaria-vectors-[0-9a-f]{8}-v[0-9]+-(base|v[0-9]+)' || die "$rel states no identity digest or versions"
-  "$ZSTD" -q -T0 -10 "$1/segment.oxv" -o "$FW/files/$STEM.oxv.zst"
-  size=$(stat -c %s "$FW/files/$STEM.oxv.zst")
-  if [ "$size" -ge "$PART_SIZE" ]; then
-    split -b "$PART_SIZE" -d -a 3 "$FW/files/$STEM.oxv.zst" "$FW/files/$STEM.oxv.zst.part-"
-    rm "$FW/files/$STEM.oxv.zst"
+  local package_stage=package-${1##*/}
+  if ! stage_hit "$package_stage" --input "$rel"; then
+    for f in "$FW/files/$STEM.oxv.zst"* "$FW/files/$STEM.manifest.json"; do preserve_output "$f"; done
+    capacity package
+    measure "$package_stage" "$CONTROL_PYTHON" "$HERE/artifact_io.py" pack --source "$1/segment.oxv" \
+      --out "$FW/files/$STEM.oxv.zst" --limit "$PART_SIZE" --zstd "$ZSTD" \
+      --threads "${VECTORS_COMPRESS_THREADS:-2}" --level "${VECTORS_COMPRESS_LEVEL:-10}" \
+      --receipt "$FW/$package_stage.json"
   fi
   DATA=()
   while IFS= read -r -d '' f; do DATA+=("$f"); done < <(find "$FW/files" -maxdepth 1 -name "$STEM.oxv.zst*" -print0 | sort -z)
   local file_args=()
   for f in "${DATA[@]}"; do file_args+=(--files "$f"); done
-  "$CLI" release-files --release "$rel" --compression zstd "${file_args[@]}" --out "$FW/files/$STEM.manifest.json" | tee "$FW/$2"
-  MANIFEST_SHA=$(sed -n 's/^Manifest SHA-256 \([0-9a-f]\{64\}\)$/\1/p' "$FW/$2" | tail -n1)
-  [ -n "$MANIFEST_SHA" ] || die "release-files printed no manifest SHA-256"
-  [ "$(sha256sum < "$FW/files/$STEM.manifest.json" | cut -d' ' -f1)" = "$MANIFEST_SHA" ] || die "the manifest written is not the one release-files names"
+  if [ ! -f "$FW/files/$STEM.manifest.json" ]; then
+    measure release-files "$CLI" release-files --release "$rel" --compression zstd "${file_args[@]}" --out "$FW/files/$STEM.manifest.json" | tee "$FW/$2"
+    MANIFEST_SHA=$(sed -n 's/^Manifest SHA-256 \([0-9a-f]\{64\}\)$/\1/p' "$FW/$2" | tail -n1)
+    [ -n "$MANIFEST_SHA" ] || die "release-files printed no manifest SHA-256"
+    [ "$(sha256sum < "$FW/files/$STEM.manifest.json" | cut -d' ' -f1)" = "$MANIFEST_SHA" ] || die "the manifest written is not the one release-files names"
+    local outputs=(--output "$FW/files/$STEM.manifest.json")
+    for f in "${DATA[@]}"; do outputs+=(--output "$f"); done
+    stage_seal "$package_stage" --input "$rel" "${outputs[@]}"
+  else MANIFEST_SHA=$(sha256sum < "$FW/files/$STEM.manifest.json" | cut -d' ' -f1); fi
   echo "manifest $STEM.manifest.json sha256 $MANIFEST_SHA; data: ${#DATA[@]} file(s)"
 }
 
 publish() {  # <release tag> <title> <notes file> <prerelease> <file>...: a draft first, published once it holds exactly the files
-  local tag=$1 title=$2 notes=$3 prerelease=$4 f expected actual
+  local tag=$1 title=$2 notes=$3 prerelease=$4 f files=()
   shift 4
-  # A draft fires no `release` event and creates no tag: nothing is published until every
-  # file is in place and checked.
-  "$GH" release create "$tag" --repo "$REPO" --draft --target "$TARGET" --prerelease="$prerelease" \
-    --latest=false --title "$title" --notes-file "$notes"
-  for f in "$@"; do
-    "$GH" release upload "$tag" "$f" --repo "$REPO"
-  done
-  expected=$(for f in "$@"; do printf '%s\t%s\n' "$(basename "$f")" "$(stat -c %s "$f")"; done | sort)
-  actual=$("$GH" release view "$tag" --repo "$REPO" --json assets --jq '.assets[] | "\(.name)\t\(.size)"' | sort) \
-    || publish_failed "could not list the assets of the draft $tag; it stays a draft"
-  [ "$actual" = "$expected" ] || publish_failed "the draft $tag does not hold the files built (expected: $(printf '%s' "$expected" | tr '\t\n' '  '); found: $(printf '%s' "$actual" | tr '\t\n' '  ')); it stays a draft"
-  "$GH" release edit "$tag" --repo "$REPO" --draft=false --latest=false
+  for f in "$@"; do files+=(--file "$f"); done
+  measure publish "$CONTROL_PYTHON" "$HERE/release_transport.py" publish --repo "$REPO" --gh "$GH" \
+    --tag "$tag" --title "$title" --target "$TARGET" --prerelease "$prerelease" --notes "$notes" \
+    --receipt "$FW/publication-$tag.json" --metrics "$METRICS" "${files[@]}"
 }
 publish_failed() { echo "::${PUBLISH_LEVEL:-error}::$*"; exit 1; }
 
@@ -689,12 +735,20 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
 
 build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or "">: steps 2 to 7 of one family, in a subshell of its own
   local name=$1 prefix=$2 codec=$3 threshold=$4
+  local STAGE_SCOPE=$name
+  local VECTOR_THREADS=$VECTOR_THREADS
+  if [ -n "${PUBLISH_PID:-}" ] && [ "$VECTOR_THREADS" -ge 4 ]; then VECTOR_THREADS=$((VECTOR_THREADS - 2)); fi
+  export OTZARIA_VECTOR_THREADS=$VECTOR_THREADS RAYON_NUM_THREADS=$VECTOR_THREADS OMP_NUM_THREADS=$VECTOR_THREADS MKL_NUM_THREADS=$VECTOR_THREADS
   select_model_profile "$name"
   local WAREHOUSE=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
   local CACHE_POLICY=()
   [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
   local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor
-  local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY=""
+  # A new attempt owns its completion evidence. An older success must not make
+  # later failed or partially prepared work eligible for whole-run collection.
+  if [ -f "$FW/completed.json" ]; then mv "$FW/completed.json" "$FW/last-completed.json"; fi
+  local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY="" PLAN_NEW=""
+  local PILOT_CONFIG="" PILOT_ROTATION="" QPKG=""
   if [ -n "$RESUME" ] && [ "$name" = meivin-qa491-complete-notes-onnx ]; then
     COMPLETE_RECOVERY=1; RETAINED_PLAN=$FW/plan
     # A failed assembly remains available byte-for-byte. Every recovery gets
@@ -709,6 +763,12 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   anchor=${FAMILY_CONFIGS%% *}; anchor=${anchor%%:*}; anchor=${anchor##*/}
   need_free_space   # the families before this one hold space too
   mkdir -p "$FW/shards" "$FW/files"
+  export TMPDIR="$FW"   # every family temporary uses its admitted WORK volume
+  local CONTEXT=$FW/context.json
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$CONTEXT" \
+    --file "$RUN_CONTEXT" --file "$WORK/input-identity.json" --file "$FAMILY" \
+    --value "mode=$MODE" --value "codec=$codec" --value "alias=$threshold" --value "floors=${G6_FLOORS:-}" \
+    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
   PREV=""; PV=""; PREV_TAG=""; PREV_RELEASE=""; PREVIOUS=(); CHAIN=(); ROTATION=""; ROTATION_FITTED=""
   # A fitted rotation is the warehouse's: another warehouse fits its own.
   ROTATION_KEY=$name.${WAREHOUSE##*/}; ROTATION_KEPT=$LEDGERS/rotations/$ROTATION_KEY.bin
@@ -716,11 +776,25 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   # ─── 2 plan ──────────────────────────────────────────────────────────────
   group "2 plan ($name)"
   [ -f "$WAREHOUSE/warehouse.json" ] || FRESH=1
-  if delta_family "$prefix"; then previous_chain "$prefix" "${codec:-$DEFAULT_CODEC}" "$threshold"; fi
+  if ! restore_previous_decision; then
+    if delta_family "$prefix"; then previous_chain "$prefix" "${codec:-$DEFAULT_CODEC}" "$threshold"; fi
+    if [ -n "$PREV" ]; then
+      measure identity "$EXPORT" --identity-only --model "$FAMILY" --passage-quantization "$PASSAGE_QUANTIZATION" > "$FW/identity.json"
+      PLAN_IDENTITY=$(jq -cS .identity "$FW/identity.json" | sha256sum | cut -d' ' -f1)
+      if [ "$PLAN_IDENTITY" != "$(jq -r '.plan_identity_sha256 // empty' "$PREV/published.json")" ]; then
+        no_delta "the identity preflight requires a new epoch; export the plan once"
+        PREV=""; PV=""; PREV_RELEASE=""; CHAIN=()
+      fi
+    fi
+    freeze_previous
+  fi
   make_plan
-  if [ -n "$PREV" ] && [ "$PLAN_IDENTITY" != "$(jq -r '.plan_identity_sha256 // empty' "$PREV/published.json")" ]; then
-    no_delta "the plan's identity is not the one the ledger of $PREV_TAG was assembled under"
-    PREV=""; CHAIN=(); make_plan
+  measure estimate "$CLI" estimate --plan "$PLAN" --codec "${codec:-$DEFAULT_CODEC}" \
+    ${threshold:+--alias-threshold "$threshold"} --max-base-bytes "${VECTORS_MAX_BASE_BYTES:-4000000000}" \
+    --report "$FW/estimate.json" > "$FW/estimate-stdout.json" || die "the base cannot fit its published size budget; no embedding started"
+  if [ "${PLAN_NEW:-}" = 1 ]; then
+    stage_seal plan --input "$WORK/input-identity.json" --input "$FW/previous-decision.json" \
+      --output "$PLAN" --output "$FW/plan-warehouse.json"
   fi
   endgroup
 
@@ -736,51 +810,104 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     echo "every text of the plan has its vector in the warehouse already"
     endgroup
   else
-    if [ "$TO_EMBED" -lt "$CPU_EMBED_MAX" ]; then
+    # Only unpaid cold work receives the complete remaining-run forecast.
+    # Resumes already occupy disk and use the stage/remaining-shard checks.
+    if [ -z "$(find "$FW/shards" -mindepth 1 -maxdepth 1 -print -quit)" ]; then capacity preflight; fi
+    prepare_retrieval_pilot
+    local CPU_PROCESSES=$CPU_PROCESSES CPU_THREADS=$CPU_THREADS
+    [ "$CPU_THREADS" -le "$VECTOR_THREADS" ] || CPU_THREADS=$VECTOR_THREADS
+    [ "$((CPU_PROCESSES * CPU_THREADS))" -le "$VECTOR_THREADS" ] || CPU_PROCESSES=$((VECTOR_THREADS / CPU_THREADS))
+    measure backend-policy "$PY" "$HERE/worker_policy.py" --plan "$PLAN" --model-kind "${MODEL_WORKER_KIND:-meivin}" \
+      --profile "$STATE/benchmarks/worker-${MODEL_WORKER_KIND:-meivin}.json" --cpu-limit "$CPU_EMBED_MAX" > "$FW/backend-policy.json"
+    backend=$(jq -r .backend "$FW/backend-policy.json")
+    EMBED_REUSED=""
+    if stage_hit embed --input "$PLAN/embed-manifest.json" && [ -z "$PILOT_CONFIG" ]; then
+      EMBEDDED_BY="retained digest-verified shards"
+      EMBED_REUSED=1
+    elif [ "$backend" = cpu ] && [ "${MODEL_WORKER_KIND:-meivin}" = meivin ] \
+      && [ "$(jq -r .measured "$FW/backend-policy.json")" != true ] \
+      && [ -z "$PILOT_CONFIG" ] \
+      && [ -z "$(find "$FW/shards" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+      capacity embed
       # Few texts: ONNX Runtime with the fp32 package on this CPU, the reference itself, which needs
       # no parity certificate (the GPU worker's could not sample 1,000 texts from fewer than 959).
-      PKG=$("$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$PASSAGE_PACKAGE_CHECKSUM" \
+      PKG=$(measure passage-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$PASSAGE_PACKAGE_CHECKSUM" \
         --graph "$MODEL_GRAPH" --remote-graph "${MODEL_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"}) \
         || die "could not fetch the passage package $PASSAGE_PACKAGE_CHECKSUM"
       ORT=$(onnx_runtime) || die "the venv holds no ONNX Runtime library for embed-shard — run bootstrap_runner.sh"
       echo "on the CPU: embed-shard in $CPU_PROCESSES process(es) of $CPU_THREADS thread(s), ONNX Runtime $ORT"
       EMBEDDED_BY="otzaria-semantic-search embed-shard (onnxruntime, cpu)"
-      OTZARIA_ONNX_RUNTIME=$ORT "$CLI" embed-shard --plan "$PLAN" --model-file "$PKG/$MODEL_GRAPH" \
+      measure embed env OTZARIA_ONNX_RUNTIME="$ORT" "$CLI" embed-shard --plan "$PLAN" --model-file "$PKG/$MODEL_GRAPH" \
         --processes "$CPU_PROCESSES" --threads "$CPU_THREADS" ${CPU_AUDIT[@]+"${CPU_AUDIT[@]}"} --out "$FW/shards/cpu"
     else
-      if [ "${MODEL_DEVICE:-cuda}" = cpu ]; then
+      if [ "$backend" = cpu ]; then
         EMBEDDED_BY="seforim exact ONNX Runtime CPU worker"
       else
         EMBEDDED_BY="seforim-gpu-worker 1.1"
       fi
       active_embed_window=${MODEL_EMBED_WINDOW:-$EMBED_WINDOW}
-      skip=0; n=0
-      while [ "$skip" -lt "$TO_EMBED" ]; do
-        if [ "$name" = pardesqa491-windows-onnx ]; then need_free_space; fi
-        shard="$FW/shards/$(printf 's%03d' "$n")"
-        if [ -n "$RESUME" ] && [ -f "$shard/shard-manifest.json" ]; then
-          echo "resume: keeping verified shard $(basename "$shard") ($skip onward), no inference"
-          skip=$((skip + active_embed_window)); n=$((n + 1)); continue
+      active_embed_window=${VECTORS_SHARD_RECORDS:-$active_embed_window}
+      active_pilot_records=${VECTORS_PILOT_RECORDS:-1024}
+      [ -z "$PILOT_CONFIG" ] || active_pilot_records=1024
+      shard_space=(--space-path "$WORK" --min-free-gb "$MIN_FREE_GB")
+      work_host=${VECTORS_WORK_HOST_FREE_PATH:-${VECTORS_HOST_FREE_PATH:-}}
+      [ -z "$work_host" ] || shard_space+=(--host-path "$work_host" --host-min-free-gb "$MIN_FREE_GB")
+      measure shard-recovery "$PY" "$HERE/shard_jobs.py" --plan "$PLAN" --shards "$FW/shards" \
+        --window "$active_embed_window" --pilot-records "$active_pilot_records" --out "$FW/shard-jobs.json" "${shard_space[@]}"
+      if [ "$(jq '.jobs | length' "$FW/shard-jobs.json")" -gt 0 ] || [ -n "$PILOT_CONFIG" ]; then
+        remaining_shard_bytes=$(jq -nr --slurpfile estimate "$FW/estimate.json" --slurpfile jobs "$FW/shard-jobs.json" \
+          '($estimate[0].shard_bytes * (1 - $jobs[0].completed_records / $estimate[0].vectors_to_embed) | ceil) + ($jobs[0].jobs | length) * 4096')
+        capacity embed "$remaining_shard_bytes"
+        worker_args=(--device cuda --cpu-procs "$CPU_PROCESSES" --cpu-threads "$CPU_THREADS" \
+          --chunk "${MODEL_WRITE_CHUNK:-65536}" --model-kind "${MODEL_WORKER_KIND:-meivin}" \
+          --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" \
+          --prefetch-chunks "${VECTORS_PREFETCH_CHUNKS:-0}" --timings-json "$FW/worker-metrics.json")
+        if [ "$backend" = cpu ]; then
+          worker_args+=(--device cpu)
+          [ "${MODEL_WORKER_KIND:-meivin}" = pardesqa491 ] || worker_args+=(--exact-cpu)
         fi
-        "$PY" "$HERE/embed_worker.py" --device "${MODEL_DEVICE:-cuda}" --cpu-procs "$CPU_PROCESSES" --cpu-threads "$CPU_THREADS" --chunk "${MODEL_WRITE_CHUNK:-65536}" --model-kind "${MODEL_WORKER_KIND:-meivin}" --token-budget "${MODEL_TOKEN_BUDGET:-32768}" --max-batch "${MODEL_MAX_BATCH:-1024}" --plan "$PLAN" --out "$FW/shards/$(printf 's%03d' "$n")" \
-          --skip "$skip" --take "$active_embed_window" --cache "$STATE/model-cache" \
+        [ -z "${VECTORS_CPU_MEMORY_MIB:-}" ] || worker_args+=(--cpu-memory-mib "$VECTORS_CPU_MEMORY_MIB")
+        [ "${VECTORS_GPU_AUTOTUNE:-false}" != true ] || worker_args+=(--autotune)
+        [ "${VECTORS_GPU_SDPA:-false}" != true ] || worker_args+=(--try-sdpa)
+        [ -z "$PILOT_CONFIG" ] || worker_args+=(--retrieval-pilot-config "$PILOT_CONFIG")
+        # A qualified benchmark's exact configuration, restricted to worker
+        # arguments. No shell fragment is ever executed from a JSON profile.
+        while IFS= read -r -d '' value; do worker_args+=("$value"); done < <(
+          "$CONTROL_PYTHON" - "$FW/backend-policy.json" <<'PY'
+import json,sys
+row=json.load(open(sys.argv[1]))
+allowed={'cpu_procs','cpu_threads','mode','token_budget','max_batch','chunk','prefetch_chunks','cpu_memory_mib'}
+if row.get('measured'):
+    for key,value in row['configuration'].items():
+        if key not in allowed: raise SystemExit('unsupported measured worker parameter')
+        for token in ('--'+key.replace('_','-'),str(value)):
+            sys.stdout.buffer.write(token.encode()+b'\0')
+PY
+        )
+        measure embed "$PY" "$HERE/embed_worker.py" "${worker_args[@]}" --plan "$PLAN" --shard-jobs "$FW/shard-jobs.json" \
+          --cache "$STATE/model-cache" \
           --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --graph "$MODEL_GRAPH" --remote-graph "${MODEL_REMOTE_GRAPH:-}" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"} ${TOKEN_AUDIT[@]+"${TOKEN_AUDIT[@]}"}
-        skip=$((skip + active_embed_window)); n=$((n + 1))
-      done
+      fi
     fi
+    [ -n "$EMBED_REUSED" ] || stage_seal embed --input "$PLAN/embed-manifest.json" --output "$FW/shards"
     endgroup
     group "4 warehouse ($name): add the shards, held to the plan"
-    if [ "$name" = pardesqa491-windows-onnx ]; then need_free_space; fi
+    capacity warehouse
     CREATE=()
     [ -z "$FRESH" ] || CREATE=(--create --model "$FAMILY" --passage-quantization "$PASSAGE_QUANTIZATION")
-    "$CLI" warehouse-add --warehouse "$WAREHOUSE" ${CREATE[@]+"${CREATE[@]}"} --plan "$PLAN" --shards "$FW/shards"
-    # Keep compact shards even after import; a recovery must never destroy completed work.
-    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx ]] || rm -rf "$FW/shards"
+    # Re-import after a crash is key-idempotent. A fully held import performs
+    # no data/index rewrite in the patched sidecar.
+    if ! stage_hit warehouse --input "$PLAN/embed-manifest.json" --input "$WAREHOUSE/warehouse.json"; then
+      measure warehouse "$CLI" warehouse-add --warehouse "$WAREHOUSE" ${CREATE[@]+"${CREATE[@]}"} --plan "$PLAN" --shards "$FW/shards"
+      cp "$WAREHOUSE/warehouse.json" "$FW/warehouse-import.json"
+      stage_seal warehouse --input "$PLAN/embed-manifest.json" --input "$WAREHOUSE/warehouse.json" --output "$FW/warehouse-import.json"
+    fi
     endgroup
   fi
 
   # ─── 5 assemble + gates ──────────────────────────────────────────────────
   group "5 assemble ($name), then the gates"
+  capacity assemble
   BUILT_BY=$(jq -cn --arg repo "$REPO" --arg run "${GITHUB_RUN_ID:-manual}" --arg sha "${GITHUB_SHA:-$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)}" \
     --arg sidecar "$SIDECAR_REV" --arg plugin "$PLUGIN_REV" --arg worker "$EMBEDDED_BY" \
     '{repository: $repo, workflow: "build-library-vectors", runId: $run, commit: $sha, sidecar: $sidecar, plugin: $plugin, worker: $worker}')
@@ -789,10 +916,13 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     PREVIOUS=(--previous "$PREV" --previous-version "$PV")
     # Every check of the chain passed, so an assembly that fails says the ledger itself is not
     # this chain's: nothing is published until someone looks at it.
-    "$CLI" assemble --kind delta --plan "$PLAN" --warehouse "$WAREHOUSE" "${PREVIOUS[@]}" --out "$FW/delta" \
-      --created-at "$CREATED" --built-by "$BUILT_BY" \
-      || die "the delta could not be assembled against the ledger $PREV; move the ledger aside to start a new epoch"
-    verified "$FW/delta"
+    VERIFIED=0
+    if ! stage_hit assemble-delta --input "$PLAN/plan-manifest.json"; then
+      preserve_output "$FW/delta"
+      measure assemble-delta "$CLI" assemble --kind delta --verify --plan "$PLAN" --warehouse "$WAREHOUSE" "${PREVIOUS[@]}" --out "$FW/delta" \
+        --created-at "$CREATED" --built-by "$BUILT_BY" || VERIFIED=$?
+      [ "$VERIFIED" -ne 0 ] || checkpoint_release assemble-delta "$FW/delta"
+    fi
     if [ "$VERIFIED" -eq 0 ]; then
       DELTA=1
     elif [ "$VERIFIED" -eq 2 ] && jq -e '[.gates[] | select(.passed != true) | .gate] == ["G7"]' "$FW/delta/gates.json" >/dev/null 2>&1; then
@@ -801,7 +931,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
       no_delta "a gate of the delta failed (assemble --verify exited $VERIFIED)"
     fi
     # Either way the base keeps the chain's epoch, so a device that holds it needs no new base.
-    [ -n "$DELTA" ] || rm -rf "$FW/delta"
+    [ -n "$DELTA" ] || echo "failed delta and its gate report retained in $FW/delta"
   fi
   if [ -n "$PREV" ]; then
     BASE_EPOCH=(--keep-epoch "${PREVIOUS[@]}")   # the chain's epoch, which its devices hold
@@ -812,28 +942,22 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   fi
   # A delta takes its chain's threshold; a base is given it (previous_chain held it to the chain's).
   [ -z "$threshold" ] || BASE_EPOCH+=(--alias-threshold "$threshold")
-  "$CLI" assemble --kind base --plan "$PLAN" --warehouse "$WAREHOUSE" ${BASE_EPOCH[@]+"${BASE_EPOCH[@]}"} --out "$FW/release" \
-    --created-at "$CREATED" --built-by "$BUILT_BY"
-  verified "$FW/release"
-  [ "$VERIFIED" -eq 0 ] || { echo "::error::a gate failed (assemble --verify exited $VERIFIED); nothing is published"; exit 2; }
+  if ! stage_hit assemble-base --input "$PLAN/plan-manifest.json"; then
+    preserve_output "$FW/release"
+    measure assemble-base "$CLI" assemble --kind base --verify --plan "$PLAN" --warehouse "$WAREHOUSE" ${BASE_EPOCH[@]+"${BASE_EPOCH[@]}"} --out "$FW/release" \
+      --created-at "$CREATED" --built-by "$BUILT_BY" \
+      || { echo "::error::base assembly/gate failed; nothing is published"; return 2; }
+    checkpoint_release assemble-base "$FW/release"
+  fi
   endgroup
 
   group "5 validate the release ($name) on its index: G3 coverage, G4 resolution, G6 retrieval"
-  QPKG=$("$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
+  [ -n "$QPKG" ] || QPKG=$(measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
     --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"}) \
     || die "could not fetch the query package $QUERY_PACKAGE_CHECKSUM"
   ORT=$(onnx_runtime) || die "the venv holds no ONNX Runtime library for the validator — run bootstrap_runner.sh"
-  validated release "$FW/release/validation.json" "$FW/release" \
-    || { echo "::error::validate_semantic_vectors exited $VALIDATED: the release did not pass G3, G4 and G6; nothing is published"; exit 2; }
-  if [ -n "$DELTA" ] && ! validated "delta after the base of $PREV_TAG" "$FW/delta/validation.json" "$PREV_RELEASE" "$FW/delta"; then
-    no_delta "validate_semantic_vectors exited $VALIDATED on the delta installed after the base of $PREV_TAG"; DELTA=""
-  fi
-  # What a device that chained onto that base holds: the chain's base, its deltas, then this one
-  if [ -n "$DELTA" ] && [ "${#CHAIN[@]}" -gt 0 ] \
-    && ! validated "delta at the end of a chain of ${#CHAIN[@]}" "$FW/delta/validation-chain.json" "${CHAIN[@]}" "$FW/delta"; then
-    no_delta "validate_semantic_vectors exited $VALIDATED on the delta at the end of the chain from $CHAIN_FROM"; DELTA=""
-  fi
-  [ -n "$DELTA" ] || rm -rf "$FW/delta"
+  validate_candidates
+  record_profile_qualification
   endgroup
 
   # ─── 6 files ─────────────────────────────────────────────────────────────
@@ -848,14 +972,68 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   endgroup
 
   if [ "$MODE" = dry-run ]; then
-    # Kept for inspection: the plan, the release, the files and the logs; the rest (the validator's set) goes.
-    [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx ]] || find "$FW" -mindepth 1 -maxdepth 1 ! -name plan ! -name release ! -name files ! -name '*.log' ! -name rotation.bin -exec rm -rf {} +
+    # Receipts and atomic shards remain available for a no-op rerun or inspection.
     echo "dry run: built and verified $STEM ($name); nothing published, the ledger is not persisted; $(du -sh "$FW" | cut -f1) kept in $FW"
     return 0
   fi
 
+  # Handoff only immutable, fully checked artifacts. The parent may overlap this
+  # publisher with the next family's compute, but publishes families in order.
+  local capsule_args=() key value
+  for key in name prefix codec threshold FAMILY FW RELEASE_TAG anchor STEM MANIFEST_SHA ID8 DELTA DELTA_STEM DELTA_SHA PLAN_IDENTITY PV PREV PREV_TAG PREV_RELEASE CHAIN_FROM ROTATION_FITTED ROTATION ROTATION_KEPT ROTATION_KEY PASSAGE_PACKAGE_CHECKSUM CONTEXT LEDGER_BYTES; do
+    capsule_args+=(--value "$key=${!key-}")
+  done
+  for value in "${DATA[@]}"; do capsule_args+=(--data "$value"); done
+  for value in "${DELTA_DATA[@]+${DELTA_DATA[@]}}"; do [ -z "$value" ] || capsule_args+=(--delta-data "$value"); done
+  for value in "${CHAIN[@]+${CHAIN[@]}}"; do [ -z "$value" ] || capsule_args+=(--chain "$value"); done
+  "$CONTROL_PYTHON" "$HERE/publication_context.py" write --file "$FW/publication-context.json" "${capsule_args[@]}"
+  local prepared_outputs=(--output "$FW/publication-context.json" --output "$FW/release")
+  for value in "${DATA[@]}" "$FW/files/$STEM.manifest.json"; do prepared_outputs+=(--output "$value"); done
+  if [ -n "$DELTA" ]; then
+    prepared_outputs+=(--output "$FW/delta" --output "$FW/files/$DELTA_STEM.manifest.json")
+    for value in "${DELTA_DATA[@]}"; do prepared_outputs+=(--output "$value"); done
+  fi
+  [ -z "$PREV" ] || prepared_outputs+=(--output "$PREV")
+  [ -z "$ROTATION" ] || prepared_outputs+=(--output "$ROTATION")
+  stage_seal prepared --input "$CONTEXT" "${prepared_outputs[@]}"
+  jq -n --arg capsule "$FW/publication-context.json" '{capsule:$capsule}' > "$WORK/ready-$name.json"
+}
+
+publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.lock
+  local capsule=$1 name prefix codec threshold FAMILY FW RELEASE_TAG anchor STEM MANIFEST_SHA ID8 DELTA DELTA_STEM DELTA_SHA PLAN_IDENTITY PV PREV PREV_TAG PREV_RELEASE CHAIN_FROM ROTATION_FITTED ROTATION ROTATION_KEPT ROTATION_KEY PASSAGE_PACKAGE_CHECKSUM CONTEXT LEDGER_BYTES key value
+  local -a DATA=() DELTA_DATA=() CHAIN=()
+  "$CONTROL_PYTHON" "$HERE/publication_context.py" check --file "$capsule" --work "$WORK" --state "$STATE" --source-root "$HERE"
+  while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done < <(
+    "$CONTROL_PYTHON" "$HERE/publication_context.py" values --file "$capsule" --work "$WORK" --state "$STATE" --source-root "$HERE")
+  for key in DATA DELTA_DATA CHAIN; do
+    while IFS= read -r -d '' value; do
+      case "$key" in DATA) DATA+=("$value");; DELTA_DATA) DELTA_DATA+=("$value");; CHAIN) CHAIN+=("$value");; esac
+    done < <("$CONTROL_PYTHON" "$HERE/publication_context.py" array --name "$key" --file "$capsule" --work "$WORK" --state "$STATE" --source-root "$HERE")
+  done
+  local STAGE_SCOPE=$name BACKGROUND_STATUS="" PENDING_UPLOAD_BYTES=0
+  export TMPDIR="$FW"   # includes one-at-a-time remote digest fallback downloads
+  [ "$RELEASE_TAG" = "$prefix-$TAG" ] || die "publisher context names another library release"
+  select_model_profile "$name"
+  stage_hit prepared --input "$CONTEXT" || die "prepared publication inputs changed; retained work must be revalidated"
+  publication_budget "$capsule"
+  capacity publication "$(jq -r '.budgets.work_bytes' "$FW/capacity-publication-forecast.json")"
+
   # ─── 7 publish the base, persist and back up the ledger, then the delta ──
   group "7 publish $RELEASE_TAG"
+  base_upload_bytes=$(for value in "${DATA[@]}"; do stat -c %s "$value"; done | awk '{s+=$1} END {print s+0}')
+  "$CONTROL_PYTHON" "$HERE/publication_policy.py" --release-manifest "$FW/release/release.json" \
+    --base-bytes "$base_upload_bytes" --output "$FW/publication-policy.json"
+  existing=$WORK/published-$name.json
+  if [ -f "$existing" ] && [ "$(jq -r .verified "$existing")" = true ]; then
+    # Repair an old/interrupted local ledger without modifying a published base.
+    # Metadata alone is insufficient: require the exact uncompressed segment.
+    [ "$(sha256sum < "$FW/release/segment.oxv" | cut -d' ' -f1)" = "$(jq -r .segment_sha256 "$existing")" ] \
+      && [ "$(stat -c %s "$FW/release/segment.oxv")" = "$(jq -r .segment_size "$existing")" ] \
+      && jq -e --slurpfile expected "$existing" '.identity == $expected[0].identity and .identityDigest == $expected[0].identityDigest' "$FW/release/release.json" >/dev/null \
+      || die "existing published base differs from the rebuilt segment; preserved both identities, refusing to replace it"
+    STEM=$(jq -r '.manifest | sub("\\.manifest\\.json$"; "")' "$existing")
+    MANIFEST_SHA=$(jq -r .manifest_sha256 "$existing")
+  fi
   notes="$FW/notes.md"
   {
     echo "Semantic vectors for library release $TAG (base)."
@@ -877,37 +1055,51 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     echo
     echo "Gates: \`gates.json\` (assemble --verify) and \`validation.json\` (validate_semantic_vectors on the release index: G3, G4, G6)."
   } > "$notes"
-  publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
-    "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
+  if [ -f "$existing" ] && [ "$(jq -r .verified "$existing")" = true ]; then
+    cp "$existing" "$FW/publication-$RELEASE_TAG.json.next"
+    mv "$FW/publication-$RELEASE_TAG.json.next" "$FW/publication-$RELEASE_TAG.json"
+    echo "published base matches exactly; repair local state without another upload"
+  else
+    publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
+      "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
+  fi
   endgroup
 
   group "persist the ledger of $TAG ($name)"
   LEDGER=$LEDGERS/$ID8
   next="$LEDGER.next"
-  rm -rf "$next"; mkdir -p "$next"
+  if ! stage_hit persist --input "$FW/publication-$RELEASE_TAG.json"; then
+  LEDGER_BYTES=$(du -sb "$FW/release" | cut -f1)
+  capacity persist "$(jq -r '.budgets.state_bytes' "$FW/capacity-publication-forecast.json")"
+  # A valid sealed .next survives either rename boundary. An incomplete .next
+  # is retained and rebuilt from the immutable prepared release.
+  if [ -f "$next/transaction.json" ]; then
+    "$CONTROL_PYTHON" "$HERE/ledger_transaction.py" commit --ledger "$LEDGER"
+  fi
+  preserve_output "$next"; mkdir -p "$next"
   # The base's ledger, in the epoch the delta kept: the next delta is planned against it.
-  cp "$FW"/release/ledger-v"$VERSION".* "$FW"/release/pairs-v"$VERSION".bin "$next/"   # keys, pairs, manifest
+  cp --reflink=auto "$FW"/release/ledger-v"$VERSION".* "$FW"/release/pairs-v"$VERSION".bin "$next/"   # keys, pairs, manifest
   # Windowed ledgers also retain each parent's occurrence metadata for the next delta.
   # The anchor family's older ledger remains byte-compatible and has no such file.
   if [ -f "$FW/release/occurrences-v$VERSION.bin" ]; then
-    cp "$FW/release/occurrences-v$VERSION.bin" "$next/"
+    cp --reflink=auto "$FW/release/occurrences-v$VERSION.bin" "$next/"
   fi
   if [[ " ${DELTA_PREFIXES:-} " == *" $prefix "* ]]; then
     # The base the next delta is validated on, installed first, as a device holds it
     mkdir "$next/release"
-    mv "$FW/release/segment.oxv" "$next/release/"; cp "$FW/release/release.json" "$next/release/"
+    cp --reflink=auto "$FW/release/segment.oxv" "$FW/release/release.json" "$next/release/"
   fi
   if [ -n "$DELTA" ]; then
     # The chain a device that installs this delta holds, for the next delta's validation: the
     # chain this one extended, or the base it was made from; it counts only once the delta is published.
     pending=$next/chain.pending
     if [ "${#CHAIN[@]}" -gt 0 ] && [ "${#CHAIN[@]}" -lt "$MAX_CHAIN" ]; then
-      mv "$PREV/chain" "$pending"; steps=${#CHAIN[@]}
+      cp -a --reflink=auto "$PREV/chain" "$pending"; steps=${#CHAIN[@]}
     else
-      mkdir "$pending"; mv "$PREV_RELEASE" "$pending/base"; steps=1
+      mkdir "$pending"; cp -a --reflink=auto "$PREV_RELEASE" "$pending/base"; steps=1
     fi
     mkdir "$pending/delta-$steps"
-    mv "$FW/delta/segment.oxv" "$pending/delta-$steps/"; cp "$FW/delta/release.json" "$pending/delta-$steps/"
+    cp --reflink=auto "$FW/delta/segment.oxv" "$FW/delta/release.json" "$pending/delta-$steps/"
   fi
   jq -n --arg tag "$TAG" --arg release "$RELEASE_TAG" --arg manifest "$STEM.manifest.json" --arg sha "$MANIFEST_SHA" \
     --arg family "$name" --arg codec "${codec:-$DEFAULT_CODEC}" --arg package "$PASSAGE_PACKAGE_CHECKSUM" \
@@ -916,9 +1108,16 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     '{published: $release, library_release_tag: $tag, manifest: $manifest, manifest_sha256: $sha, family: $family,
       to: $to, base_tag: $release, codec: $codec, alias_threshold: $threshold, epoch_sha256: $epoch,
       passage_package: $package, plan_identity_sha256: $identity, kind: "base", from: null, deltas_since_base: 0}' > "$next/published.json"
-  rm -rf "$LEDGER.prev"; [ ! -d "$LEDGER" ] || mv "$LEDGER" "$LEDGER.prev"
-  mv "$next" "$LEDGER"; rm -rf "$LEDGER.prev"
-  prune_family_ledgers "$prefix" "$LEDGER"
+  cp "$next/published.json" "$next/base-state.json"
+  "$CONTROL_PYTHON" "$HERE/ledger_transaction.py" seal --next "$next" --publication "$FW/publication-$RELEASE_TAG.json"
+  "$CONTROL_PYTHON" "$HERE/ledger_transaction.py" commit --ledger "$LEDGER"
+  persist_outputs=(--output "$LEDGER/base-state.json")
+  for f in "$LEDGER"/ledger-v* "$LEDGER"/pairs-v* "$LEDGER"/occurrences-v*; do
+    [ ! -f "$f" ] || persist_outputs+=(--output "$f")
+  done
+  [ ! -d "$LEDGER/release" ] || persist_outputs+=(--output "$LEDGER/release")
+  stage_seal persist --input "$FW/publication-$RELEASE_TAG.json" "${persist_outputs[@]}"
+  fi
   if [ -n "$ROTATION_FITTED" ] && [ "$ROTATION" != "$ROTATION_KEPT" ]; then
     mkdir -p "${ROTATION_KEPT%/*}"; cp "$ROTATION" "$ROTATION_KEPT.next"; mv "$ROTATION_KEPT.next" "$ROTATION_KEPT"
     echo "rotation: kept in $ROTATION_KEPT, epoch $(sha256sum < "$ROTATION_KEPT" | cut -d' ' -f1)"
@@ -929,26 +1128,38 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   if [[ " ${DELTA_PREFIXES:-} " == *" $prefix "* ]]; then
     group "back the ledger of $TAG ($name) up in $LEDGER_BACKUPS-$TAG"
     # Not an application's asset: named outside otzaria-vectors-*, in a prerelease of its own.
-    backup="$FW/files/$prefix.ledger-$ID8-v$VERSION.tar"
-    tar -C "$LEDGERS" -cf "$backup" --exclude="$ID8/release" --exclude="$ID8/chain" --exclude="$ID8/chain.pending" "$ID8"
-    "$ZSTD" -q -T0 -10 "$backup" -o "$backup.zst"
-    uploads=("$backup.zst")
+    LEDGER_BYTES=$(find "$LEDGER" -maxdepth 1 -type f -printf '%s\n' | awk '{s += $1} END {print s+0}')
+    backup_result=$FW/backup-result.json
+    if ! stage_hit backup-files --input "$LEDGER/base-state.json"; then
+      capacity backup
+      preserve_output "$FW/ledger-backup"
+      previous_backup=()
+      [ -z "$PREV" ] || [ ! -f "$PREV/backup-manifest.json" ] || previous_backup=(--previous-manifest "$PREV/backup-manifest.json")
+      measure backup-files "$CONTROL_PYTHON" "$HERE/ledger_backup.py" create --source "$LEDGER" --out "$FW/ledger-backup" \
+        --repository "$REPO" --tag "$LEDGER_BACKUPS-$TAG" --name "$prefix-$ID8" --result "$backup_result" \
+        --gh "$GH" --zstd "$ZSTD" --exclude-dir release --exclude-dir chain --exclude-dir chain.pending \
+        --exclude-file transaction.json --exclude-file backup-manifest.json --exclude-file published.json \
+        "${previous_backup[@]}"
+      stage_seal backup-files --input "$LEDGER/base-state.json" --output "$backup_result" --output "$FW/ledger-backup"
+    fi
+    uploads=()
+    while IFS= read -r -d '' f; do uploads+=("$f"); done < <(
+      "$CONTROL_PYTHON" -c 'import json,sys; [sys.stdout.buffer.write(x.encode()+b"\0") for x in json.load(open(sys.argv[1]))["new_assets"]]' "$backup_result")
     if [ -f "$ROTATION_KEPT" ]; then
       # The rotation fitted on this warehouse, to restore, or to commit as rotation/<family>.bin and pin in ROTATIONS
       rotation_sha=$(sha256sum < "$ROTATION_KEPT" | cut -d' ' -f1)
       cp "$ROTATION_KEPT" "$FW/files/$prefix.rotation-$ROTATION_KEY-${rotation_sha:0:16}.bin"
       uploads+=("$FW/files/$prefix.rotation-$ROTATION_KEY-${rotation_sha:0:16}.bin")
     fi
-    if ! "$GH" release view "$LEDGER_BACKUPS-$TAG" --repo "$REPO" >/dev/null 2>&1; then
-      echo "The ledgers the build machine plans the next deltas against, after $TAG. Not for applications." > "$FW/ledger-notes.md"
-      "$GH" release create "$LEDGER_BACKUPS-$TAG" --repo "$REPO" --target "$TARGET" --prerelease=true --latest=false \
-        --title "Library vectors ledger $TAG" --notes-file "$FW/ledger-notes.md" \
-        || die "could not create $LEDGER_BACKUPS-$TAG; $RELEASE_TAG stays published and the ledger is persisted here"
-    fi
-    for f in "${uploads[@]}"; do
-      "$GH" release upload "$LEDGER_BACKUPS-$TAG" "$f" --repo "$REPO" --clobber \
-        || die "could not back the ledger up in $LEDGER_BACKUPS-$TAG; $RELEASE_TAG stays published and the ledger is persisted here"
-    done
+    backup_manifest=$(jq -r .manifest "$backup_result")
+    uploads+=("$backup_manifest")
+    echo "Verified incremental build ledgers for $TAG. Retain all releases in each manifest's retention_dependencies. Not an application asset." > "$FW/ledger-notes.md"
+    backup_args=(); for f in "${uploads[@]}"; do backup_args+=(--file "$f"); done
+    measure backup-upload "$CONTROL_PYTHON" "$HERE/release_transport.py" backup --repo "$REPO" --gh "$GH" \
+      --tag "$LEDGER_BACKUPS-$TAG" --target "$TARGET" --title "Library vectors ledger $TAG" --prerelease true \
+      --notes "$FW/ledger-notes.md" --receipt "$FW/backup-publication.json" --metrics "$METRICS" "${backup_args[@]}"
+    cp "$backup_manifest" "$LEDGER/backup-manifest.json.next"
+    mv "$LEDGER/backup-manifest.json.next" "$LEDGER/backup-manifest.json"
     endgroup
   fi
 
@@ -977,7 +1188,11 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     published=$?
     set -e
     if [ "$published" -eq 0 ]; then
-      mv "$LEDGER/chain.pending" "$LEDGER/chain"
+      if [ -d "$LEDGER/chain.pending" ]; then
+        preserve_output "$LEDGER/chain"
+        mv "$LEDGER/chain.pending" "$LEDGER/chain"
+      fi
+      [ -d "$LEDGER/chain" ] || die "published delta has no persisted verified chain; retained work needs recovery"
       jq --arg tag "$prefix-delta-$TAG" --arg manifest "$DELTA_STEM.manifest.json" --arg sha "$DELTA_SHA" --argjson from "$PV" \
         --slurpfile ledger "$FW/delta/ledger-v$VERSION.manifest.json" \
         '. + {kind: "delta", from: $from, delta_tag: $tag, delta_manifest: $manifest, delta_manifest_sha256: $sha,
@@ -985,18 +1200,42 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
       mv "$LEDGER/published.json.next" "$LEDGER/published.json"
       echo "published $prefix-delta-$TAG"
     else
-      rm -rf "$LEDGER/chain.pending"
-      echo "::warning::$prefix-delta-$TAG was not published; $RELEASE_TAG is, and the next delta starts from it"
-      "$GH" release delete "$prefix-delta-$TAG" --repo "$REPO" --yes >/dev/null 2>&1 \
-        || echo "::warning::the draft $prefix-delta-$TAG could not be deleted: delete it by hand"
+      echo "::warning::$prefix-delta-$TAG remains resumable; base $RELEASE_TAG is published. Draft and pending chain are retained."
+      return 1
     fi
     endgroup
   fi
-  [[ "$name" = pardesqa491-windows-onnx || "$name" = meivin-qa491-complete-notes-onnx ]] || rm -rf "$FW"
+  prune_family_ledgers "$prefix" "$LEDGER"
+  "$CONTROL_PYTHON" "$HERE/ledger_transaction.py" seal --next "$LEDGER" --publication "$FW/publication-$RELEASE_TAG.json"
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$FW/completed.json" \
+    --value "tag=$RELEASE_TAG" --value "manifest=$MANIFEST_SHA" --file "$CONTEXT" --file "$LEDGER/published.json"
 }
 
-PUBLISHED=()
+PUBLISHED=(); PUBLISH_PID=""; PUBLISH_NAME=""; BACKGROUND_STATUS=""; PENDING_UPLOAD_BYTES=0
+finish_publisher() {
+  [ -n "$PUBLISH_PID" ] || return 0
+  local result=0
+  wait "$PUBLISH_PID" || result=$?
+  PUBLISH_PID=""
+  [ "$result" -eq 0 ] || die "publisher for $PUBLISH_NAME stopped (exit $result); all prepared work and drafts are retained"
+  PUBLISHED+=("$PUBLISH_NAME")
+  BACKGROUND_STATUS=""; PENDING_UPLOAD_BYTES=0
+}
+stop_pipeline() {
+  trap - INT TERM EXIT
+  "$CONTROL_PYTHON" "$HERE/process_control.py" --root "$$" || true
+  echo "::warning::pipeline interrupted; committed checkpoints and publication intents are retained"
+  exit 130
+}
+trap stop_pipeline INT TERM
+# On an ordinary compute failure, finish/stop outstanding work before releasing
+# the inherited global lock; no publisher survives the job that owns it.
+trap 'status=$?; if [ -n "${PUBLISH_PID:-}" ]; then "$CONTROL_PYTHON" "$HERE/process_control.py" --root "$$" || true; fi; exit "$status"' EXIT
 for i in "${!NAMES[@]}"; do
+  if [[ "$SKIP_FAMILIES" == *" ${NAMES[$i]} "* ]]; then
+    PUBLISHED+=("${PREFIXES[$i]}-$TAG")
+    continue
+  fi
   set +e
   ( set -e; build_family "${NAMES[$i]}" "${PREFIXES[$i]}" "${CODECS[$i]}" "${THRESHOLDS[$i]}" )
   rc=$?
@@ -1005,10 +1244,47 @@ for i in "${!NAMES[@]}"; do
     [ "${#PUBLISHED[@]}" -eq 0 ] || echo "::error::the family ${NAMES[$i]} failed; ${PUBLISHED[*]} stay published — retry it alone with --family ${NAMES[$i]}"
     exit "$rc"
   fi
-  [ "$MODE" = dry-run ] || PUBLISHED+=("${PREFIXES[$i]}-$TAG")
+  if [ "$MODE" != dry-run ]; then
+    # Earlier publication must finish before the next publication starts.
+    # Its upload may overlap only the immutable next family's computation.
+    finish_publisher
+    capsule=$(jq -r .capsule "$WORK/ready-${NAMES[$i]}.json")
+    "$CONTROL_PYTHON" "$HERE/publication_context.py" check --file "$capsule" --work "$WORK" --state "$STATE" --source-root "$HERE"
+    publisher_work=$(jq -r .body.values.FW "$capsule")
+    publication_budget "$capsule"
+    PUBLISH_NAME=${PREFIXES[$i]}-$TAG
+    BACKGROUND_STATUS=$publisher_work/publisher-status.json
+    rm -f "$BACKGROUND_STATUS"
+    ( set +e
+      ( set -e; publish_family "$capsule" )
+      result=$?
+      jq -n --argjson status "$result" '{exit_code:$status}' > "$BACKGROUND_STATUS.next"
+      mv "$BACKGROUND_STATUS.next" "$BACKGROUND_STATUS"
+      exit "$result"
+    ) &
+    PUBLISH_PID=$!
+    # Reserve two CPU threads for compression/I/O. A small machine, an
+    # explicit opt-out or insufficient headroom falls back to serial work.
+    if [ "${VECTORS_OVERLAP_UPLOADS:-true}" != true ] || [ "$VECTOR_THREADS" -lt 4 ]; then
+      finish_publisher
+    else
+      PENDING_UPLOAD_BYTES=$(jq -r '.budgets.work_bytes + .budgets.state_bytes' "$publisher_work/capacity-publication-forecast.json")
+    fi
+  fi
 done
-if [ "$MODE" = dry-run ] || [ -n "$COMPLETE_NOTES" ] || [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]]; then
-  echo "work directory kept: $WORK"
-else
-  rm -rf "$WORK"
+finish_publisher
+trap - EXIT INT TERM
+if [ "$MODE" != dry-run ]; then
+  "$CONTROL_PYTHON" - "$HERE" "$WORK/run-completed.json" "$TAG" "${NAMES[@]}" <<'PY'
+import sys,time
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from cache_retention import mark_complete
+import json
+print(json.dumps(mark_complete(Path(sys.argv[2]).parent,sys.argv[3],sys.argv[4:])))
+PY
 fi
+"$CONTROL_PYTHON" "$HERE/cache_retention.py" --state "$STATE" --current-work "$WORK" \
+  --cache-gib "${VECTORS_CACHE_GIB:-24}" --work-gib "${VECTORS_RETAIN_WORK_GIB:-40}" \
+  --report "$STATE/metrics/retention-$TAG-complete.json"
+echo "verified work and checkpoints kept: $WORK"
