@@ -19,7 +19,8 @@ internal class SefariaAltTocBuilder(
         lineKeyToId: Map<Pair<String, Int>, Long>,
         totalLines: Int
     ): Boolean {
-        if (payload.altStructures.isEmpty()) {
+        val structures = SefariaPsalmsWeeklyCycle.complete(payload.enTitle, payload.altStructures)
+        if (structures.isEmpty()) {
             // These midrashim ship no alt-struct and their siman level is a
             // flattened leaf; synthesize a siman alt-TOC (alt_toc rows only).
             if (isSimanAltTocBook(payload)) {
@@ -104,7 +105,7 @@ internal class SefariaAltTocBuilder(
         }
         val maxColonDepth = canonicalToLine.keys.maxOfOrNull { key -> key.count { it == ':' } } ?: 0
 
-        payload.altStructures.forEach { structure ->
+        structures.forEach { structure ->
             val isPsalms30DayCycle = structure.key == "30 Day Cycle"
             val structureId = bindings.upsertAltTocStructureStable(
                 AltTocStructure(
