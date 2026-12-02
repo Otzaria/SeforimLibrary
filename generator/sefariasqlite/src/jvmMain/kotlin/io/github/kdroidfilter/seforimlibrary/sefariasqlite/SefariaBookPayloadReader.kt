@@ -346,6 +346,11 @@ internal class SefariaBookPayloadReader(
                 collectiveTitleEn = collectiveTitleEn,
                 titleAliasKeys = titleAliasKeys,
                 singleVersionTitle = singleVersionTitle,
+                sourceVersionTitle = if (preferredPath != null) {
+                    textJson["versionTitle"]?.stringOrNull()?.trim()
+                } else {
+                    singleVersionTitle
+                },
                 cleanShiftByLineIndex = cleanShifts,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 omittedLinesBefore = omittedLinesBefore,
