@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""בדיקה 9: כינויי ספרים (book_acronym) — תואמים בדיוק לקובץ ה-Acronymizer שממנו נבנו.
+"""בדיקה 9: כינויי ספרים (book_acronym) וכללי הכינויים (book_alias_rule) — תואמים בדיוק לקובץ ה-Acronymizer שממנו נבנו.
 
 הכינויים מיובאים מה-release האחרון של Otzaria/SeforimAcronymizer בכל בנייה, והוא
 מתעדכן בכוונה (גם בניקויים גדולים), ולכן אין כאן מספר-בסיס היסטורי. הבדיקה מחשבת
@@ -79,6 +79,26 @@ def raw_terms(acr, title):
     return []
 
 
+def alias_rules(conn, table):
+    """השורות של טבלת כללי הכינויים לפי id; None כשאין טבלה כזו."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+        return None
+    return [tuple(r) for r in conn.execute(f"SELECT id, kind, pattern, replacement FROM {table} ORDER BY id")]
+
+
+def check_alias_rules(conn, acr):
+    """book_alias_rule = AliasRules של ה-Acronymizer, שורה בשורה ועם אותם מזהים (בלי טבלה במקור: ריקה)."""
+    got = alias_rules(conn, "book_alias_rule")
+    if got is None:
+        die("הטבלה book_alias_rule חסרה ב-DB")
+    expected = alias_rules(acr, "AliasRules") or []
+    if got != expected:
+        missing = [r for r in expected if r not in got]
+        extra = [r for r in got if r not in expected]
+        die(f"book_alias_rule שונה מ-AliasRules: חסרים {missing[:MAX_LISTED]} עודפים {extra[:MAX_LISTED]}")
+    print(f"book_alias_rule: {len(got)} כללים, זהים ל-AliasRules")
+
+
 def main():
     ap = argparse.ArgumentParser(description="בדיקה 9: כינויי ספרים")
     ap.add_argument("--db", required=True)
@@ -132,7 +152,8 @@ def main():
             print(f"  … ועוד {len(mismatched) - MAX_LISTED}")
         die(f"{len(mismatched)} ספרים שכינוייהם ב-DB שונים ממה שקובץ ה-Acronymizer נותן להם")
 
-    print("PASS: כינויי ספרים תואמים לקובץ המקור")
+    check_alias_rules(conn, acr)
+    print("PASS: כינויי ספרים וכללי הכינויים תואמים לקובץ המקור")
     sys.exit(0)
 
 

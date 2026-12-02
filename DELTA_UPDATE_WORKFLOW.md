@@ -273,6 +273,17 @@ compression does not change it) and its notes (bodies decoded the same way). Sam
 gives the same value in every build, so a 7 -> 7 delta upserts only the books whose text
 changed. 0 means unknown.
 
+### 1.6 Snapshot tables outside the contract
+
+`book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows) is listed in
+`SNAPSHOT_MIGRATION_TABLES`, not in the patch-table contract or the logical hash. When its
+`CREATE TABLE` or any row differs from prev, the patch's `migrations` replace it whole:
+`DROP TABLE IF EXISTS main."book_alias_rule"`, its `CREATE TABLE`, and `INSERT ... VALUES`
+statements of up to 500 rows. Every released applier (Kotlin and Dart) runs migrations
+verbatim, so delta clients converge with full downloads without a schema bump, and an app
+that does not know the table keeps applying patches and ignores it. An unchanged table ships
+nothing. Promoting such a table into a future contract means removing it from that list.
+
 ---
 
 ## 2. CDN / static-host layout

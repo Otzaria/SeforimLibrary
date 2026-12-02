@@ -1,0 +1,147 @@
+package io.github.kdroidfilter.seforimlibrary.common.patch
+
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.nio.file.Files
+import java.nio.file.Path
+import java.sql.DriverManager
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+/**
+ * book_alias_rule rides deltas as a whole-table migration, outside the patch contract
+ * and the logical hash, so appliers that do not know the table still take the patch.
+ */
+class PatchSnapshotTableTest {
+    @JvmField @Rule
+    val tmp = TemporaryFolder()
+
+    @Test
+    fun `a table prev lacks ships whole and lands verbatim`() {
+        val prev = db("prev.db", rules = null)
+        val next = db("next.db", rules = RULES)
+        val patch = newPath("patch.db")
+
+        PatchDbProducer().produce(prev, next, patch, fromVersion = 1, toVersion = 2)
+
+        val migrations = migrationsOf(patch)
+        assertEquals("""DROP TABLE IF EXISTS main."book_alias_rule"""", migrations.first())
+        assertTrue(migrations.any { it.startsWith("CREATE TABLE book_alias_rule") }, "$migrations")
+        assertEquals(RULES, rulesOf(applyTo(prev, patch)))
+        // A client that already has the new rows (full download) converges too.
+        assertEquals(RULES, rulesOf(applyTo(next, patch)))
+    }
+
+    @Test
+    fun `a changed row replaces the table and an unchanged table ships nothing`() {
+        val prev = db("prev.db", rules = RULES)
+        val changed = RULES.dropLast(1) + "(12, 'section', 'יורה דעה', 'יוד')"
+        val next = db("next.db", rules = changed)
+        val patch = newPath("patch.db")
+
+        PatchDbProducer().produce(prev, next, patch, fromVersion = 1, toVersion = 2)
+        assertEquals(changed, rulesOf(applyTo(prev, patch)))
+
+        val same = newPath("same.db")
+        PatchDbProducer().produce(prev, db("again.db", rules = RULES), same, fromVersion = 1, toVersion = 2)
+        assertEquals(emptyList(), migrationsOf(same))
+    }
+
+    @Test
+    fun `the table is not part of the logical hash`() {
+        val without = db("without.db", rules = null)
+        val with = db("with.db", rules = RULES)
+        assertEquals(hash(without), hash(with))
+    }
+
+    @Test
+    fun `snapshot tables stay outside every patch-table contract`() {
+        for (version in 1..CURRENT_DB_SCHEMA_VERSION) {
+            val inContract = patchTablesForSchemaVersion(version).map { it.name }.filter { it in SNAPSHOT_MIGRATION_TABLES }
+            assertEquals(emptyList(), inContract, "schema $version")
+        }
+    }
+
+    private fun db(name: String, rules: List<String>?): Path {
+        val path = newPath(name)
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+            conn.createStatement().use { st ->
+                st.executeUpdate(CATEGORY_DDL)
+                st.executeUpdate(CATEGORY_SEED)
+                if (rules != null) {
+                    st.executeUpdate(RULE_DDL)
+                    st.executeUpdate("INSERT INTO book_alias_rule(id, kind, pattern, replacement) VALUES " + rules.joinToString(","))
+                }
+            }
+        }
+        return path
+    }
+
+    private fun applyTo(base: Path, patch: Path): Path {
+        val target = tmp.newFolder().toPath().resolve("target.db")
+        Files.copy(base, target)
+        DriverManager.getConnection("jdbc:sqlite:${target.toAbsolutePath()}").use { PatchApplier().apply(it, patch) }
+        return target
+    }
+
+    /** The rows as the VALUES tuples [db] takes, so a round trip compares directly. */
+    private fun rulesOf(path: Path): List<String> =
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT id, kind, pattern, replacement FROM book_alias_rule ORDER BY id").use { rs ->
+                    buildList {
+                        while (rs.next()) add("(${rs.getLong(1)}, '${rs.getString(2)}', '${rs.getString(3)}', '${rs.getString(4)}')")
+                    }
+                }
+            }
+        }
+
+    private fun migrationsOf(patch: Path): List<String> =
+        DriverManager.getConnection("jdbc:sqlite:${patch.toAbsolutePath()}").use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT sql FROM migrations ORDER BY version ASC").use { rs ->
+                    buildList { while (rs.next()) add(rs.getString(1)) }
+                }
+            }
+        }
+
+    private fun hash(path: Path): String =
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use {
+            LogicalContentHasher.forSchemaVersion(CURRENT_DB_SCHEMA_VERSION).compute(it)
+        }
+
+    private fun newPath(name: String): Path = tmp.newFolder().toPath().resolve(name)
+
+    private companion object {
+        val RULES = listOf(
+            "(3, 'collective', 'שולחן ערוך', 'שוע')",
+            "(7, 'novellae_prefix', 'חידושי', '')",
+            "(12, 'section', 'אורח חיים', 'אוח')",
+        )
+
+        val RULE_DDL =
+            """
+            CREATE TABLE book_alias_rule (
+                id INTEGER PRIMARY KEY NOT NULL,
+                kind TEXT NOT NULL,
+                pattern TEXT NOT NULL,
+                replacement TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+
+        val CATEGORY_DDL =
+            """
+            CREATE TABLE category (
+                id INTEGER PRIMARY KEY NOT NULL,
+                parentId INTEGER,
+                title TEXT NOT NULL,
+                level INTEGER NOT NULL DEFAULT 0,
+                orderIndex INTEGER NOT NULL DEFAULT 999
+            )
+            """.trimIndent()
+
+        const val CATEGORY_SEED =
+            "INSERT INTO category(id, parentId, title, level, orderIndex) VALUES (1, NULL, 'Tanakh', 0, 1)"
+    }
+}

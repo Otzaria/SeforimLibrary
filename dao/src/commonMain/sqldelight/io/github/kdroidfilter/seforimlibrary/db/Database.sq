@@ -599,6 +599,18 @@ CREATE TABLE IF NOT EXISTS book_acronym (
 -- Index to quickly find books by acronym term
 CREATE INDEX IF NOT EXISTS idx_book_acronym_term ON book_acronym(term);
 
+-- General alias rules (a few hundred rows): the SeforimAcronymizer AliasRules table,
+-- copied verbatim with its ids. Strings are normalized (no niqqud, gershayim or quotes;
+-- maqaf/hyphen -> space). Readers ignore unknown kinds; a missing table means no rules.
+-- Outside the patch-table contract and the logical hash: deltas ship it whole as
+-- migrations (SNAPSHOT_MIGRATION_TABLES in PatchTables.kt), which every applier runs.
+CREATE TABLE IF NOT EXISTS book_alias_rule (
+    id INTEGER PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    replacement TEXT NOT NULL DEFAULT ''
+);
+
 -- Default commentators table: stores per-book default commentator selections
 CREATE TABLE IF NOT EXISTS default_commentator (
     bookId INTEGER NOT NULL,
