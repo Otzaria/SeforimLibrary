@@ -1498,6 +1498,10 @@ internal fun synthesizeInheritedChapters(
             st.setString(2, INHERITED_CHAPTERS_TITLE_EN)
             st.executeUpdate()
         }
+        // שלב אחרון שנוגע ב-alt_toc: מספר של ערך שנמחק היה עובר למזהה שיוקצה מחדש.
+        conn.createStatement().use {
+            it.executeUpdate("DELETE FROM alt_toc_entry_number WHERE altTocEntryId NOT IN (SELECT id FROM alt_toc_entry)")
+        }
         conn.commit()
         InheritChaptersResult(snapshots.size, entries)
     } catch (failure: Throwable) {
