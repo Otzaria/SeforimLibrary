@@ -282,10 +282,12 @@ internal class SefariaBookPayloadReader(
             // A heading cannot carry an edition's text overlay. Only fold a title
             // when no Hebrew edition has different text at the same address.
             val preservedTitleRefs = findTitleVariantRefs(initial, textPath.parent, schemaObj, hebrewTitle, englishTitle)
-            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = SefariaSameTractateRefs.apply(
+            val normalized = SefariaSameTractateRefs.apply(
                 if (preservedTitleRefs.isEmpty()) initial else build(preservedTitleRefs, recordStats = false),
                 sameTractateHeTitle,
             )
+            val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
+            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = completed
             // merged.json "versions" is a list of [title, url] pairs. A single
             // entry means the merged text IS that version verbatim — the
             // precondition for exact charLevelData offsets.
@@ -299,7 +301,9 @@ internal class SefariaBookPayloadReader(
                     ?: return@mapNotNull null
                 VersionMeta(title = title, source = pair.getOrNull(1)?.stringOrNull())
             } ?: emptyList()
-            val description = extractDescription(schemaJson, schemaObj)
+            val description = extractDescription(schemaJson, schemaObj).let {
+                if (completed === normalized) it else SefariaKetubotSourceCompletion.withAttribution(it)
+            }
             val heShortDesc = extractShortDescription(schemaJson, schemaObj)
             val pubDates = extractPubDates(schemaJson, schemaObj)
             val altStructures = SefariaAltNodeNameFixes.apply(englishTitle, parseAltStructures(schemaJson), logger)

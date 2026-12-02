@@ -1,0 +1,40 @@
+{
+  "provenance": {
+    "release": "https://github.com/Otzaria/SeforimLibrary/releases/tag/v41",
+    "compressed_sha256": "f768b8f871d51b3f97eac3a0c508a4d4b11f8620c42a2d5dc30da839ecd954ec",
+    "scope": "Artifact record reconstructed from the published link/anchor and byte-identical Sefaria source; not a downloaded full linker artifact."
+  },
+  "published_link": {
+    "id": 10126626,
+    "sourceBookId": 2818,
+    "targetBookId": 115,
+    "sourceLineId": 7139394,
+    "targetLineId": 6224344,
+    "targetLineIndex": 746,
+    "targetBookOrderIndex": 13,
+    "connectionTypeId": 15,
+    "baseProvenance": 0
+  },
+  "published_anchor": {
+    "linkId": 10126626,
+    "side": 0,
+    "charStart": 309,
+    "charEnd": 323,
+    "label": null
+  },
+  "source_context_ref": "שיטה מקובצת על כתובות, ט., א",
+  "target_context_ref": "יבמות, כד:, א",
+  "source_sha256": "586a79566b07b071ad35838da329e47ccb68b73fc1306ce93a37eb8fe845c266",
+  "artifact_record": {
+    "book_key": {
+      "source_name": "Sefaria",
+      "canonical_he_title": "שיטה מקובצת על כתובות"
+    },
+    "line_index": 324,
+    "line_index_base": 0,
+    "start": 316,
+    "end": 330,
+    "target_ref": "Yevamot 24b:1",
+    "source_hash": "bf773a7ea10ae12c"
+  }
+}
