@@ -361,8 +361,7 @@ fun main(args: Array<String>) = runBlocking {
             val endMeta: TargetLineMeta?,
         )
 
-        // Correction preflight and ordinary import share every target guard.
-        fun resolveArtifactTarget(rec: ArtifactRecord, countFailures: Boolean = true): ResolvedArtifactTarget? {
+        fun resolveExactArtifactTarget(rec: ArtifactRecord, countFailures: Boolean): ResolvedArtifactTarget? {
             val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
             val srcBookId = bookIdByKey[sourceKey]
             val isLocalTarget = rec.target_ref.startsWith(LOCAL_HEADING_NAMESPACE)
@@ -428,6 +427,97 @@ fun main(args: Array<String>) = runBlocking {
                 }
             }
             return ResolvedArtifactTarget(tgtLineId, tgtMeta, endLineId, endMeta)
+        }
+
+        // Every non-LINKER link between one line and lines of one book, with its line index
+        // and whether the link covers a range on that book's side.
+        val linkedLinesStatement = sourceLineDb.prepareStatement(
+            "SELECT l.targetLineIndex, EXISTS(SELECT 1 FROM link_range r WHERE r.linkId = l.id AND r.side = 1) " +
+                "FROM link l WHERE l.sourceLineId = ? AND l.targetBookId = ? AND l.connectionTypeId <> ? " +
+                "UNION ALL " +
+                "SELECT s.lineIndex, EXISTS(SELECT 1 FROM link_range r WHERE r.linkId = l.id AND r.side = 0) " +
+                "FROM link l JOIN line s ON s.id = l.sourceLineId " +
+                "WHERE l.targetLineId = ? AND l.sourceBookId = ? AND l.connectionTypeId <> ?",
+        )
+        fun linkedLines(lineId: Long, bookId: Long): List<Pair<Int, Boolean>> {
+            for (offset in listOf(0, 3)) {
+                linkedLinesStatement.setLong(offset + 1, lineId)
+                linkedLinesStatement.setLong(offset + 2, bookId)
+                linkedLinesStatement.setLong(offset + 3, linkerTypeId)
+            }
+            return linkedLinesStatement.executeQuery().use { rows ->
+                buildList { while (rows.next()) add(rows.getInt(1) to rows.getBoolean(2)) }
+            }
+        }
+
+        // A chapter citation whose source paragraph Sefaria links to exactly one verse of
+        // that chapter means that verse (otzaria#4484). Several verses, a range or none: keep it.
+        val artifactFilesByBook by lazy {
+            artifactFiles.groupBy { file ->
+                file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.firstOrNull { it.isNotBlank() }?.let { json.decodeFromString<ArtifactRecord>(it).book_key }
+                }
+            }
+        }
+        var cachedCitationBook: ArtifactBookKey? = null
+        var cachedChapterCitations: Map<Pair<Int, Pair<String, Int>>, Int> = emptyMap()
+        // One Sefaria verse cannot be split between two citations of its chapter on one line.
+        fun chapterCitationsOnLine(rec: ArtifactRecord, chapter: Pair<String, Int>): Int {
+            if (rec.book_key != cachedCitationBook) {
+                val counts = HashMap<Pair<Int, Pair<String, Int>>, Int>()
+                for (file in artifactFilesByBook[rec.book_key].orEmpty()) {
+                    file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        for (line in lines) if (line.isNotBlank()) {
+                            val other = json.decodeFromString<ArtifactRecord>(line)
+                            val cited = citedBibleChapter(other.target_ref)
+                            if (cited != null && other.book_key == rec.book_key) {
+                                counts.merge(other.line_index to cited, 1, Int::plus)
+                            }
+                        }
+                    }
+                }
+                cachedCitationBook = rec.book_key
+                cachedChapterCitations = counts
+            }
+            return cachedChapterCitations[rec.line_index to chapter] ?: 0
+        }
+
+        fun linkedVerseRef(rec: ArtifactRecord): String? {
+            val citation = bibleChapterCitation(rec.target_ref) ?: return null
+            if (chapterCitationsOnLine(rec, citation.bibleTitle to citation.chapter) != 1) return null
+            val srcBookId = bookIdByKey[rec.book_key.source_name to rec.book_key.canonical_he_title] ?: return null
+            val source = sourceLineFor(srcBookId, rec.line_index) ?: return null
+            val chapter = resolveLinkerTarget("${citation.bibleTitle} ${citation.chapter}", refsByCanonical, sections)
+                ?: return null
+            val first = chapter.first
+            val last = chapter.last ?: first
+            val bibleBookId = stableBookKeyByPath[first.path]?.let { bookIdByKey[it] } ?: return null
+            val lineIndexes = (first.lineIndex - 1)..(last.lineIndex - 1)
+            val verseByLineIndex = (1..lineIndexes.count()).mapNotNull { verse ->
+                refsByCanonical[canonicalCitation("${citation.bibleTitle} ${citation.chapter}:$verse")].orEmpty()
+                    .singleOrNull { it.path == first.path }?.let { it.lineIndex - 1 to verse }
+            }.toMap()
+            val verses = linkedLines(source.id, bibleBookId).filter { it.first in lineIndexes }
+                .map { (lineIndex, isRange) -> if (isRange) null else verseByLineIndex[lineIndex] }
+                // The CSV resolver stores a whole-chapter link at verse 1, so verse 1 proves nothing.
+                .map { verse -> verse?.takeIf { it != 1 } }
+            return linkedVerseTargetRef(citation, verses)
+        }
+        var narrowedToVerse = 0
+
+        // Correction preflight and ordinary import share every target guard. An approved
+        // replacement target is a human decision and is never narrowed.
+        fun resolveArtifactTarget(
+            rec: ArtifactRecord,
+            countFailures: Boolean = true,
+            narrow: Boolean = true,
+        ): ResolvedArtifactTarget? {
+            val resolved = resolveExactArtifactTarget(rec, countFailures) ?: return null
+            val verseRef = if (narrow) linkedVerseRef(rec) else null
+            val narrowed = verseRef?.let { resolveExactArtifactTarget(rec.copy(target_ref = it), countFailures = false) }
+                ?: return resolved
+            if (countFailures) narrowedToVerse++
+            return narrowed
         }
 
         fun correctionSourceEligible(
@@ -496,9 +586,10 @@ fun main(args: Array<String>) = runBlocking {
             rec: ArtifactRecord,
             requireVisibleAnchor: Boolean = true,
             requireSourceHash: Boolean = true,
+            narrow: Boolean = true,
         ): CorrectionTargetScope? {
             if (!correctionSourceEligible(rec, requireVisibleAnchor, requireSourceHash)) return null
-            val target = resolveArtifactTarget(rec, countFailures = false) ?: return null
+            val target = resolveArtifactTarget(rec, countFailures = false, narrow = narrow) ?: return null
             val key = rec.book_key.source_name to rec.book_key.canonical_he_title
             val source = bookIdByKey[key]?.let { sourceLineFor(it, rec.line_index) } ?: return null
             if (source.id == target.lineId) return null
@@ -540,7 +631,7 @@ fun main(args: Array<String>) = runBlocking {
                 }
             },
             validSource = { correctionSourceEligible(it) },
-            targetScope = { correctionScope(it) },
+            targetScope = { correctionScope(it, narrow = false) },
             anchorStart = { rec ->
                 if (!correctionSourceEligible(rec, requireSourceHash = false)) null else {
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
@@ -611,7 +702,7 @@ fun main(args: Array<String>) = runBlocking {
                     if (rec.source_hash == null) missingSourceHash++
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
                     val srcBookId = bookIdByKey[sourceKey]
-                    val resolvedTarget = resolveArtifactTarget(rec) ?: continue
+                    val resolvedTarget = resolveArtifactTarget(rec, narrow = rec === originalRecord) ?: continue
                     val tgtLineId = resolvedTarget.lineId
                     val tgtMeta = resolvedTarget.meta
                     val endLineId = resolvedTarget.endLineId
@@ -706,7 +797,7 @@ fun main(args: Array<String>) = runBlocking {
         }
         logger.i {
             "LINKER: $links links, $anchors anchors, ${rangeEndByLink.size} target ranges " +
-                "(heading source: $headingSource, " +
+                "(narrowed to a linked verse: $narrowedToVerse, heading source: $headingSource, " +
                 "structural marker: $structuralMarkerSource, " +
                 "unresolved target: $unresolvedTarget, " +
                 "ambiguous target: $ambiguousTarget, target identity mismatch: $targetIdentityMismatch, " +
