@@ -57,6 +57,16 @@ class SefariaKorbanNetanelLettersTest {
     }
 
     @Test
+    fun aNoteThatPrintsItsLetterInBracketsIsNotPrefixedTwice() {
+        val payloads = read(
+            Book(ROSH, "רא\"ש על יומא", listOf(itag("ת", 1) + itag("ו", 2))),
+            Book(KN, "קרבן נתנאל על יומא", listOf("[ת] אמעברא דמצדד", "[ז] שלא הי' רשאי")),
+        )
+
+        assertEquals(listOf("[ת] אמעברא דמצדד", "(ו) [ז] שלא הי' רשאי"), payloads.getValue(KN).notes())
+    }
+
+    @Test
     fun beerHaGolahStillFailsOnAnItagWithoutItsLetter() {
         assertFailsWith<SefariaSchemaException> {
             read(

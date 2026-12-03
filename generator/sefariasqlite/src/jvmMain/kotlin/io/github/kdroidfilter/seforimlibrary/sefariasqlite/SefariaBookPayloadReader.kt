@@ -1185,8 +1185,9 @@ internal class SefariaBookPayloadReader(
         } else {
             null
         }
+        val lettersAllNotes = letteringOf(bookEnTitle)?.partial != true
         baseLetters?.forEachIndexed { idx, label ->
-            if (label == null && !text[idx].isTriviallyEmpty() && letteringOf(bookEnTitle)?.partial != true) {
+            if (label == null && !text[idx].isTriviallyEmpty() && lettersAllNotes) {
                 throw SefariaSchemaException("${trimTrailingSeparators(childRefPrefix(idx))}: no letter in its base text")
             }
         }

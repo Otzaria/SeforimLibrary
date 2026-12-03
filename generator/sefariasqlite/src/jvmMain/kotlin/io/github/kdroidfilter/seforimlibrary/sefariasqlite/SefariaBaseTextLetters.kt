@@ -6,6 +6,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
  * in its siman and `data-label` the letter printed on it, an alphabet that restarts every siman
  * and skips the unlettered notes ("•"). Sefaria's client labels the note with that same
  * `data-label` (TextRange.jsx). Yoreh De'ah's itags carry no `data-label`, so it is not here.
+ * Korban Netanel on Yoma is lettered only where Rosh on Yoma's itags carry a `data-label`.
  */
 internal data class BaseTextLettering(
     val commentary: String,
@@ -85,5 +86,10 @@ private val OWN_PRINTED_LETTER = Regex("""^\s*(?:<[^>]+>\s*)*[א-ת]\)""")
 internal fun baseTextLetterPrefix(label: String, note: String): String = when {
     label == UNLETTERED_NOTE_LABEL -> ""
     OWN_PRINTED_LETTER.containsMatchIn(note) -> ""
+    opensWithBracketedLabel(label, note) -> ""
     else -> "($label) "
 }
+
+// A Korban Netanel note that prints its own letter in brackets: "[ת] אמעברא".
+private fun opensWithBracketedLabel(label: String, note: String): Boolean =
+    Regex("""^\s*(?:<[^>]+>\s*)*\[${Regex.escape(label)}]""").containsMatchIn(note)
