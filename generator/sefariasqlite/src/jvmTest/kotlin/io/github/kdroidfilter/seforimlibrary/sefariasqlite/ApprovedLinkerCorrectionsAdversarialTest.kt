@@ -238,4 +238,60 @@ class ApprovedLinkerCorrectionsAdversarialTest {
         assertEquals(emptyList(), planner.report(true).results)
         assertEquals(0, planner.report(true).needs_review)
     }
+    @Test
+    fun sourceSelectorsShareOneStreamAndRetainAllLinesForAmbiguity() {
+        val first = rule().source
+        val other = first.copy(source_hash = "b".repeat(16), source_ref = "ref", context_ref = "context")
+        val constrained = first.copy(source_ref = "unique")
+        var visits = 0
+        val lines = sequence {
+            for (index in 0..999) {
+                visits++
+                yield(CorrectionSourceLine(location.copy(lineIndex = index, lineId = index.toLong()),
+                    if (index == 999) "unique" else "ref", "context",
+                    if (index == 999) setOf(sourceHash) else setOf(sourceHash, other.source_hash)))
+            }
+        }
+        val found = matchCorrectionSourceLines(listOf(first, other, constrained, first), lines)
+        assertEquals(1000, visits, "all selectors must share one enumeration, including lines without NER hits")
+        assertEquals(2, found.getValue(first).size, "only two identities need retention to prove ambiguity")
+        assertEquals(2, found.getValue(other).size)
+        assertEquals(listOf(999), found.getValue(constrained).map { it.lineIndex })
+    }
+
+    @Test
+    fun oneSourceLineComputesAdditionalScopesOnceAcrossRulesAndConflictPasses() {
+        val first = record()
+        val second = record(start = 21)
+        val planner = planner(rule(), rule(id = "second", start = 21))
+        var lookups = 0
+        planner.prepare(sourceLookup = { CorrectionSourceLookup(listOf(location)) },
+            records = sequenceOf(first, second), validSource = { true },
+            targetScope = { pointScopes[it.target_ref] },
+            additionalScopes = { lookups++; listOf(CorrectionTargetScope(11L, 12L)) })
+        assertEquals(1, lookups)
+        assertTrue(planner.report(true).results.all { it.status == "scope_conflict" })
+    }
+
+    @Test
+    fun noMatchingSourceAvoidsReadingTheAutomaticCorpus() {
+        val planner = planner(rule())
+        planner.prepare(sourceLookup = { CorrectionSourceLookup(emptyList()) },
+            records = sequence { error("unmatched selectors must not decode artifacts") },
+            validSource = { error("no records") }, targetScope = { error("no records") })
+        assertEquals("stale", planner.report(true).results.single().status)
+    }
+
+    @Test
+    fun bulkSourceHashesUseExactlyTheExistingInputViewPolicy() {
+        val texts = listOf("עיין ברכות ב.", "(א) 😀 ברכות ב.", "<b>(א)</b> ברכות ב.",
+            "(א) <b " + io.github.kdroidfilter.seforimlibrary.common.linker.LinkerInputView.TUR_SEIF_ATTRIBUTE + ">[סעיף א]</b> ברכות ב.")
+        for (text in texts) {
+            val hashes = linkerSourceHashes("Sefaria", text, "טור", "טור א")
+            for (hash in hashes) assertTrue(linkerOffsetShift("Sefaria", text, hash, "טור", "טור א") != null)
+            assertTrue(linkerContentHash(text) in hashes)
+            assertTrue(linkerOffsetShift("Sefaria", text, "0".repeat(16), "טור", "טור א") == null)
+        }
+    }
+
 }

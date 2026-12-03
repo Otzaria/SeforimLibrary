@@ -77,9 +77,10 @@ decisions for other occurrences. An absent record is reported for review.
 
 ## How matching and refusal work
 
-The importer validates all registry entries before any link allocation. For each
-rule it resolves the exact BookKey and scans **all lines in that book**, including
-lines with no automatic record. The current hash, optional semantic/context refs
+The importer validates all registry entries before any link allocation. It groups
+selectors by exact BookKey and streams **all lines in each affected book once**,
+including lines with no automatic record. Accepted input-view hashes are computed
+once per line and shared by all selectors. The current hash, optional semantic/context refs
 and raw source interval must identify one valid source line. A line that moved
 can match even when no semantic ref exists, provided the hash match is unique.
 If two lines match, the old `line_index` does not break the tie. No nearest-line,
@@ -107,8 +108,17 @@ links, legacy hashless records that ordinary non-strict imports retain, records
 with no visible anchor, and other planned corrections. A corrected occurrence
 still requires its exact source hash. It repeats the check after refusals, because
 restoring an original target can expose another collision. Identical scopes on
-different source anchors remain allowed. The schema and the existing widest-range
-policy are unchanged.
+different source anchors remain allowed. Distinct raw spans that map to the same
+visible anchor start and target are also refused: SQLite's anchor key omits the
+end coordinate, so merging them could otherwise lose a reviewed or automatic span.
+Peer projections and deterministic Tur scopes are cached across conflict passes.
+The schema and the existing widest-range policy are unchanged.
+
+An empty registry does not scan sources or artifacts. If every selector is missing
+or stale, no extra artifact pass is needed either. Otherwise the preflight still
+streams the complete artifact payload once before ordinary import: directory and
+file names do not prove record BookKeys, and skipping unrelated-looking files
+would miss mixed-file peers and ambiguity. Only matched source lines are retained.
 
 Every refusal leaves that automatic record unchanged. The ordinary importer then
 handles it with its existing guards; a still-valid original target survives,
@@ -131,7 +141,7 @@ and whether it moved from the diagnostic hint.
 | `ambiguous` | Source identity or automatic occurrence is not unique. |
 | `conflict` | Multiple reviewed rules address the same source occurrence. |
 | `unresolved_target` | The complete replacement target/scope cannot be proved. |
-| `scope_conflict` | Sharing a target start with another scope would lose the reviewed scope or change another citation. |
+| `scope_conflict` | Sharing a target start with another scope or a visible anchor start with another raw span would lose reviewed data or change another citation. |
 
 `counts` and `needs_review` summarize all results. A report only declares success
 after the link/anchor batches, an exact check of the resulting SQLite link, anchor

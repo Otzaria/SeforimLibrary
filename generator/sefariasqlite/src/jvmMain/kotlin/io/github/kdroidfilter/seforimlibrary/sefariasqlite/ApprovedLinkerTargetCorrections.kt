@@ -139,6 +139,31 @@ internal data class CorrectionSourceLookup(
     val ambiguous: Boolean = false,
 )
 
+/** One streamed, rehydrated source line; hashes cover the existing accepted input views. */
+internal data class CorrectionSourceLine(
+    val location: CorrectionSourceLocation,
+    val semanticRef: String?,
+    val contextRef: String,
+    val hashes: Set<String>,
+)
+
+/** Match every selector for one book in one pass, retaining at most two identities each. */
+internal fun matchCorrectionSourceLines(
+    selectors: List<ApprovedLinkerCorrectionSource>,
+    lines: Sequence<CorrectionSourceLine>,
+): Map<ApprovedLinkerCorrectionSource, List<CorrectionSourceLocation>> {
+    val matches = selectors.distinct().associateWith { ArrayList<CorrectionSourceLocation>(2) }
+    val byHash = matches.keys.groupBy { it.source_hash }
+    for (line in lines) {
+        for (hash in line.hashes) for (selector in byHash[hash].orEmpty()) {
+            val found = matches.getValue(selector)
+            if (found.size < 2 && (selector.source_ref == null || selector.source_ref == line.semanticRef) &&
+                (selector.context_ref == null || selector.context_ref == line.contextRef)) found.add(line.location)
+        }
+    }
+    return matches
+}
+
 /** Scope identity is the actual validated DB start AND end; a point ends at itself. */
 internal data class CorrectionTargetScope(val firstLineId: Long, val lastLineId: Long)
 
@@ -197,12 +222,14 @@ internal class ApprovedLinkerTargetCorrections(private val loaded: LoadedLinkerC
     private val states = loaded.registry.corrections.map(::State)
     private val byRecord = HashMap<ArtifactRecord, State>()
     val isEmpty: Boolean get() = states.isEmpty()
+    val sourceSelectors: List<ApprovedLinkerCorrectionSource> get() = states.map { it.rule.source }
 
     fun prepare(
         sourceLookup: (ApprovedLinkerCorrectionSource) -> CorrectionSourceLookup,
         records: Sequence<ArtifactRecord>,
         validSource: (ArtifactRecord) -> Boolean,
         targetScope: (ArtifactRecord) -> CorrectionTargetScope?,
+        anchorStart: (ArtifactRecord) -> Int? = { null },
         additionalScopes: (CorrectionSourceLocation) -> List<CorrectionTargetScope> = { emptyList() },
         // An automatic record may contribute a range even if it has no visible
         // anchor. Keep its projected scope distinct from correction eligibility.
@@ -224,7 +251,7 @@ internal class ApprovedLinkerTargetCorrections(private val loaded: LoadedLinkerC
         val eligible = states.filter { it.location != null }
         val wantedLines = eligible.map { it.location!!.bookKey to it.location!!.lineIndex }.toSet()
         val rows = HashMap<Pair<ArtifactBookKey, Int>, MutableList<ArtifactRecord>>()
-        for (record in records) {
+        if (wantedLines.isNotEmpty()) for (record in records) {
             val key = record.book_key to record.line_index
             if (key in wantedLines) rows.getOrPut(key) { ArrayList() }.add(record)
         }
@@ -273,25 +300,44 @@ internal class ApprovedLinkerTargetCorrections(private val loaded: LoadedLinkerC
             }
         }
         for (state in states.filter { it.status == "pending" }) byRecord[checkNotNull(state.record)] = state
+        if (byRecord.isEmpty()) return
+        // Resolve immutable automatic projections once, rather than again on every
+        // conflict-cascade pass. Each source line also computes deterministic scopes once.
+        val automaticScopes = rows.values.asSequence().flatten().associateWith(automaticScope)
+        val anchorStarts = rows.values.asSequence().flatten().associateWith(anchorStart)
+        val extraScopes = byRecord.values.mapNotNull { it.location }.distinct().associateWith(additionalScopes)
         var changed: Boolean
         do {
             changed = false
-            val rejected = ArrayList<State>()
+            val rejected = LinkedHashMap<State, String>()
             for (state in byRecord.values) {
                 val location = checkNotNull(state.location)
                 val scope = checkNotNull(state.scope)
-                val peers = rows[location.bookKey to location.lineIndex].orEmpty().asSequence()
-                    .filter { it != state.record }
-                    .mapNotNull { peer ->
-                        byRecord[peer]?.scope ?: automaticScope(peer)
-                    } + additionalScopes(location).asSequence()
-                if (peers.any { it.firstLineId == scope.firstLineId && it.lastLineId != scope.lastLineId }) {
-                    rejected.add(state)
+                val original = checkNotNull(state.record)
+                for (peer in rows[location.bookKey to location.lineIndex].orEmpty()) {
+                    if (peer == original) continue
+                    val peerScope = byRecord[peer]?.scope ?: automaticScopes[peer] ?: continue
+                    if (peerScope.firstLineId != scope.firstLineId) continue
+                    if (peerScope.lastLineId != scope.lastLineId) {
+                        rejected[state] = "shared_link_start_has_another_scope"
+                        break
+                    }
+                    // SQLite shares an anchor by visible start, without charEnd in
+                    // its PK. Distinct raw spans must not silently absorb each other.
+                    val start = anchorStarts[original]
+                    if (start != null && start == anchorStarts[peer] &&
+                        (original.start != peer.start || original.end != peer.end)) {
+                        rejected[state] = "shared_anchor_start_has_another_span"
+                        break
+                    }
                 }
+                if (extraScopes[location].orEmpty().any {
+                    it.firstLineId == scope.firstLineId && it.lastLineId != scope.lastLineId
+                }) rejected[state] = "shared_link_start_has_another_scope"
             }
-            for (state in rejected) {
+            for ((state, reason) in rejected) {
                 state.status = "scope_conflict"
-                state.reason = "shared_link_start_has_another_scope"
+                state.reason = reason
                 byRecord.remove(state.record)
                 changed = true
             }

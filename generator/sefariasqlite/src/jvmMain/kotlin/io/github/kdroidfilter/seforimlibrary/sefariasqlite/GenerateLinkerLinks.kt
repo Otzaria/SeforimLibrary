@@ -22,6 +22,7 @@ import java.nio.file.Paths
 import java.security.MessageDigest
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.ResultSet
 import java.util.HexFormat
 
 /**
@@ -208,14 +209,14 @@ fun main(args: Array<String>) = runBlocking {
         val sourceLineSql = if (lineContentSplit) {
             """
             SELECT l.id, lc.content,
-                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title)), l.heRef
+                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title)), l.heRef, l.lineIndex
             FROM line l JOIN book b ON l.bookId = b.id JOIN line_content lc ON lc.id = l.id
             WHERE l.bookId = ? AND l.lineIndex = ?
             """.trimIndent()
         } else {
             """
             SELECT l.id, l.content,
-                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title)), l.heRef
+                   COALESCE(NULLIF(TRIM(l.heRef), ''), COALESCE(b.heRef, b.title)), l.heRef, l.lineIndex
             FROM line l JOIN book b ON l.bookId = b.id
             WHERE l.bookId = ? AND l.lineIndex = ?
             """.trimIndent()
@@ -239,46 +240,32 @@ fun main(args: Array<String>) = runBlocking {
         var cachedSourceBookId = Long.MIN_VALUE
         var cachedSourceLineIndex = Int.MIN_VALUE
         var cachedSourceLine: SourceLine? = null
+        fun readSourceLine(rs: ResultSet, bookId: Long): SourceLine {
+            var line = SourceLine(rs.getLong(1), rs.getString(2).orEmpty(), rs.getString(3).orEmpty(),
+                rs.getString(4)?.takeIf { it.isNotBlank() })
+            if (noteStatement != null) {
+                noteStatement.setLong(1, line.id)
+                val anchoredNotes = HashSet<Int>()
+                val notes = noteStatement.executeQuery().use { notes -> buildList {
+                    while (notes.next()) {
+                        if (linkerNoteHasMarker(notes.getObject(3))) anchoredNotes += size
+                        add(notes.getInt(1) to notes.getString(2).orEmpty())
+                    }
+                } }
+                if (notes.isNotEmpty()) line = line.copy(content = rehydrateLinkerLine(line.content, notes, anchoredNotes))
+            }
+            val markers = LinkerInputView.turSeifMarkers(line.content, includeLegacy = bookId == turBookId)
+            return if (markers.isEmpty()) line else line.copy(structuralMarkers = markers)
+        }
         fun sourceLineFor(bookId: Long, lineIndex: Int): SourceLine? {
             if (bookId != cachedSourceBookId || lineIndex != cachedSourceLineIndex) {
-                var found: SourceLine? = null
                 sourceLineStatement.setLong(1, bookId)
                 sourceLineStatement.setLong(2, lineIndex.toLong())
-                sourceLineStatement.executeQuery().use { rs ->
-                    if (rs.next()) {
-                        found = SourceLine(
-                            id = rs.getLong(1),
-                            content = rs.getString(2) ?: "",
-                            contextRef = rs.getString(3) ?: "",
-                            semanticRef = rs.getString(4)?.takeIf { it.isNotBlank() },
-                        )
-                    }
-                }
-                val line = found
-                if (line != null && noteStatement != null) {
-                    noteStatement.setLong(1, line.id)
-                    val anchoredNotes = HashSet<Int>()
-                    val notes = noteStatement.executeQuery().use { rs ->
-                        buildList {
-                            while (rs.next()) {
-                                if (linkerNoteHasMarker(rs.getObject(3))) anchoredNotes += size
-                                add(rs.getInt(1) to (rs.getString(2) ?: ""))
-                            }
-                        }
-                    }
-                    if (notes.isNotEmpty()) found = line.copy(content = rehydrateLinkerLine(line.content, notes, anchoredNotes))
-                }
-                // Cache marker ranges with the rehydrated line, rather than scanning the
-                // same long Tur segment once for every citation. Legacy bare bold labels
-                // are generated structure only in this exact source/book pair.
-                val markedLine = found
-                if (markedLine != null) {
-                    val markers = LinkerInputView.turSeifMarkers(markedLine.content, includeLegacy = bookId == turBookId)
-                    if (markers.isNotEmpty()) found = markedLine.copy(structuralMarkers = markers)
+                cachedSourceLine = sourceLineStatement.executeQuery().use { rs ->
+                    if (rs.next()) readSourceLine(rs, bookId) else null
                 }
                 cachedSourceBookId = bookId
                 cachedSourceLineIndex = lineIndex
-                cachedSourceLine = found
             }
             return cachedSourceLine
         }
@@ -467,33 +454,42 @@ fun main(args: Array<String>) = runBlocking {
                 countVisibleChars(line.content, end.toInt()) > countVisibleChars(line.content, start.toInt())
         }
 
+        val selectorsByBook = corrections.sourceSelectors.groupBy { it.book_key }
+        val sourceLookups = HashMap<ApprovedLinkerCorrectionSource, CorrectionSourceLookup>()
         fun correctionSourceLookup(selector: ApprovedLinkerCorrectionSource): CorrectionSourceLookup {
+            sourceLookups[selector]?.let { return it }
             val key = selector.book_key.source_name to selector.book_key.canonical_he_title
             val bookId = bookIdByKey[key] ?: return CorrectionSourceLookup(emptyList(), "source_book_missing")
             if (key in ambiguousBookKeys) return CorrectionSourceLookup(emptyList(), ambiguous = true)
-            val matches = ArrayList<CorrectionSourceLocation>(2)
-            // A line index is never a tie breaker, even when its value has not moved.
-            // Check ALL book lines, including identical paragraphs with no NER record.
-            sourceLineDb.prepareStatement("SELECT lineIndex FROM line WHERE bookId = ? ORDER BY lineIndex").use { statement ->
+            val selectors = selectorsByBook.getValue(selector.book_key)
+            // Stream all selectors for this book together. Do not restrict the scan
+            // to NER hits or use the diagnostic old line number to break ambiguity.
+            val sql = sourceLineSql.replace("WHERE l.bookId = ? AND l.lineIndex = ?", "WHERE l.bookId = ? ORDER BY l.lineIndex")
+            val matches = sourceLineDb.prepareStatement(sql).use { statement ->
                 statement.setLong(1, bookId)
                 statement.executeQuery().use { result ->
-                    while (result.next()) {
-                        val index = result.getInt(1)
-                        val line = sourceLineFor(bookId, index) ?: continue
-                        if (selector.source_ref != null && selector.source_ref != line.semanticRef) continue
-                        if (selector.context_ref != null && selector.context_ref != line.contextRef) continue
-                        if (linkerOffsetShift(key.first, line.content, selector.source_hash, key.second, line.contextRef) == null) continue
-                        matches.add(CorrectionSourceLocation(selector.book_key, index, line.id))
-                        if (matches.size == 2) break
-                    }
+                    matchCorrectionSourceLines(selectors, sequence {
+                        while (result.next()) {
+                            val line = readSourceLine(result, bookId)
+                            yield(CorrectionSourceLine(
+                                CorrectionSourceLocation(selector.book_key, result.getInt(5), line.id),
+                                line.semanticRef, line.contextRef,
+                                linkerSourceHashes(key.first, line.content, key.second, line.contextRef),
+                            ))
+                        }
+                    })
                 }
             }
-            if (matches.size != 1) return CorrectionSourceLookup(matches)
-            val selected = matches.single()
-            val probe = ArtifactRecord(selector.book_key, selected.lineIndex, selector.start, selector.end,
-                target_ref = "", source_hash = selector.source_hash)
-            if (!correctionSourceEligible(probe)) return CorrectionSourceLookup(emptyList(), "source_anchor_guard_rejected")
-            return CorrectionSourceLookup(matches)
+            for ((source, locations) in matches) {
+                val lookup = if (locations.size == 1) {
+                    val probe = ArtifactRecord(source.book_key, locations.single().lineIndex, source.start, source.end,
+                        target_ref = "", source_hash = source.source_hash)
+                    if (correctionSourceEligible(probe)) CorrectionSourceLookup(locations)
+                    else CorrectionSourceLookup(emptyList(), "source_anchor_guard_rejected")
+                } else CorrectionSourceLookup(locations)
+                sourceLookups[source] = lookup
+            }
+            return sourceLookups.getValue(selector)
         }
 
         fun correctionScope(
@@ -509,12 +505,14 @@ fun main(args: Array<String>) = runBlocking {
             return CorrectionTargetScope(target.lineId, target.endLineId ?: target.lineId)
         }
 
+        val correctionTurRefsByLine by lazy {
+            allRefs.asSequence().filter { stableBookKeyByPath[it.path] == ("Sefaria" to "טור") }
+                .groupBy { lineIdByRefKey[it.path to it.lineIndex] }
+        }
         fun deterministicTurScopes(location: CorrectionSourceLocation): List<CorrectionTargetScope> {
             if (location.bookKey != ArtifactBookKey("Sefaria", "טור") || turBookId == null) return emptyList()
-            val sourceEntries = allRefs.asSequence().filter {
-                stableBookKeyByPath[it.path] == ("Sefaria" to "טור") &&
-                    lineIdByRefKey[it.path to it.lineIndex] == location.lineId
-            }.distinctBy { canonicalCitation(it.ref) }.toList()
+            val sourceEntries = correctionTurRefsByLine[location.lineId].orEmpty()
+                .distinctBy { canonicalCitation(it.ref) }
             val entry = sourceEntries.singleOrNull() ?: return emptyList()
             val sourceMeta = lineMeta[location.lineId] ?: return emptyList()
             if (!targetIdentityMatches(entry, sourceMeta.bookId, sourceMeta.lineIndex, sourceMeta.heRef, turBookId) ||
@@ -543,6 +541,14 @@ fun main(args: Array<String>) = runBlocking {
             },
             validSource = { correctionSourceEligible(it) },
             targetScope = { correctionScope(it) },
+            anchorStart = { rec ->
+                if (!correctionSourceEligible(rec, requireSourceHash = false)) null else {
+                    val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
+                    val line = sourceLineFor(bookIdByKey.getValue(sourceKey), rec.line_index)!!
+                    val shift = linkerOffsetShift(sourceKey.first, line.content, rec.source_hash, sourceKey.second, line.contextRef)!!
+                    countVisibleChars(line.content, rec.start + shift)
+                }
+            },
             additionalScopes = ::deterministicTurScopes,
             // Legacy records without a hash still produce links in non-strict
             // imports. Include their scopes so a reviewed range cannot silently
@@ -890,6 +896,20 @@ internal fun linkerOffsetShift(
     // Historical records still hash the intact suffix; new records hash the completed line above.
     val suffix = content.substring(completedPrefix)
     return LinkerInputView.offsetShift(suffix) { linkerContentHash(it) == sourceHash }?.plus(completedPrefix)
+}
+
+/** Hash all accepted input views once for a streamed source-identity lookup. */
+internal fun linkerSourceHashes(
+    sourceName: String,
+    content: String,
+    bookTitle: String?,
+    contextRef: String?,
+): Set<String> = buildSet {
+    fun collect(text: String) {
+        LinkerInputView.offsetShift(text) { add(linkerContentHash(it)); false }
+    }
+    collect(content)
+    ketubotCompletionPrefixLength(sourceName, bookTitle, contextRef, content)?.let { collect(content.substring(it)) }
 }
 
 /**

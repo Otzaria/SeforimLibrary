@@ -375,6 +375,44 @@ class ApprovedLinkerCorrectionsIntegrationTest {
         }
     }
 
+    @Test
+    fun collidingVisibleAnchorStartsRefuseTheCorrectionInEitherArtifactOrder() {
+        // Raw spans differ, but <b> contributes no visible characters. SQLite's
+        // anchor key would merge these after both records acquire the same target.
+        val peer = record(target = precise, start = content.indexOf("<b>"))
+        for (records in listOf(listOf(peer, record()), listOf(record(), peer))) {
+            Fixture(records = records).use { f ->
+                assertNull(f.run(emptyList()))
+                val before = f.hits()
+                val ids = f.ids()
+                assertNull(f.run(listOf(rule())))
+                assertEquals(before, f.hits())
+                assertEquals(ids, f.ids())
+                assertTrue(f.report().import_completed)
+                val result = f.report().results.single()
+                assertEquals("scope_conflict", result.status)
+                assertEquals("shared_anchor_start_has_another_span", result.reason)
+            }
+        }
+    }
+
+    @Test
+    fun severalSelectorsInOneBookPreserveIndependentHashesRefsAndRelocation() {
+        val first = content + " ראשון"
+        val second = content + " שני"
+        Fixture(sources = listOf(SourceRow(0, first), SourceRow(9, second, "מקור, ב")),
+            records = listOf(record(text = first), record(index = 9, text = second))).use { f ->
+            val rules = listOf(
+                rule(source = rule().source.copy(source_hash = linkerContentHash(first))),
+                rule(id = "second", source = rule().source.copy(source_hash = linkerContentHash(second), source_ref = "מקור, ב")),
+            )
+            assertNull(f.run(rules))
+            assertEquals(listOf(0 to 2, 9 to 2), f.hits().map { it.sourceIndex to it.targetIndex })
+            assertEquals(listOf("applied", "applied"), f.report().results.map { it.status })
+            assertEquals(listOf(false, true), f.report().results.map { it.relocated })
+        }
+    }
+
     private data class SourceRow(val index: Int, val content: String, val heRef: String? = "מקור, א")
     private data class Hit(val sourceIndex: Int, val targetIndex: Int, val endIndex: Int, val start: Int, val end: Int)
 
