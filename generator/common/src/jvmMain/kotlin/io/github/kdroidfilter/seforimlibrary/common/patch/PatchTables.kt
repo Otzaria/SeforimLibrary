@@ -123,7 +123,7 @@ internal val PATCH_TABLES_IN_FK_ORDER: List<PatchTable> = listOf(
  * delta replaces it whole through its migrations (DROP, CREATE, INSERT), which every
  * released applier runs verbatim, so no schema bump strands older apps.
  */
-internal val SNAPSHOT_MIGRATION_TABLES: List<String> = listOf("book_alias_rule")
+internal val SNAPSHOT_MIGRATION_TABLES: List<String> = listOf("book_alias_rule", "alt_toc_entry_number")
 
 /** Tables schema 7 added; a 6 -> 7 delta creates them through its migrations. */
 internal val SCHEMA_7_TABLES: Set<String> =

@@ -275,10 +275,11 @@ changed. 0 means unknown.
 
 ### 1.6 Snapshot tables outside the contract
 
-`book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows) is listed in
-`SNAPSHOT_MIGRATION_TABLES`, not in the patch-table contract or the logical hash. When its
-`CREATE TABLE` or any row differs from prev, the patch's `migrations` replace it whole:
-`DROP TABLE IF EXISTS main."book_alias_rule"`, its `CREATE TABLE`, and `INSERT ... VALUES`
+`book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows) and
+`alt_toc_entry_number` (the chapter number of each top-level "Chapters" alt-TOC entry, a few
+thousand rows) are listed in `SNAPSHOT_MIGRATION_TABLES`, not in the patch-table contract or
+the logical hash. When a table's `CREATE TABLE` or any row differs from prev, the patch's
+`migrations` replace it whole: `DROP TABLE IF EXISTS main."<table>"`, its `CREATE TABLE`, and `INSERT ... VALUES`
 statements of up to 500 rows. Every released applier (Kotlin and Dart) runs migrations
 verbatim, so delta clients converge with full downloads without a schema bump, and an app
 that does not know the table keeps applying patches and ignores it. An unchanged table ships

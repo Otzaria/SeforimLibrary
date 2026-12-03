@@ -587,6 +587,13 @@ CREATE TABLE IF NOT EXISTS line_alt_toc (
 CREATE INDEX IF NOT EXISTS idx_line_alt_toc_entry ON line_alt_toc(altTocEntryId);
 CREATE INDEX IF NOT EXISTS idx_line_alt_toc_structure ON line_alt_toc(structureId);
 
+-- Chapter number of a top-level "Chapters" alt-TOC entry ("פרק ג" for a named chapter).
+-- No FK: deltas recreate it whole (SNAPSHOT_MIGRATION_TABLES), outside the patch hash.
+CREATE TABLE IF NOT EXISTS alt_toc_entry_number (
+    altTocEntryId INTEGER PRIMARY KEY NOT NULL,
+    number INTEGER NOT NULL
+);
+
 -- Book acronyms table: stores alternate names/abbreviations per book
 -- One row per (bookId, term) pair for efficient lookup
 CREATE TABLE IF NOT EXISTS book_acronym (

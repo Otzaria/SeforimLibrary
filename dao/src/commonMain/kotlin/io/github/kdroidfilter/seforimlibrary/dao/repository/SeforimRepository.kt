@@ -1562,6 +1562,16 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         database.altTocEntryQueriesQueries.updateHasChildren(if (hasChildren) 1 else 0, altTocEntryId)
     }
 
+    /** Records the 1-based chapter number of a top-level "Chapters" alt-TOC entry. */
+    suspend fun setAltTocEntryNumber(altTocEntryId: Long, number: Int) = withContext(Dispatchers.IO) {
+        database.altTocEntryNumberQueriesQueries.upsert(altTocEntryId, number.toLong())
+    }
+
+    /** The chapter number of an alt-TOC entry, or null when it has none. */
+    suspend fun getAltTocEntryNumber(altTocEntryId: Long): Int? = withContext(Dispatchers.IO) {
+        database.altTocEntryNumberQueriesQueries.numberOfEntry(altTocEntryId).executeAsOneOrNull()?.toInt()
+    }
+
     suspend fun updateAltTocEntryIsLastChild(altTocEntryId: Long, isLastChild: Boolean) = withContext(Dispatchers.IO) {
         database.altTocEntryQueriesQueries.updateIsLastChild(if (isLastChild) 1 else 0, altTocEntryId)
     }

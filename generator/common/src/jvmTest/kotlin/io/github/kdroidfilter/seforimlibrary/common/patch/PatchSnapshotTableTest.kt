@@ -10,7 +10,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * book_alias_rule rides deltas as a whole-table migration, outside the patch contract
+ * book_alias_rule and alt_toc_entry_number ride deltas as whole-table migrations, outside the patch contract
  * and the logical hash, so appliers that do not know the table still take the patch.
  */
 class PatchSnapshotTableTest {
@@ -63,7 +63,41 @@ class PatchSnapshotTableTest {
         }
     }
 
-    private fun db(name: String, rules: List<String>?): Path {
+    @Test
+    fun `chapter numbers a prev lacks ship whole and land verbatim`() {
+        val prev = db("prev.db", rules = null)
+        val next = db("next.db", rules = null, numbers = NUMBERS)
+        val patch = newPath("patch.db")
+
+        PatchDbProducer().produce(prev, next, patch, fromVersion = 1, toVersion = 2)
+
+        val migrations = migrationsOf(patch)
+        assertEquals("""DROP TABLE IF EXISTS main."alt_toc_entry_number"""", migrations.first())
+        assertTrue(migrations.any { it.startsWith("CREATE TABLE alt_toc_entry_number") }, "$migrations")
+        assertEquals(NUMBERS, numbersOf(applyTo(prev, patch)))
+        assertEquals(NUMBERS, numbersOf(applyTo(next, patch)))
+    }
+
+    @Test
+    fun `a changed chapter number replaces the table and unchanged numbers ship nothing`() {
+        val prev = db("prev.db", rules = null, numbers = NUMBERS)
+        val changed = NUMBERS.dropLast(1) + "(40, 4)"
+        val patch = newPath("patch.db")
+
+        PatchDbProducer().produce(prev, db("next.db", rules = null, numbers = changed), patch, fromVersion = 1, toVersion = 2)
+        assertEquals(changed, numbersOf(applyTo(prev, patch)))
+
+        val same = newPath("same.db")
+        PatchDbProducer().produce(prev, db("again.db", rules = null, numbers = NUMBERS), same, fromVersion = 1, toVersion = 2)
+        assertEquals(emptyList(), migrationsOf(same))
+    }
+
+    @Test
+    fun `chapter numbers are not part of the logical hash`() {
+        assertEquals(hash(db("without.db", rules = null)), hash(db("with.db", rules = null, numbers = NUMBERS)))
+    }
+
+    private fun db(name: String, rules: List<String>?, numbers: List<String>? = null): Path {
         val path = newPath(name)
         DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
             conn.createStatement().use { st ->
@@ -73,10 +107,23 @@ class PatchSnapshotTableTest {
                     st.executeUpdate(RULE_DDL)
                     st.executeUpdate("INSERT INTO book_alias_rule(id, kind, pattern, replacement) VALUES " + rules.joinToString(","))
                 }
+                if (numbers != null) {
+                    st.executeUpdate(NUMBER_DDL)
+                    st.executeUpdate("INSERT INTO alt_toc_entry_number(altTocEntryId, number) VALUES " + numbers.joinToString(","))
+                }
             }
         }
         return path
     }
+
+    private fun numbersOf(path: Path): List<String> =
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT altTocEntryId, number FROM alt_toc_entry_number ORDER BY altTocEntryId").use { rs ->
+                    buildList { while (rs.next()) add("(${rs.getLong(1)}, ${rs.getInt(2)})") }
+                }
+            }
+        }
 
     private fun applyTo(base: Path, patch: Path): Path {
         val target = tmp.newFolder().toPath().resolve("target.db")
@@ -127,6 +174,16 @@ class PatchSnapshotTableTest {
                 kind TEXT NOT NULL,
                 pattern TEXT NOT NULL,
                 replacement TEXT NOT NULL DEFAULT ''
+            )
+            """.trimIndent()
+
+        val NUMBERS = listOf("(10, 1)", "(25, 2)", "(40, 3)")
+
+        val NUMBER_DDL =
+            """
+            CREATE TABLE alt_toc_entry_number (
+                altTocEntryId INTEGER PRIMARY KEY NOT NULL,
+                number INTEGER NOT NULL
             )
             """.trimIndent()
 

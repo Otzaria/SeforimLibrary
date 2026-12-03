@@ -67,7 +67,8 @@ import kotlin.system.exitProcess
  * and the heading stays in the previous chapter with the lines it holds. When
  * the chapter's opening line ("פרק...") comes before that closing, the amud is
  * covered twice (ברכת הזבח: "חדושים", then "הגהות") and its heading opens it.
- * Chapters with no material are dropped.
+ * Chapters with no material are dropped; each written chapter keeps its base
+ * entry's number (alt_toc_entry_number), when the base has one.
  *
  * Under each chapter hang the book's own daf headings (text copied verbatim)
  * whose line is in [its anchor, the next chapter's anchor), with their
@@ -151,8 +152,8 @@ private fun resolveInheritChaptersBuildStatePath(dbPath: Path): Path {
     return if (explicit != null) Paths.get(explicit) else Paths.get("$dbPath.buildstate")
 }
 
-/** One base chapter: its name, base start line and start amud (null off-daf). */
-internal data class BaseChapter(val text: String, val lineIndex: Long, val amud: Int?)
+/** One base chapter: its name, base start line, start amud (null off-daf) and stored chapter number. */
+internal data class BaseChapter(val text: String, val lineIndex: Long, val amud: Int?, val number: Int? = null)
 
 internal data class ChaptersBase(
     val bookId: Long,
@@ -1063,17 +1064,20 @@ internal fun hasOwnChapterHeadings(headings: List<ChaptersHeading>, chapters: Li
 
 /** Pre-existing Chapters structures — minus those this stage wrote. */
 internal fun readChaptersBases(conn: Connection): Map<Long, ChaptersBase> {
-    data class Root(val bookId: Long, val bookTitle: String, val text: String, val lineIndex: Long, val isBaseBook: Boolean)
+    data class Root(
+        val bookId: Long, val bookTitle: String, val text: String, val lineIndex: Long, val isBaseBook: Boolean, val number: Int?,
+    )
 
     val roots = mutableListOf<Root>()
     conn.prepareStatement(
         """
-        SELECT s.bookId, b.title, t.text, l.lineIndex, b.isBaseBook
+        SELECT s.bookId, b.title, t.text, l.lineIndex, b.isBaseBook, n.number
         FROM alt_toc_structure s
         JOIN book b ON b.id = s.bookId
         JOIN alt_toc_entry e ON e.structureId = s.id AND e.parentId IS NULL
         JOIN tocText t ON t.id = e.textId
         JOIN line l ON l.id = e.lineId
+        LEFT JOIN alt_toc_entry_number n ON n.altTocEntryId = e.id
         WHERE s.key = ? AND (s.title IS NULL OR s.title <> ?)
         ORDER BY s.bookId, l.lineIndex, e.id
         """.trimIndent(),
@@ -1081,7 +1085,10 @@ internal fun readChaptersBases(conn: Connection): Map<Long, ChaptersBase> {
         st.setString(1, CHAPTERS_STRUCTURE_KEY)
         st.setString(2, INHERITED_CHAPTERS_TITLE_EN)
         st.executeQuery().use { rs ->
-            while (rs.next()) roots += Root(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4), rs.getBoolean(5))
+            while (rs.next()) {
+                val number = rs.getInt(6).takeUnless { rs.wasNull() }
+                roots += Root(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getLong(4), rs.getBoolean(5), number)
+            }
         }
     }
     val heRefAtOrAfter = conn.prepareStatement(
@@ -1093,7 +1100,7 @@ internal fun readChaptersBases(conn: Connection): Map<Long, ChaptersBase> {
                 st.setLong(1, bookId)
                 st.setLong(2, root.lineIndex)
                 val heRef = st.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
-                BaseChapter(root.text, root.lineIndex, parseHeRefAmud(heRef))
+                BaseChapter(root.text, root.lineIndex, parseHeRefAmud(heRef), root.number)
             }
             ChaptersBase(bookId, bookRoots.first().bookTitle, chapters, bookRoots.first().isBaseBook)
         }
@@ -1491,6 +1498,10 @@ internal fun synthesizeInheritedChapters(
             st.setString(2, INHERITED_CHAPTERS_TITLE_EN)
             st.executeUpdate()
         }
+        // Remove numbers whose entries were deleted by earlier alt-TOC stages.
+        conn.createStatement().use {
+            it.executeUpdate("DELETE FROM alt_toc_entry_number WHERE altTocEntryId NOT IN (SELECT id FROM alt_toc_entry)")
+        }
         conn.commit()
         InheritChaptersResult(snapshots.size, entries)
     } catch (failure: Throwable) {
@@ -1527,6 +1538,7 @@ private fun writeInheritedChapters(
         val lineIndex: Long,
         val hasChildren: Boolean,
         val isLastChild: Boolean,
+        val number: Int? = null,
     )
 
     var nextEntryId = maxId(conn, "alt_toc_entry")
@@ -1551,7 +1563,9 @@ private fun writeInheritedChapters(
         val path = altTocChildPath("", if (anchor.occurrence == 0) anchor.index + 1 else snapshot.chapterCount + ++laterRuns)
         val id = if (anchor.occurrence == 0) chapterIds[anchor.index] else entryId(path)
         val dafs = snapshot.dafs[i]
-        drawn += Pending(id, null, anchor.chapter.text, 0, anchor.lineIndex, dafs.isNotEmpty(), i == snapshot.anchors.lastIndex)
+        // The base's stored number, not the position: chapters with no material are dropped.
+        val number = anchor.chapter.number
+        drawn += Pending(id, null, anchor.chapter.text, 0, anchor.lineIndex, dafs.isNotEmpty(), i == snapshot.anchors.lastIndex, number)
         addDafs(dafs, id, path, 1)
     }
 
@@ -1606,6 +1620,14 @@ private fun writeInheritedChapters(
             st.setLong(6, lineIdByIndex.getValue(entry.lineIndex))
             st.setInt(7, if (entry.isLastChild) 1 else 0)
             st.setInt(8, if (entry.hasChildren) 1 else 0)
+            st.addBatch()
+        }
+        st.executeBatch()
+    }
+    conn.prepareStatement("INSERT OR REPLACE INTO alt_toc_entry_number (altTocEntryId, number) VALUES (?, ?)").use { st ->
+        for (entry in pending) {
+            st.setLong(1, entry.id)
+            st.setInt(2, entry.number ?: continue)
             st.addBatch()
         }
         st.executeBatch()

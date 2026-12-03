@@ -1,0 +1,8 @@
+-- Queries for chapter numbers of alt-TOC entries (alt_toc_entry_number, see Database.sq)
+
+upsert:
+INSERT OR REPLACE INTO alt_toc_entry_number (altTocEntryId, number)
+VALUES (?, ?);
+
+numberOfEntry:
+SELECT number FROM alt_toc_entry_number WHERE altTocEntryId = ?;

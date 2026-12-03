@@ -48,6 +48,11 @@ kotlin {
     }
 }
 
+// The inherited-chapter regression runs the release QA against its generated DB.
+tasks.named("jvmTest") {
+    inputs.files(rootProject.file("scripts/qa/check10_alt_toc_numbers.py"), rootProject.file("scripts/qa/common.py"))
+}
+
 tasks.register<JavaExec>("refreshManualLinks") {
     group = "application"
     description = "Refresh manual Otzaria link indices from stable Sefaria refs."

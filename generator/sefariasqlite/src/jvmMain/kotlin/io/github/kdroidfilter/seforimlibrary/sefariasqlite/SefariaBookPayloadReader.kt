@@ -586,7 +586,8 @@ internal class SefariaBookPayloadReader(
             startingAddress = startingAddress,
             offset = offset,
             children = children,
-            referenceableAlone = referenceableAlone
+            referenceableAlone = referenceableAlone,
+            numericEquivalent = obj["numeric_equivalent"]?.jsonPrimitive?.intOrNullSafe(),
         )
     }
 
