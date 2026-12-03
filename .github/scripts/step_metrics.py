@@ -139,9 +139,14 @@ def gc_summary(path: Path) -> dict:
 
 
 def append_record(record: dict) -> None:
-    path = records_path()
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write(json.dumps(record, sort_keys=True) + "\n")
+    # One O_APPEND write per record: a background run and a step may append at once.
+    data = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(records_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        if os.write(fd, data) != len(data):
+            raise OSError("short write")
+    finally:
+        os.close(fd)
 
 
 def run(name: str, kind: str, jvm: bool, command: list) -> int:
