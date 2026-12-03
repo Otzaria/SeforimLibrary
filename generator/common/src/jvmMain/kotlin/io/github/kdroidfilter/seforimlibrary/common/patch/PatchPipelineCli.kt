@@ -134,26 +134,19 @@ fun main(args: Array<String>) {
         // exactly across the v13→v14/v14→v15 verifications. HARD gate: a
         // patch that does not reproduce the target byte-for-logical-byte is
         // a broken distribution artifact and must never ship with a warning.
-        PatchApplier(logger).apply(
+        // The per-table hashes ship in the manifest and drive the client's
+        // partial verification, so apply gates them before commit too.
+        val applied = PatchApplier(logger).apply(
             conn = conn,
             patchDb = outPath,
             expectedToContentHash = newHash,
             expectedToSchemaVersion = toSchemaVersion,
+            expectedToTableContentHashes = newReport.tableHashes,
         )
-        val appliedReport = LogicalContentHasher.forSchemaVersion(toSchemaVersion).computeReport(conn)
-        val appliedHash = appliedReport.wholeHash
-        check(appliedHash == newHash) {
-            "Patch verification FAILED: applied=$appliedHash expected=$newHash — " +
+        val appliedReport = checkNotNull(applied.verifiedReport) { "apply returned no verified report" }
+        check(appliedReport == newReport) {
+            "Patch verification FAILED: applied=${appliedReport.wholeHash} expected=$newHash — " +
                 "inspect with diagnoseHashMismatch; refusing to publish this patch."
-        }
-        // The per-table hashes ship in the manifest and drive the client's
-        // partial verification, so they are gated as hard as the whole hash.
-        val divergent = newReport.tableHashes.keys.filter {
-            appliedReport.tableHashes[it] != newReport.tableHashes[it]
-        }
-        check(divergent.isEmpty()) {
-            "Patch verification FAILED: per-table hashes diverge for ${divergent.joinToString(", ")} — " +
-                "refusing to publish this patch."
         }
         logger.i { "✅ Patch apply verified: target hash matches new ($newHash)" }
     }
