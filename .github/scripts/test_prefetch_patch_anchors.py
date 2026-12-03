@@ -1288,13 +1288,15 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
         ).replace("\r\n", "\n")
 
     def run_fan(self, publish_v25_asset=True, this_schema=5, anchor_provenance_schema=None,
-                anchor_schema=5):
+                anchor_schema=5, target_report=True, offsets="1 2", parallelism="2",
+                seconds=None, fail_versions=(), report_fails=False):
         import tempfile
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "assets" / "v26-x").mkdir(parents=True)
-            (root / "assets" / "v25-x").mkdir(parents=True)
+            versions = [27 - int(o) for o in offsets.split()]
+            for v in versions:
+                (root / "assets" / f"v{v}-x").mkdir(parents=True)
             # Anchors whose build_provenance.json states their db schema.
             for tag, schema in (anchor_provenance_schema or {}).items():
                 write(
@@ -1326,18 +1328,19 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                   "#!/bin/sh\nexit 0\n", executable=True)
             _mkparents(root / "build" / "seforim.db").write_bytes(b"db" * 512)
             (root / "build" / "seforim.db.buildstate.zst").write_bytes(b"bs" * 512)
-            write(root / "prior-versions.tsv", "26\tv26-x\n25\tv25-x\n")
+            write(root / "prior-versions.tsv", "".join(f"{v}\tv{v}-x\n" for v in versions))
             # Anchors at schema >= 6 publish only their schema-named full DB.
             anchor_asset = "seforim.db.zst" if anchor_schema < 6 else f"seforim-schema{anchor_schema}.db.zst"
-            (root / "assets" / "v26-x" / anchor_asset).write_bytes(b"v26" * 4096)
-            if publish_v25_asset:
-                (root / "assets" / "v25-x" / anchor_asset).write_bytes(b"v25" * 4096)
+            for v in versions:
+                if v != 25 or publish_v25_asset:
+                    (root / "assets" / f"v{v}-x" / anchor_asset).write_bytes(b"v%d" % v * 4096)
             write(
                 _mkparents(root / "generator" / "common" / "build"
                            / "patch-pipeline-launcher.properties"),
                 "mainClass=io.example.PatchPipelineCli\n"
                 "barrierMainClass=io.example.SchemaBarrierCli\n"
-                "jvmArgs=-Xmx1g\nclasspath=/stub/cp\njavaVersion=25\n",
+                + ("targetReportMainClass=io.example.TargetHashReportCli\n" if target_report else "")
+                + "jvmArgs=-Xmx1g\nclasspath=/stub/cp\njavaVersion=25\n",
             )
             write(root / "bin" / "gh", STUB_GH, executable=True)
             write(root / "bin" / "python3", STUB_PYTHON3, executable=True)
@@ -1367,6 +1370,7 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                   -XshowSettings:properties)
                     echo "    java.specification.version = 25" >&2; exit 0 ;;
                 esac
+                echo "$*" >> "$JAVA_LOG"
                 out=""; from=""
                 for a in "$@"; do
                   case "$a" in
@@ -1375,6 +1379,12 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                   esac
                 done
                 for a in "$@"; do
+                  if [ "$a" = io.example.TargetHashReportCli ]; then
+                    [ -z "${STUB_REPORT_FAILS:-}" ] || exit 9
+                    echo '{"format": 1}' > "$out"
+                    echo "Info: (TargetHashReportCli) Target report written to $out"
+                    exit 0
+                  fi
                   if [ "$a" = io.example.SchemaBarrierCli ]; then
                     echo barrier > "$out.zst"
                     echo '{"fullRebase": true}' > "$out.zst.manifest.json"
@@ -1382,12 +1392,18 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                   fi
                 done
                 echo "Info: (PatchPipelineCli) Producing patch v${from} -> v27"
+                echo "+$from" >> "$EVENT_LOG"
                 secs=${STUB_PRODUCE_SECONDS:-4}
                 if [ "$from" = "${STUB_FAST_VERSION:-}" ]; then
                   secs=1
                   echo "Info: (PatchPipelineCli) Table 'line_dh': prev lacks [dhDisplay] - emitting ADD COLUMN migration(s) and shipping a full snapshot (synthesised NOT NULL default)"
                 fi
+                eval "secs=\${STUB_SECONDS_$from:-$secs}"
                 sleep "$secs"
+                echo "-$from" >> "$EVENT_LOG"
+                case " ${STUB_FAIL_VERSIONS:-} " in *" $from "*)
+                  echo "Error: (PatchPipelineCli) stub failure for v$from"; exit 7 ;;
+                esac
                 : > "$out"
                 head -c 200000 /dev/zero | tr '\0' 'z' > "$out.zst"
                 echo "Info: (PatchPipelineCli) Patch apply verified: target hash matches new (deadbeef)"
@@ -1407,9 +1423,9 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                 GITHUB_RUN_ATTEMPT="1",
                 GITHUB_REPOSITORY="Otzaria/SeforimLibrary",
                 GITHUB_WORKSPACE=str(root),
-                PATCH_OFFSETS="1 2",
+                PATCH_OFFSETS=offsets,
                 ZSTD_LEVEL="19",
-                PATCH_FAN_PARALLELISM="2",
+                PATCH_FAN_PARALLELISM=parallelism,
                 PATCH_FAN_HEARTBEAT_SECONDS="1",
                 STUB_PRODUCE_SECONDS="4",
                 STUB_FAST_VERSION="26",
@@ -1422,6 +1438,11 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                 STUB_THIS_SCHEMA=str(this_schema),
                 STUB_ANCHOR_SCHEMA=str(anchor_schema),
                 DOWNLOAD_LOG=str(root / "downloads.log"),
+                JAVA_LOG=str(root / "java.log"),
+                EVENT_LOG=str(root / "events.log"),
+                STUB_FAIL_VERSIONS=" ".join(str(v) for v in fail_versions),
+                STUB_REPORT_FAILS="1" if report_fails else "",
+                **{f"STUB_SECONDS_{v}": str(s) for v, s in (seconds or {}).items()},
             )
             result = subprocess.run(
                 [self.bash, "step.sh"], cwd=root, env=env,
@@ -1429,6 +1450,9 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
             )
             log = root / "downloads.log"
             result.downloads = log.read_text(encoding="utf-8").split() if log.exists() else []
+            result.java = _lines(root / "java.log")
+            result.events = _lines(root / "events.log")
+            result.runner_temp = sorted(p.name for p in (root / "runner-temp").iterdir())
             return result
 
     def test_the_fan_narrates_every_anchor_from_start_to_end(self):
@@ -1477,6 +1501,37 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
         self.assertNotIn(
             "still producing", out.split("=== Final patch artefacts ===")[1]
         )
+
+    def test_the_target_is_hashed_once_and_every_anchor_reads_that_report(self):
+        result = self.run_fan()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-2000:])
+        reports = [line for line in result.java if "io.example.TargetHashReportCli" in line]
+        self.assertEqual(len(reports), 1, result.java)
+        out = re.search(r"-Dout=(\S+)", reports[0]).group(1)
+        self.assertEqual(Path(out).name, "patch-fan-target-report-99-1.json")
+        self.assertIn("-DnewDb=", reports[0])
+        anchors = [line for line in result.java if "io.example.PatchPipelineCli" in line]
+        self.assertEqual(len(anchors), 2, result.java)
+        for line in anchors:
+            self.assertIn(f"-DtargetReport={out} ", line)
+        # Hashed before any anchor runs, and gone with the attempt.
+        self.assertLess(result.java.index(reports[0]), result.java.index(anchors[0]))
+        self.assertNotIn(Path(out).name, result.runner_temp)
+
+    def test_a_payload_without_the_report_cli_still_hashes_per_anchor(self):
+        result = self.run_fan(target_report=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-2000:])
+        self.assertIn("no target-report launcher in this payload", result.stdout)
+        self.assertFalse(any("TargetHashReportCli" in line for line in result.java), result.java)
+        self.assertFalse(any("-DtargetReport" in line for line in result.java), result.java)
+
+    def test_a_failed_target_report_fails_the_fan_before_any_anchor(self):
+        result = self.run_fan(report_fails=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("::error::patch fan: hashing the target DB for the shared report failed (exit 9)",
+                      result.stdout)
+        self.assertFalse(any("io.example.PatchPipelineCli" in line for line in result.java), result.java)
+        self.assertEqual([n for n in result.runner_temp if "target-report" in n], [])
 
     def test_a_missing_release_asset_is_named_in_the_failure(self):
         result = self.run_fan(publish_v25_asset=False)
@@ -1531,6 +1586,10 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
         self.assertNotIn("is unsupported — skip anchor", out)
         self.assertRegex(out, r"anchor 2/2 v25-x \(offset 2, v25 → v27\) done in \d+s: "
                               r"patch-v25-v27\.db\.zst \S+, verify=ok")
+
+
+def _lines(path):
+    return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
 
 
 def _mkparents(path):

@@ -53,6 +53,8 @@ fun main(args: Array<String>) {
     // the DB itself; hard-fail if neither is available (no silent default).
     val fromSchemaVersion = resolveSchemaVersion(prevPath, "fromSchemaVersion")
     val toSchemaVersion = resolveSchemaVersion(newPath, "toSchemaVersion")
+    // A patch fan hashes its target once (TargetHashReportCli); without one, hash it here.
+    val targetReport = System.getProperty("targetReport")?.let { TargetHashReport.read(Paths.get(it)) }
 
     logger.i { "Producing patch $prev → $new at $out (v$from → v$to, schema $fromSchemaVersion → $toSchemaVersion)" }
     // Marker consumed by the Gradle task / release workflow — clear any
@@ -122,8 +124,14 @@ fun main(args: Array<String>) {
     // Verify apply: copy prev, apply patch, hash, compare with hash(new).
     val target = outPath.resolveSibling("verify-${outPath.fileName}")
     Files.copy(prevPath, target, StandardCopyOption.REPLACE_EXISTING)
-    val newReport = DriverManager.getConnection("jdbc:sqlite:${newPath.toAbsolutePath()}").use {
-        LogicalContentHasher.forSchemaVersion(toSchemaVersion).computeReport(it)
+    val newReport = if (targetReport != null) {
+        targetReport.reportFor(newPath, toSchemaVersion).also {
+            logger.i { "Target hash from the shared report (DB sha256 ${targetReport.fileSha256} confirmed)" }
+        }
+    } else {
+        DriverManager.getConnection("jdbc:sqlite:${newPath.toAbsolutePath()}").use {
+            LogicalContentHasher.forSchemaVersion(toSchemaVersion).computeReport(it)
+        }
     }
     val newHash = newReport.wholeHash
     DriverManager.getConnection("jdbc:sqlite:${target.toAbsolutePath()}").use { conn ->

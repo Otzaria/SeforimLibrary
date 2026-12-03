@@ -2189,6 +2189,8 @@ jobs:
           # fan is left without counting `starting anchor` lines by hand.
           ANCHOR_TOTAL=$(awk -F'\t' '$1 == "ANCHOR"' "$ANCHORS" | wc -l | tr -d ' ')
           ANCHOR_INDEX=0
+          # Hash build/seforim.db once for every anchor (#183 T21); nothing writes it from here on.
+          if [ "$ANCHOR_TOTAL" -gt 0 ]; then compute_target_report || exit 1; fi
 
           # Drive the anchors FAN_PARALLELISM at a time. Each batch's logs are
           # printed in offset order once the whole batch is done, so the step's
@@ -2237,6 +2239,7 @@ jobs:
           if [ "$FAN_FAILURE" -eq 0 ]; then
             drain_batch || FAN_FAILURE=$?
           fi
+          [ -z "$TARGET_REPORT" ] || rm -f "$TARGET_REPORT"
           if [ "$FAN_FAILURE" -ne 0 ]; then
             echo "::error::patch fan: an anchor failed (exit $FAN_FAILURE) — see its log above"
             exit "$FAN_FAILURE"

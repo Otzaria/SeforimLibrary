@@ -102,6 +102,33 @@ record_skip() {  # <oversized|structural> <target-version> <reason>
   printf 'anchor v%s: %s\n' "$2" "$3" > "$SKIP_DIR/v$2.$1"
 }
 
+# #183 T21: the target's logical hash report, computed once per fan after the
+# DB's last writer and read (never written) by every anchor's CLI, which still
+# refuses it unless build/seforim.db is byte-for-byte the file it describes. A
+# payload commit without TargetHashReportCli leaves it empty: each anchor then
+# hashes the target itself, as before.
+TARGET_REPORT=""
+compute_target_report() {
+  local main out rc=0
+  main=$(sed -n 's/^targetReportMainClass=//p' \
+    generator/common/build/patch-pipeline-launcher.properties 2>/dev/null || true)
+  if [ -z "$PATCH_MAIN_CLASS" ] || [ -z "$main" ]; then
+    echo "no target-report launcher in this payload — every anchor hashes the target itself"
+    return 0
+  fi
+  out="$RUNNER_TEMP/patch-fan-target-report-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+  rm -f "$out"
+  java $PATCH_JVM_ARGS -cp "$PATCH_CLASSPATH" \
+    -DnewDb="$PWD/build/seforim.db" -Dout="$out" "$main" || rc=$?
+  if [ "$rc" -ne 0 ] || [ ! -s "$out" ]; then
+    echo "::error::patch fan: hashing the target DB for the shared report failed (exit $rc)"
+    rm -f "$out"
+    return 1
+  fi
+  chmod a-w "$out"
+  TARGET_REPORT="$out"
+}
+
 # One anchor, start to finish: pre-check, reconstitute, produce,
 # verify, clean up. Every path it touches is scoped to its own offset
 # so two of these can run side by side, it writes to its own log, and
@@ -298,11 +325,13 @@ produce_anchor() {  # <offset> <target-version> <tag>
     # the -D system properties the task sets on the fork. ZSTD_LEVEL
     # reaches the CLI through the step env either way. Keeping Gradle
     # out of the loop is what lets two of these run at once.
+    # TARGET_REPORT: the fan's one hash of build/seforim.db (compute_target_report).
     java $PATCH_JVM_ARGS -cp "$PATCH_CLASSPATH" \
       -DprevDb=$PWD/$PREV_DB \
       -DnewDb=$PWD/build/seforim.db \
       -Dout=$PATCH_OUT \
       -DfromVersion=$TARGET_VER -DtoVersion=$THIS_VER \
+      ${TARGET_REPORT:+"-DtargetReport=$TARGET_REPORT"} \
       "$PATCH_MAIN_CLASS" || PRODUCE_RC=$?
   else
     "${GRADLE:?no Gradle toolchain selected}" :generator-common:producePatchAndVerify \
@@ -310,6 +339,7 @@ produce_anchor() {  # <offset> <target-version> <tag>
       -PnewDb=$PWD/build/seforim.db \
       -Pout=$PATCH_OUT \
       -PfromVersion=$TARGET_VER -PtoVersion=$THIS_VER \
+      ${TARGET_REPORT:+"-PtargetReport=$TARGET_REPORT"} \
       --no-daemon --stacktrace || PRODUCE_RC=$?
   fi
   # The Gradle task maps the CLI's exit 3 onto a warning and a
