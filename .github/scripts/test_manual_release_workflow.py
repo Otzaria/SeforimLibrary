@@ -1364,13 +1364,11 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
 
         # The publish step still uploads the rest and re-verifies everything by
         # name+size+digest against the staged bytes.
-        self.assertIn(
-            'for asset_path in release-staging/*; do upload_asset "$asset_path"; done',
-            publish,
-        )
+        self.assertIn('for asset_path in release-staging/*; do\n            upload_asset "$asset_path" "$(python3 .pipeline-control/.github/scripts/release_descriptors.py sha256 "$DESCRIPTORS" "${asset_path##*/}")"\n          done', publish)
         self.assertIn("verify_remote", publish)
         self.assertIn(
-            "remote release descriptors do not exactly match staged bytes", publish
+            "remote release descriptors do not exactly match staged bytes",
+            (SCRIPTS_DIR / "release_descriptors.py").read_text(encoding="utf-8"),
         )
 
     # A gh stand-in on PATH for the early uploader, which runs in its own bash.
@@ -2171,7 +2169,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                     )
 
         # The staged provenance is v7 and records both pins; the validator accepts it.
-        provenance = stage.split("python3 - \"$STAGE\" \"$MANUAL_LINKS_LINEAGE\" build/db_schema.json <<'PY'\n", 1)[1]
+        provenance = stage.split(
+            "python3 - \"$STAGE\" \"$MANUAL_LINKS_LINEAGE\" build/db_schema.json \"$DESCRIPTORS\" <<'PY'\n", 1)[1]
         provenance = textwrap.dedent(provenance.split("\n          PY\n", 1)[0])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2202,8 +2201,11 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 "ALLOCATOR_SEED_ASSET": "seforim.db.buildstate.zst", "ALLOCATOR_SEED_SHA256": "8" * 64,
                 "PRIVATE_REPO": "",
             }
-            subprocess.run([sys.executable, str(root / "stage.py"), str(stage_dir), str(lineage), str(schema)],
-                           env={**os.environ, **env}, check=True)
+            descriptors = root / "descriptors.json"
+            subprocess.run([sys.executable, str(SCRIPTS_DIR / "release_descriptors.py"), "freeze",
+                            str(stage_dir), str(descriptors)], check=True)
+            subprocess.run([sys.executable, str(root / "stage.py"), str(stage_dir), str(lineage), str(schema),
+                            str(descriptors)], env={**os.environ, **env}, check=True)
             check = subprocess.run([sys.executable, str(VALIDATOR), str(stage_dir / "build_provenance.json")],
                                    capture_output=True, text=True)
             self.assertEqual(check.returncode, 0, check.stderr)
@@ -2211,6 +2213,71 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             self.assertEqual(value["schema_version"], 7)
             self.assertEqual(value["acronymizer"], {"tag": "20261203", "asset": "acronymizer.db", "sha256": "9" * 64})
             self.assertEqual(value["allocator_seed"]["sha256"], "8" * 64)
+            # Exactly the asset list the per-file hashing used to produce.
+            import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+            self.assertEqual(value["assets"], [
+                {"name": p.name, "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for p in sorted(stage_dir.iterdir(), key=lambda p: p.name.encode()) if p.name != "build_provenance.json"
+            ])
+
+    def test_staged_assets_are_hashed_once_and_proven_unchanged(self):
+        tool = SCRIPTS_DIR / "release_descriptors.py"
+        stage = self.step("Stage release assets")
+        publish = self.step("Create draft, verify every uploaded asset, then publish")
+        result = self.workflow.split("\n  reuse-result:\n", 1)[0].split(
+            "      - name: Write exact child result\n", 1)[1].split("\n      - ", 1)[0]
+        for body in (stage, publish, result):
+            self.assertNotIn("def file_sha256", body)
+        self.assertLess(stage.index("release_descriptors.py freeze"), stage.index('python3 - "$STAGE"'))
+        self.assertLess(stage.index("validate_build_provenance.py"),
+                        stage.index('release_descriptors.py add "$STAGE" "$DESCRIPTORS" build_provenance.json'))
+        # Checked before the first upload, after the last verification, and
+        # before the child result names the published set.
+        self.assertLess(publish.index("release_descriptors.py check release-staging"),
+                        publish.index('upload_asset "$asset_path"'))
+        self.assertLess(publish.index("for _ in $(seq 1 12)"),
+                        publish.rindex("release_descriptors.py check release-staging"))
+        self.assertLess(publish.rindex("release_descriptors.py check release-staging"),
+                        publish.index("--draft=false"))
+        self.assertIn("release_descriptors.py check release-staging release-staging.descriptors.json", result)
+        verify = publish.split("verify_remote() {", 1)[1].split("}", 1)[0]
+        self.assertIn('release_descriptors.py verify-remote "$DESCRIPTORS"', verify)
+
+        def run(*args):
+            return subprocess.run([sys.executable, str(tool), *map(str, args)], capture_output=True, text=True)
+
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_dir = root / "stage"
+            stage_dir.mkdir()
+            for name, data in (("seforim-schema7.db.zst.part-000", b"a" * 4096), ("library_stats.json", b"{}\n")):
+                (stage_dir / name).write_bytes(data)
+            desc = root / "descriptors.json"
+            self.assertEqual(run("freeze", stage_dir, desc).returncode, 0)
+            (stage_dir / "build_provenance.json").write_bytes(b"{}\n")
+            self.assertEqual(run("add", stage_dir, desc, "build_provenance.json").returncode, 0)
+            self.assertEqual(run("check", stage_dir, desc).returncode, 0, run("check", stage_dir, desc).stderr)
+            sha = run("sha256", desc, "library_stats.json")
+            self.assertEqual(sha.stdout.strip(), hashlib.sha256(b"{}\n").hexdigest())
+            remote = root / "remote.json"
+            assets = [{"name": p.name, "size": p.stat().st_size,
+                       "digest": "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()} for p in stage_dir.iterdir()]
+            remote.write_text(json.dumps({"assets": assets}))
+            self.assertEqual(run("verify-remote", desc, remote).returncode, 0)
+            for broken in (assets[:-1], assets + [dict(assets[0], name="foreign.bin")],
+                           [dict(assets[0], digest=None)] + assets[1:], assets + [assets[0]]):
+                remote.write_text(json.dumps({"assets": broken}))
+                self.assertNotEqual(run("verify-remote", desc, remote).returncode, 0, broken)
+            # A same-size rewrite after the freeze is caught without hashing.
+            os.utime(stage_dir / "library_stats.json", ns=(1, 1))
+            (stage_dir / "library_stats.json").write_bytes(b"[]\n")
+            changed = run("check", stage_dir, desc)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn("library_stats.json changed after its assets were frozen", changed.stderr)
+            self.assertEqual(run("sha256", desc, "missing.bin").returncode, 1)
+            (stage_dir / "extra.bin").write_bytes(b"x")
+            self.assertIn("added ['extra.bin']", run("check", stage_dir, desc).stderr)
 
     def test_the_allocator_seed_is_digest_verified_before_it_is_recorded(self):
         seed = self.step("Seed allocator from offset-1 release")
@@ -2623,11 +2690,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             '${RELEASE_UPLOAD_BYTES} bytes, ${RELEASE_UPLOAD_SECONDS}s"',
             machinery,
         )
-        self.assertIn(
-            'for asset_path in release-staging/*; do upload_asset "$asset_path"; done\n'
-            "          release_upload_summary",
-            publish,
-        )
+        self.assertIn('for asset_path in release-staging/*; do\n            upload_asset "$asset_path" "$(python3 .pipeline-control/.github/scripts/release_descriptors.py sha256 "$DESCRIPTORS" "${asset_path##*/}")"\n          done\n          release_upload_summary', publish)
         self.assertIn("release_upload_summary", uploader)
         # The early uploader must not restate what upload_asset already printed.
         self.assertNotIn("early upload ${path##*/}", uploader)

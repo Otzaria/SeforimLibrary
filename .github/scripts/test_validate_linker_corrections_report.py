@@ -253,7 +253,10 @@ class CorrectionsReleaseContractTest(unittest.TestCase):
                         phase2.index("validate_linker_corrections_report.py"))
         self.assertIn('build/linker-corrections-report.json "$CORRECTIONS"', phase2)
         self.assertIn('cp build/linker-corrections-report.json "$STAGE/"', stage)
-        self.assertIn('"sha256": file_sha256(path)', stage)
+        # Hashed with every staged asset when the stage is frozen (T31).
+        self.assertLess(stage.index('cp build/linker-corrections-report.json "$STAGE/"'),
+                        stage.index('release_descriptors.py freeze "$STAGE" "$DESCRIPTORS"'))
+        self.assertIn('"sha256": item["sha256"]', stage)
         failed = self.step("Retain correction diagnostics after a failed import")
         self.assertIn("if: failure()", failed)
         self.assertIn("cat build/linker-corrections-report.json", failed)

@@ -149,7 +149,7 @@ class StepMetricsTest(unittest.TestCase):
         for name, flags in (("generate-db", "--jvm"), ("dump-lines-snapshot", "--jvm"),
                             ("phase2-linker-links", "--jvm"), ("compact-db", "--jvm"),
                             ("compress-lines-snapshot", ""), ("qa-full-db", ""), ("compress-full-db", ""),
-                            ("stage-provenance", ""), ("relink-child-wait", "--kind wait"),
+                            ("stage-freeze-descriptors", ""), ("relink-child-wait", "--kind wait"),
                             ("early-upload-wait", "--kind wait"), ("upload-lines-snapshot", "--kind network")):
             self.assertIn(f"{run} --name {name} {flags}".rstrip() + " --", workflow, name)
         self.assertIn("step_metrics.py end --name publish-upload --kind network", workflow)

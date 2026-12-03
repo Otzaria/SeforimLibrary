@@ -288,12 +288,13 @@ file_size_bytes() {
 }
 
 # Upload one asset. If an upload response is lost, reconcile by exact
-# name+size+digest and continue. Never use --clobber.
+# name+size+digest and continue. Never use --clobber. A caller holding the
+# asset's frozen sha256 (release_descriptors.py) passes it instead of a re-hash.
 upload_asset() {
-  local asset_path="$1" expected_size expected_digest state attempt
+  local asset_path="$1" expected_size expected_digest="${2:-}" state attempt
   local name="${asset_path##*/}" started="$SECONDS"
   expected_size=$(file_size_bytes "$asset_path")
-  expected_digest=$(sha256sum "$asset_path" | cut -d ' ' -f1)
+  [ -n "$expected_digest" ] || expected_digest=$(sha256sum "$asset_path" | cut -d ' ' -f1)
   state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || return 1
   case "$state" in
     exact) _release_upload_note reused "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;

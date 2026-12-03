@@ -2456,11 +2456,16 @@ jobs:
             exit 1
           fi
 
+          # T31: the staged bytes are hashed exactly once, here. Publish, its
+          # verification retries and the child result read these descriptors,
+          # and prove by stat identity that nothing changed since.
+          DESCRIPTORS=release-staging.descriptors.json
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name stage-freeze-descriptors -- \
+            python3 .pipeline-control/.github/scripts/release_descriptors.py freeze "$STAGE" "$DESCRIPTORS"
           # Canonical, timestamp-free provenance. Asset hashes cover every
           # payload file; build_provenance.json itself is covered by the
           # release verification and pipeline result to avoid a hash cycle.
-          python3 .pipeline-control/.github/scripts/step_metrics.py run --name stage-provenance -- \
-            python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json <<'PY'
+          python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json "$DESCRIPTORS" <<'PY'
           import hashlib, json, os, pathlib, sys
           stage, lineage_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
           lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
@@ -2468,14 +2473,9 @@ jobs:
           # build's anchor pre-check compares against, so the published block
           # and the compared block can never drift apart.
           db_schema = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
-          def file_sha256(path):
-              digest=hashlib.sha256()
-              with path.open("rb") as source:
-                  for chunk in iter(lambda: source.read(1024*1024),b""): digest.update(chunk)
-              return digest.hexdigest()
-          assets = []
-          for path in sorted(stage.iterdir(), key=lambda p: p.name.encode()):
-              assets.append({"name": path.name, "size": path.stat().st_size, "sha256": file_sha256(path)})
+          # Bytewise name order, exactly as the descriptors are stored.
+          frozen = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))["assets"]
+          assets = [{"name": item["name"], "size": item["size"], "sha256": item["sha256"]} for item in frozen]
           # E2: this release no longer carries lines_snapshot.db.zst, so the
           # provenance names the immutable pre-release that does. The tag is
           # derived from the digest exactly as the publishing step derives it, and
@@ -2541,6 +2541,8 @@ jobs:
           )
           PY
           python3 .pipeline-control/.github/scripts/validate_build_provenance.py "$STAGE/build_provenance.json"
+          python3 .pipeline-control/.github/scripts/release_descriptors.py add "$STAGE" "$DESCRIPTORS" build_provenance.json
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check "$STAGE" "$DESCRIPTORS"
 
       - name: Create draft, verify every uploaded asset, then publish
         id: publish
@@ -2583,26 +2585,18 @@ jobs:
           # size, digest prefix, elapsed, MB/s) and release_upload_summary closes
           # the ~27-minute step with the totals, so a stall, a retry and a fast
           # upload are no longer the same silence.
+          DESCRIPTORS=release-staging.descriptors.json
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging "$DESCRIPTORS"
           python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-upload
-          for asset_path in release-staging/*; do upload_asset "$asset_path"; done
+          for asset_path in release-staging/*; do
+            upload_asset "$asset_path" "$(python3 .pipeline-control/.github/scripts/release_descriptors.py sha256 "$DESCRIPTORS" "${asset_path##*/}")"
+          done
           release_upload_summary
           python3 .pipeline-control/.github/scripts/step_metrics.py end --name publish-upload --kind network
+          # Remote metadata only: the staged bytes were hashed once, at freeze.
           verify_remote() {
             release_assets_json > "$RUNNER_TEMP/release-assets.json"
-            python3 - "$RUNNER_TEMP/release-assets.json" release-staging <<'PY'
-          import hashlib,json,sys
-          from pathlib import Path
-          remote=json.loads(Path(sys.argv[1]).read_text())["assets"]
-          actual={item["name"]:(item["size"],item.get("digest")) for item in remote}
-          root=Path(sys.argv[2])
-          def file_sha256(path):
-              digest=hashlib.sha256()
-              with path.open("rb") as source:
-                  for chunk in iter(lambda: source.read(1024*1024),b""): digest.update(chunk)
-              return digest.hexdigest()
-          local={p.name:(p.stat().st_size,"sha256:"+file_sha256(p)) for p in root.iterdir() if p.is_file()}
-          if actual!=local: raise SystemExit("remote release descriptors do not exactly match staged bytes")
-          PY
+            python3 .pipeline-control/.github/scripts/release_descriptors.py verify-remote "$DESCRIPTORS" "$RUNNER_TEMP/release-assets.json"
           }
           python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-verify
           verified=false
@@ -2611,6 +2605,8 @@ jobs:
             sleep 5  # asset digest metadata is briefly eventually consistent
           done
           [ "$verified" = true ] || { echo "::error::uploaded release descriptors never matched local bytes"; exit 1; }
+          # Nothing staged may have changed while it was uploaded and verified.
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging "$DESCRIPTORS"
           python3 .pipeline-control/.github/scripts/step_metrics.py end --name publish-verify
           if ! gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE"; then
             echo "::warning::Release publish failed with $CURRENT_TOKEN_KIND; retrying once before credential fallback."
@@ -2654,19 +2650,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pipeline-result
+          # The published set, from the frozen descriptors, proven unchanged.
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging release-staging.descriptors.json
           python3 - <<'PY'
           import hashlib, json, os, pathlib
           stage = pathlib.Path("release-staging")
           provenance_path = stage / "build_provenance.json"
           provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-          def file_sha256(path):
-              digest=hashlib.sha256()
-              with path.open("rb") as source:
-                  for chunk in iter(lambda: source.read(1024*1024),b""): digest.update(chunk)
-              return digest.hexdigest()
-          assets = []
-          for path in sorted(stage.iterdir(), key=lambda item: item.name.encode("utf-8")):
-              assets.append({"name": path.name, "size": path.stat().st_size, "sha256": file_sha256(path)})
+          frozen = json.loads(pathlib.Path("release-staging.descriptors.json").read_text(encoding="utf-8"))["assets"]
+          assets = [{"name": item["name"], "size": item["size"], "sha256": item["sha256"]} for item in frozen]
           value = {
               "schema_version": 1,
               "status": "published",
@@ -2791,6 +2783,7 @@ jobs:
           abort_background "early release-asset upload 'buildstate'" \
             bash .pipeline-control/.github/scripts/upload_early_release_assets.sh abort buildstate
           rm -rf prev-dbs prev-meta patches release-staging prior-versions.tsv prefetch
+          rm -f release-staging.descriptors.json
           # prefetch/ is run-scoped and goes with the rest. The DURABLE anchor
           # cache it fed is NOT under the workspace, is bounded by the script
           # itself, and is deliberately kept: deleting it is what made run
