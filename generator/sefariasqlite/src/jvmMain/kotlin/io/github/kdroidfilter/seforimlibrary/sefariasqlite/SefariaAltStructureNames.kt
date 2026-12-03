@@ -11,6 +11,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 internal object SefariaAltStructureNames {
     private val HEBREW_BY_KEY = mapOf(
         "30 Day Cycle" to "לפי ימי החודש",
+        "7 Day Cycle" to "לפי ימי השבוע",
         "Authors" to "מחברים",
         "Book" to "ספרים",
         "Chamber" to "בתים",
