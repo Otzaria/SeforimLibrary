@@ -1312,7 +1312,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 "          # Reap the early buildstate upload before anything here touches the\n"
                 "          # draft, so no upload is in flight once this step talks to the release.\n"
                 '          if [ "$EARLY_UPLOAD_STEP" = success ]; then\n'
-                "            bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \\\n"
+                "            python3 .pipeline-control/.github/scripts/step_metrics.py run --name early-upload-wait --kind wait -- \\\n"
+                "              bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \\\n"
                 "              wait buildstate 3600\n"
                 "          fi\n"
             ),
@@ -1605,6 +1606,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn(
             'RELINK_RUN_ID="$RUN" RELINK_RUN_URL="$RUN_URL" \\\n'
             '            RELINK_REQUEST_ID="$RELINK_REQUEST_ID" \\\n'
+            "            python3 .pipeline-control/.github/scripts/step_metrics.py run --name relink-child-wait --kind wait -- \\\n"
             "            bash .pipeline-control/.github/scripts/wait_for_relink_run.sh",
             relink,
         )
@@ -3377,6 +3379,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_merge_private_books",
             "test_validate_linker_corrections_report",
             "test_release_asset_ownership",
+            "test_step_metrics",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))

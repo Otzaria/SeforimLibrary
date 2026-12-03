@@ -196,7 +196,8 @@ jobs:
             test_split_full_db \
             test_merge_private_books \
             test_validate_linker_corrections_report \
-            test_release_asset_ownership; do
+            test_release_asset_ownership \
+            test_step_metrics; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -1175,7 +1176,8 @@ jobs:
           # image — a line change the relink recovery comparison must reject.
           IMAGE_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/seforimlibrary/textimages"
           mkdir -p "$IMAGE_CACHE_DIR"
-          "$GRADLE" generateSeforimDb \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name generate-db --jvm -- \
+            "$GRADLE" generateSeforimDb \
             -PexportDir="$SEFARIA_EXTRACT_ROOT" \
             -PsourceDir="$OTZARIA_EXTRACT_ROOT" \
             -PreleaseName=${{ steps.release_meta.outputs.release_tag }} \
@@ -1268,12 +1270,14 @@ jobs:
             }
           }
           GRADLE
-          "$GRADLE" :packaging:dumpLines \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name dump-lines-snapshot --jvm -- \
+            "$GRADLE" :packaging:dumpLines \
             --init-script "$HEAP_INIT" \
             -PseforimDb=$PWD/build/seforim.db \
             -PlinesSnapshot="$RAW_SNAPSHOT" \
             --no-daemon --stacktrace
-          zstd -T"$(zstd_workers)" -12 -f -o build/lines_snapshot.db.zst "$RAW_SNAPSHOT"
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compress-lines-snapshot -- \
+            zstd -T"$(zstd_workers)" -12 -f -o build/lines_snapshot.db.zst "$RAW_SNAPSHOT"
           # Pin the snapshot handoff: the relink verifies the release asset it downloads
           # against this digest, so it can only link the exact snapshot we produced.
           echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst | cut -d' ' -f1)" >> "$GITHUB_ENV"
@@ -1402,14 +1406,14 @@ jobs:
           ensure_release
           state=$(release_state)
           if [ "$state" = empty ]; then
-            if ! gh release upload "$tag" "$snapshot"; then
+            if ! python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot"; then
               state=$(release_state) || state=query-error
               case "$state" in
                 exact|pending) ;;
                 conflict) exit 1 ;;
                 *)
                   switch_token
-                  gh release upload "$tag" "$snapshot"
+                  python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot"
                   ;;
               esac
             fi
@@ -1732,6 +1736,7 @@ jobs:
           # handed over explicitly; everything else it reads is already step env.
           RELINK_RUN_ID="$RUN" RELINK_RUN_URL="$RUN_URL" \
             RELINK_REQUEST_ID="$RELINK_REQUEST_ID" \
+            python3 .pipeline-control/.github/scripts/step_metrics.py run --name relink-child-wait --kind wait -- \
             bash .pipeline-control/.github/scripts/wait_for_relink_run.sh
           # E2: there is no early upload to reap here any more — this step no
           # longer starts one (see the A2/E2 note above). The 'buildstate' label
@@ -1943,7 +1948,8 @@ jobs:
           test -f "$CORRECTIONS"
           export LINKERCORRECTIONSSHA256="$(sha256sum "$CORRECTIONS" | cut -d' ' -f1)"
           export LINKERCORRECTIONSREPORT="$PWD/build/linker-corrections-report.json"
-          "$GRADLE" :sefariasqlite:generateLinkerLinks \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name phase2-linker-links --jvm -- \
+            "$GRADLE" :sefariasqlite:generateLinkerLinks \
             -PseforimDb=$PWD/build/seforim.db \
             -PlinkerArtifacts=$PWD/build/linker/artifacts \
             -PlinkerSidecar=$PWD/build/linker_sidecar.tsv \
@@ -2037,7 +2043,8 @@ jobs:
         run: |
           set -euo pipefail
           ls -l build/seforim.db
-          "$GRADLE" :generator-common:compactSeforimDb \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compact-db --jvm -- \
+            "$GRADLE" :generator-common:compactSeforimDb \
             -PdbPath=$PWD/build/seforim.db \
             -PscratchDir="$RUNNER_TEMP" \
             --no-daemon --stacktrace
@@ -2084,7 +2091,8 @@ jobs:
           command -v python3
           # check9 compares against the exact acronymizer release this run pinned.
           echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -
-          python3 scripts/qa/run_all.py \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name qa-full-db -- \
+            python3 scripts/qa/run_all.py \
             --db build/seforim.db \
             --sefaria-dir "$SEFARIA_EXTRACT_ROOT" \
             --metrics build/seforim.db.link-import-metrics.json \
@@ -2323,7 +2331,8 @@ jobs:
           # schema 6+ ships as seforim-schema<N>.db.zst. db_schema.json is this DB's dump.
           . .pipeline-control/.github/scripts/db_asset_names.sh
           FULL_DB_ASSET=$(full_db_asset_name "$(jq -er .db_schema_version build/db_schema.json)")
-          zstd -T"$(zstd_workers)" -19 -f -o "build/$FULL_DB_ASSET" build/seforim.db
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compress-full-db -- \
+            zstd -T"$(zstd_workers)" -19 -f -o "build/$FULL_DB_ASSET" build/seforim.db
           echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"
 
       # ─── Library stats (advisory) ──────────────────────────────────────────
@@ -2446,7 +2455,8 @@ jobs:
           # Canonical, timestamp-free provenance. Asset hashes cover every
           # payload file; build_provenance.json itself is covered by the
           # release verification and pipeline result to avoid a hash cycle.
-          python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json <<'PY'
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name stage-provenance -- \
+            python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json <<'PY'
           import hashlib, json, os, pathlib, sys
           stage, lineage_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
           lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
@@ -2543,7 +2553,8 @@ jobs:
           # Reap the early buildstate upload before anything here touches the
           # draft, so no upload is in flight once this step talks to the release.
           if [ "$EARLY_UPLOAD_STEP" = success ]; then
-            bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
+            python3 .pipeline-control/.github/scripts/step_metrics.py run --name early-upload-wait --kind wait -- \
+              bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
               wait buildstate 3600
           fi
           # One implementation of create/adopt/reconcile/upload, shared with the
@@ -2568,8 +2579,10 @@ jobs:
           # size, digest prefix, elapsed, MB/s) and release_upload_summary closes
           # the ~27-minute step with the totals, so a stall, a retry and a fast
           # upload are no longer the same silence.
+          python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-upload
           for asset_path in release-staging/*; do upload_asset "$asset_path"; done
           release_upload_summary
+          python3 .pipeline-control/.github/scripts/step_metrics.py end --name publish-upload --kind network
           verify_remote() {
             release_assets_json > "$RUNNER_TEMP/release-assets.json"
             python3 - "$RUNNER_TEMP/release-assets.json" release-staging <<'PY'
@@ -2587,12 +2600,14 @@ jobs:
           if actual!=local: raise SystemExit("remote release descriptors do not exactly match staged bytes")
           PY
           }
+          python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-verify
           verified=false
           for _ in $(seq 1 12); do
             if verify_remote; then verified=true; break; fi
             sleep 5  # asset digest metadata is briefly eventually consistent
           done
           [ "$verified" = true ] || { echo "::error::uploaded release descriptors never matched local bytes"; exit 1; }
+          python3 .pipeline-control/.github/scripts/step_metrics.py end --name publish-verify
           if ! gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE"; then
             echo "::warning::Release publish failed with $CURRENT_TOKEN_KIND; retrying once before credential fallback."
             sleep 2
@@ -2721,6 +2736,13 @@ jobs:
           else
             echo '::notice::No corrections report was produced; failure preceded a valid registry/import.'
           fi
+
+      # Wall, CPU, RSS, bytes and GC of the measured commands, rendered into the
+      # job summary. Diagnostics only: never fails or changes the build.
+      - name: Summarise step metrics
+        if: always()
+        continue-on-error: true
+        run: python3 .pipeline-control/.github/scripts/step_metrics.py summary
 
       # Release the RAM tmpfs no matter how the job ended. By now assets are
       # already uploaded and staged on real disk, so discarding build/ is safe;
