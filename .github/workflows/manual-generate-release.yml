@@ -2014,9 +2014,9 @@ jobs:
           # T30: then it uploads each patch the fan marks verified in
           # patches/.verified (contract: upload_early_release_assets.sh), until
           # the publish step's `wait`. No marker may predate this attempt.
-          rm -rf patches/.verified
+          rm -rf patches/.verified full-db
           bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
-            start buildstate --watch patches/.verified build/seforim.db.buildstate.zst
+            start buildstate --watch patches/.verified --watch full-db/.verified build/seforim.db.buildstate.zst
 
       # ─── Compress line text (zstd + bundled dictionary) ───────────────────
       # One frame per line_content / version_line row and line_note body. Runs after Phase-2, the
@@ -2117,6 +2117,36 @@ jobs:
           python3 .pipeline-control/.github/scripts/patch_anchor_schema.py \
             dump build/seforim.db > build/db_schema.json
           echo "db_schema.json: $(wc -c < build/db_schema.json) bytes"
+
+      # ─── T29: the full DB compresses while the patch fan runs ─────────────
+      # Final from here: Phase-2, compress line text, VACUUM and QA are done and
+      # nothing later writes build/seforim.db (finish re-checks its stat identity).
+      # Same `zstd -19` bytes as the synchronous step it replaces; the worker
+      # count is byte-neutral, so it leaves two cores per concurrent anchor and
+      # runs at nice 10, and it writes to the workspace disk, not the tmpfs. The
+      # staged asset is announced to the early uploader, which pushes it up the
+      # otherwise idle uplink during the fan. The relink child is terminal and this
+      # job holds the host lease again — checked, never assumed.
+      - name: Start full-DB compression during the patch fan (background)
+        env:
+          PATCH_FAN_PARALLELISM: ${{ vars.PATCH_FAN_PARALLELISM || '2' }}
+          HAS_PREV: ${{ steps.discover.outputs.has_prev }}
+        run: |
+          set -euo pipefail
+          python3 .pipeline-control/.github/scripts/host_lease.py held --state "$HOST_LEASE_STATE"
+          . .pipeline-control/.github/scripts/zstd_workers.sh
+          # seforim.db.zst names a schema <= 5 DB forever (old updaters match it);
+          # schema 6+ ships as seforim-schema<N>.db.zst. db_schema.json is this DB's dump.
+          . .pipeline-control/.github/scripts/db_asset_names.sh
+          FULL_DB_ASSET=$(full_db_asset_name "$(jq -er .db_schema_version build/db_schema.json)")
+          WORKERS=$(zstd_workers)
+          if [ "$HAS_PREV" = true ] && [ "$WORKERS" -gt 0 ]; then
+            case "$PATCH_FAN_PARALLELISM" in ''|*[!0-9]*|0) PATCH_FAN_PARALLELISM=1 ;; esac
+            WORKERS=$(( WORKERS - 2 * PATCH_FAN_PARALLELISM ))
+            [ "$WORKERS" -ge 1 ] || WORKERS=1
+          fi
+          bash .pipeline-control/.github/scripts/full_db_early.sh start "$FULL_DB_ASSET" "$WORKERS"
+          echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"
 
       # ─── One Gradle run so the fan below needs none ────────────────────────
       # The fan produces PATCH_FAN_PARALLELISM anchors at a time. Two concurrent
@@ -2318,26 +2348,16 @@ jobs:
             fi
           fi
 
-      # Compress the full DB into a single .zst for the release. Done after the
-      # delta phase so build/seforim.db (the diff ground-truth) and the .zst
-      # don't both sit on disk during the patch fan.
+      # The full DB for the release, compressed and staged in the background since
+      # before the fan (full_db_early.sh). `-22` was silently clamped to 19: levels
+      # above 19 require --ultra, which was never passed, so `-19` is BYTE-IDENTICAL
+      # to every seforim.db.zst this pipeline has ever published. Fails unless the
+      # background run succeeded and build/seforim.db is unchanged since it began.
       - name: Compress Seforim Database (zstd)
         run: |
           set -euo pipefail
-          # `-22` was silently clamped to 19: levels above 19 require --ultra,
-          # which this step never passed, so `-19` is BYTE-IDENTICAL to every
-          # seforim.db.zst this pipeline has ever published — no level change
-          # here, and no published digest moves.  The worker count is likewise
-          # byte-neutral (see "Dump lines snapshot for the linker" above); it
-          # only stops `-T0` from parking on 8 of the runner's 16 vCPUs.
-          . .pipeline-control/.github/scripts/zstd_workers.sh
-          # seforim.db.zst names a schema <= 5 DB forever (old updaters match it);
-          # schema 6+ ships as seforim-schema<N>.db.zst. db_schema.json is this DB's dump.
-          . .pipeline-control/.github/scripts/db_asset_names.sh
-          FULL_DB_ASSET=$(full_db_asset_name "$(jq -er .db_schema_version build/db_schema.json)")
-          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compress-full-db -- \
-            zstd -T"$(zstd_workers)" -19 -f -o "build/$FULL_DB_ASSET" build/seforim.db
-          echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name full-db-finish-wait --kind wait -- \
+            bash .pipeline-control/.github/scripts/full_db_early.sh finish 7200
 
       # ─── Library stats (advisory) ──────────────────────────────────────────
       # One line of JSON — {"schema_version":1,"db_version":N,"books":…,
@@ -2416,9 +2436,10 @@ jobs:
           mkdir -p "$STAGE"
           # Full DB, compressed — canonical source of the DB.
           # Future releases reconstitute the prev DB from this. Above 1.9 GiB it
-          # is staged as parts + manifest (db_asset_names.sh: stage_full_db).
-          . .pipeline-control/.github/scripts/db_asset_names.sh
-          stage_full_db "build/$FULL_DB_ASSET" "$STAGE"
+          # is staged as parts + manifest (db_asset_names.sh: stage_full_db), which
+          # full_db_early.sh already did; hard links, so the staged bytes are the
+          # very files it verified and the early uploader read.
+          ln full-db/staged/* "$STAGE/"
           # E1: the IdAllocator seed for the NEXT build, compressed (~2x).
           cp build/seforim.db.buildstate.zst "$STAGE/"
           # Required even for an empty registry: every reviewed ID and the
@@ -2782,6 +2803,9 @@ jobs:
             bash .pipeline-control/.github/scripts/prefetch_patch_anchors.sh abort prefetch
           abort_background "early release-asset upload 'buildstate'" \
             bash .pipeline-control/.github/scripts/upload_early_release_assets.sh abort buildstate
+          abort_background "full-DB background compression" \
+            bash .pipeline-control/.github/scripts/full_db_early.sh abort
+          rm -rf full-db
           rm -rf prev-dbs prev-meta patches release-staging prior-versions.tsv prefetch
           rm -f release-staging.descriptors.json
           # prefetch/ is run-scoped and goes with the rest. The DURABLE anchor

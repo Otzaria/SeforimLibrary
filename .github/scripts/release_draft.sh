@@ -48,6 +48,22 @@ early_patch_pattern() {
   printf '^patch-v[1-9][0-9]*-v%s\\.db\\.zst(\\.manifest\\.json)?$' "${BASH_REMATCH[1]}"
 }
 
+# T29: once FULL_DB_ASSET names this build's full DB (set when its background
+# compression starts), that asset — whole, or its manifest and parts — may be on
+# the draft early as well. Every early name matches exactly one of these.
+early_asset_pattern() {
+  local patch full=""
+  patch=$(early_patch_pattern)
+  if [[ "${FULL_DB_ASSET:-}" =~ ^(seforim|seforim-schema[1-9][0-9]*)\.db\.zst$ ]]; then
+    full="^${FULL_DB_ASSET//./\\.}(\\.manifest\\.json|\\.part-[0-9]{3})?\$"
+  fi
+  if [ -n "$patch" ] && [ -n "$full" ]; then
+    printf '%s|%s' "$patch" "$full"
+  else
+    printf '%s%s' "$patch" "$full"
+  fi
+}
+
 use_token() {
   case "$1" in
     automatic)
@@ -85,7 +101,7 @@ list_matching_releases() {
 release_state() {
   local output="$RUNNER_TEMP/release-state-$$.json"
   list_matching_releases > "$output" || return 1
-  python3 - "$output" "$RELEASE_TAG" "$SOURCE_COMMIT" "$EARLY_RELEASE_ASSETS" "$(early_patch_pattern)" <<'PY'
+  python3 - "$output" "$RELEASE_TAG" "$SOURCE_COMMIT" "$EARLY_RELEASE_ASSETS" "$(early_asset_pattern)" <<'PY'
 import json,re,sys
 matches=json.load(open(sys.argv[1],encoding="utf-8"))
 if not matches:
@@ -194,7 +210,7 @@ resolve_release_id() {
   if list_matching_releases_settled "$output"; then
     jq -er \
       --arg tag "$RELEASE_TAG" --arg target "$SOURCE_COMMIT" --arg allowed "$EARLY_RELEASE_ASSETS" \
-      --arg pattern "$(early_patch_pattern)" '
+      --arg pattern "$(early_asset_pattern)" '
         select(length == 1) | .[0] |
         select(.tag_name == $tag and .name == $tag and .target_commitish == $target and
                .draft == true and

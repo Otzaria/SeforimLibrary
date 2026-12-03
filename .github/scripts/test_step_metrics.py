@@ -148,7 +148,7 @@ class StepMetricsTest(unittest.TestCase):
         run = "python3 .pipeline-control/.github/scripts/step_metrics.py run"
         for name, flags in (("generate-db", "--jvm"), ("dump-lines-snapshot", "--jvm"),
                             ("phase2-linker-links", "--jvm"), ("compact-db", "--jvm"),
-                            ("compress-lines-snapshot", ""), ("qa-full-db", ""), ("compress-full-db", ""),
+                            ("compress-lines-snapshot", ""), ("qa-full-db", ""), ("full-db-finish-wait", "--kind wait"),
                             ("stage-freeze-descriptors", ""), ("relink-child-wait", "--kind wait"),
                             ("early-upload-wait", "--kind wait"), ("upload-lines-snapshot", "--kind network")):
             self.assertIn(f"{run} --name {name} {flags}".rstrip() + " --", workflow, name)

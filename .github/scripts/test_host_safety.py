@@ -76,6 +76,25 @@ class HostSafetyTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reaper.strict_json(path)
 
+    def test_held_proves_a_live_holder_and_never_changes_state(self):
+        value = {"schema_version": 1, "pid": 4242, "pgid": 4242, "start_ticks": 77,
+                 "lock": "/run/lock/otzaria/host-heavy.lock", "owner_pid": 1, "owner_start_ticks": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lease.json"
+            path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n")
+            args = types.SimpleNamespace(state=str(path))
+            holder = "python3 host_lease.py hold --lock /run/lock/otzaria/host-heavy.lock"
+            with mock.patch.object(host_lease, "proc_cmdline", return_value=holder), \
+                    mock.patch.object(host_lease.os, "getpgid", return_value=4242):
+                with mock.patch.object(host_lease, "start_ticks", return_value=77):
+                    self.assertEqual(host_lease.held(args), 0)
+                with mock.patch.object(host_lease, "start_ticks", return_value=78):
+                    self.assertEqual(host_lease.held(args), 1)
+                with mock.patch.object(host_lease, "start_ticks", side_effect=FileNotFoundError):
+                    self.assertEqual(host_lease.held(args), 1)
+            self.assertTrue(path.exists())
+            self.assertEqual(host_lease.held(types.SimpleNamespace(state=str(Path(tmp) / "missing"))), 1)
+
     def test_lease_owner_is_start_time_and_runner_bound(self):
         with mock.patch.object(host_lease, "start_ticks", return_value=77), mock.patch.object(
             host_lease, "proc_cmdline", return_value="Runner.Worker --run"

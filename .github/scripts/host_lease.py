@@ -175,6 +175,29 @@ def load_state(path: Path) -> dict:
     return value
 
 
+def held(args) -> int:
+    """0 only while this job's recorded lease holder is alive; never modifies state."""
+    try:
+        value = load_state(Path(args.state))
+        pid = value["pid"]
+        cmdline = proc_cmdline(pid)
+        alive = (
+            value["pgid"] == pid
+            and os.getpgid(pid) == pid
+            and start_ticks(pid) == value["start_ticks"]
+            and "host_lease.py hold" in cmdline
+            and value["lock"] in cmdline
+        )
+    except (OSError, ValueError, ProcessLookupError) as exc:
+        print(f"host lease not held: {exc}", file=sys.stderr)
+        return 1
+    if not alive:
+        print("host lease not held: its recorded holder is gone", file=sys.stderr)
+        return 1
+    print(f"host lease held by {pid}: {value['lock']}")
+    return 0
+
+
 def release(args) -> int:
     path = Path(args.state)
     if not path.exists():
@@ -230,6 +253,9 @@ def main() -> int:
     p = sub.add_parser("release")
     p.add_argument("--state", required=True)
     p.set_defaults(func=release)
+    p = sub.add_parser("held")
+    p.add_argument("--state", required=True)
+    p.set_defaults(func=held)
     args = parser.parse_args()
     return args.func(args)
 

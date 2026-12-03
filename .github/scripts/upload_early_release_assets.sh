@@ -8,7 +8,7 @@
 # and the patch fan another 2015 s of pure CPU. Anything final by then can ride
 # along in those windows for free.
 #
-#   upload_early_release_assets.sh start <label> [--watch <marker-dir>] <asset-path>...
+#   upload_early_release_assets.sh start <label> [--watch <marker-dir>]... <asset-path>...
 #   upload_early_release_assets.sh wait  <label> [timeout-seconds]
 #   upload_early_release_assets.sh abort <label>
 #   upload_early_release_assets.sh run   <label> ...   (internal)
@@ -24,6 +24,9 @@
 #   for files in the marker directory's parent. The fan never rewrites or deletes
 #   them afterwards. An invalid marker, or bytes that differ from it, stops the
 #   watch (the publish step then uploads the rest and fails on any conflict).
+# A second --watch directory may hold full_db_early.sh's marker for this build's
+# full DB (format otzaria-verified-full-db-v1, see that script): <full-db>.json
+# listing the whole asset, or its manifest and parts, in <marker-dir>/../staged.
 #
 # `start` creates/adopts this build's draft release (the shared release_draft.sh
 # machinery the publish step itself uses) and returns immediately. `wait` blocks
@@ -85,13 +88,15 @@ reap_group() {
   done
 }
 
-# Validate one marker (see the header) and print its two asset paths; fail on
-# anything else. The patch name must target this build (early_patch_pattern).
+# Validate one marker (see the header) and print "<path>\t<sha256>" for each of
+# its assets; fail on anything else. A patch must target this build
+# (early_patch_pattern); a full DB must be this build's schema-named asset.
 marker_assets() {
-  python3 - "$1" "$(early_patch_pattern)" <<'PY'
+  python3 - "$1" "$(early_patch_pattern)" "$(dirname "$self")" <<'PY'
 import hashlib, json, re, sys
 from pathlib import Path
 marker, pattern = Path(sys.argv[1]), sys.argv[2]
+sys.path.insert(0, sys.argv[3])
 def fail(message):
     print(f"marker {marker.name}: {message}", file=sys.stderr)
     raise SystemExit(1)
@@ -99,16 +104,35 @@ try:
     value = json.loads(marker.read_text(encoding="utf-8"))
 except (OSError, ValueError) as error:
     fail(f"unreadable ({error})")
-patch = marker.name[:-len(".json")]
-if not pattern or not re.fullmatch(pattern, patch) or not patch.endswith(".db.zst"):
-    fail("does not name a patch of this build")
-if not isinstance(value, dict) or set(value) != {"format", "assets"} or value["format"] != "otzaria-verified-patch-v1":
+subject = marker.name[:-len(".json")]
+if not isinstance(value, dict) or set(value) != {"format", "assets"} or not isinstance(value["assets"], list):
     fail("unknown format")
 assets = value["assets"]
-if not isinstance(assets, list) or [a.get("name") if isinstance(a, dict) else None for a in assets] != [patch, patch + ".manifest.json"]:
-    fail("must list exactly the patch and its manifest")
+names = [a.get("name") if isinstance(a, dict) else None for a in assets]
+location = marker.parent.parent
+if value["format"] == "otzaria-verified-patch-v1":
+    if not pattern or not re.fullmatch(pattern, subject) or not subject.endswith(".db.zst"):
+        fail("does not name a patch of this build")
+    if names != [subject, subject + ".manifest.json"]:
+        fail("must list exactly the patch and its manifest")
+elif value["format"] == "otzaria-verified-full-db-v1":
+    from validate_build_provenance import full_db_asset_name
+    try:
+        schema = json.loads(Path("build/db_schema.json").read_text(encoding="utf-8"))["db_schema_version"]
+    except (OSError, ValueError, KeyError) as error:
+        fail(f"this build's DB schema is unknown ({error})")
+    full = full_db_asset_name(schema)
+    parts = [n for n in names[1:] if isinstance(n, str) and re.fullmatch(re.escape(full) + r"\.part-[0-9]{3}", n)]
+    whole = names == [full]
+    split = names[:1] == [full + ".manifest.json"] and parts == names[1:] and parts == sorted(parts) and parts
+    if subject != full or not (whole or split):
+        fail(f"must list this build's full DB {full}, whole or as manifest and parts")
+    location = location / "staged"
+else:
+    fail("unknown format")
+rows = []
 for asset in assets:
-    path = marker.parent.parent / asset["name"]
+    path = location / asset["name"]
     if set(asset) != {"name", "size", "sha256"} or type(asset["size"]) is not int or not re.fullmatch(r"[0-9a-f]{64}", str(asset["sha256"])):
         fail(f"invalid descriptor for {asset['name']}")
     digest = hashlib.sha256()
@@ -121,29 +145,36 @@ for asset in assets:
         fail(f"{asset['name']} unreadable ({error})")
     if size != asset["size"] or digest.hexdigest() != asset["sha256"]:
         fail(f"{asset['name']} differs from the verified bytes")
-    print(path)
+    rows.append(f"{path}\t{asset['sha256']}")
+print("\n".join(rows))
 PY
 }
 
-# Upload every new verified patch until a stop is requested and none is left.
+# Upload every new verified marker's assets until a stop is requested and none
+# is left. The bytes were hashed while validating, so upload_asset reuses that.
 watch_markers() {
-  local dir="$1" marker stop path
-  local -a paths
+  local marker stop dir line path sha rows_text
+  local -a rows
   touch "$uploaded_file"
   while true; do
     # Read the stop request BEFORE scanning: a marker written before the stop
     # is then always seen by this final pass.
     stop=0
     [ ! -e "$stop_file" ] || stop=1
-    if [ -d "$dir" ]; then
+    for dir in "$@"; do
+      [ -d "$dir" ] || continue
       while IFS= read -r -d '' marker; do
-        grep -qxF "${marker##*/}" "$uploaded_file" && continue
-        mapfile -t paths < <(marker_assets "$marker") || true
-        [ "${#paths[@]}" -eq 2 ] || { echo "refusing marker ${marker##*/}"; return 1; }
-        for path in "${paths[@]}"; do upload_asset "$path" || return 1; done
-        printf '%s\n' "${marker##*/}" >> "$uploaded_file"
-      done < <(find "$dir" -maxdepth 1 -type f -name 'patch-v*.db.zst.json' -print0 | sort -z)
-    fi
+        grep -qxF "$marker" "$uploaded_file" && continue
+        rows_text=$(marker_assets "$marker") || { echo "refusing marker ${marker##*/}"; return 1; }
+        mapfile -t rows <<< "$rows_text"
+        for line in "${rows[@]}"; do
+          path="${line%$'\t'*}"
+          sha="${line##*$'\t'}"
+          upload_asset "$path" "$sha" || return 1
+        done
+        printf '%s\n' "$marker" >> "$uploaded_file"
+      done < <(find "$dir" -maxdepth 1 -type f \( -name 'patch-v*.db.zst.json' -o -name 'seforim*.db.zst.json' \) -print0 | sort -z)
+    done
     [ "$stop" -eq 0 ] || return 0
     sleep "$WATCH_POLL_SECONDS"
   done
@@ -162,11 +193,11 @@ run_uploads() {
     echo "could not resolve the exact draft release id"
     return 1
   }
-  local watch_dir=""
-  if [ "${1:-}" = --watch ]; then
-    watch_dir="$2"
+  local -a watch_dirs=()
+  while [ "${1:-}" = --watch ]; do
+    watch_dirs+=("$2")
     shift 2
-  fi
+  done
   for path in "$@"; do
     [ -f "$path" ] || { echo "asset $path does not exist — refusing to guess"; return 1; }
     # upload_asset now prints the per-asset summary line itself (name, size,
@@ -174,8 +205,8 @@ run_uploads() {
     # here would only duplicate it in this log.
     upload_asset "$path" || return 1
   done
-  if [ -n "$watch_dir" ]; then
-    watch_markers "$watch_dir" || return 1
+  if [ "${#watch_dirs[@]}" -gt 0 ]; then
+    watch_markers "${watch_dirs[@]}" || return 1
   fi
   release_upload_summary
 }
