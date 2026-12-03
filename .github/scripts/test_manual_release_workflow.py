@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -892,7 +893,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # A draft is adopted only when its identity is exactly this build's and
         # it carries nothing but the assets this build uploads early.
         self.assertIn('EARLY_RELEASE_ASSETS="seforim.db.buildstate.zst"', machinery)
-        self.assertIn("set(names) <= allowed", machinery)
+        self.assertIn(
+            "all(name in allowed or (sys.argv[5] and re.fullmatch(sys.argv[5], str(name))) for name in names)",
+            machinery,
+        )
         self.assertIn("len(names)==len(set(names))", machinery)
 
     def test_patch_fan_anchors_are_prefetched_while_the_db_is_generated(self):
@@ -1281,7 +1285,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         early = self.step("Start early buildstate upload (background)")
         start_buildstate = (
             "upload_early_release_assets.sh \\\n"
-            "            start buildstate build/seforim.db.buildstate.zst"
+            "            start buildstate --watch patches/.verified build/seforim.db.buildstate.zst"
         )
         self.assertIn(start_buildstate, early)
         self.assertEqual(self.workflow.count("start buildstate"), 1)
@@ -1367,6 +1371,164 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("verify_remote", publish)
         self.assertIn(
             "remote release descriptors do not exactly match staged bytes", publish
+        )
+
+    # A gh stand-in on PATH for the early uploader, which runs in its own bash.
+    _RELEASE_STUB = textwrap.dedent(
+        """\
+        #!{python}
+        import hashlib, json, os, sys
+        from pathlib import Path
+        state = Path(os.environ["STUB_STATE"])
+        doc = json.loads(state.read_text())
+        args = sys.argv[1:]
+        def save():
+            state.write_text(json.dumps(doc))
+        if args[:2] == ["api", "--paginate"]:
+            print(json.dumps(doc["releases"]))
+        elif args[:2] == ["release", "create"]:
+            doc["releases"].append({{"id": 7, "tag_name": args[2], "name": args[2],
+                "target_commitish": args[4], "draft": True, "assets": []}})
+            save()
+        elif args[:1] == ["api"] and args[1].endswith("/releases/7"):
+            print(json.dumps({{"assets": [{{k: a[k] for k in ("name", "size", "digest")}}
+                                          for a in doc["releases"][0]["assets"]]}}))
+        elif args[:2] == ["release", "upload"]:
+            path = Path(args[3])
+            doc["releases"][0]["assets"].append({{"name": path.name, "size": path.stat().st_size,
+                "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}})
+            doc["uploads"].append(path.name)
+            save()
+        else:
+            sys.stderr.write("stub gh: unexpected invocation %r\\n" % args)
+            raise SystemExit(90)
+        """
+    )
+
+    def _early_upload_sandbox(self, root):
+        scripts = root / "scripts"
+        scripts.mkdir()
+        shutil.copy(RELEASE_DRAFT, scripts / "release_draft.sh")
+        shutil.copy(EARLY_UPLOAD, scripts / "upload_early_release_assets.sh")
+        stub_dir = root / "bin"
+        stub_dir.mkdir()
+        (stub_dir / "gh").write_text(self._RELEASE_STUB.format(python=sys.executable), encoding="utf-8")
+        (stub_dir / "gh").chmod(0o755)
+        (root / "state.json").write_text(json.dumps({"releases": [], "uploads": []}))
+        (root / "runner-temp").mkdir()
+        (root / "build").mkdir()
+        (root / "build" / "seforim.db.buildstate.zst").write_bytes(b"state" * 50)
+        (root / "patches" / ".verified").mkdir(parents=True)
+        env = {
+            **os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
+            "STUB_STATE": str(root / "state.json"), "RUNNER_TEMP": str(root / "runner-temp"),
+            "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary", "RELEASE_TAG": "v42-20261203101010",
+            "SOURCE_COMMIT": "0123456789abcdef0123456789abcdef01234567",
+            "RELEASE_TOKEN_KIND": "automatic", "RELEASE_AUTOMATIC_WRITABLE": "true",
+            "RELEASE_CROSS_REPO_WRITABLE": "false", "AUTOMATIC_TOKEN": "stub", "CROSS_REPO_TOKEN": "stub",
+            "EARLY_UPLOAD_WATCH_POLL_SECONDS": "1",
+        }
+        return scripts / "upload_early_release_assets.sh", env
+
+    def _verified_patch(self, root, source, target=42, corrupt=False):
+        import hashlib  # noqa: PLC0415 - stdlib, only these tests need it
+        name = f"patch-v{source}-v{target}.db.zst"
+        assets = []
+        for asset, data in ((name, b"patch" * (source + 10)), (name + ".manifest.json", b'{"m":%d}' % source)):
+            (root / "patches" / asset).write_bytes(data)
+            assets.append({"name": asset, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        if corrupt:
+            assets[0]["sha256"] = "0" * 64
+        marker = root / "patches" / ".verified" / (name + ".json")
+        marker.with_suffix(".tmp").write_text(
+            json.dumps({"format": "otzaria-verified-patch-v1", "assets": assets}), encoding="utf-8")
+        marker.with_suffix(".tmp").rename(marker)
+
+    def test_verified_patches_ride_the_early_upload_and_nothing_else(self):
+        if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
+            self.skipTest("bash/jq unavailable")
+        for case in ("verified", "corrupt", "foreign-version", "late-marker"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                uploader, env = self._early_upload_sandbox(root)
+                if case != "late-marker":
+                    self._verified_patch(root, 41, corrupt=case == "corrupt")
+                    self._verified_patch(root, 40, target=43 if case == "foreign-version" else 42)
+                # What `start` does, minus setsid (absent on macOS): log to the label's file.
+                log = (root / "runner-temp" / "early-upload-buildstate.log").open("w")
+                worker = subprocess.Popen(
+                    ["bash", str(uploader), "run", "buildstate", "--watch", "patches/.verified",
+                     "build/seforim.db.buildstate.zst"], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+                pid_file = root / "runner-temp" / "early-upload-buildstate.pid"
+                for _ in range(600):
+                    if pid_file.exists() or worker.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if case == "late-marker":
+                    # Written while the watcher polls, before the stop request.
+                    time.sleep(1.5)
+                    self._verified_patch(root, 41)
+                waited = subprocess.run(["bash", str(uploader), "wait", "buildstate", "60"],
+                                        cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(worker.wait(timeout=60), 0)
+                log.close()
+                self.assertEqual(waited.returncode, 0, waited.stderr)
+                uploads = json.loads((root / "state.json").read_text())["uploads"]
+                if case in ("verified", "late-marker"):
+                    expected = ["seforim.db.buildstate.zst", "patch-v41-v42.db.zst",
+                                "patch-v41-v42.db.zst.manifest.json"]
+                    if case == "verified":
+                        expected[1:1] = ["patch-v40-v42.db.zst", "patch-v40-v42.db.zst.manifest.json"]
+                    self.assertEqual(uploads, expected)
+                    self.assertIn("completed", waited.stdout)
+                else:
+                    # A marker that does not prove this build's exact bytes stops
+                    # the watch; the publish step uploads the rest as before.
+                    self.assertNotIn("patch-v41-v42.db.zst" if case == "corrupt" else "patch-v40-v43.db.zst", uploads)
+                    self.assertIn("ended 'failed'", waited.stdout)
+                    self.assertIn("refusing marker", waited.stdout)
+
+    def test_the_draft_contract_admits_only_this_builds_patches_early(self):
+        if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
+            self.skipTest("bash/jq unavailable")
+        draft = {"id": 7, "tag_name": "v42-20261203101010", "name": "v42-20261203101010",
+                 "target_commitish": "0123456789abcdef0123456789abcdef01234567", "draft": True}
+        for names, adopted in (
+            (["seforim.db.buildstate.zst", "patch-v41-v42.db.zst", "patch-v41-v42.db.zst.manifest.json"], True),
+            (["patch-v38-v42.db.zst"], True),
+            (["patch-v41-v43.db.zst"], False),
+            (["patch-v41-v42.db.zst.verified"], False),
+            (["seforim-schema7.db.zst"], False),
+            (["build_provenance.json"], False),
+        ):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, env = self._early_upload_sandbox(root)
+                (root / "state.json").write_text(json.dumps({
+                    "releases": [dict(draft, assets=[{"name": n, "size": 1, "digest": "sha256:" + "a" * 64}
+                                                     for n in names])], "uploads": []}))
+                script = (f'source "{root}/scripts/release_draft.sh"\n'
+                          'use_token automatic\nrelease_state\nresolve_release_id || echo no-id\n')
+                result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=120)
+                lines = result.stdout.split()
+                self.assertEqual(lines[0], "exact-draft" if adopted else "conflict", result.stderr)
+                self.assertEqual(lines[1], "7" if adopted else "no-id", result.stderr)
+
+    def test_cleanup_waits_for_the_early_uploader_to_be_gone(self):
+        uploader = EARLY_UPLOAD.read_text(encoding="utf-8")
+        abort = uploader.split("  abort)\n", 1)[1]
+        self.assertLess(abort.index('touch "$stop_file"'), abort.index("kill_group || abort_rc=$?"))
+        self.assertLess(abort.index("kill_group || abort_rc=$?"), abort.index("reap_group"))
+        wait = uploader.split("  wait)\n", 1)[1].split("  abort)\n", 1)[0]
+        self.assertIn('touch "$stop_file"', wait)
+        self.assertLess(wait.index("kill_group"), wait.index("reap_group"))
+        cleanup = self.step("Clean run-scoped disk leftovers (workspace persists on self-hosted)")
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        self.assertIn("upload_early_release_assets.sh abort buildstate", cleanup)
+        self.assertLess(
+            names.index("Clean run-scoped disk leftovers (workspace persists on self-hosted)"),
+            names.index("Delete this build's unpublished draft release on failure"),
         )
 
     def test_a_failed_build_deletes_the_draft_release_it_created(self):

@@ -8,10 +8,22 @@
 # and the patch fan another 2015 s of pure CPU. Anything final by then can ride
 # along in those windows for free.
 #
-#   upload_early_release_assets.sh start <label> <asset-path>...
+#   upload_early_release_assets.sh start <label> [--watch <marker-dir>] <asset-path>...
 #   upload_early_release_assets.sh wait  <label> [timeout-seconds]
 #   upload_early_release_assets.sh abort <label>
-#   upload_early_release_assets.sh run   <label> <asset-path>...   (internal)
+#   upload_early_release_assets.sh run   <label> ...   (internal)
+#
+# --watch: after the listed assets, keep uploading the patches the fan verifies
+# until `wait` (or `abort`) asks it to stop. The fan announces each one with a
+# marker, written only once the patch and its manifest are final and verified:
+#   <marker-dir>/<patch>.json, <patch> = patch-v<N>-v<db_version>.db.zst, renamed
+#   into place atomically (anything else in the directory is ignored), holding
+#   {"format":"otzaria-verified-patch-v1","assets":[
+#     {"name":"<patch>","size":<bytes>,"sha256":"<hex>"},
+#     {"name":"<patch>.manifest.json","size":<bytes>,"sha256":"<hex>"}]}
+#   for files in the marker directory's parent. The fan never rewrites or deletes
+#   them afterwards. An invalid marker, or bytes that differ from it, stops the
+#   watch (the publish step then uploads the rest and fails on any conflict).
 #
 # `start` creates/adopts this build's draft release (the shared release_draft.sh
 # machinery the publish step itself uses) and returns immediately. `wait` blocks
@@ -34,6 +46,9 @@ state="${RUNNER_TEMP:-/tmp}/early-upload-$label"
 pid_file="$state.pid"
 done_file="$state.done"
 log_file="$state.log"
+stop_file="$state.stop"
+uploaded_file="$state.uploaded"
+WATCH_POLL_SECONDS="${EARLY_UPLOAD_WATCH_POLL_SECONDS:-10}"
 
 # True while the recorded pid is still THIS script (pids get reused on a runner
 # that lives for weeks, so identity is checked, never just existence).
@@ -57,6 +72,83 @@ kill_group() {
   kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || return 3
 }
 
+# After a signal, nothing of this attempt's uploader may still talk to the
+# release: wait (bounded) until its whole process group is gone.
+reap_group() {
+  local pid waited=0
+  pid=$(cat "$pid_file" 2>/dev/null || true)
+  [ -n "${pid:-}" ] || return 0
+  while kill -0 -- "-$pid" 2>/dev/null; do
+    [ "$waited" -lt 60 ] || return 1
+    sleep 1
+    waited=$((waited + 1))
+  done
+}
+
+# Validate one marker (see the header) and print its two asset paths; fail on
+# anything else. The patch name must target this build (early_patch_pattern).
+marker_assets() {
+  python3 - "$1" "$(early_patch_pattern)" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+marker, pattern = Path(sys.argv[1]), sys.argv[2]
+def fail(message):
+    print(f"marker {marker.name}: {message}", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    value = json.loads(marker.read_text(encoding="utf-8"))
+except (OSError, ValueError) as error:
+    fail(f"unreadable ({error})")
+patch = marker.name[:-len(".json")]
+if not pattern or not re.fullmatch(pattern, patch) or not patch.endswith(".db.zst"):
+    fail("does not name a patch of this build")
+if not isinstance(value, dict) or set(value) != {"format", "assets"} or value["format"] != "otzaria-verified-patch-v1":
+    fail("unknown format")
+assets = value["assets"]
+if not isinstance(assets, list) or [a.get("name") if isinstance(a, dict) else None for a in assets] != [patch, patch + ".manifest.json"]:
+    fail("must list exactly the patch and its manifest")
+for asset in assets:
+    path = marker.parent.parent / asset["name"]
+    if set(asset) != {"name", "size", "sha256"} or type(asset["size"]) is not int or not re.fullmatch(r"[0-9a-f]{64}", str(asset["sha256"])):
+        fail(f"invalid descriptor for {asset['name']}")
+    digest = hashlib.sha256()
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                digest.update(chunk)
+        size = path.stat().st_size
+    except OSError as error:
+        fail(f"{asset['name']} unreadable ({error})")
+    if size != asset["size"] or digest.hexdigest() != asset["sha256"]:
+        fail(f"{asset['name']} differs from the verified bytes")
+    print(path)
+PY
+}
+
+# Upload every new verified patch until a stop is requested and none is left.
+watch_markers() {
+  local dir="$1" marker stop path
+  local -a paths
+  touch "$uploaded_file"
+  while true; do
+    # Read the stop request BEFORE scanning: a marker written before the stop
+    # is then always seen by this final pass.
+    stop=0
+    [ ! -e "$stop_file" ] || stop=1
+    if [ -d "$dir" ]; then
+      while IFS= read -r -d '' marker; do
+        grep -qxF "${marker##*/}" "$uploaded_file" && continue
+        mapfile -t paths < <(marker_assets "$marker") || true
+        [ "${#paths[@]}" -eq 2 ] || { echo "refusing marker ${marker##*/}"; return 1; }
+        for path in "${paths[@]}"; do upload_asset "$path" || return 1; done
+        printf '%s\n' "${marker##*/}" >> "$uploaded_file"
+      done < <(find "$dir" -maxdepth 1 -type f -name 'patch-v*.db.zst.json' -print0 | sort -z)
+    fi
+    [ "$stop" -eq 0 ] || return 0
+    sleep "$WATCH_POLL_SECONDS"
+  done
+}
+
 run_uploads() {
   local path
   # shellcheck source=release_draft.sh
@@ -70,6 +162,11 @@ run_uploads() {
     echo "could not resolve the exact draft release id"
     return 1
   }
+  local watch_dir=""
+  if [ "${1:-}" = --watch ]; then
+    watch_dir="$2"
+    shift 2
+  fi
   for path in "$@"; do
     [ -f "$path" ] || { echo "asset $path does not exist — refusing to guess"; return 1; }
     # upload_asset now prints the per-asset summary line itself (name, size,
@@ -77,13 +174,16 @@ run_uploads() {
     # here would only duplicate it in this log.
     upload_asset "$path" || return 1
   done
+  if [ -n "$watch_dir" ]; then
+    watch_markers "$watch_dir" || return 1
+  fi
   release_upload_summary
 }
 
 case "$mode" in
   start)
-    [ "$#" -ge 1 ] || { echo "usage: ${0##*/} start <label> <asset-path>..." >&2; exit 2; }
-    rm -f "$pid_file" "$done_file" "$log_file"
+    [ "$#" -ge 1 ] || { echo "usage: ${0##*/} start <label> [--watch <marker-dir>] <asset-path>..." >&2; exit 2; }
+    rm -f "$pid_file" "$done_file" "$log_file" "$stop_file" "$uploaded_file"
     # setsid: its own session, so a cancelled job can take down the whole group
     # (this script plus the `gh` upload it drives) with one signal.
     setsid nohup bash "$self" run "$label" "$@" > "$log_file" 2>&1 &
@@ -104,10 +204,13 @@ case "$mode" in
       echo "no early release-asset upload '$label' was started — nothing to wait for"
       exit 0
     fi
+    # A watching uploader finishes the markers already written, then exits.
+    touch "$stop_file"
     while [ ! -f "$done_file" ]; do
       if [ "$waited" -ge "$timeout" ]; then
         echo "::warning::early release-asset upload '$label' did not finish within ${timeout}s — abandoning it; the publish step uploads what is missing"
         kill_group
+        reap_group || echo "::warning::early release-asset upload '$label' was signalled but its process group is still alive after 60s"
         break
       fi
       sleep 5
@@ -139,7 +242,11 @@ case "$mode" in
     aborted_pid=$(cat "$pid_file" 2>/dev/null || true)
     verdict=$(head -n1 "$done_file" 2>/dev/null || true)
     abort_rc=0
+    touch "$stop_file" 2>/dev/null || true
     kill_group || abort_rc=$?
+    if [ "$abort_rc" -eq 0 ] && ! reap_group; then
+      echo "::warning::early release-asset upload '$label': signalled pid $aborted_pid but its process group is still alive after 60s"
+    fi
     case "$abort_rc" in
       0) echo "early release-asset upload '$label' aborted: signalled pid $aborted_pid before it wrote a verdict — the publish step uploads whatever is missing" ;;
       1) echo "early release-asset upload '$label': nothing to abort — no upload was ever started for this label" ;;

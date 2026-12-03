@@ -6,7 +6,8 @@
 #
 #   * "Start early buildstate upload (background)" creates the draft right
 #     after Phase-2 and pushes the byte-final buildstate up the ~2.1 MB/s uplink
-#     while the job compresses, compacts, checks and produces patches, and
+#     while the job compresses, compacts, checks and produces patches, then each
+#     patch the fan has verified as soon as it is (T30), and
 #   * "Create draft, verify every uploaded asset, then publish" adopts that same
 #     draft, uploads whatever is still missing, re-verifies EVERY asset by
 #     name+size+digest against the staged bytes, and flips draft -> published.
@@ -36,6 +37,16 @@
 # (DiskBackedLinkIdAllocator.open/commit on build/seforim.db.buildstate), so it
 # may only be compressed and uploaded after "Apply LINKER links (Phase-2)".
 EARLY_RELEASE_ASSETS="seforim.db.buildstate.zst"
+
+# T30: a patch the fan has verified is byte-final too (see the marker contract in
+# upload_early_release_assets.sh), so it may ride the early upload. Only
+# patch-v<N>-v<this build's db_version>.db.zst and its .manifest.json qualify;
+# the version comes from RELEASE_TAG (v<db_version>-<UTC stamp>). Prints nothing
+# for any other tag shape, which then allows no early patch at all.
+early_patch_pattern() {
+  [[ "${RELEASE_TAG:-}" =~ ^v([1-9][0-9]*)-[0-9]{14}$ ]] || return 0
+  printf '^patch-v[1-9][0-9]*-v%s\\.db\\.zst(\\.manifest\\.json)?$' "${BASH_REMATCH[1]}"
+}
 
 use_token() {
   case "$1" in
@@ -74,8 +85,8 @@ list_matching_releases() {
 release_state() {
   local output="$RUNNER_TEMP/release-state-$$.json"
   list_matching_releases > "$output" || return 1
-  python3 - "$output" "$RELEASE_TAG" "$SOURCE_COMMIT" "$EARLY_RELEASE_ASSETS" <<'PY'
-import json,sys
+  python3 - "$output" "$RELEASE_TAG" "$SOURCE_COMMIT" "$EARLY_RELEASE_ASSETS" "$(early_patch_pattern)" <<'PY'
+import json,re,sys
 matches=json.load(open(sys.argv[1],encoding="utf-8"))
 if not matches:
     print("absent")
@@ -92,7 +103,7 @@ exact=(
     and value.get("target_commitish")==sys.argv[3]
     and value.get("draft") is True
     and len(names)==len(set(names))
-    and set(names) <= allowed
+    and all(name in allowed or (sys.argv[5] and re.fullmatch(sys.argv[5], str(name))) for name in names)
 )
 print("exact-draft" if exact else "conflict")
 PY
@@ -182,11 +193,13 @@ resolve_release_id() {
   local output="$RUNNER_TEMP/release-id-$$.json" rc=0
   if list_matching_releases_settled "$output"; then
     jq -er \
-      --arg tag "$RELEASE_TAG" --arg target "$SOURCE_COMMIT" --arg allowed "$EARLY_RELEASE_ASSETS" '
+      --arg tag "$RELEASE_TAG" --arg target "$SOURCE_COMMIT" --arg allowed "$EARLY_RELEASE_ASSETS" \
+      --arg pattern "$(early_patch_pattern)" '
         select(length == 1) | .[0] |
         select(.tag_name == $tag and .name == $tag and .target_commitish == $target and
                .draft == true and
-               (([.assets[].name] - ($allowed | split(" "))) | length) == 0) | .id |
+               ([.assets[].name | select(. as $name | ($allowed | split(" ") | index($name)) == null)
+                 | select($pattern == "" or (test($pattern) | not))] | length) == 0) | .id |
         select(type == "number" and . > 0)
       ' "$output" || rc=$?
   else

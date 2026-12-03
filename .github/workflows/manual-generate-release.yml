@@ -2011,8 +2011,12 @@ jobs:
           set -euo pipefail
           # The uploader creates the draft: mark it so any later failure deletes it.
           echo "DRAFT_RELEASE_CREATED=1" >> "$GITHUB_ENV"
+          # T30: then it uploads each patch the fan marks verified in
+          # patches/.verified (contract: upload_early_release_assets.sh), until
+          # the publish step's `wait`. No marker may predate this attempt.
+          rm -rf patches/.verified
           bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
-            start buildstate build/seforim.db.buildstate.zst
+            start buildstate --watch patches/.verified build/seforim.db.buildstate.zst
 
       # ─── Compress line text (zstd + bundled dictionary) ───────────────────
       # One frame per line_content / version_line row and line_note body. Runs after Phase-2, the
