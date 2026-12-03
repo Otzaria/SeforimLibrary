@@ -2824,8 +2824,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
     def test_library_stats_are_an_advisory_staged_asset(self):
         # library_stats.json is display-only (the website's stats banner), so it
         # must never cost the release — and it must still be a STAGED asset:
-        # verify_remote demands remote == staged, and the reuse scan counts
-        # `provenance assets + 1`, so an asset uploaded after publish breaks both.
+        # verify_remote demands remote == staged, and the reuse scan owns only
+        # what provenance declares, so an asset uploaded after publish breaks both.
         stats = self.step("Compute library stats (advisory)")
         stage = self.step("Stage release assets")
 
@@ -3230,6 +3230,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_split_full_db",
             "test_merge_private_books",
             "test_validate_linker_corrections_report",
+            "test_release_asset_ownership",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))

@@ -192,7 +192,8 @@ jobs:
             test_prefetch_patch_anchors \
             test_split_full_db \
             test_merge_private_books \
-            test_validate_linker_corrections_report; do
+            test_validate_linker_corrections_report \
+            test_release_asset_ownership; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -338,26 +339,16 @@ jobs:
               [[ "$tag" =~ ^v[1-9][0-9]*-[0-9]{14}$ ]]
               encoded_tag="$(jq -rn --arg value "$tag" '$value|@uri')"
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$encoded_tag" --jq .object.sha)" = "$SOURCE_COMMIT"
-              # GitHub exposes sha256 digests for uploaded release assets. Every
-              # payload declared by provenance must exist exactly once and match.
-              while IFS=$'\t' read -r name size sha; do
-                COUNT=$(jq --argjson id "$release_id" --arg name "$name" '[.[]|select(.id==$id)|.assets[]|select(.name==$name)]|length' "$RUNNER_TEMP/releases.json")
-                test "$COUNT" -eq 1
-                REMOTE_SIZE=$(jq -r --argjson id "$release_id" --arg name "$name" '.[]|select(.id==$id)|.assets[]|select(.name==$name)|.size' "$RUNNER_TEMP/releases.json")
-                REMOTE_DIGEST=$(jq -r --argjson id "$release_id" --arg name "$name" '.[]|select(.id==$id)|.assets[]|select(.name==$name)|.digest' "$RUNNER_TEMP/releases.json")
-                test "$REMOTE_SIZE" = "$size"
-                test "$REMOTE_DIGEST" = "sha256:$sha"
-              done < <(jq -r '.assets[]|[.name,(.size|tostring),.sha256]|@tsv' "$file")
+              # Every asset needs exactly one owner: the DB assets this provenance
+              # declares (+ itself) by name+size+digest, library-changes.md from the
+              # announcement, and otzaria-library-index.* only as its own provenance
+              # describes them for this tag and this DB. Anything else fails.
+              python3 .github/scripts/verify_release_asset_ownership.py \
+                --repo "$GITHUB_REPOSITORY" --releases "$RUNNER_TEMP/releases.json" \
+                --release-id "$release_id" --provenance "$file" \
+                --work "$RUNNER_TEMP/provenance-scan/owned-$release_id"
               PROVENANCE_SIZE=$(stat -c %s "$file")
               PROVENANCE_SHA=$(sha256sum "$file" | cut -d' ' -f1)
-              REMOTE_PROVENANCE_SIZE=$(jq -r --argjson id "$release_id" '.[]|select(.id==$id)|.assets[]|select(.name=="build_provenance.json")|.size' "$RUNNER_TEMP/releases.json")
-              REMOTE_PROVENANCE_DIGEST=$(jq -r --argjson id "$release_id" '.[]|select(.id==$id)|.assets[]|select(.name=="build_provenance.json")|.digest' "$RUNNER_TEMP/releases.json")
-              test "$REMOTE_PROVENANCE_SIZE" = "$PROVENANCE_SIZE"
-              test "$REMOTE_PROVENANCE_DIGEST" = "sha256:$PROVENANCE_SHA"
-              # library-changes.md is attached after publishing, with the book-changes announcement.
-              REMOTE_ASSET_COUNT=$(jq --argjson id "$release_id" '.[]|select(.id==$id)|[.assets[]|select(.name!="library-changes.md")]|length' "$RUNNER_TEMP/releases.json")
-              EXPECTED_ASSET_COUNT=$(jq '.assets|length + 1' "$file")
-              test "$REMOTE_ASSET_COUNT" -eq "$EXPECTED_ASSET_COUNT"
               MATCHES=$((MATCHES+1))
               MATCH_TAG="$tag"
               MATCH_SHA="$PROVENANCE_SHA"
@@ -2284,8 +2275,8 @@ jobs:
       # provenance is computed, so it is an ordinary staged asset: listed with
       # its sha256 in build_provenance.json, uploaded by the same
       # draft → verify → publish loop (verify_remote demands remote == staged),
-      # and the reuse scan's `provenance assets + 1` count still holds. An asset
-      # uploaded to the release afterwards would break both of those.
+      # and the reuse scan proves it DB-owned (verify_release_asset_ownership.py).
+      # An asset uploaded to the release afterwards would break both of those.
       #
       # Advisory by design: the numbers are display-only, so no failure here may
       # cost the weekly release. sqlite3 missing, a failing query, or a result

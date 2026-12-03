@@ -1042,9 +1042,11 @@ class WorkflowContractTest(unittest.TestCase):
         self.assertIn(f"out/{lua.RELEASE_NOTES_ASSET}\"", announce["run"])
         self.assertIn("gh release upload \"$TAG\" \"$notes\" --clobber", announce["run"])
         self.assertIn(f'select(.name == "{lua.RELEASE_NOTES_ASSET}")', announce["run"])
-        # Every other asset still counts, so a reuse candidate must match its provenance exactly.
-        self.assertIn(f'[.assets[]|select(.name!="{lua.RELEASE_NOTES_ASSET}")]|length',
+        # The reuse scan exempts exactly the notes asset; every other asset needs a verified owner.
+        self.assertIn("python3 .github/scripts/verify_release_asset_ownership.py",
                       RELEASE.read_text(encoding="utf-8"))
+        ownership = (ROOT / ".github" / "scripts" / "verify_release_asset_ownership.py").read_text(encoding="utf-8")
+        self.assertIn(f'ANNOUNCE_ASSET = "{lua.RELEASE_NOTES_ASSET}"', ownership)
 
     def test_no_google_chat_left(self):
         script = (Path(__file__).resolve().parent / "library_update_announce.py").read_text(encoding="utf-8")
