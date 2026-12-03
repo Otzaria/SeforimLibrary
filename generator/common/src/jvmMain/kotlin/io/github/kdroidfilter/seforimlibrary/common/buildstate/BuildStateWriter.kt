@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.PreparedStatement
 
 /**
  * Persists an in-RAM [BuildStateSnapshot] to disk.
@@ -37,19 +38,220 @@ class BuildStateWriter(private val logger: Logger = Logger.withTag("BuildStateWr
             java.nio.file.StandardCopyOption.REPLACE_EXISTING,
             java.nio.file.StandardCopyOption.ATOMIC_MOVE,
         )
-        // The elapsed time goes BEFORE the counter list on purpose: the pipeline
-        // monitor's phase splitter anchors this line on `links=<N>)` at
-        // end-of-line (pipeline-monitor/generate_phases.sh, marker
-        // `buildstate_write_2`), so nothing may be appended after it.
-        // Five of these run per build (one per generator stage, each in its own
-        // JVM, each seeding the next stage's IdAllocator) and together they were
-        // 546 s / 26% of the step — a cost that was previously invisible because
-        // the write reported no duration at all.
+        logWritten(target, startedAtNanos, snapshot.books.size, snapshot.lines.size, snapshot.tocEntries.size, snapshot.links.size)
+    }
+
+    /**
+     * Writes the same tables [write] would, by applying [delta] to a copy of [base]
+     * instead of re-inserting every key. Returns false, writing nothing, when the
+     * copy is not byte-identical to the file [base] was read from.
+     */
+    fun writeDelta(base: BuildStateBase, delta: BuildStateDelta, target: Path): Boolean {
+        val startedAtNanos = System.nanoTime()
+        Files.createDirectories(target.toAbsolutePath().parent)
+        val tmp = target.resolveSibling("${target.fileName}.tmp")
+        Files.deleteIfExists(tmp)
+        // A journal left by a crashed earlier attempt would be replayed into the fresh copy.
+        for (suffix in listOf("-journal", "-wal", "-shm")) Files.deleteIfExists(tmp.resolveSibling("${tmp.fileName}$suffix"))
+        Files.copy(base.path, tmp)
+        if (!base.matches(tmp)) {
+            Files.delete(tmp)
+            logger.w { "build_state at ${base.path} changed since it was loaded; no delta written" }
+            return false
+        }
+
+        val counts: List<Int>
+        Class.forName("org.sqlite.JDBC")
+        DriverManager.getConnection("jdbc:sqlite:${tmp.toAbsolutePath()}").use { conn ->
+            conn.autoCommit = false
+            conn.createStatement().use { st ->
+                st.executeUpdate("DELETE FROM meta")
+                st.executeUpdate("DELETE FROM id_counters")
+            }
+            writeMeta(conn, delta.schemaVersion, delta.meta)
+            writeCounters(conn, delta.counters)
+            val changed = LinkedHashMap<String, Int>()
+            for ((table, family) in delta.lookups) {
+                val kind = checkNotNull(table.lookupKind)
+                changed[kind] = applyFamily(
+                    conn, family,
+                    clear = { c -> deleteWhere(c, "DELETE FROM id_lookup WHERE kind = ?") { it.setString(1, kind) } },
+                    writeFull = { c, m -> writeLookups(c, mapOf(table to m)) },
+                    deleteSql = "DELETE FROM id_lookup WHERE kind = ? AND natural_key = ?",
+                    insertSql = "INSERT INTO id_lookup(kind, natural_key, id) VALUES (?, ?, ?)",
+                ) { ps, key -> ps.setString(1, kind); ps.setString(2, key); 3 }
+            }
+            changed["book"] = applyFamily(
+                conn, delta.books, "id_book", ::writeBooks,
+                "DELETE FROM id_book WHERE source_name = ? AND canonical_he_title = ?",
+                "INSERT INTO id_book(source_name, canonical_he_title, id) VALUES (?, ?, ?)",
+            ) { ps, key -> ps.setString(1, key.sourceName); ps.setString(2, key.canonicalHeTitle); 3 }
+            changed["line"] = applyFamily(
+                conn, delta.lines, "id_line", ::writeLines,
+                "DELETE FROM id_line WHERE book_id = ? AND content_hash = ? AND occurrence_idx = ?",
+                "INSERT INTO id_line(book_id, content_hash, occurrence_idx, id) VALUES (?, ?, ?, ?)",
+            ) { ps, key -> ps.setLong(1, key.bookId); ps.setBytes(2, key.contentHash); ps.setInt(3, key.occurrenceIdx); 4 }
+            changed["tocEntry"] = applyFamily(
+                conn, delta.tocEntries, "id_toc_entry", ::writeTocEntries,
+                "DELETE FROM id_toc_entry WHERE book_id = ? AND ancestor_path = ?",
+                "INSERT INTO id_toc_entry(book_id, ancestor_path, id) VALUES (?, ?, ?)",
+            ) { ps, key -> ps.setLong(1, key.bookId); ps.setString(2, key.ancestorPath); 3 }
+            changed["alt_toc_structure"] = applyFamily(
+                conn, delta.altTocStructures, "id_alt_toc_structure", ::writeAltTocStructures,
+                "DELETE FROM id_alt_toc_structure WHERE book_id = ? AND key = ?",
+                "INSERT INTO id_alt_toc_structure(book_id, key, id) VALUES (?, ?, ?)",
+            ) { ps, key -> ps.setLong(1, key.bookId); ps.setString(2, key.key); 3 }
+            changed["alt_toc_entry"] = applyFamily(
+                conn, delta.altTocEntries, "id_alt_toc_entry", ::writeAltTocEntries,
+                "DELETE FROM id_alt_toc_entry WHERE structure_id = ? AND ancestor_path = ?",
+                "INSERT INTO id_alt_toc_entry(structure_id, ancestor_path, id) VALUES (?, ?, ?)",
+            ) { ps, key -> ps.setLong(1, key.structureId); ps.setString(2, key.ancestorPath); 3 }
+            changed["link"] = applyFamily(
+                conn, delta.links, "id_link", ::writeLinks,
+                "DELETE FROM id_link WHERE src_line_id = ? AND tgt_line_id = ? AND connection_type_id = ?",
+                "INSERT INTO id_link(src_line_id, tgt_line_id, connection_type_id, id) VALUES (?, ?, ?, ?)",
+            ) { ps, key -> ps.setLong(1, key.srcLineId); ps.setLong(2, key.tgtLineId); ps.setLong(3, key.connectionTypeId); 4 }
+            delta.bookAliases?.let { aliases ->
+                conn.createStatement().use { it.executeUpdate("DELETE FROM book_aliases") }
+                writeAliases(conn, aliases)
+                changed["book_aliases"] = aliases.size
+            }
+            delta.sourceHashes?.let { hashes ->
+                conn.createStatement().use { it.executeUpdate("DELETE FROM book_source_hashes") }
+                writeSourceHashes(conn, hashes)
+                changed["book_source_hashes"] = hashes.size
+            }
+            if (!base.compositeLoaded) pruneUnloadedOrphans(conn)
+            counts = listOf(
+                delta.bookCount,
+                delta.lineCount ?: countRows(conn, "id_line"),
+                delta.tocEntryCount ?: countRows(conn, "id_toc_entry"),
+                delta.linkCount ?: countRows(conn, "id_link"),
+            )
+            conn.commit()
+            conn.autoCommit = true
+            // A full write ends VACUUMed; only deletes can leave free pages behind here.
+            val freePages = conn.createStatement().use { st ->
+                st.executeQuery("PRAGMA freelist_count").use { rs -> rs.next(); rs.getLong(1) }
+            }
+            if (freePages > 0) conn.createStatement().use { it.execute("VACUUM") }
+            logger.i {
+                "build_state delta over ${base.path.fileName}: " +
+                    changed.filterValues { it > 0 }.entries.joinToString { "${it.key}=${it.value}" }
+                        .ifEmpty { "no id rows changed" } +
+                    (if (freePages > 0) "; vacuumed $freePages free pages" else "")
+            }
+        }
+
+        Files.move(
+            tmp,
+            target,
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+        logWritten(target, startedAtNanos, counts[0], counts[1], counts[2], counts[3])
+        return true
+    }
+
+    /** Rows changed: a whole-table [FamilyDelta.full], else delete every touched key and re-insert the live ones. */
+    private fun <K> applyFamily(
+        conn: Connection,
+        family: FamilyDelta<K>,
+        table: String,
+        writeFull: (Connection, Map<K, Long>) -> Unit,
+        deleteSql: String,
+        insertSql: String,
+        bindKey: (PreparedStatement, K) -> Int,
+    ): Int = applyFamily(
+        conn, family, { c -> c.createStatement().use { it.executeUpdate("DELETE FROM $table") } },
+        writeFull, deleteSql, insertSql, bindKey,
+    )
+
+    private fun <K> applyFamily(
+        conn: Connection,
+        family: FamilyDelta<K>,
+        clear: (Connection) -> Unit,
+        writeFull: (Connection, Map<K, Long>) -> Unit,
+        deleteSql: String,
+        insertSql: String,
+        bindKey: (PreparedStatement, K) -> Int,
+    ): Int {
+        family.full?.let { full ->
+            clear(conn)
+            writeFull(conn, full)
+            return full.size
+        }
+        if (family.touched.isEmpty()) return 0
+        conn.prepareStatement(deleteSql).use { ps ->
+            var batched = 0
+            for (key in family.touched.keys) {
+                bindKey(ps, key)
+                ps.addBatch()
+                if (++batched % 10_000 == 0) ps.executeBatch()
+            }
+            ps.executeBatch()
+        }
+        conn.prepareStatement(insertSql).use { ps ->
+            var batched = 0
+            for ((key, id) in family.touched) {
+                if (id == null) continue
+                ps.setLong(bindKey(ps, key), id)
+                ps.addBatch()
+                if (++batched % 10_000 == 0) ps.executeBatch()
+            }
+            ps.executeBatch()
+        }
+        return family.touched.size
+    }
+
+    private fun deleteWhere(conn: Connection, sql: String, bind: (PreparedStatement) -> Unit) {
+        conn.prepareStatement(sql).use { ps ->
+            bind(ps)
+            ps.executeUpdate()
+        }
+    }
+
+    /** InMemoryIdAllocator's orphan GC, in SQL, for the families a lookups-only load left on disk. */
+    private fun pruneUnloadedOrphans(conn: Connection) {
+        conn.createStatement().use { st ->
+            val lines = st.executeUpdate("DELETE FROM id_line WHERE book_id NOT IN (SELECT id FROM id_book)")
+            val tocs = st.executeUpdate("DELETE FROM id_toc_entry WHERE book_id NOT IN (SELECT id FROM id_book)")
+            val structures =
+                st.executeUpdate("DELETE FROM id_alt_toc_structure WHERE book_id NOT IN (SELECT id FROM id_book)")
+            val entries = st.executeUpdate(
+                "DELETE FROM id_alt_toc_entry WHERE structure_id NOT IN (SELECT id FROM id_alt_toc_structure)",
+            )
+            val links = st.executeUpdate(
+                "DELETE FROM id_link WHERE src_line_id NOT IN (SELECT id FROM id_line) " +
+                    "OR tgt_line_id NOT IN (SELECT id FROM id_line)",
+            )
+            if (lines + tocs + structures + entries + links > 0) {
+                logger.i {
+                    "Phase-8 GC pruned orphan entries on disk: lines=$lines, tocEntries=$tocs, " +
+                        "altStructures=$structures, altEntries=$entries, links=$links"
+                }
+            }
+        }
+    }
+
+    private fun countRows(conn: Connection, table: String): Int =
+        conn.createStatement().use { st ->
+            st.executeQuery("SELECT COUNT(*) FROM $table").use { rs -> rs.next(); rs.getInt(1) }
+        }
+
+    // The elapsed time goes BEFORE the counter list on purpose: the pipeline
+    // monitor's phase splitter anchors this line on `links=<N>)` at
+    // end-of-line (pipeline-monitor/generate_phases.sh, marker
+    // `buildstate_write_2`), so nothing may be appended after it.
+    // Five of these run per build (one per generator stage, each in its own
+    // JVM, each seeding the next stage's IdAllocator) and together they were
+    // 546 s / 26% of the step — a cost that was previously invisible because
+    // the write reported no duration at all.
+    private fun logWritten(target: Path, startedAtNanos: Long, books: Int, lines: Int, tocEntries: Int, links: Int) {
         val elapsedSeconds = elapsedSecondsSince(startedAtNanos)
         logger.i {
             "build_state.db snapshot written to $target in ${elapsedSeconds}s (" +
-                "books=${snapshot.books.size}, lines=${snapshot.lines.size}, " +
-                "tocEntries=${snapshot.tocEntries.size}, links=${snapshot.links.size})"
+                "books=$books, lines=$lines, tocEntries=$tocEntries, links=$links)"
         }
     }
 
@@ -66,7 +268,7 @@ class BuildStateWriter(private val logger: Logger = Logger.withTag("BuildStateWr
     }
 
     private fun writeAll(conn: Connection, snapshot: BuildStateSnapshot) {
-        writeMeta(conn, snapshot)
+        writeMeta(conn, snapshot.schemaVersion, snapshot.meta)
         writeCounters(conn, snapshot.counters)
         writeLookups(conn, snapshot.lookups)
         writeBooks(conn, snapshot.books)
@@ -99,12 +301,12 @@ class BuildStateWriter(private val logger: Logger = Logger.withTag("BuildStateWr
         }
     }
 
-    private fun writeMeta(conn: Connection, snapshot: BuildStateSnapshot) {
+    private fun writeMeta(conn: Connection, schemaVersion: Int, meta: Map<String, String>) {
         conn.prepareStatement("INSERT INTO meta(key, value) VALUES (?, ?)").use { ps ->
             ps.setString(1, "schema_version")
-            ps.setString(2, snapshot.schemaVersion.toString())
+            ps.setString(2, schemaVersion.toString())
             ps.executeUpdate()
-            for ((k, v) in snapshot.meta) {
+            for ((k, v) in meta) {
                 if (k == "schema_version") continue
                 ps.setString(1, k)
                 ps.setString(2, v)
