@@ -3,6 +3,7 @@ package io.github.kdroidfilter.seforimlibrary.common.patch
 import co.touchlab.kermit.Logger
 import java.sql.Connection
 import java.security.MessageDigest
+import kotlin.math.abs
 
 /**
  * Computes a **logical** sha256 hash of a seforim.db file (DELTA_UPDATE_PLAN.md §3.7).
@@ -53,26 +54,29 @@ class LogicalContentHasher(
         val sink = DualDigest(whole, table)
         val tableHashes = LinkedHashMap<String, String>()
         for (t in tables) {
-            sink.update(" table:$t ".toByteArray())
+            sink.put(" table:$t ".toByteArray())
             val cols = readColumnsCanonical(conn, t)
             if (cols == null) { // table not present — its stream is just the prefix
+                sink.flush()
                 tableHashes[t] = hex(table.digest())
                 continue
             }
-            sink.update(cols.joinToString(",", prefix = "cols:").toByteArray())
-            sink.update(byteArrayOf(0x00))
+            sink.put(cols.joinToString(",", prefix = "cols:").toByteArray())
+            sink.put(0x00)
 
             conn.createStatement().use { st ->
                 st.executeQuery(selectSql(t, cols)).use { rs ->
                     val n = rs.metaData.columnCount
                     while (rs.next()) {
                         for (i in 1..n) encodeCell(sink, rs, i)
-                        sink.update(byteArrayOf(0xFF.toByte()))
+                        sink.put(0xFF)
                     }
                 }
             }
+            sink.flush()
             tableHashes[t] = hex(table.digest()) // digest() also resets for the next table
         }
+        sink.flush()
         return Report(hex(whole.digest()), tableHashes)
     }
 
@@ -80,11 +84,56 @@ class LogicalContentHasher(
     internal fun selectSql(table: String, cols: List<String>): String =
         "SELECT ${cols.joinToString(",") { "\"$it\"" }} FROM \"$table\" ORDER BY ${orderByClause(rowOrder, table, cols)}"
 
-    /** Feeds the same bytes to the whole-DB digest and the current table's digest. */
-    private class DualDigest(private val whole: MessageDigest, private val table: MessageDigest) {
-        fun update(bytes: ByteArray) {
-            whole.update(bytes)
-            table.update(bytes)
+    /**
+     * Feeds the same bytes, in order, to the whole-DB digest and the current table's digest,
+     * through a bounded buffer; [flush] before reading either digest.
+     */
+    internal class DualDigest(private val whole: MessageDigest, private val table: MessageDigest) {
+        private val buf = ByteArray(BUFFER_SIZE)
+        private var size = 0
+
+        fun put(b: Int) {
+            if (size == buf.size) flush()
+            buf[size++] = b.toByte()
+        }
+
+        fun put(bytes: ByteArray) {
+            if (bytes.size > buf.size - size) {
+                flush()
+                if (bytes.size > buf.size) {
+                    whole.update(bytes)
+                    table.update(bytes)
+                    return
+                }
+            }
+            System.arraycopy(bytes, 0, buf, size, bytes.size)
+            size += bytes.size
+        }
+
+        /** The ASCII decimal of [v], exactly `v.toString()`'s bytes. */
+        fun putDecimal(v: Long) {
+            if (buf.size - size < MAX_LONG_DIGITS) flush()
+            if (v == 0L) {
+                buf[size++] = '0'.code.toByte()
+                return
+            }
+            if (v < 0) buf[size++] = '-'.code.toByte()
+            var end = size
+            var q = v
+            // abs() of each remainder, never of v: -Long.MIN_VALUE overflows.
+            while (q != 0L) {
+                buf[end++] = ('0'.code + abs((q % 10).toInt())).toByte()
+                q /= 10
+            }
+            buf.reverse(size, end)
+            size = end
+        }
+
+        fun flush() {
+            if (size == 0) return
+            whole.update(buf, 0, size)
+            table.update(buf, 0, size)
+            size = 0
         }
     }
 
@@ -93,12 +142,14 @@ class LogicalContentHasher(
     private fun encodeCell(sink: DualDigest, rs: java.sql.ResultSet, i: Int) {
         val obj = rs.getObject(i)
         when {
-            obj == null || rs.wasNull() -> sink.update(byteArrayOf(0))
-            obj is ByteArray -> { sink.update(byteArrayOf(1)); sink.update(obj) }
-            obj is Number -> { sink.update(byteArrayOf(2)); sink.update(obj.toString().toByteArray()) }
-            else -> { sink.update(byteArrayOf(3)); sink.update(obj.toString().toByteArray()) }
+            obj == null || rs.wasNull() -> sink.put(0)
+            obj is ByteArray -> { sink.put(1); sink.put(obj) }
+            obj is Int -> { sink.put(2); sink.putDecimal(obj.toLong()) }
+            obj is Long -> { sink.put(2); sink.putDecimal(obj) }
+            obj is Number -> { sink.put(2); sink.put(obj.toString().toByteArray()) }
+            else -> { sink.put(3); sink.put(obj.toString().toByteArray()) }
         }
-        sink.update(byteArrayOf(0x1F)) // unit separator between cells
+        sink.put(0x1F) // unit separator between cells
     }
 
     private fun readColumnsCanonical(conn: Connection, table: String): List<String>? {
@@ -112,6 +163,9 @@ class LogicalContentHasher(
     }
 
     companion object {
+        private const val BUFFER_SIZE = 1 shl 16
+        private const val MAX_LONG_DIGITS = 20
+
         /** Schema-2 hash contract. Never append future tables here. */
         val TABLES_SCHEMA_2: List<String> = listOf(
             "source",
