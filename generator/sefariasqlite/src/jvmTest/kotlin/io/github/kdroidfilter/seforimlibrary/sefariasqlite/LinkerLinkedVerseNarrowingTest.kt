@@ -11,14 +11,17 @@ import io.github.kdroidfilter.seforimlibrary.core.models.Category
 import io.github.kdroidfilter.seforimlibrary.core.models.Line
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.lang.reflect.InvocationTargetException
 import java.nio.file.Files
 import java.sql.DriverManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
-/** otzaria#4484: a chapter citation narrows to the one verse Sefaria links to its paragraph. */
+/** otzaria#4484: narrowing needs exact occurrence evidence, not a paragraph-level guess. */
 class LinkerLinkedVerseNarrowingTest {
     private val ranText = "רקם וחגר. תרגום (בראשית טז) קדש וברד"
     private val citationStart = ranText.indexOf("בראשית טז")
@@ -27,7 +30,12 @@ class LinkerLinkedVerseNarrowingTest {
     private val otherEnd = otherStart + "קדש".length
 
     private data class Hit(val book: Long, val index: Int, val start: Int, val end: Int, val rangeEnd: Int?)
-    private data class SefariaLink(val verse: Pair<Int, Int>, val bibleIsSource: Boolean = true, val range: Boolean = false)
+    private data class SefariaLink(
+        val verse: Pair<Int, Int>,
+        val bibleIsSource: Boolean = true,
+        val range: Boolean = false,
+        val anchored: Boolean = true,
+    )
 
     // Books: 1 Genesis, 2 Onkelos Genesis, 3 the Ran. Chapter 15 has 2 verses, chapter 16 has 16.
     private val chapters = listOf(15 to 2, 16 to 16)
@@ -78,7 +86,7 @@ class LinkerLinkedVerseNarrowingTest {
 
     @Test
     fun anotherCitationOfTheSameChapterOnTheLineKeepsTheChapter() {
-        for (other in listOf("Genesis 16", "Onkelos Genesis 16:14", "Genesis 16:2-5")) {
+        for (other in listOf("Genesis 16", "Onkelos Genesis 16:14", "Genesis 16:2-5", "Genesis 15:2-16:15")) {
             Fixture("Onkelos Genesis 16", listOf(SefariaLink(16 to 14)), otherTargetRef = other).use { fixture ->
                 assertNull(fixture.run())
                 assertEquals(Hit(2, index(16, 1), ranAnchor.first, ranAnchor.second, index(16, 16)), fixture.hits().first(), other)
@@ -120,15 +128,183 @@ class LinkerLinkedVerseNarrowingTest {
     }
 
     @Test
+    fun paragraphRelationAloneDoesNotIdentifyTheCitationOccurrence() {
+        for (bibleIsSource in listOf(true, false)) {
+            Fixture("Genesis 16", listOf(SefariaLink(16 to 14, bibleIsSource, anchored = false))).use { fixture ->
+                assertNull(fixture.run())
+                assertEquals(listOf(chapterHit()), fixture.hits())
+            }
+        }
+    }
+
+    @Test
+    fun pointPartialNearbyLabelledOrWrongSideAnchorsCannotProveTheOccurrence() {
+        for (sql in listOf(
+            "UPDATE link_anchor SET charEnd = NULL",
+            "UPDATE link_anchor SET charEnd = charStart",
+            "UPDATE link_anchor SET charStart = charStart + 1",
+            "UPDATE link_anchor SET charEnd = charEnd + 1",
+            "UPDATE link_anchor SET charStart = charStart + 10, charEnd = charEnd + 10",
+            "UPDATE link_anchor SET side = 0",
+            "UPDATE link_anchor SET label = 'א'",
+        )) {
+            Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+                fixture.execute(sql)
+                assertNull(fixture.run(), sql)
+                assertEquals(listOf(chapterHit()), fixture.hits(), sql)
+            }
+        }
+    }
+
+    @Test
+    fun aHashlessLegacyCitationKeepsTheChapterEvenWithAnExactAnchor() {
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+            fixture.editArtifacts { it.replace(",\"source_hash\":\"${linkerContentHash(ranText)}\"", "") }
+            assertNull(fixture.run())
+            assertEquals(listOf(chapterHit()), fixture.hits())
+        }
+    }
+
+    @Test
+    fun sourceRangeDoesNotProveWhichParagraphCitesTheVerse() {
+        for (bibleIsSource in listOf(true, false)) {
+            Fixture("Genesis 16", listOf(SefariaLink(16 to 14, bibleIsSource))).use { fixture ->
+                fixture.execute("INSERT INTO line(id, bookId, lineIndex, content) VALUES (101, 3, 6, 'next paragraph')")
+                fixture.execute("INSERT INTO link_range(linkId, side, endLineId, endLineIndex) VALUES " +
+                    "(1, ${if (bibleIsSource) 1 else 0}, 101, 6)")
+                assertNull(fixture.run())
+                assertEquals(listOf(chapterHit()), fixture.hits())
+            }
+        }
+    }
+
+    @Test
+    fun coveredSourceParagraphContributesAmbiguityInEitherDirection() {
+        for (bibleIsSource in listOf(true, false)) {
+            Fixture("Genesis 16", listOf(SefariaLink(16 to 14), SefariaLink(16 to 15, bibleIsSource))).use { fixture ->
+                fixture.execute("INSERT INTO line(id, bookId, lineIndex, content) VALUES (99, 3, 4, 'previous paragraph')")
+                if (bibleIsSource) fixture.execute("UPDATE link SET targetLineId=99, targetLineIndex=4 WHERE id=2")
+                else fixture.execute("UPDATE link SET sourceLineId=99 WHERE id=2")
+                val side = if (bibleIsSource) 1 else 0
+                fixture.execute("INSERT INTO link_range(linkId, side, endLineId, endLineIndex) VALUES (2, $side, 100, 5)")
+                fixture.execute("INSERT INTO link_coverage(lineId, linkId, side) VALUES (100, 2, $side)")
+                assertNull(fixture.run())
+                assertEquals(listOf(chapterHit()), fixture.hits())
+            }
+        }
+    }
+
+    @Test
+    fun bibleRangeBeginningBeforeTheChapterStillContributesAmbiguity() {
+        for (bibleIsSource in listOf(true, false)) {
+            Fixture("Genesis 16", listOf(SefariaLink(16 to 14), SefariaLink(15 to 2, bibleIsSource, range = true))).use { fixture ->
+                fixture.execute("UPDATE link_range SET endLineId=${1000 + index(16, 15)}, " +
+                    "endLineIndex=${index(16, 15)} WHERE linkId=2")
+                assertNull(fixture.run())
+                assertEquals(listOf(chapterHit()), fixture.hits())
+            }
+        }
+    }
+
+    @Test
+    fun staleBibleSidecarIdentityCannotNarrowAnIndependentlyValidTargumTarget() {
+        Fixture("Onkelos Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+            fixture.execute("UPDATE line SET heRef = 'Genesis 16:15' WHERE id = ${1000 + index(16, 14)}")
+            assertNull(fixture.run())
+            assertEquals(listOf(chapterHit().copy(book = 2)), fixture.hits())
+        }
+    }
+
+    @Test
+    fun evidenceLookupUsesLineIndexesEvenWithoutPlannerStatistics() {
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+            val plan = fixture.evidenceQueryPlan().joinToString("\n")
+            assertTrue("idx_link_source_targetorder" in plan, plan)
+            assertTrue("idx_link_target_line" in plan, plan)
+            assertTrue("idx_link_target_book" !in plan && "idx_link_source_book" !in plan, plan)
+            assertTrue("SCAN l" !in plan, plan)
+        }
+    }
+
+    @Test
+    fun prefixStrippingMapsOccurrenceEvidenceIntoTheStoredVisibleCoordinates() {
+        for (prefix in listOf("(א) ", "<b>(א)</b> ")) {
+            Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+                fixture.setSourceContent(prefix + ranText)
+                val visibleShift = countVisibleChars(prefix, prefix.length)
+                fixture.execute("UPDATE link_anchor SET charStart=charStart+$visibleShift, charEnd=charEnd+$visibleShift")
+                assertNull(fixture.run())
+                assertEquals(listOf(Hit(1, index(16, 14), ranAnchor.first + visibleShift,
+                    ranAnchor.second + visibleShift, null)), fixture.hits())
+            }
+        }
+    }
+
+    @Test
+    fun oldLinkerAnchorsCannotReinforceNarrowingAfterSupportingEvidenceDisappears() {
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14, anchored = false))).use { fixture ->
+            assertNull(fixture.run())
+            val chapterIds = fixture.linkerIds()
+            assertEquals(listOf(chapterHit()), fixture.hits())
+            fixture.execute("INSERT INTO link_anchor(linkId, side, charStart, charEnd) VALUES " +
+                "(1, 1, ${ranAnchor.first}, ${ranAnchor.second})")
+            assertNull(fixture.run())
+            assertEquals(listOf(Hit(1, index(16, 14), ranAnchor.first, ranAnchor.second, null)), fixture.hits())
+            fixture.execute("DELETE FROM link_anchor WHERE linkId=1")
+            assertNull(fixture.run())
+            assertEquals(listOf(chapterHit()), fixture.hits())
+            assertEquals(chapterIds, fixture.linkerIds(), "fallback restores the original stable chapter link id")
+        }
+    }
+
+    @Test
+    fun occurrenceProofWorksWithSplitLineContent() {
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14)), splitContent = true).use { fixture ->
+            assertNull(fixture.run())
+            assertEquals(listOf(Hit(1, index(16, 14), ranAnchor.first, ranAnchor.second, null)), fixture.hits())
+        }
+    }
+
+    @Test
+    fun narrowingToSelfDoesNotDeleteAnExistingChapterCitation() {
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+            val verseLine = 1000 + index(16, 14)
+            fixture.setSourceContent(ranText, verseLine.toLong())
+            fixture.execute("UPDATE link SET targetLineId=$verseLine, targetBookId=1, " +
+                "targetLineIndex=${index(16, 14)} WHERE id=1")
+            fixture.editRecords { it.copy(book_key = ArtifactBookKey("Sefaria", "בראשית"), line_index = index(16, 14)) }
+            assertNull(fixture.run())
+            assertEquals(listOf(chapterHit()), fixture.hits())
+        }
+    }
+
+    @Test
+    fun relationsFromOtherSourcesCannotBecomeSefariaOccurrenceProof() {
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+            fixture.execute("INSERT INTO source(id, name) VALUES (99, 'MoreBooks')")
+            fixture.execute("UPDATE book SET sourceId=99 WHERE id=3")
+            fixture.editRecords { it.copy(book_key = it.book_key.copy(source_name = "MoreBooks")) }
+            assertNull(fixture.run())
+            assertEquals(listOf(chapterHit()), fixture.hits())
+        }
+    }
+
+    private fun chapterHit() = Hit(1, index(16, 1), ranAnchor.first, ranAnchor.second, index(16, 16))
+
+    @Test
     fun onlyChapterCitationsOfTanakhAndMirroredTargumsQualify() {
         assertEquals(BibleChapterCitation("Onkelos Genesis", "Genesis", 16), bibleChapterCitation("Onkelos Genesis 16"))
         assertEquals(BibleChapterCitation("I Samuel", "I Samuel", 2), bibleChapterCitation(" I Samuel  2 "))
         assertEquals(BibleChapterCitation("Targum Jonathan on Joshua", "Joshua", 5),
             bibleChapterCitation("Targum Jonathan on Joshua 5"))
         for (other in listOf("Genesis 16:14", "Genesis 16-17", "Onkelos Joshua 5", "Rashi on Genesis 16",
-            "Berakhot 2", "Genesis", "Genesis 0")) assertNull(bibleChapterCitation(other), other)
+            "Berakhot 2", "Genesis", "Genesis 0", "Genesis 999999999999999999999")) assertNull(bibleChapterCitation(other), other)
         assertEquals("Genesis" to 16, citedBibleChapter("Onkelos Genesis 16:14-17:2"))
         assertNull(citedBibleChapter("Rashi on Genesis 16:14"))
+        assertNull(citedBibleChapter("Genesis 999999999999999999999:14"))
+        assertEquals("Genesis" to (15..17), citedBibleChapterScope("Onkelos Genesis 15:2-17:3"))
+        assertEquals("Genesis" to (16..16), citedBibleChapterScope("Genesis 16:2-5"))
+        assertEquals("Genesis" to (1..Int.MAX_VALUE), citedBibleChapterScope("Genesis 16:2-unknown"))
         val ran = BibleChapterCitation("Onkelos Genesis", "Genesis", 16)
         assertEquals("Onkelos Genesis 16:14", linkedVerseTargetRef(ran, listOf(14, 14)))
         assertNull(linkedVerseTargetRef(ran, emptyList()))
@@ -140,6 +316,7 @@ class LinkerLinkedVerseNarrowingTest {
         targetRef: String,
         sefariaLinks: List<SefariaLink>,
         otherTargetRef: String? = null,
+        splitContent: Boolean = false,
     ) : AutoCloseable {
         private val directory = Files.createTempDirectory("linkerLinkedVerse")
         private val db = directory.resolve("seforim.db")
@@ -187,6 +364,10 @@ class LinkerLinkedVerseNarrowingTest {
                     execute("INSERT INTO link_range(linkId, side, endLineId, endLineIndex) VALUES " +
                         "(${i + 1}, ${if (link.bibleIsSource) 0 else 1}, ${verseLine + 1}, ${verseIndex + 1})")
                 }
+                if (link.anchored) {
+                    execute("INSERT INTO link_anchor(linkId, side, charStart, charEnd) VALUES " +
+                        "(${i + 1}, ${if (link.bibleIsSource) 1 else 0}, ${ranAnchor.first}, ${ranAnchor.second})")
+                }
             }
             BuildStateWriter().write(BuildStateSnapshot.empty().copy(
                 lookups = mapOf(IdTable.CONNECTION_TYPE to mapOf("LINKER" to linkerTypeId)),
@@ -200,10 +381,21 @@ class LinkerLinkedVerseNarrowingTest {
             writeLinkerSidecar(sidecar.toString(), refs,
                 bibleBooks.flatMap { (book, en, _) -> verseIndexes.values.map { (en to it) to lineId(book, it) } }.toMap(),
                 bibleBooks.associate { (_, en, he) -> en to he }, "Sefaria")
-            Files.writeString(artifacts.resolve("ran.jsonl"),
+            val firstRecord =
                 """{"book_key":{"source_name":"Sefaria","canonical_he_title":"ר\"ן על גיטין"},""" +
                     """"line_index":5,"start":$citationStart,"end":$citationEnd,"target_ref":"$targetRef",""" +
-                    """"source_hash":"${linkerContentHash(ranText)}"}""" + "\n")
+                    """"source_hash":"${linkerContentHash(ranText)}"}""" + "\n"
+            val otherRecord = otherTargetRef?.let {
+                """{"book_key":{"source_name":"Sefaria","canonical_he_title":"ר\"ן על גיטין"},""" +
+                    """"line_index":5,"start":$otherStart,"end":$otherEnd,"target_ref":"$it",""" +
+                    """"source_hash":"${linkerContentHash(ranText)}"}""" + "\n"
+            }.orEmpty()
+            Files.writeString(artifacts.resolve("ran.jsonl"), firstRecord + otherRecord)
+            if (splitContent) {
+                execute("CREATE TABLE line_content (id INTEGER PRIMARY KEY NOT NULL, content TEXT NOT NULL)")
+                execute("INSERT INTO line_content SELECT id, content FROM line")
+                execute("ALTER TABLE line DROP COLUMN content")
+            }
         }
 
         fun run(): Throwable? {
@@ -244,7 +436,32 @@ class LinkerLinkedVerseNarrowingTest {
                 }
             }
 
-        private fun execute(sql: String) = DriverManager.getConnection("jdbc:sqlite:$db").use { connection ->
+        fun editArtifacts(transform: (String) -> String) {
+            val path = artifacts.resolve("ran.jsonl")
+            Files.writeString(path, transform(Files.readString(path)))
+        }
+
+        fun editRecords(transform: (ArtifactRecord) -> ArtifactRecord) = editArtifacts { text ->
+            text.lineSequence().filter { it.isNotBlank() }
+                .joinToString("\n", postfix = "\n") { Json.encodeToString(transform(Json.decodeFromString<ArtifactRecord>(it))) }
+        }
+
+        fun setSourceContent(content: String, lineId: Long = 100) = DriverManager.getConnection("jdbc:sqlite:$db").use { connection ->
+            connection.prepareStatement("UPDATE line SET content = ? WHERE id = ?").use { statement ->
+                statement.setString(1, content)
+                statement.setLong(2, lineId)
+                statement.executeUpdate()
+            }
+        }
+
+        fun evidenceQueryPlan(): List<String> = DriverManager.getConnection("jdbc:sqlite:$db").use { connection ->
+            connection.prepareStatement("EXPLAIN QUERY PLAN $LINKED_VERSE_EVIDENCE_SQL").use { statement ->
+                for (i in 1..11) statement.setLong(i, 1)
+                statement.executeQuery().use { rows -> buildList { while (rows.next()) add(rows.getString(4)) } }
+            }
+        }
+
+        fun execute(sql: String) = DriverManager.getConnection("jdbc:sqlite:$db").use { connection ->
             connection.createStatement().use { it.execute(sql) }
         }
 

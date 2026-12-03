@@ -96,13 +96,27 @@ internal fun bibleChapterCitation(targetRef: String): BibleChapterCitation? {
     val match = chapterOnlyCitationRegex.matchEntire(normalizeCitation(targetRef)) ?: return null
     val title = match.groupValues[1]
     val bible = bibleTitleOf(title) ?: return null
-    return BibleChapterCitation(title, bible, match.groupValues[2].toInt())
+    val chapter = match.groupValues[2].toIntOrNull() ?: return null
+    return BibleChapterCitation(title, bible, chapter)
 }
 
 /** The Bible chapter a citation starts in, at chapter, verse or range level. */
 internal fun citedBibleChapter(targetRef: String): Pair<String, Int>? {
     val match = anyChapterCitationRegex.matchEntire(normalizeCitation(targetRef)) ?: return null
-    return (bibleTitleOf(match.groupValues[1]) ?: return null) to match.groupValues[2].toInt()
+    val chapter = match.groupValues[2].toIntOrNull() ?: return null
+    return (bibleTitleOf(match.groupValues[1]) ?: return null) to chapter
+}
+
+/** All possibly cited chapters, including a range starting before the chapter being narrowed. */
+internal fun citedBibleChapterScope(targetRef: String): Pair<String, IntRange>? {
+    val normalized = normalizeCitation(targetRef)
+    val start = citedBibleChapter(normalized) ?: return null
+    if ('-' !in normalized) return start.first to (start.second..start.second)
+    val range = parseCitationRange(normalized)
+    val end = range?.let { citedBibleChapter(it.endCanonical) }
+    // An uninterpretable range cannot establish that this is the only occurrence.
+    if (end == null || end.first != start.first) return start.first to (1..Int.MAX_VALUE)
+    return start.first to (minOf(start.second, end.second)..maxOf(start.second, end.second))
 }
 
 /**
