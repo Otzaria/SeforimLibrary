@@ -71,7 +71,8 @@ jobs:
             test_merge_private_books \
             test_validate_linker_corrections_report \
             test_release_asset_ownership \
-            test_step_metrics; do
+            test_step_metrics \
+            test_input_cache; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"

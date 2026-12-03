@@ -2377,8 +2377,17 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         )
         if shutil.which("zstd") is None:  # pragma: no cover - zstd ships on the runners
             self.skipTest("zstd unavailable")
-        for case, published_ok in (("matching digest", True), ("foreign digest", False)):
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        # A matching digest downloads and stores; the same seed again is served by
+        # the input cache (the stub refuses a second download); a foreign digest fails.
+        for case, published_ok, downloads in (("matching digest", True, True),
+                                              ("cached", True, False),
+                                              ("foreign digest", False, True)):
             with tempfile.TemporaryDirectory() as tmp:
+                control = Path(tmp, ".pipeline-control/.github/scripts")
+                control.mkdir(parents=True)
+                shutil.copy(SCRIPTS_DIR / "input_cache.py", control / "input_cache.py")
                 raw = Path(tmp, "state.raw")
                 raw.write_bytes(b"buildstate" * 100)
                 subprocess.run(["zstd", "-q", str(raw), "-o", str(Path(tmp, "seed.zst"))], check=True)
@@ -2390,9 +2399,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                     run, tmp,
                     {"RUNNER_TEMP": tmp, "GITHUB_ENV": str(env_file), "GITHUB_RUN_ID": "1",
                      "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary",
-                     "PUBLISHED": "sha256:" + published},
+                     "PUBLISHED": "sha256:" + published, "INPUT_CACHE_DIR": cache.name,
+                     "DOWNLOADS": "yes" if downloads else "no"},
                     'case "$1 $2" in\n'
-                    '  "release download") cp "$RUNNER_TEMP/seed.zst" "$7" ;;\n'
+                    '  "release download") [ "$DOWNLOADS" = yes ] || return 90; cp "$RUNNER_TEMP/seed.zst" "$7" ;;\n'
                     '  "api repos/Otzaria/SeforimLibrary/releases/tags/v41-20261126162443") echo "$PUBLISHED" ;;\n'
                     '  *) return 90 ;;\n'
                     'esac',
@@ -2505,7 +2515,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         seed = self.step("Seed allocator from offset-1 release")
         stage = self.step("Stage release assets")
 
-        self.assertIn("--pattern 'seforim.db.buildstate.zst' \\", seed)
+        self.assertIn("--pattern 'seforim.db.buildstate.zst' -O \"$SEED_ZST\"", seed)
         self.assertIn('unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate', seed)
         # …and generateSeforimDb still finds the uncompressed file where it
         # always was, never a half-written one from an earlier attempt.
@@ -3696,6 +3706,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_validate_linker_corrections_report",
             "test_release_asset_ownership",
             "test_step_metrics",
+            "test_input_cache",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))

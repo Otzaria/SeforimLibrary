@@ -197,7 +197,8 @@ jobs:
             test_merge_private_books \
             test_validate_linker_corrections_report \
             test_release_asset_ownership \
-            test_step_metrics; do
+            test_step_metrics \
+            test_input_cache; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -871,6 +872,23 @@ jobs:
           INPUTS="$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           rm -rf "$INPUTS"
           mkdir -p "$INPUTS/sefaria-assets" "$INPUTS/sefaria-extract" "$INPUTS/otzaria-assets" "$INPUTS/otzaria-extract"
+          # T26: each pinned archive is read from the runner's digest-keyed input
+          # cache when a copy there re-hashes to the pin; otherwise <fetch> downloads
+          # it, it is verified against the pin and stored. Extraction always writes
+          # a fresh tree for this attempt. Private books are never cached.
+          cached_input() {  # <sha256> <dest> <fetch-function>
+            local rc=0
+            python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$1" --dest "$2" || rc=$?
+            case "$rc" in
+              0) ;;
+              3)
+                "$3"
+                echo "$1  $2" | sha256sum -c -
+                python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$1" --src "$2"
+                ;;
+              *) echo "::error::input cache lookup failed (exit $rc)"; return 1 ;;
+            esac
+          }
 
           gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
             --pattern release_metadata.json --dir "$INPUTS/sefaria-assets"
@@ -878,17 +896,19 @@ jobs:
           echo "$SEFARIA_METADATA_SHA  $SEFARIA_METADATA" | sha256sum -c -
           python3 .pipeline-control/.github/scripts/validate-sefaria-release-metadata.py \
             "$SEFARIA_METADATA" "$SEFARIA_TAG" "$SEFARIA_ARCHIVE_SHA"
-          : > "$INPUTS/sefaria-archive.tar.zst"
-          while IFS=$'\t' read -r name size sha; do
-            test "$(basename "$name")" = "$name"
-            gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
-              --pattern "$name" --dir "$INPUTS/sefaria-assets"
-            test "$(stat -c %s "$INPUTS/sefaria-assets/$name")" = "$size"
-            echo "$sha  $INPUTS/sefaria-assets/$name" | sha256sum -c -
-            cat "$INPUTS/sefaria-assets/$name" >> "$INPUTS/sefaria-archive.tar.zst"
-          done < <(jq -r '.archive.parts[] | [.name, (.size|tostring), .sha256] | @tsv' "$SEFARIA_METADATA")
-          test "$(stat -c %s "$INPUTS/sefaria-archive.tar.zst")" = "$(jq -r .archive.size "$SEFARIA_METADATA")"
-          echo "$SEFARIA_ARCHIVE_SHA  $INPUTS/sefaria-archive.tar.zst" | sha256sum -c -
+          fetch_sefaria_archive() {
+            : > "$INPUTS/sefaria-archive.tar.zst"
+            while IFS=$'\t' read -r name size sha; do
+              test "$(basename "$name")" = "$name"
+              gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
+                --pattern "$name" --dir "$INPUTS/sefaria-assets"
+              test "$(stat -c %s "$INPUTS/sefaria-assets/$name")" = "$size"
+              echo "$sha  $INPUTS/sefaria-assets/$name" | sha256sum -c -
+              cat "$INPUTS/sefaria-assets/$name" >> "$INPUTS/sefaria-archive.tar.zst"
+            done < <(jq -r '.archive.parts[] | [.name, (.size|tostring), .sha256] | @tsv' "$SEFARIA_METADATA")
+            test "$(stat -c %s "$INPUTS/sefaria-archive.tar.zst")" = "$(jq -r .archive.size "$SEFARIA_METADATA")"
+          }
+          cached_input "$SEFARIA_ARCHIVE_SHA" "$INPUTS/sefaria-archive.tar.zst" fetch_sefaria_archive
           tar --use-compress-program=unzstd -xf "$INPUTS/sefaria-archive.tar.zst" -C "$INPUTS/sefaria-extract"
           # The immutable Sefaria archive contract places json/ and schemas/
           # directly at its root.  Do not rediscover that root with `find`: a
@@ -934,10 +954,12 @@ jobs:
           test "$RELEASE_TARGET" = "$OTZARIA_TARGET_COMMIT"
           OTZARIA_TAG_COMMIT=$(gh api "repos/otzaria/otzaria-library/commits/$OTZARIA_TAG" --jq .sha)
           test "$OTZARIA_TAG_COMMIT" = "$OTZARIA_TARGET_COMMIT"
-          gh release download "$OTZARIA_TAG" -R otzaria/otzaria-library \
-            --pattern "$OTZARIA_ASSET_NAME" --dir "$INPUTS/otzaria-assets"
+          fetch_otzaria_asset() {
+            gh release download "$OTZARIA_TAG" -R otzaria/otzaria-library \
+              --pattern "$OTZARIA_ASSET_NAME" --dir "$INPUTS/otzaria-assets"
+          }
+          cached_input "$OTZARIA_ASSET_SHA" "$INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME" fetch_otzaria_asset
           test "$(stat -c %s "$INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME")" = "$(jq -r .asset.size "$PROVENANCE")"
-          echo "$OTZARIA_ASSET_SHA  $INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME" | sha256sum -c -
           unzip -q "$INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME" -d "$INPUTS/otzaria-extract"
           mapfile -t LINEAGES < <(find "$INPUTS/otzaria-extract" -maxdepth 2 -type f -name manual_links_lineage.json)
           test "${#LINEAGES[@]}" -eq 1
@@ -983,9 +1005,11 @@ jobs:
           # ForDB post-process so all three JVMs read byte-identical rules instead of
           # each re-fetching the moving `fordb-latest` tag. Fail closed on any drift.
           FORDB_ARCHIVE="$INPUTS/fordb_latest.zip"
-          gh release download "$FORDB_TAG" -R otzaria/otzaria-library \
-            --pattern fordb_latest.zip --dir "$INPUTS"
-          echo "$FORDB_ARCHIVE_SHA  $FORDB_ARCHIVE" | sha256sum -c -
+          fetch_fordb_archive() {
+            gh release download "$FORDB_TAG" -R otzaria/otzaria-library \
+              --pattern fordb_latest.zip --dir "$INPUTS"
+          }
+          cached_input "$FORDB_ARCHIVE_SHA" "$FORDB_ARCHIVE" fetch_fordb_archive
 
           {
             echo "SEFARIA_EXTRACT_ROOT=$SEFARIA_EXTRACT_ROOT"
@@ -1079,35 +1103,41 @@ jobs:
           # fallback branch once v27 is published (i.e. once no seed_tag this
           # workflow can pick predates the compressed asset).
           SEED_ZST="$RUNNER_TEMP/seed-buildstate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zst"
-          SEED_ERR="$RUNNER_TEMP/seed-buildstate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.err"
-          rm -f "$SEED_ZST" "$SEED_ERR"
-          # gh prints a bare "no assets match the file pattern" on stderr and
-          # never says WHICH asset it looked for (run 34024655297). Capture it
-          # and fold it into the warning below, which does name the asset.
+          rm -f "$SEED_ZST"
           # The seed is recorded in build_provenance.json, verified against the
-          # digest GitHub publishes for the exact asset downloaded.
+          # digest GitHub publishes for the exact asset.
           seed_digest() {
             gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SEED_TAG" \
               --jq "[.assets[] | select(.name == \"$1\") | .digest] | select(length == 1) | .[0]"
           }
-          if gh release download "$SEED_TAG" \
-               --pattern 'seforim.db.buildstate.zst' \
-               -O "$SEED_ZST" 2>"$SEED_ERR"; then
+          ZST_DIGEST=$(seed_digest seforim.db.buildstate.zst)
+          if [[ "$ZST_DIGEST" =~ ^sha256:([0-9a-f]{64})$ ]]; then
             SEED_ASSET=seforim.db.buildstate.zst
-            SEED_SHA=$(sha256sum "$SEED_ZST" | cut -d' ' -f1)
+            SEED_SHA="${BASH_REMATCH[1]}"
+            # T26: a verified copy in the runner's input cache spares the download;
+            # the writable buildstate below is always a fresh unzstd of it.
+            rc=0
+            python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$SEED_SHA" --dest "$SEED_ZST" || rc=$?
+            if [ "$rc" -eq 3 ]; then
+              gh release download "$SEED_TAG" --pattern 'seforim.db.buildstate.zst' -O "$SEED_ZST"
+              echo "$SEED_SHA  $SEED_ZST" | sha256sum -c - || {
+                echo "::error::seed $SEED_TAG/$SEED_ASSET does not match the digest the release publishes"; exit 1; }
+              python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$SEED_SHA" --src "$SEED_ZST"
+            elif [ "$rc" -ne 0 ]; then
+              echo "::error::input cache lookup failed (exit $rc)"; exit 1
+            fi
             unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate
-            rm -f "$SEED_ZST" "$SEED_ERR"
+            rm -f "$SEED_ZST"
           else
-            echo "::warning::release $SEED_TAG carries no seforim.db.buildstate.zst ($(tr -d '\r' < "$SEED_ERR" | head -n1)) — seeding from the pre-v27 uncompressed asset"
-            rm -f "$SEED_ERR"
+            echo "::warning::release $SEED_TAG carries no seforim.db.buildstate.zst — seeding from the pre-v27 uncompressed asset"
             gh release download "$SEED_TAG" \
               --pattern 'seforim.db.buildstate' \
               --dir build
             SEED_ASSET=seforim.db.buildstate
             SEED_SHA=$(sha256sum build/seforim.db.buildstate | cut -d' ' -f1)
+            [ "$(seed_digest "$SEED_ASSET")" = "sha256:$SEED_SHA" ] || {
+              echo "::error::seed $SEED_TAG/$SEED_ASSET downloaded as sha256:$SEED_SHA, not the digest the release publishes"; exit 1; }
           fi
-          [ "$(seed_digest "$SEED_ASSET")" = "sha256:$SEED_SHA" ] || {
-            echo "::error::seed $SEED_TAG/$SEED_ASSET downloaded as sha256:$SEED_SHA, not the digest the release publishes"; exit 1; }
           {
             echo "ALLOCATOR_SEED_TAG=$SEED_TAG"
             echo "ALLOCATOR_SEED_ASSET=$SEED_ASSET"
@@ -2818,6 +2848,8 @@ jobs:
           # checkout an unguarded `bash <missing>` would exit 127 and turn this
           # `if: always()` cleanup red on top of the real failure.
           bash .pipeline-control/.github/scripts/prefetch_patch_anchors.sh cache-report || echo "patch-fan anchor cache: not reported (the prefetch helper is not in this workspace)"
+          # The durable input cache (T26) is kept too, bounded by input_cache.py.
+          python3 .pipeline-control/.github/scripts/input_cache.py report || echo "input cache: not reported (the helper is not in this workspace)"
           # $RUNNER_TEMP is NOT run-scoped on this self-hosted runner either, and
           # the two biggest temp trees are removed only by traps inside their own
           # steps — a job that dies elsewhere (or is cancelled) leaks them: the
