@@ -126,6 +126,37 @@ class BuildProvenanceContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contract.load(self.write(tmp, value))
 
+    def test_v7_records_the_acronymizer_and_seed_and_v5_v6_cannot_claim_them(self):
+        acronymizer = {"tag": "20261203", "asset": "acronymizer.db", "sha256": "c" * 64}
+        seed = {"tag": "v41-20261126162443", "asset": "seforim.db.buildstate.zst", "sha256": "d" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            value = self.value()
+            value.update(schema_version=7, acronymizer=dict(acronymizer), allocator_seed=dict(seed))
+            contract.validate(contract.load(self.write(tmp, value)))
+            # A first release has no seed; a private build adds private_books.
+            value["allocator_seed"] = None
+            value["private_books"] = {"repo": "Otzaria/private-books", "tag": "pb-1", "asset_sha256": "c" * 64}
+            contract.validate(contract.load(self.write(tmp, value)))
+            del value["private_books"]
+            for field, bad in (("acronymizer", None), ("acronymizer", dict(acronymizer, sha256="C" * 64)),
+                               ("acronymizer", dict(acronymizer, asset="acronymizer.zip")),
+                               ("acronymizer", dict(acronymizer, extra=1)),
+                               ("allocator_seed", dict(seed, asset="seforim.db.zst")),
+                               ("allocator_seed", dict(seed, tag="bad tag"))):
+                broken = dict(value, **{field: bad})
+                with self.assertRaises(ValueError, msg=(field, bad)):
+                    contract.validate(contract.load(self.write(tmp, broken)))
+            missing = dict(value)
+            del missing["allocator_seed"]
+            with self.assertRaises(ValueError):
+                contract.load(self.write(tmp, missing))
+            for older in (5, 6):
+                claimed = dict(value, schema_version=older)
+                if older == 6:
+                    claimed["private_books"] = {"repo": "Otzaria/p", "tag": "t", "asset_sha256": "c" * 64}
+                with self.assertRaises(ValueError):
+                    contract.load(self.write(tmp, claimed))
+
     def test_published_v2_contract_remains_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             contract.validate(contract.load(self.write(tmp, self.downgrade(2))))

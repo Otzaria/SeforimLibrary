@@ -372,7 +372,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertGreaterEqual(self.workflow.count(f"PHASE2_IMPLEMENTATION_COMMIT: {expression}"), 3)
         self.assertIn('--arg phase2 "$PHASE2_IMPLEMENTATION_COMMIT"', lookup)
         self.assertIn(".phase2_implementation_commit==$phase2", lookup)
-        self.assertIn('"schema_version": 5', stage)
+        self.assertIn('"schema_version": 7', stage)
         self.assertIn(
             '"phase2_implementation_commit": os.environ["PHASE2_IMPLEMENTATION_COMMIT"]',
             stage,
@@ -1939,6 +1939,152 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 errors="replace",
             )
 
+    def run_body(self, body, tmp, env, gh_script):
+        """Run a step body under bash with `gh` replaced by a shell function."""
+        script = Path(tmp) / "step.sh"
+        script.write_text(
+            "gh() {\n" + gh_script + "\n}\n" + textwrap.dedent(body), encoding="utf-8"
+        )
+        return subprocess.run(
+            ["bash", "-e", str(script)], cwd=tmp, env={**os.environ, **env},
+            capture_output=True, text=True,
+        )
+
+    def test_the_acronymizer_is_resolved_once_verified_and_recorded(self):
+        resolve = self.step("Resolve this run's acronymizer release")
+        lookup = self.step("Find and verify exact provenance")
+        generate = self.step("Generate Seforim Database")
+        qa = self.step("QA — run §10 checks on the full DB (required)")
+        stage = self.step("Stage release assets")
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        self.assertLess(
+            names.index("Resolve this run's acronymizer release"),
+            names.index("Find and verify exact provenance"),
+        )
+        for key in ("tag", "asset", "sha256"):
+            self.assertIn(
+                f"acronymizer_{key}: ${{{{ steps.acronymizer.outputs.{key} }}}}", self.workflow
+            )
+        # The build consumes the reconcile job's outputs, so a re-run of failed
+        # jobs downloads the very release the first attempt resolved.
+        for env, key in (("TAG", "tag"), ("ASSET", "asset"), ("SHA256", "sha256")):
+            self.assertIn(
+                f"      ACRONYMIZER_{env}: ${{{{ needs.reconcile.outputs.acronymizer_{key} }}}}\n",
+                self.workflow,
+            )
+        self.assertEqual(self.workflow.count("gh api repos/Otzaria/SeforimAcronymizer/releases/latest"), 1)
+        self.assertIn("gh api repos/Otzaria/SeforimAcronymizer/releases/latest", resolve)
+        self.assertIn(".acronymizer==$acronymizer", lookup)
+        for prop in ("Tag", "Asset", "Sha256"):
+            self.assertIn(f'-Pacronymizer{prop}="$ACRONYMIZER_', generate)
+        check = 'echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -'
+        self.assertIn(check, generate)
+        self.assertLess(qa.index(check), qa.index("python3 scripts/qa/run_all.py"))
+
+        run = resolve.split("        run: |\n", 1)[1]
+        latest = {
+            "tag_name": "20261203", "draft": False, "prerelease": False,
+            "assets": [{"name": "acronymizer.db", "size": 9543680, "digest": "sha256:" + "b" * 64}],
+        }
+        for case, release, ok in (
+            ("valid", latest, True),
+            ("no digest", {**latest, "assets": [dict(latest["assets"][0], digest=None)]}, False),
+            ("two dbs", {**latest, "assets": latest["assets"] * 2}, False),
+            ("empty db", {**latest, "assets": [dict(latest["assets"][0], size=0)]}, False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "latest.json").write_text(json.dumps(release), encoding="utf-8")
+                out = Path(tmp, "out")
+                result = self.run_body(
+                    run, tmp, {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(out)},
+                    '[ "$*" = "api repos/Otzaria/SeforimAcronymizer/releases/latest" ] || return 90; cat "$RUNNER_TEMP/latest.json"',
+                )
+                self.assertEqual(result.returncode == 0, ok, (case, result.stdout, result.stderr))
+                if ok:
+                    self.assertEqual(
+                        out.read_text(encoding="utf-8"),
+                        f"tag=20261203\nasset=acronymizer.db\nsha256={'b' * 64}\n",
+                    )
+
+        # The staged provenance is v7 and records both pins; the validator accepts it.
+        provenance = stage.split("python3 - \"$STAGE\" \"$MANUAL_LINKS_LINEAGE\" build/db_schema.json <<'PY'\n", 1)[1]
+        provenance = textwrap.dedent(provenance.split("\n          PY\n", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_dir = root / "stage"
+            stage_dir.mkdir()
+            (stage_dir / "seforim-schema7.db.zst").write_bytes(b"db")
+            (stage_dir / "seforim.db.buildstate.zst").write_bytes(b"state")
+            lineage = root / "lineage.json"
+            lineage.write_text(json.dumps({
+                "config_sha256": "5" * 64, "source_links_tree_sha256": "6" * 64,
+                "packaged_links_tree_sha256": "7" * 64}), encoding="utf-8")
+            schema = root / "db_schema.json"
+            schema.write_text(json.dumps({"db_schema_version": 7, "tables": {"line": ["id"]}}), encoding="utf-8")
+            (root / "stage.py").write_text(provenance, encoding="utf-8")
+            env = {
+                "EXPECTED_LINKER_SNAPSHOT_ZST_SHA256": "1" * 64,
+                "CORRELATION_ID": "sefaria:1:2:export-v1:" + "a" * 64, "SOURCE_COMMIT": "b" * 40,
+                "SEFARIA_TAG": "export-v1", "SEFARIA_METADATA_SHA": "a" * 64,
+                "SEFARIA_ARCHIVE_SHA": "c" * 64, "OTZARIA_TAG": "library-1",
+                "OTZARIA_ASSET_SHA": "d" * 64, "FORDB_ARCHIVE_SHA": "e" * 64,
+                "FORDB_TAG": "fordb-sha256-" + "e" * 64, "EXPECTED_LINKS_COMMIT": "f" * 40,
+                "OTZARIA_TARGET_COMMIT": "f" * 40, "LINKER_PAYLOAD_SHA256": "2" * 64,
+                "LINKER_ENGINE_FINGERPRINT": "engine=test", "LINKER_RELINK_RUN_ID": "3",
+                "LINKER_COMMIT": "4" * 40, "LINKER_RELINK_RUN_ATTEMPT": "1",
+                "RELINK_REQUEST_ID": "5" * 64, "PHASE2_IMPLEMENTATION_COMMIT": "b" * 40,
+                "ACRONYMIZER_TAG": "20261203", "ACRONYMIZER_ASSET": "acronymizer.db",
+                "ACRONYMIZER_SHA256": "9" * 64, "ALLOCATOR_SEED_TAG": "v41-20261126162443",
+                "ALLOCATOR_SEED_ASSET": "seforim.db.buildstate.zst", "ALLOCATOR_SEED_SHA256": "8" * 64,
+                "PRIVATE_REPO": "",
+            }
+            subprocess.run([sys.executable, str(root / "stage.py"), str(stage_dir), str(lineage), str(schema)],
+                           env={**os.environ, **env}, check=True)
+            check = subprocess.run([sys.executable, str(VALIDATOR), str(stage_dir / "build_provenance.json")],
+                                   capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            value = json.loads((stage_dir / "build_provenance.json").read_text(encoding="utf-8"))
+            self.assertEqual(value["schema_version"], 7)
+            self.assertEqual(value["acronymizer"], {"tag": "20261203", "asset": "acronymizer.db", "sha256": "9" * 64})
+            self.assertEqual(value["allocator_seed"]["sha256"], "8" * 64)
+
+    def test_the_allocator_seed_is_digest_verified_before_it_is_recorded(self):
+        seed = self.step("Seed allocator from offset-1 release")
+        run = seed.split("        run: |\n", 1)[1].replace(
+            '${{ steps.discover.outputs.seed_tag }}', 'v41-20261126162443'
+        )
+        if shutil.which("zstd") is None:  # pragma: no cover - zstd ships on the runners
+            self.skipTest("zstd unavailable")
+        for case, published_ok in (("matching digest", True), ("foreign digest", False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                raw = Path(tmp, "state.raw")
+                raw.write_bytes(b"buildstate" * 100)
+                subprocess.run(["zstd", "-q", str(raw), "-o", str(Path(tmp, "seed.zst"))], check=True)
+                import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+                digest = hashlib.sha256(Path(tmp, "seed.zst").read_bytes()).hexdigest()
+                published = digest if published_ok else "0" * 64
+                env_file = Path(tmp, "github_env")
+                result = self.run_body(
+                    run, tmp,
+                    {"RUNNER_TEMP": tmp, "GITHUB_ENV": str(env_file), "GITHUB_RUN_ID": "1",
+                     "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary",
+                     "PUBLISHED": "sha256:" + published},
+                    'case "$1 $2" in\n'
+                    '  "release download") cp "$RUNNER_TEMP/seed.zst" "$7" ;;\n'
+                    '  "api repos/Otzaria/SeforimLibrary/releases/tags/v41-20261126162443") echo "$PUBLISHED" ;;\n'
+                    '  *) return 90 ;;\n'
+                    'esac',
+                )
+                self.assertEqual(result.returncode == 0, published_ok, (case, result.stdout, result.stderr))
+                if published_ok:
+                    self.assertEqual(
+                        env_file.read_text(encoding="utf-8"),
+                        "ALLOCATOR_SEED_TAG=v41-20261126162443\n"
+                        "ALLOCATOR_SEED_ASSET=seforim.db.buildstate.zst\n"
+                        f"ALLOCATOR_SEED_SHA256={digest}\n",
+                    )
+                    self.assertEqual(Path(tmp, "build/seforim.db.buildstate").read_bytes(), raw.read_bytes())
+
     def test_weekly_database_releases_default_to_final(self):
         prerelease_input = self.workflow.split("      prerelease:\n", 1)[1].split(
             "      source_commit:\n", 1
@@ -2072,7 +2218,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
 
         # The staging step copies the buildstate and the DB, never the snapshot.
         self.assertNotIn('cp build/lines_snapshot.db.zst', stage)
-        self.assertIn('"schema_version": 5,', stage)
+        self.assertIn('"schema_version": 7,', stage)
         self.assertIn('"snapshot_zst_sha256": snapshot_sha256,', stage)
         self.assertIn(
             '"snapshot_release_tag": "lines-snapshot-sha256-" + snapshot_sha256,', stage

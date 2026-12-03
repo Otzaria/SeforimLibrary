@@ -144,6 +144,9 @@ jobs:
       source_links_tree_sha256: ${{ steps.lookup.outputs.source_links_tree_sha256 }}
       packaged_links_tree_sha256: ${{ steps.lookup.outputs.packaged_links_tree_sha256 }}
       assets_json: ${{ steps.lookup.outputs.assets_json }}
+      acronymizer_tag: ${{ steps.acronymizer.outputs.tag }}
+      acronymizer_asset: ${{ steps.acronymizer.outputs.asset }}
+      acronymizer_sha256: ${{ steps.acronymizer.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -262,10 +265,36 @@ jobs:
             [[ "$SAGA_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             [[ "$SAGA_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           fi
+      # Acronyms deliberately follow the latest SeforimAcronymizer release, but
+      # each run resolves it exactly once, here: "re-run failed jobs" keeps these
+      # outputs, the build downloads and sha256-verifies exactly this asset, and
+      # the release provenance records it as part of the reuse identity.
+      - name: Resolve this run's acronymizer release
+        id: acronymizer
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api repos/Otzaria/SeforimAcronymizer/releases/latest > "$RUNNER_TEMP/acronymizer-latest.json"
+          IFS=$'\t' read -r TAG ASSET SHA < <(jq -er '
+            select(.draft == false and .prerelease == false) |
+            [.assets[] | select(.name | endswith(".db"))] as $dbs |
+            select(($dbs | length) == 1 and $dbs[0].size > 0) |
+            [.tag_name, $dbs[0].name, ($dbs[0].digest // "" | ltrimstr("sha256:"))] | @tsv
+          ' "$RUNNER_TEMP/acronymizer-latest.json") || {
+            echo "::error::the latest Otzaria/SeforimAcronymizer release is not a published release with exactly one non-empty .db asset"; exit 1; }
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || { echo "::error::invalid acronymizer tag '$TAG'"; exit 1; }
+          [[ "$ASSET" =~ ^[A-Za-z0-9._-]{1,100}\.db$ ]] || { echo "::error::invalid acronymizer asset '$ASSET'"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::acronymizer $TAG/$ASSET publishes no sha256 digest"; exit 1; }
+          { echo "tag=$TAG"; echo "asset=$ASSET"; echo "sha256=$SHA"; } >> "$GITHUB_OUTPUT"
+          echo "acronymizer for this run: $TAG/$ASSET sha256=$SHA"
       - name: Find and verify exact provenance
         id: lookup
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACRONYMIZER_TAG: ${{ steps.acronymizer.outputs.tag }}
+          ACRONYMIZER_ASSET: ${{ steps.acronymizer.outputs.asset }}
+          ACRONYMIZER_SHA256: ${{ steps.acronymizer.outputs.sha256 }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           SEFARIA_TAG: ${{ inputs.sefaria_tag }}
           SEFARIA_METADATA_SHA: ${{ inputs.sefaria_release_metadata_sha256 }}
@@ -288,6 +317,8 @@ jobs:
             PRIVATE_BOOKS=$(jq -cn --arg r "$PRIVATE_REPO" --arg t "$PRIVATE_TAG" --arg s "$PRIVATE_ASSET_SHA" \
               '{repo:$r, tag:$t, asset_sha256:$s}')
           fi
+          ACRONYMIZER=$(jq -cn --arg t "$ACRONYMIZER_TAG" --arg a "$ACRONYMIZER_ASSET" --arg s "$ACRONYMIZER_SHA256" \
+            '{tag:$t, asset:$a, sha256:$s}')
           mkdir -p "$RUNNER_TEMP/provenance-scan"
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add' > "$RUNNER_TEMP/releases.json"
           MATCHES=0
@@ -328,8 +359,8 @@ jobs:
               --arg ec "$EXPECTED_LINKS_COMMIT" --arg tc "$OTZARIA_TARGET_COMMIT" \
               --arg fd "$FORDB_ARCHIVE_SHA" --arg ft "$FORDB_TAG" \
               --arg phase2 "$PHASE2_IMPLEMENTATION_COMMIT" \
-              --argjson private "$PRIVATE_BOOKS" \
-              '(.private_books // null)==$private and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
+              --argjson private "$PRIVATE_BOOKS" --argjson acronymizer "$ACRONYMIZER" \
+              '(.private_books // null)==$private and .acronymizer==$acronymizer and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
                .sefaria_archive_sha256==$sa and .otzaria_tag==$ot and .otzaria_asset_sha256==$oa and
                .expected_links_commit==$ec and .otzaria_target_commit==$tc and
                .fordb_archive_sha256==$fd and .fordb_tag==$ft and
@@ -542,6 +573,10 @@ jobs:
       # started answering 418 for everything — fails loudly.
       IMAGE_EMBED_MAX_FAILURES: "20"
       PHASE2_IMPLEMENTATION_COMMIT: ${{ inputs.relink_recovery_run_id != '' && github.sha || inputs.source_commit }}
+      # Resolved once per run by the reconcile job; recorded in build_provenance.json.
+      ACRONYMIZER_TAG: ${{ needs.reconcile.outputs.acronymizer_tag }}
+      ACRONYMIZER_ASSET: ${{ needs.reconcile.outputs.acronymizer_asset }}
+      ACRONYMIZER_SHA256: ${{ needs.reconcile.outputs.acronymizer_sha256 }}
 
     steps:
       # MUST run before checkout. actions/checkout cleans the workspace with
@@ -1048,9 +1083,17 @@ jobs:
           # gh prints a bare "no assets match the file pattern" on stderr and
           # never says WHICH asset it looked for (run 34024655297). Capture it
           # and fold it into the warning below, which does name the asset.
+          # The seed is recorded in build_provenance.json, verified against the
+          # digest GitHub publishes for the exact asset downloaded.
+          seed_digest() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SEED_TAG" \
+              --jq "[.assets[] | select(.name == \"$1\") | .digest] | select(length == 1) | .[0]"
+          }
           if gh release download "$SEED_TAG" \
                --pattern 'seforim.db.buildstate.zst' \
                -O "$SEED_ZST" 2>"$SEED_ERR"; then
+            SEED_ASSET=seforim.db.buildstate.zst
+            SEED_SHA=$(sha256sum "$SEED_ZST" | cut -d' ' -f1)
             unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate
             rm -f "$SEED_ZST" "$SEED_ERR"
           else
@@ -1059,7 +1102,16 @@ jobs:
             gh release download "$SEED_TAG" \
               --pattern 'seforim.db.buildstate' \
               --dir build
+            SEED_ASSET=seforim.db.buildstate
+            SEED_SHA=$(sha256sum build/seforim.db.buildstate | cut -d' ' -f1)
           fi
+          [ "$(seed_digest "$SEED_ASSET")" = "sha256:$SEED_SHA" ] || {
+            echo "::error::seed $SEED_TAG/$SEED_ASSET downloaded as sha256:$SEED_SHA, not the digest the release publishes"; exit 1; }
+          {
+            echo "ALLOCATOR_SEED_TAG=$SEED_TAG"
+            echo "ALLOCATOR_SEED_ASSET=$SEED_ASSET"
+            echo "ALLOCATOR_SEED_SHA256=$SEED_SHA"
+          } >> "$GITHUB_ENV"
           # Buildstate goes where generateSeforimDb expects it.
           ls -lh build/seforim.db.buildstate
 
@@ -1134,7 +1186,13 @@ jobs:
             -PforDbSha256="$FORDB_ARCHIVE_SHA" \
             -PimageCacheDir="$IMAGE_CACHE_DIR" \
             -PimageEmbedReport=$PWD/build/image-embed-report.json \
+            -PacronymizerTag="$ACRONYMIZER_TAG" \
+            -PacronymizerAsset="$ACRONYMIZER_ASSET" \
+            -PacronymizerSha256="$ACRONYMIZER_SHA256" \
             --no-daemon --stacktrace
+          # A source_commit older than the pinned fetcher still downloads latest:
+          # it must have produced exactly the release this run resolved.
+          echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -
           # Every image the embedder could not inline stays in the line as a
           # live https://textimages.sefaria.org/... <img src>, which renders as a
           # broken placeholder for an offline client. The count used to be an
@@ -2024,6 +2082,8 @@ jobs:
         run: |
           set -euo pipefail
           command -v python3
+          # check9 compares against the exact acronymizer release this run pinned.
+          echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -
           python3 scripts/qa/run_all.py \
             --db build/seforim.db \
             --sefaria-dir "$SEFARIA_EXTRACT_ROOT" \
@@ -2416,8 +2476,17 @@ jobs:
           # line-for-line equivalent by the semantic compare in Phase-2.  Naming
           # the unpublished rebuild here would hand every consumer a 404.
           snapshot_sha256 = os.environ["EXPECTED_LINKER_SNAPSHOT_ZST_SHA256"]
+          # v7: the acronymizer release resolved once for this run, and the
+          # allocator seed (null only for a first release).
+          seed = None
+          if os.environ.get("ALLOCATOR_SEED_TAG"):
+              seed = {"tag": os.environ["ALLOCATOR_SEED_TAG"], "asset": os.environ["ALLOCATOR_SEED_ASSET"],
+                      "sha256": os.environ["ALLOCATOR_SEED_SHA256"]}
           value = {
-              "schema_version": 5,
+              "schema_version": 7,
+              "acronymizer": {"tag": os.environ["ACRONYMIZER_TAG"], "asset": os.environ["ACRONYMIZER_ASSET"],
+                              "sha256": os.environ["ACRONYMIZER_SHA256"]},
+              "allocator_seed": seed,
               "snapshot_zst_sha256": snapshot_sha256,
               "snapshot_release_tag": "lines-snapshot-sha256-" + snapshot_sha256,
               "correlation_id": os.environ["CORRELATION_ID"],
@@ -2445,9 +2514,8 @@ jobs:
               "db_schema": db_schema,
               "assets": assets,
           }
-          # Only a build with private books records them (v6); otherwise v5 as before.
+          # Only a build with private books records them.
           if os.environ.get("PRIVATE_REPO"):
-              value["schema_version"] = 6
               value["private_books"] = {
                   "repo": os.environ["PRIVATE_REPO"],
                   "tag": os.environ["PRIVATE_TAG"],
