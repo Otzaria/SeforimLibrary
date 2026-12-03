@@ -97,7 +97,7 @@ release יש להעביר `--require-all`: אז **כל** דילוג הופך א�
 | `check7_provenance.py` | 10.7 | baseProvenance 1/2, זוגות מוסקים, עקביות מכוונת (source,target) מול book_base_text, הרכב דרגות פר ספר-מקור (סדר ה-SOURCE עצמו — בבדיקת ה-dao, ר' להלן) | `--db [--expect-snapshot]` |
 | `check8_integrity.py` | 10.8 | `PRAGMA quick_check` + `PRAGMA foreign_key_check` | `--db` |
 | `check9_acronyms.py` | — | `book_acronym` מול ה-acronymizer.db שהבנייה השתמשה בו: לכל ספר עם רשומה בקובץ — בדיוק הכינויים שהגנרטור נותן (חיפוש כותרת + ניקוי של `AcronymizerLookup`); כינויים בספר בלי רשומה — רק משינויי שם, נספרים. אין baseline: הקובץ מתעדכן בכוונה | `--db --acronym-db` |
-| `check10_alt_toc_numbers.py` | — | `alt_toc_entry_number`: בלי יתומים מול `alt_toc_entry`; מספר רק בערך עליון של מבנה `Chapters`; בלי מספר כפול באותו מבנה | `--db` |
+| `check10_alt_toc_numbers.py` | — | `alt_toc_entry_number`: בלי יתומים מול `alt_toc_entry`; מספר רק בערך עליון של מבנה `Chapters`; מספר משותף מותר רק למקטעים חוזרים של אותו פרק (אותו `textId`) | `--db` |
 
 ## סינון source='Sefaria' (בדיקות 1/2/6)
 

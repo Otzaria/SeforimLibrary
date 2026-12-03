@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """בדיקה 10: מספרי פרקים (alt_toc_entry_number) — בלי יתומים, רק בערכים עליונים של
-מבני "Chapters", בלי מספר כפול באותו מבנה."""
+מבני "Chapters", בלי מספר משותף לפרקים שונים באותו מבנה."""
 import argparse
 import os
 import sys
@@ -35,12 +35,17 @@ def main():
         die(f"{len(misplaced)} מספרים בערך שאינו פרק עליון במבנה Chapters, "
             f"למשל {[r[0] for r in misplaced[:MAX_LISTED]]}")
 
+    # Inherited chapters can leave a chapter and return to it in a later run.
+    # Every run copies the base chapter's exact, interned tocText (textId), so
+    # repeated entries with that identity and number are valid. Do not normalize
+    # titles here: different stored chapter names must still expose a collision.
     dup = conn.execute(
         "SELECT e.structureId, n.number FROM alt_toc_entry_number n "
         "JOIN alt_toc_entry e ON e.id = n.altTocEntryId "
-        "GROUP BY e.structureId, n.number HAVING COUNT(*) > 1").fetchall()
+        "GROUP BY e.structureId, n.number HAVING COUNT(DISTINCT e.textId) > 1").fetchall()
     if dup:
-        die(f"{len(dup)} מספרי פרק כפולים באותו מבנה, למשל {dup[:MAX_LISTED]}")
+        die(f"{len(dup)} מספרים משותפים לפרקים שונים באותו מבנה, "
+            f"למשל {[tuple(row) for row in dup[:MAX_LISTED]]}")
     bad = conn.execute("SELECT COUNT(*) FROM alt_toc_entry_number WHERE number < 1").fetchone()[0]
     if bad:
         die(f"{bad} מספרי פרק קטנים מ-1")
@@ -48,7 +53,7 @@ def main():
     if total == 0:
         die("אין מספרי פרקים כלל")
 
-    print(f"PASS: {total} מספרי פרקים, בלי יתומים וכפילויות")
+    print(f"PASS: {total} מספרי פרקים, בלי יתומים ומספרים משותפים לפרקים שונים")
     sys.exit(0)
 
 

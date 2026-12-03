@@ -1041,7 +1041,7 @@ class InheritChaptersAltTocIntegrationTest {
         val base = repo.getBook(seeded.baseId)!!
         val book = repo.insertBook(Book(categoryId = base.categoryId, sourceId = base.sourceId, title = "קרן על ברכות"))
         (0 until 8).forEach { repo.insertLine(Line(bookId = book, lineIndex = it, content = "שורה $it")) }
-        val chapters = listOf(BaseChapter("מאימתי", 2, 4), BaseChapter("היה קורא", 8, 6), BaseChapter("מי שמתו", 12, 8))
+        val chapters = listOf(BaseChapter("מאימתי", 2, 4, 1), BaseChapter("היה קורא", 8, 6, 2), BaseChapter("מי שמתו", 12, 8, 3))
         val snapshot = InheritChaptersSnapshot(
             bookId = book, title = "קרן על ברכות", baseId = seeded.baseId, rule = ChaptersBaseRule.TITLE,
             anchors = listOf(
@@ -1064,6 +1064,7 @@ class InheritChaptersAltTocIntegrationTest {
         val roots = entries(book).filter { it.parentId == null }
         // מי שמתו opens the book above מאימתי: the reader lists the chapters by line.
         assertEquals(listOf("מי שמתו" to 0L, "מאימתי" to 4L, "מי שמתו" to 6L), roots.map { it.text to lineIndexOf(it) })
+        assertEquals(listOf(3, 1, 3), roots.map { repo.getAltTocEntryNumber(it.id) })
         assertEquals(listOf(false, false, true), roots.map { it.isLastChild })
         assertTrue(roots.last().id > entries(book).filter { it.parentId != null }.minOf { it.id }, "after the reserved chapters")
         assertReaderOrder(book)
@@ -1071,6 +1072,15 @@ class InheritChaptersAltTocIntegrationTest {
             mapOf(0L to "דף ד.", 1L to "דף ד.", 2L to "דף ד.", 3L to "דף ד.", 4L to "דף ב.", 5L to "דף ב.", 6L to "דף ד:", 7L to "דף ד:"),
             lineOwners(book),
         )
+        // Exercise the release gate against production output, including the
+        // same numbered chapter appearing on both sides of another chapter.
+        val qaScript = generateSequence(Path.of("").toAbsolutePath()) { it.parent }
+            .map { it.resolve("scripts/qa/check10_alt_toc_numbers.py") }
+            .first { Files.isRegularFile(it) }
+        val qa = ProcessBuilder("python3", qaScript.toString(), "--db", dbFile.toString())
+            .redirectErrorStream(true).start()
+        val output = qa.inputStream.bufferedReader().use { it.readText() }
+        assertEquals(0, qa.waitFor(), output)
     }
 
     @Test

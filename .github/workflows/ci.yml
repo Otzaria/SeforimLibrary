@@ -88,6 +88,9 @@ jobs:
           done
           echo "tests: local orchestration boundary contracts $total passed"
 
+      - name: Validate synthetic library QA fixtures
+        run: python3 scripts/qa/tests/test_qa_synthetic.py
+
   # Not a release gate: it lives outside .github/scripts/test_*.py, which the release
   # workflow's contract loop must list in full, and it needs packages from PyPI.
   announcer:

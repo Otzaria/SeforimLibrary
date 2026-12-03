@@ -259,6 +259,14 @@ class CiWorkflowTest(unittest.TestCase):
         # green check, so the job says which interpreter it proved.
         self.assertIn("import sys, yaml;", "\n".join(self.run_bodies(self.ci)))
 
+    def test_pull_requests_run_the_synthetic_library_qa_fixtures(self):
+        step = next(
+            step for step in self.ci["jobs"]["contracts"]["steps"]
+            if step.get("name") == "Validate synthetic library QA fixtures"
+        )
+        self.assertEqual(step["run"].strip(), "python3 scripts/qa/tests/test_qa_synthetic.py")
+        self.assertFalse(step.get("continue-on-error", False))
+
     def test_vector_numerical_ci_is_hosted_read_only_and_scoped_to_pipeline_changes(self):
         doc = yaml.safe_load(VECTORS_CI.read_text(encoding="utf-8"))
         self.assertEqual(doc["permissions"], {"contents": "read"})

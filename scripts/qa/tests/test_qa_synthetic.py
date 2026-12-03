@@ -423,6 +423,53 @@ def test_check5():
         _check("check5 fail הצלבת schema_meta לא-תואמת", rc != 0, out.strip().splitlines()[-1:])
 
 
+# --- check10: מקטעים חוזרים מול התנגשויות מספרי פרקים -------------------------
+def _add_chapter_numbers(path):
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        CREATE TABLE tocText(id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE);
+        CREATE TABLE alt_toc_structure(id INTEGER PRIMARY KEY, key TEXT NOT NULL);
+        CREATE TABLE alt_toc_entry(id INTEGER PRIMARY KEY, structureId INTEGER,
+            parentId INTEGER, textId INTEGER NOT NULL);
+        CREATE TABLE alt_toc_entry_number(altTocEntryId INTEGER PRIMARY KEY,
+            number INTEGER NOT NULL);
+        INSERT INTO tocText VALUES(10, 'לולב הגזול'), (20, 'סוכה'), (30, 'פרק אחר');
+        INSERT INTO alt_toc_structure VALUES(1, 'Chapters'), (2, 'Chapters');
+        INSERT INTO alt_toc_entry VALUES(1, 1, NULL, 10), (2, 1, NULL, 20),
+            (3, 1, NULL, 10), (4, 2, NULL, 30);
+        INSERT INTO alt_toc_entry_number VALUES(1, 3), (2, 1), (3, 3), (4, 3);
+    """)
+    conn.commit()
+    conn.close()
+
+
+def test_check10_chapter_numbers():
+    print("check10: מקטעים חוזרים תקינים, מספר משותף לפרקים שונים נפסל")
+    cases = (
+        ("repeated", "", True, "PASS:"),
+        ("different_chapters", "UPDATE alt_toc_entry SET textId = 20 WHERE id = 3",
+         False, "מספרים משותפים לפרקים שונים"),
+        ("orphan", "INSERT INTO alt_toc_entry_number VALUES(99, 4)", False, "אינם קיימים"),
+        ("child", "UPDATE alt_toc_entry SET parentId = 1 WHERE id = 3", False, "אינו פרק עליון"),
+        ("other_structure", "UPDATE alt_toc_structure SET key = 'Topic' WHERE id = 1",
+         False, "אינו פרק עליון"),
+        ("nonpositive", "UPDATE alt_toc_entry_number SET number = 0 WHERE altTocEntryId = 4",
+         False, "קטנים מ-1"),
+        ("empty", "DELETE FROM alt_toc_entry_number", False, "אין מספרי פרקים כלל"),
+        ("missing", "DROP TABLE alt_toc_entry_number", False, "חסרה"),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        for name, mutation, succeeds, message in cases:
+            db = os.path.join(tmp, f"{name}.db")
+            _add_chapter_numbers(db)
+            with contextlib.closing(sqlite3.connect(db)) as conn:
+                if mutation:
+                    conn.execute(mutation)
+                    conn.commit()
+            rc, out = _run("check10_alt_toc_numbers.py", "--db", db)
+            _check(f"check10 {name}", (rc == 0) == succeeds and message in out, out)
+
+
 # --- run_all: --require-all הופך דילוג לכשל --------------------------------------
 def test_run_all_require_all():
     print("run_all: --require-all הופך דילוג לכשל; ברירת המחדל מדלגת")
@@ -439,6 +486,7 @@ def test_run_all_require_all():
                  links=[(1, 2, 1, 2, 1, 2), (1, 3, 1, 3, 1, 1), (1, 4, 1, 4, 1, 0)],
                  conn_types=[(1, "COMMENTARY"), (2, "ELUCIDATION")],
                  lines=[(1, 1), (2, 1), (3, 1), (4, 1)])
+        _add_chapter_numbers(db)
         # בלי --metrics ובלי --sefaria-dir: check5 + 1/2/6 מדולגות.
         rc, out = _run("run_all.py", "--db", db)
         _check("run_all ברירת מחדל: דילוג מותר (יציאה 0)", rc == 0, out.strip().splitlines()[-3:])
@@ -775,7 +823,7 @@ def main():
     for t in (test_primary_beats_earlier_alias, test_resolve_order,
               test_check8_schema6_line_content,
               test_check2, test_check6, test_check6_missing_book_gate,
-              test_check7, test_check9_acronyms,
+              test_check7, test_check9_acronyms, test_check10_chapter_numbers,
               test_source_filter_regression, test_check5,
               test_snapshot_drift_gate, test_unreadable_schema_policy,
               test_unusable_schema_shape_policy,
