@@ -191,7 +191,8 @@ jobs:
             test_library_index_workflow \
             test_prefetch_patch_anchors \
             test_split_full_db \
-            test_merge_private_books; do
+            test_merge_private_books \
+            test_validate_linker_corrections_report; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -588,10 +589,25 @@ jobs:
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/ApprovedLinkerTargetCorrections.kt
+            generator/sefariasqlite/src/jvmMain/resources/linker/approved-target-corrections.v1.json
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaRangeRefs.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
           persist-credentials: false
+
+      - name: Preflight reviewed LINKER correction support
+        if: inputs.relink_recovery_run_id == ''
+        run: |
+          set -euo pipefail
+          for file in \
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/ApprovedLinkerTargetCorrections.kt \
+            generator/sefariasqlite/src/jvmMain/resources/linker/approved-target-corrections.v1.json; do
+            test -f "$file" || {
+              echo '::error::source_commit predates reviewed LINKER corrections; select a commit with this importer and registry, or use the explicitly pinned recovery overlay.'
+              exit 1
+            }
+          done
 
       # `gh` gives GH_TOKEN precedence over GITHUB_TOKEN. Verify the repository
       # permission exposed for each exact credential before spending hours on the
@@ -1666,7 +1682,8 @@ jobs:
       # Recovery keeps the expensive source/data build pinned to source_commit, but
       # Phase-2 must run the fail-closed implementation shipped by this workflow
       # revision. Copy only the reviewed source files (the importer, its id allocator,
-      # input policy, section/range ref index and deterministic Tur se'if links)
+      # input policy, reviewed corrections and resource, section/range ref index
+      # and deterministic Tur se'if links)
       # and make the one exact heap substitution
       # required by the pinned task; all other payload code remains pinned.
       - name: Overlay pinned recovery Phase-2 implementation
@@ -1677,6 +1694,8 @@ jobs:
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/ApprovedLinkerTargetCorrections.kt
+            generator/sefariasqlite/src/jvmMain/resources/linker/approved-target-corrections.v1.json
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaRangeRefs.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
@@ -1691,6 +1710,7 @@ jobs:
           fi
           for file in "${files[@]}"; do
             test -f ".pipeline-control/$file"
+            mkdir -p "$(dirname "$file")"
             install -m 0644 ".pipeline-control/$file" "$file"
           done
           python3 - <<'PY'
@@ -1849,12 +1869,21 @@ jobs:
             rm -rf "$RECOVERY_COMPARE_DIR"
             trap - EXIT
           fi
+          # This resource belongs to source_commit (or to the explicitly pinned
+          # recovery Phase-2 commit). Verify the embedded bytes, and publish the
+          # report as an ordinary hashed asset without changing the provenance schema.
+          CORRECTIONS=generator/sefariasqlite/src/jvmMain/resources/linker/approved-target-corrections.v1.json
+          test -f "$CORRECTIONS"
+          export LINKERCORRECTIONSSHA256="$(sha256sum "$CORRECTIONS" | cut -d' ' -f1)"
+          export LINKERCORRECTIONSREPORT="$PWD/build/linker-corrections-report.json"
           "$GRADLE" :sefariasqlite:generateLinkerLinks \
             -PseforimDb=$PWD/build/seforim.db \
             -PlinkerArtifacts=$PWD/build/linker/artifacts \
             -PlinkerSidecar=$PWD/build/linker_sidecar.tsv \
             -PlinkerStrict=true \
             --no-daemon --stacktrace
+          python3 .pipeline-control/.github/scripts/validate_linker_corrections_report.py \
+            build/linker-corrections-report.json "$CORRECTIONS"
 
       # ─── E1: ship the buildstate compressed ────────────────────────────────
       # seforim.db.buildstate is a ~990 MB SQLite file that every run uploads and
@@ -2321,6 +2350,9 @@ jobs:
           stage_full_db "build/$FULL_DB_ASSET" "$STAGE"
           # E1: the IdAllocator seed for the NEXT build, compressed (~2x).
           cp build/seforim.db.buildstate.zst "$STAGE/"
+          # Required even for an empty registry: every reviewed ID and the
+          # exact registry digest must remain inspectable on the DB release.
+          cp build/linker-corrections-report.json "$STAGE/"
           # E2: lines_snapshot.db.zst is deliberately NOT staged. The identical
           # bytes are already published on the immutable, content-addressed
           # pre-release `lines-snapshot-sha256-<sha>` — which the relink-recovery
@@ -2599,6 +2631,30 @@ jobs:
             "pipeline-result-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             "Immutable Seforim pipeline result ${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
             "$GITHUB_SHA" pipeline-result/pipeline-result.json pipeline-result/pipeline-result.sha256
+
+      - name: Retain correction diagnostics after a failed import
+        if: failure()
+        run: |
+          set -euo pipefail
+          # Keep diagnostics in the job log before tmpfs cleanup; this pipeline
+          # deliberately does not use Actions artifact storage for handoffs.
+          if [ -f build/linker-corrections-report.json ]; then
+            echo '::group::Approved LINKER corrections report'
+            cat build/linker-corrections-report.json
+            echo '::endgroup::'
+            python3 - >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("build/linker-corrections-report.json").read_text(encoding="utf-8"))
+          print("## Approved LINKER corrections (failed build)")
+          print("Registry SHA-256: `" + report["registry_sha256"] + "`")
+          print("Import completed: " + str(report["import_completed"]))
+          print("Counts: `" + json.dumps(report["counts"], sort_keys=True) + "`")
+          print("The complete per-rule report is in this step's log; this failed build is not a correction release.")
+          PY
+          else
+            echo '::notice::No corrections report was produced; failure preceded a valid registry/import.'
+          fi
 
       # Release the RAM tmpfs no matter how the job ended. By now assets are
       # already uploaded and staged on real disk, so discarding build/ is safe;

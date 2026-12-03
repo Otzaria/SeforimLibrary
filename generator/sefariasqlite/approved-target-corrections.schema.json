@@ -1,0 +1,78 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Reviewed LINKER target corrections, version 1",
+  "description": "The importer additionally rejects duplicate JSON keys and IDs, equal expected/replacement refs, end <= start, invalid UTF-8 and untrimmed fields. Matching and target existence are verified against the current DB and automatic artifacts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "corrections"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "corrections": {
+      "type": "array",
+      "items": {"$ref": "#/$defs/correction"}
+    }
+  },
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[^\\s\\u0000-\\u001f](?:[^\\u0000-\\u001f]*[^\\s\\u0000-\\u001f])?$"
+    },
+    "index": {"type": "integer", "minimum": 0, "maximum": 2147483647},
+    "book_key": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_name", "canonical_he_title"],
+      "properties": {
+        "source_name": {"$ref": "#/$defs/text"},
+        "canonical_he_title": {"$ref": "#/$defs/text"}
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["book_key", "line_index", "source_hash", "start", "end", "offset_basis"],
+      "properties": {
+        "book_key": {"$ref": "#/$defs/book_key"},
+        "line_index": {
+          "$ref": "#/$defs/index",
+          "description": "Original zero-based physical line, for diagnostics only. Never breaks an identity tie."
+        },
+        "source_hash": {"type": "string", "pattern": "^[0-9a-f]{16}$"},
+        "start": {"$ref": "#/$defs/index"},
+        "end": {"$ref": "#/$defs/index"},
+        "offset_basis": {"const": "linker_raw_utf16"},
+        "source_ref": {
+          "anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}],
+          "description": "Exact stored line.heRef if available; optional, not translated or normalized."
+        },
+        "context_ref": {
+          "anyOf": [{"$ref": "#/$defs/text"}, {"type": "null"}],
+          "description": "Exact snapshot context if available; an additional constraint, not a fallback."
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["report_url", "approved_by", "reason"],
+      "properties": {
+        "report_url": {"type": "string", "format": "uri", "pattern": "^https://[^/@]+(?:/|$)"},
+        "approved_by": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"},
+        "reason": {"type": "string", "minLength": 1, "maxLength": 4000, "pattern": "\\S"}
+      }
+    },
+    "correction": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "source", "expected_target_ref", "replacement_target_ref", "provenance"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"},
+        "source": {"$ref": "#/$defs/source"},
+        "expected_target_ref": {"$ref": "#/$defs/text"},
+        "replacement_target_ref": {"$ref": "#/$defs/text"},
+        "provenance": {"$ref": "#/$defs/provenance"}
+      }
+    }
+  }
+}
