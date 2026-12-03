@@ -1309,7 +1309,7 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
             control = root / ".pipeline-control" / ".github" / "scripts"
             control.mkdir(parents=True)
             # patch_fan_lib.sh carries read_schema, produce_anchor, the
-            # heartbeat and drain_batch: the step body sources it, so the
+            # heartbeat and the anchor pool: the step body sources it, so the
             # sandbox has to stage it exactly like the runner's
             # pipeline-control checkout does.
             for name in ("patch_anchor_schema.py", "patch_fan_anchors.sh",
@@ -1402,7 +1402,7 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                 sleep "$secs"
                 echo "-$from" >> "$EVENT_LOG"
                 case " ${STUB_FAIL_VERSIONS:-} " in *" $from "*)
-                  echo "Error: (PatchPipelineCli) stub failure for v$from"; exit 7 ;;
+                  echo "Error: (PatchPipelineCli) stub failure for v$from"; exit $((from - 19)) ;;
                 esac
                 : > "$out"
                 head -c 200000 /dev/zero | tr '\0' 'z' > "$out.zst"
@@ -1532,6 +1532,55 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                       result.stdout)
         self.assertFalse(any("io.example.PatchPipelineCli" in line for line in result.java), result.java)
         self.assertEqual([n for n in result.runner_temp if "target-report" in n], [])
+
+    def _concurrency(self, events):
+        running, peak = 0, 0
+        for e in events:
+            running += 1 if e.startswith("+") else -1
+            peak = max(peak, running)
+        return peak
+
+    def test_the_pool_refills_as_each_anchor_lands_and_never_exceeds_the_budget(self):
+        result = self.run_fan(offsets="1 2 3 4", seconds={26: 1, 25: 10, 24: 1, 23: 1})
+        out = result.stdout
+        self.assertEqual(result.returncode, 0, out + result.stderr[-2000:])
+        self.assertEqual(self._concurrency(result.events), 2, result.events)
+        # v24 and v23 both ran while v25 was still producing: no batch barrier.
+        self.assertLess(result.events.index("+24"), result.events.index("-25"), result.events)
+        self.assertLess(result.events.index("+23"), result.events.index("-25"), result.events)
+        # Reports stay in launch order however the anchors land.
+        ends = re.findall(r"^anchor (\d)/4 \S+ \(offset \d, v\d+ → v27\) done in \d+s:", out, re.M)
+        self.assertEqual(ends, ["1", "2", "3", "4"], out)
+        self.assertLess(out.index("anchor 4/4 v23-x (offset 4, v23 → v27): starting;"),
+                        out.index("anchor 2/4 v25-x (offset 2, v25 → v27) done in"))
+        self.assertEqual([n for n in result.runner_temp if "-anchor-" in n], [])
+
+    def test_the_pool_holds_any_budget(self):
+        for parallelism, expected in (("1", 1), ("3", 3)):
+            result = self.run_fan(offsets="1 2 3 4", parallelism=parallelism,
+                                  seconds={26: 3, 25: 3, 24: 3, 23: 1})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-2000:])
+            self.assertEqual(self._concurrency(result.events), expected, (parallelism, result.events))
+            self.assertEqual(len([e for e in result.events if e.startswith("+")]), 4)
+
+    def test_after_a_failure_nothing_new_starts_and_the_running_anchor_finishes(self):
+        result = self.run_fan(offsets="1 2 3 4", fail_versions=(26,), seconds={26: 1, 25: 4})
+        out = result.stdout
+        self.assertEqual(result.returncode, 7, out + result.stderr[-2000:])
+        self.assertEqual((sorted(result.events[:2]), result.events[2:]), (["+25", "+26"], ["-26", "-25"]))
+        self.assertRegex(out, r"::error::anchor 1/4 v26-x \(offset 1, v26 → v27\) failed after \d+s with exit code 7")
+        self.assertRegex(out, r"anchor 2/4 v25-x \(offset 2, v25 → v27\) done in \d+s:")
+        self.assertNotIn("anchor 3/4", out)
+        self.assertIn("::error::patch fan: an anchor failed (exit 7)", out)
+        self.assertEqual([n for n in result.runner_temp if "-anchor-" in n or "target-report" in n], [])
+
+    def test_the_failure_reported_is_the_first_in_launch_order_not_in_time(self):
+        result = self.run_fan(offsets="1 2", fail_versions=(26, 25), seconds={26: 3, 25: 1})
+        out = result.stdout
+        self.assertEqual((sorted(result.events[:2]), result.events[2:]), (["+25", "+26"], ["-25", "-26"]))
+        self.assertEqual(result.returncode, 7, out + result.stderr[-2000:])
+        self.assertLess(out.index("::error::anchor 1/2 v26-x"), out.index("::error::anchor 2/2 v25-x"))
+        self.assertIn("with exit code 6", out)
 
     def test_a_missing_release_asset_is_named_in_the_failure(self):
         result = self.run_fan(publish_v25_asset=False)

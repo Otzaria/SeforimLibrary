@@ -2107,7 +2107,7 @@ jobs:
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
         run: |
           set -euo pipefail
-          # read_schema, produce_anchor, the heartbeat machinery and drain_batch are
+          # read_schema, produce_anchor, the heartbeat machinery and the anchor pool are
           # sourced from one library so this body stays well under the 21,000-character
           # ceiling GitHub Actions puts on a single `run:` template — at 22,592 it
           # refused to load the whole workflow (run 34195296928). Sourced, not run: the
@@ -2192,18 +2192,11 @@ jobs:
           # Hash build/seforim.db once for every anchor (#183 T21); nothing writes it from here on.
           if [ "$ANCHOR_TOTAL" -gt 0 ]; then compute_target_report || exit 1; fi
 
-          # Drive the anchors FAN_PARALLELISM at a time. Each batch's logs are
-          # printed in offset order once the whole batch is done, so the step's
-          # output stays readable and `anchor vNN timings:` keeps its shape and
-          # its own line. A failing anchor does not kill its sibling: the batch
-          # is drained, every log is printed, and only then does the step fail —
-          # the same failure the serial loop produced, at most one concurrent
-          # anchor's work later, and with no producer killed mid-write.
-          BATCH_PIDS=()
-          BATCH_LOGS=()
-          BATCH_NAMES=()
-          BATCH_TARGETS=()
-          BATCH_STARTS=()
+          # Keep FAN_PARALLELISM anchors running (pool_* in the library): logs are
+          # printed in offset order, so `anchor vNN timings:` keeps its shape and
+          # its own line. A failing anchor does not kill its siblings: nothing new
+          # starts, the running ones finish and print, and only then does the step
+          # fail, with no producer killed mid-write.
           FAN_FAILURE=0
 
           for ROW in ${ANCHOR_ROWS[@]+"${ANCHOR_ROWS[@]}"}; do
@@ -2218,27 +2211,20 @@ jobs:
                 continue
                 ;;
             esac
-            ANCHOR_LOG="$RUNNER_TEMP/patch-fan-anchor-$OFFSET.log"
+            while [ "$POOL_FAILED" -eq 0 ] && [ "$POOL_RUNNING" -ge "$FAN_PARALLELISM" ]; do
+              pool_wait
+            done
+            [ "$POOL_FAILED" -eq 0 ] || break
+            ANCHOR_LOG="$RUNNER_TEMP/patch-fan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-anchor-$OFFSET.log"
             ANCHOR_INDEX=$((ANCHOR_INDEX + 1))
             ANCHOR_LABEL="anchor $ANCHOR_INDEX/$ANCHOR_TOTAL $TAG (offset $OFFSET, v${TARGET_VER} → v${THIS_VER})"
-            echo "$ANCHOR_LABEL: starting; its log follows when this batch of $FAN_PARALLELISM finishes"
+            echo "$ANCHOR_LABEL: starting; its log follows once it and every earlier anchor have finished"
             # Concurrent forks are the one new pressure on this box's RAM;
             # leave the evidence in the log for the next tuning pass.
             awk '/MemAvailable/ {printf "MemAvailable: %.1f GiB\n", $2/1048576}' /proc/meminfo || true
-            produce_anchor "$OFFSET" "$TARGET_VER" "$TAG" > "$ANCHOR_LOG" 2>&1 < /dev/null &
-            BATCH_PIDS+=("$!")
-            BATCH_LOGS+=("$ANCHOR_LOG")
-            BATCH_NAMES+=("$ANCHOR_LABEL")
-            BATCH_TARGETS+=("$TARGET_VER")
-            BATCH_STARTS+=("$(date +%s)")
-            if [ "${#BATCH_PIDS[@]}" -ge "$FAN_PARALLELISM" ]; then
-              drain_batch || FAN_FAILURE=$?
-              [ "$FAN_FAILURE" -eq 0 ] || break
-            fi
+            pool_launch "$OFFSET" "$TARGET_VER" "$TAG" "$ANCHOR_LABEL" "$ANCHOR_LOG"
           done
-          if [ "$FAN_FAILURE" -eq 0 ]; then
-            drain_batch || FAN_FAILURE=$?
-          fi
+          pool_drain || FAN_FAILURE=$?
           [ -z "$TARGET_REPORT" ] || rm -f "$TARGET_REPORT"
           if [ "$FAN_FAILURE" -ne 0 ]; then
             echo "::error::patch fan: an anchor failed (exit $FAN_FAILURE) — see its log above"

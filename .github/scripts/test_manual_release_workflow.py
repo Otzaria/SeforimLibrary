@@ -649,7 +649,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn('local META_DIR="prev-meta/anchor-$OFFSET"', lib)
         self.assertIn('local PREV_DB="$ANCHOR_DIR/seforim.db"', lib)
         self.assertIn(
-            'ANCHOR_LOG="$RUNNER_TEMP/patch-fan-anchor-$OFFSET.log"', patch_fan
+            'ANCHOR_LOG="$RUNNER_TEMP/patch-fan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-anchor-$OFFSET.log"',
+            patch_fan,
         )
         # The shared prev-dbs/ and prev-meta/ working dirs of the serial loop
         # must be gone — one anchor wiping them would pull the DB out from
@@ -662,24 +663,24 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn(': > "$PREFETCH_DIR/.abandoned"', lib)
         self.assertIn('if [ -f "$PREFETCH_DIR/.abandoned" ]; then', lib)
 
-        # Dispatch: background, own log, no shared stdin to swallow.
+        # Dispatch: background, own log, no shared stdin to swallow, and the
+        # step's errexit kept inside produce_anchor.
         self.assertIn(
-            'produce_anchor "$OFFSET" "$TARGET_VER" "$TAG" > "$ANCHOR_LOG" 2>&1 '
-            "< /dev/null &",
+            'pool_launch "$OFFSET" "$TARGET_VER" "$TAG" "$ANCHOR_LABEL" "$ANCHOR_LOG"',
             patch_fan,
         )
+        self.assertIn('(set -e; produce_anchor "$1" "$2" "$3")', lib)
+        self.assertIn(') > "$5" 2>&1 < /dev/null &', lib)
         # Exit codes are collected per job — `wait <pid>` one at a time, never a
-        # bare `wait` that would throw the statuses away. drain_batch is in the
-        # library now, so the bare-`wait` check reads its lines rather than one
-        # indentation the step no longer uses.
-        self.assertIn('wait "${BATCH_PIDS[$i]}" || status=$?', lib)
+        # bare `wait` that would throw the statuses away.
+        self.assertIn('wait "${POOL_PIDS[$i]}" || status=$?', lib)
         self.assertEqual(
-            [line for line in lib.splitlines() if line.strip() == "wait"], []
+            [line for line in lib.splitlines() if line.strip() in ("wait", "wait -n")], []
         )
-        # Logs are replayed in offset order once the batch drains, so
+        # Logs are replayed in offset order as the pool lands them, so
         # `anchor vNN timings:` (which the pipeline tracker greps) keeps its
         # exact shape on a line of its own.
-        self.assertIn('cat "${BATCH_LOGS[$i]}" || true', lib)
+        self.assertIn('cat "${POOL_LOGS[$i]}" || true', lib)
         self.assertIn(
             'echo "anchor v${TARGET_VER} timings: download=$((T_DOWNLOADED - T_START))s '
             "extract=$((T_EXTRACTED - T_DOWNLOADED))s "
@@ -687,11 +688,15 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             'total=$((T_DONE - T_START))s"',
             lib,
         )
-        # A genuine failure still fails the step: the sibling is drained first
-        # (never killed mid-write), no further batch starts, and the step exits
-        # with the anchor's own code.
-        self.assertIn("drain_batch || FAN_FAILURE=$?", patch_fan)
-        self.assertIn('[ "$FAN_FAILURE" -eq 0 ] || break', patch_fan)
+        # A genuine failure still fails the step: the running anchors finish
+        # first (never killed mid-write), no further anchor starts, and the step
+        # exits with the anchor's own code.
+        self.assertIn("pool_drain || FAN_FAILURE=$?", patch_fan)
+        self.assertIn('[ "$POOL_FAILED" -eq 0 ] || break', patch_fan)
+        self.assertIn(
+            'while [ "$POOL_FAILED" -eq 0 ] && [ "$POOL_RUNNING" -ge "$FAN_PARALLELISM" ]; do',
+            patch_fan,
+        )
         self.assertIn('exit "$FAN_FAILURE"', patch_fan)
         # Legitimate skips and produced patches alike come back as 0.
         self.assertIn(
@@ -1112,7 +1117,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # inside this one step, with nothing on stdout.
         fan = self.step("Produce + verify patch fan")
         # The end line per anchor, the heartbeat and the download failures all
-        # live in drain_batch/produce_anchor, which the step sources.
+        # live in the pool and produce_anchor, which the step sources.
         lib = self.fan_lib
         prefetch = self.step("Prefetch patch-fan anchor DBs (background)")
 
@@ -1143,13 +1148,13 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         )
         self.assertIn('echo "$ANCHOR_LABEL: starting;', fan)
         self.assertIn(
-            'echo "${BATCH_NAMES[$i]} done in ${elapsed}s: $shipped, verify=$verify'
+            'echo "${POOL_NAMES[$i]} done in ${elapsed}s: $shipped, verify=$verify'
             '${columns:+, full-snapshot columns: ${columns% }}"',
             lib,
         )
         self.assertIn("prev lacks \\[\\([^]]*\\)\\].*full snapshot", lib)
         self.assertIn(
-            'echo "::error::${BATCH_NAMES[$i]} failed after ${elapsed}s with exit'
+            'echo "::error::${POOL_NAMES[$i]} failed after ${elapsed}s with exit'
             ' code $status"',
             lib,
         )
@@ -1162,7 +1167,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             lib,
         )
         # It must never claim an anchor that has already landed…
-        self.assertIn('heartbeat_start "${BATCH_NAMES[@]}"', lib)
+        self.assertIn('[ -n "${POOL_STATUS[$i]}" ] || names+=("${POOL_NAMES[$i]}")', lib)
         self.assertIn(': > "$HEARTBEAT_INFLIGHT"', lib)
         self.assertIn('[ -n "$names" ] || continue', lib)
         # …and it must never outlive the batch it was started for.
