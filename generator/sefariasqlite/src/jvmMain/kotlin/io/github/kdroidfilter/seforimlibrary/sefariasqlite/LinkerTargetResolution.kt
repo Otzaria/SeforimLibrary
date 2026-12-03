@@ -71,3 +71,60 @@ internal fun resolveLinkerTarget(
     if (start.first.path != last.path || last.lineIndex < start.first.lineIndex) return null
     return LinkerTarget(start.first, last.takeIf { it.lineIndex > start.first.lineIndex })
 }
+
+private val TORAH_TITLES = setOf("Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy")
+private val TANAKH_TITLES = TORAH_TITLES + setOf(
+    "Joshua", "Judges", "I Samuel", "II Samuel", "I Kings", "II Kings", "Isaiah", "Jeremiah", "Ezekiel",
+    "Hosea", "Joel", "Amos", "Obadiah", "Jonah", "Micah", "Nahum", "Habakkuk", "Zephaniah", "Haggai",
+    "Zechariah", "Malachi", "Psalms", "Proverbs", "Job", "Song of Songs", "Ruth", "Lamentations",
+    "Ecclesiastes", "Esther", "Daniel", "Ezra", "Nehemiah", "I Chronicles", "II Chronicles",
+)
+private val chapterOnlyCitationRegex = Regex("""(.+) ([1-9][0-9]*)""")
+private val anyChapterCitationRegex = Regex("""(.+) ([1-9][0-9]*)(?::[0-9]+)?(?:-.*)?""")
+
+/** A chapter-only citation of a Tanakh book, or of a Targum numbered exactly like it. */
+internal data class BibleChapterCitation(val title: String, val bibleTitle: String, val chapter: Int)
+
+private fun bibleTitleOf(title: String): String? = when {
+    title in TANAKH_TITLES -> title
+    title.startsWith("Onkelos ") -> title.removePrefix("Onkelos ").takeIf { it in TORAH_TITLES }
+    title.startsWith("Targum Jonathan on ") -> title.removePrefix("Targum Jonathan on ").takeIf { it in TANAKH_TITLES }
+    else -> null
+}
+
+internal fun bibleChapterCitation(targetRef: String): BibleChapterCitation? {
+    val match = chapterOnlyCitationRegex.matchEntire(normalizeCitation(targetRef)) ?: return null
+    val title = match.groupValues[1]
+    val bible = bibleTitleOf(title) ?: return null
+    val chapter = match.groupValues[2].toIntOrNull() ?: return null
+    return BibleChapterCitation(title, bible, chapter)
+}
+
+/** The Bible chapter a citation starts in, at chapter, verse or range level. */
+internal fun citedBibleChapter(targetRef: String): Pair<String, Int>? {
+    val match = anyChapterCitationRegex.matchEntire(normalizeCitation(targetRef)) ?: return null
+    val chapter = match.groupValues[2].toIntOrNull() ?: return null
+    return (bibleTitleOf(match.groupValues[1]) ?: return null) to chapter
+}
+
+/** All possibly cited chapters, including a range starting before the chapter being narrowed. */
+internal fun citedBibleChapterScope(targetRef: String): Pair<String, IntRange>? {
+    val normalized = normalizeCitation(targetRef)
+    val start = citedBibleChapter(normalized) ?: return null
+    if ('-' !in normalized) return start.first to (start.second..start.second)
+    val range = parseCitationRange(normalized)
+    val end = range?.let { citedBibleChapter(it.endCanonical) }
+    // An uninterpretable range cannot establish that this is the only occurrence.
+    if (end == null || end.first != start.first) return start.first to (1..Int.MAX_VALUE)
+    return start.first to (minOf(start.second, end.second)..maxOf(start.second, end.second))
+}
+
+/**
+ * The verse ref when the source paragraph's other links name exactly one verse of the
+ * chapter. [linkedVerses] has one entry per link; null marks a range or a non-verse line.
+ */
+internal fun linkedVerseTargetRef(citation: BibleChapterCitation, linkedVerses: List<Int?>): String? {
+    if (linkedVerses.isEmpty() || null in linkedVerses) return null
+    val verse = linkedVerses.distinct().singleOrNull() ?: return null
+    return "${citation.title} ${citation.chapter}:$verse"
+}

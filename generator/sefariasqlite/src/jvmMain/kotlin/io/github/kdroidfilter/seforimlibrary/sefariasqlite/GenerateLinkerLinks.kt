@@ -25,6 +25,30 @@ import java.sql.DriverManager
 import java.sql.ResultSet
 import java.util.HexFormat
 
+/** Indexed, occurrence-aware evidence lookup; shared with the no-statistics query-plan test. */
+internal val LINKED_VERSE_EVIDENCE_SQL =
+    """
+    WITH candidates(linkId, sourceSide, covered, bibleLineId) AS (
+        SELECT l.id, 0, 0, l.targetLineId FROM link l
+        WHERE l.sourceLineId = ? AND +l.targetBookId = ? AND l.connectionTypeId <> ?
+        UNION ALL
+        SELECT l.id, 1, 0, l.sourceLineId FROM link l
+        WHERE l.targetLineId = ? AND +l.sourceBookId = ? AND l.connectionTypeId <> ?
+        UNION ALL
+        SELECT l.id, c.side, 1, CASE c.side WHEN 0 THEN l.targetLineId ELSE l.sourceLineId END
+        FROM link_coverage c CROSS JOIN link l ON l.id = c.linkId
+        WHERE c.lineId = ? AND
+            CASE c.side WHEN 0 THEN l.targetBookId ELSE l.sourceBookId END = ? AND l.connectionTypeId <> ?
+    )
+    SELECT c.bibleLineId, br.endLineId, br.endLineIndex,
+           c.covered OR sr.linkId IS NOT NULL,
+           EXISTS(SELECT 1 FROM link_anchor a WHERE a.linkId = c.linkId AND a.side = c.sourceSide
+                  AND a.charStart = ? AND a.charEnd = ? AND a.label IS NULL)
+    FROM candidates c
+    LEFT JOIN link_range br ON br.linkId = c.linkId AND br.side = 1 - c.sourceSide
+    LEFT JOIN link_range sr ON sr.linkId = c.linkId AND sr.side = c.sourceSide
+    """.trimIndent()
+
 /**
  * Phase-2 LINKER importer (stage 5): turns LinkerToOtzaria's ref-based artifacts into
  * clickable, delta-stable in-app links.
@@ -361,8 +385,7 @@ fun main(args: Array<String>) = runBlocking {
             val endMeta: TargetLineMeta?,
         )
 
-        // Correction preflight and ordinary import share every target guard.
-        fun resolveArtifactTarget(rec: ArtifactRecord, countFailures: Boolean = true): ResolvedArtifactTarget? {
+        fun resolveExactArtifactTarget(rec: ArtifactRecord, countFailures: Boolean): ResolvedArtifactTarget? {
             val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
             val srcBookId = bookIdByKey[sourceKey]
             val isLocalTarget = rec.target_ref.startsWith(LOCAL_HEADING_NAMESPACE)
@@ -454,6 +477,152 @@ fun main(args: Array<String>) = runBlocking {
                 countVisibleChars(line.content, end.toInt()) > countVisibleChars(line.content, start.toInt())
         }
 
+        // Start at the source LINE, never at the low-selectivity Bible book index.
+        // Unary + on the book predicate prevents SQLite choosing that index before ANALYZE.
+        // Include coverage on either side: an interior paragraph is not a new, unique citation.
+        val linkedLinesStatement = sourceLineDb.prepareStatement(LINKED_VERSE_EVIDENCE_SQL)
+        data class LinkedBibleLine(
+            val lineId: Long,
+            val endLineId: Long?,
+            val endLineIndex: Int?,
+            val rangedSource: Boolean,
+            val exactCitationAnchor: Boolean,
+        )
+        fun linkedLines(lineId: Long, bookId: Long, charStart: Int, charEnd: Int): List<LinkedBibleLine> {
+            for (offset in listOf(0, 3, 6)) {
+                linkedLinesStatement.setLong(offset + 1, lineId)
+                linkedLinesStatement.setLong(offset + 2, bookId)
+                linkedLinesStatement.setLong(offset + 3, linkerTypeId)
+            }
+            linkedLinesStatement.setInt(10, charStart)
+            linkedLinesStatement.setInt(11, charEnd)
+            return linkedLinesStatement.executeQuery().use { rows ->
+                buildList {
+                    while (rows.next()) add(LinkedBibleLine(
+                        rows.getLong(1), rows.getObject(2)?.let { rows.getLong(2) },
+                        rows.getObject(3)?.let { rows.getInt(3) }, rows.getBoolean(4), rows.getBoolean(5),
+                    ))
+                }
+            }
+        }
+
+        // A paragraph-level relation alone cannot identify a citation occurrence. Require an
+        // existing non-LINKER range anchor on precisely the same visible span, as well as a
+        // unique verse and no ambiguous ranges. Missing occurrence evidence keeps the chapter.
+        val artifactFilesByBook by lazy {
+            artifactFiles.groupBy { file ->
+                file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.firstOrNull { it.isNotBlank() }?.let { json.decodeFromString<ArtifactRecord>(it).book_key }
+                }
+            }
+        }
+        var cachedCitationBook: ArtifactBookKey? = null
+        var cachedChapterCitations: Map<Int, List<Pair<String, IntRange>>> = emptyMap()
+        // One Sefaria verse cannot be split between two citations of its chapter on one line.
+        fun chapterCitationsOnLine(rec: ArtifactRecord, chapter: Pair<String, Int>): Int {
+            if (rec.book_key != cachedCitationBook) {
+                val citations = HashMap<Int, MutableList<Pair<String, IntRange>>>()
+                for (file in artifactFilesByBook[rec.book_key].orEmpty()) {
+                    file.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                        for (line in lines) if (line.isNotBlank()) {
+                            val other = json.decodeFromString<ArtifactRecord>(line)
+                            val cited = citedBibleChapterScope(other.target_ref)
+                            if (cited != null && other.book_key == rec.book_key) {
+                                citations.getOrPut(other.line_index) { ArrayList() }.add(cited)
+                            }
+                        }
+                    }
+                }
+                cachedCitationBook = rec.book_key
+                cachedChapterCitations = citations
+            }
+            return cachedChapterCitations[rec.line_index].orEmpty()
+                .count { it.first == chapter.first && chapter.second in it.second }
+        }
+
+        fun linkedVerseRef(rec: ArtifactRecord): String? {
+            val citation = bibleChapterCitation(rec.target_ref) ?: return null
+            if (rec.book_key.source_name != "Sefaria" || !correctionSourceEligible(rec)) return null
+            val srcBookId = bookIdByKey[rec.book_key.source_name to rec.book_key.canonical_he_title] ?: return null
+            val source = sourceLineFor(srcBookId, rec.line_index) ?: return null
+            val chapter = resolveLinkerTarget("${citation.bibleTitle} ${citation.chapter}", refsByCanonical, sections)
+                ?: return null
+            val first = chapter.first
+            val last = chapter.last ?: first
+            val bibleKey = stableBookKeyByPath[first.path] ?: return null
+            if (bibleKey.first != "Sefaria" || bibleKey in ambiguousBookKeys) return null
+            val bibleBookId = bookIdByKey[bibleKey] ?: return null
+            val shift = linkerOffsetShift(rec.book_key.source_name, source.content, rec.source_hash,
+                rec.book_key.canonical_he_title, source.contextRef) ?: return null
+            val charStart = countVisibleChars(source.content, rec.start + shift)
+            val charEnd = countVisibleChars(source.content, rec.end + shift)
+            val evidence = linkedLines(source.id, bibleBookId, charStart, charEnd)
+            // Most paragraph links have no citation-level proof. Do not reread artifact books
+            // or build a verse map for them; preserving their existing chapter is immediate.
+            if (evidence.none { it.exactCitationAnchor && !it.rangedSource && it.endLineId == null }) return null
+            if (chapterCitationsOnLine(rec, citation.bibleTitle to citation.chapter) != 1) return null
+            fun verifiedBibleLine(entry: RefEntry): Long? {
+                val lineId = lineIdByRefKey[entry.path to entry.lineIndex] ?: return null
+                val meta = lineMeta[lineId] ?: return null
+                return lineId.takeIf {
+                    targetIdentityMatches(entry, meta.bookId, meta.lineIndex, meta.heRef, bibleBookId)
+                }
+            }
+            // A Targum target is validated independently. Its existence does not prove that
+            // the Bible sidecar still identifies the verse on the supporting DB relation.
+            if (verifiedBibleLine(first) == null || verifiedBibleLine(last) == null) return null
+            val lineIndexes = (first.lineIndex - 1)..(last.lineIndex - 1)
+            val verseByLineId = HashMap<Long, Int>()
+            for (verse in 1..lineIndexes.count()) {
+                val entry = refsByCanonical[canonicalCitation("${citation.bibleTitle} ${citation.chapter}:$verse")]
+                    .orEmpty().distinctBy { it.path to it.lineIndex }.singleOrNull() ?: continue
+                if (entry.path != first.path) return null
+                val lineId = verifiedBibleLine(entry) ?: return null
+                val previousVerse = verseByLineId.putIfAbsent(lineId, verse)
+                if (previousVerse != null && previousVerse != verse) return null
+            }
+            var hasExactCitationAnchor = false
+            val verses = buildList<Int?> {
+                for (linked in evidence) {
+                    val start = lineMeta[linked.lineId] ?: return null
+                    if (start.bookId != bibleBookId) return null
+                    val end = linked.endLineId?.let { lineMeta[it] ?: return null } ?: start
+                    if (end.bookId != bibleBookId || end.lineIndex < start.lineIndex ||
+                        (linked.endLineIndex != null && end.lineIndex != linked.endLineIndex)) return null
+                    // Compare the full extent: a range starting in the previous chapter can
+                    // still make this chapter ambiguous.
+                    if (start.lineIndex > lineIndexes.last || end.lineIndex < lineIndexes.first) continue
+                    val verse = verseByLineId[linked.lineId]
+                    if (linked.rangedSource || linked.endLineId != null || verse == null || verse == 1) {
+                        add(null)
+                    } else {
+                        add(verse)
+                        hasExactCitationAnchor = hasExactCitationAnchor || linked.exactCitationAnchor
+                    }
+                }
+            }
+            if (!hasExactCitationAnchor) return null
+            return linkedVerseTargetRef(citation, verses)
+        }
+        var narrowedToVerse = 0
+
+        // Correction preflight and ordinary import share every target guard. An approved
+        // replacement target is a human decision and is never narrowed.
+        fun resolveArtifactTarget(
+            rec: ArtifactRecord,
+            countFailures: Boolean = true,
+            narrow: Boolean = true,
+        ): ResolvedArtifactTarget? {
+            val resolved = resolveExactArtifactTarget(rec, countFailures) ?: return null
+            val verseRef = if (narrow) linkedVerseRef(rec) else null
+            val narrowed = verseRef?.let { resolveExactArtifactTarget(rec.copy(target_ref = it), countFailures = false) }
+                ?: return resolved
+            val sourceBookId = bookIdByKey[rec.book_key.source_name to rec.book_key.canonical_he_title]
+            if (sourceBookId != null && sourceLineFor(sourceBookId, rec.line_index)?.id == narrowed.lineId) return resolved
+            if (countFailures) narrowedToVerse++
+            return narrowed
+        }
+
         val selectorsByBook = corrections.sourceSelectors.groupBy { it.book_key }
         val sourceLookups = HashMap<ApprovedLinkerCorrectionSource, CorrectionSourceLookup>()
         fun correctionSourceLookup(selector: ApprovedLinkerCorrectionSource): CorrectionSourceLookup {
@@ -496,9 +665,10 @@ fun main(args: Array<String>) = runBlocking {
             rec: ArtifactRecord,
             requireVisibleAnchor: Boolean = true,
             requireSourceHash: Boolean = true,
+            narrow: Boolean = true,
         ): CorrectionTargetScope? {
             if (!correctionSourceEligible(rec, requireVisibleAnchor, requireSourceHash)) return null
-            val target = resolveArtifactTarget(rec, countFailures = false) ?: return null
+            val target = resolveArtifactTarget(rec, countFailures = false, narrow = narrow) ?: return null
             val key = rec.book_key.source_name to rec.book_key.canonical_he_title
             val source = bookIdByKey[key]?.let { sourceLineFor(it, rec.line_index) } ?: return null
             if (source.id == target.lineId) return null
@@ -540,7 +710,7 @@ fun main(args: Array<String>) = runBlocking {
                 }
             },
             validSource = { correctionSourceEligible(it) },
-            targetScope = { correctionScope(it) },
+            targetScope = { correctionScope(it, narrow = false) },
             anchorStart = { rec ->
                 if (!correctionSourceEligible(rec, requireSourceHash = false)) null else {
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
@@ -611,7 +781,7 @@ fun main(args: Array<String>) = runBlocking {
                     if (rec.source_hash == null) missingSourceHash++
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
                     val srcBookId = bookIdByKey[sourceKey]
-                    val resolvedTarget = resolveArtifactTarget(rec) ?: continue
+                    val resolvedTarget = resolveArtifactTarget(rec, narrow = rec === originalRecord) ?: continue
                     val tgtLineId = resolvedTarget.lineId
                     val tgtMeta = resolvedTarget.meta
                     val endLineId = resolvedTarget.endLineId
@@ -706,7 +876,7 @@ fun main(args: Array<String>) = runBlocking {
         }
         logger.i {
             "LINKER: $links links, $anchors anchors, ${rangeEndByLink.size} target ranges " +
-                "(heading source: $headingSource, " +
+                "(narrowed to a linked verse: $narrowedToVerse, heading source: $headingSource, " +
                 "structural marker: $structuralMarkerSource, " +
                 "unresolved target: $unresolvedTarget, " +
                 "ambiguous target: $ambiguousTarget, target identity mismatch: $targetIdentityMismatch, " +
