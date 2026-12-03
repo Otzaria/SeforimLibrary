@@ -1186,7 +1186,7 @@ internal class SefariaBookPayloadReader(
             null
         }
         baseLetters?.forEachIndexed { idx, label ->
-            if (label == null && !text[idx].isTriviallyEmpty()) {
+            if (label == null && !text[idx].isTriviallyEmpty() && letteringOf(bookEnTitle)?.partial != true) {
                 throw SefariaSchemaException("${trimTrailingSeparators(childRefPrefix(idx))}: no letter in its base text")
             }
         }
@@ -1243,7 +1243,7 @@ internal class SefariaBookPayloadReader(
             val selfLabelled = !numberAfterResponsum && currentAddressType != "Talmud" && ownLabelled?.get(idx) == true
             if (numbered) labels.count(selfLabelled)
             val nextLinePrefix = when {
-                baseLetters != null -> baseTextLetterPrefix(baseLetters[idx]!!, (item as? JsonPrimitive)?.content.orEmpty())
+                baseLetters != null -> baseLetters[idx]?.let { baseTextLetterPrefix(it, (item as? JsonPrimitive)?.content.orEmpty()) }.orEmpty()
                 isNumberedParagraph || (numbered && !selfLabelled) -> "($letter) "
                 else -> ""
             }

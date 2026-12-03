@@ -11,13 +11,20 @@ internal data class BaseTextLettering(
     val commentary: String,
     val baseText: String,
     val commentator: String,
+    /** The base text labels only some notes; the others stay without a letter. */
+    val partial: Boolean = false,
 )
 
 internal val BASE_TEXT_LETTERINGS = listOf(
     BaseTextLettering("Be'er HaGolah on Shulchan Arukh, Orach Chayim", "Shulchan Arukh, Orach Chayim", "Be'er HaGolah"),
     BaseTextLettering("Be'er HaGolah on Shulchan Arukh, Even HaEzer", "Shulchan Arukh, Even HaEzer", "Be'er HaGolah"),
     BaseTextLettering("Be'er HaGolah on Shulchan Arukh, Choshen Mishpat", "Shulchan Arukh, Choshen Mishpat", "Be'er HaGolah"),
+    // Otzaria/otzaria#4898: only Rosh on Yoma has Korban Netanel itags, and not on every note.
+    BaseTextLettering("Korban Netanel on Yoma", "Rosh on Yoma", "Korban Netanel", partial = true),
 )
+
+internal fun letteringOf(commentary: String): BaseTextLettering? =
+    BASE_TEXT_LETTERINGS.firstOrNull { it.commentary == commentary }
 
 internal val BASE_TEXT_LETTERING_BASES: Set<String> = BASE_TEXT_LETTERINGS.mapTo(HashSet()) { it.baseText }
 
@@ -28,7 +35,7 @@ internal const val UNLETTERED_NOTE_LABEL = "•"
 internal class BaseTextLetters(private val byCommentary: Map<String, Map<String, String>>) {
     /** Null for a book no base text letters; fails when its base text was never read. */
     fun forBook(enTitle: String): Map<String, String>? {
-        val lettering = BASE_TEXT_LETTERINGS.firstOrNull { it.commentary == enTitle } ?: return null
+        val lettering = letteringOf(enTitle) ?: return null
         return byCommentary[enTitle] ?: throw SefariaSchemaException(
             "$enTitle takes its letters from ${lettering.baseText}, which was not read"
         )
@@ -56,7 +63,10 @@ private fun lettersOf(lettering: BaseTextLettering, base: BookPayload): Map<Stri
         for (itag in parseInlineItags(base.lines[entry.lineIndex - 1])) {
             if (itag.commentator != lettering.commentator) continue
             val order = itag.order ?: throw SefariaSchemaException("${entry.ref}: ${lettering.commentator} itag without data-order")
-            val label = itag.label ?: throw SefariaSchemaException("${entry.ref}: ${lettering.commentator} itag without data-label")
+            // A partial lettering's unlabelled itag letters nothing: its note keeps no letter.
+            val label = itag.label
+                ?: if (lettering.partial) continue
+                else throw SefariaSchemaException("${entry.ref}: ${lettering.commentator} itag without data-label")
             val ref = buildCommentRef(entry.ref, base.enTitle, lettering.commentary, order)
                 ?: throw SefariaSchemaException("${entry.ref}: not a ref of ${base.enTitle}")
             val previous = letters.putIfAbsent(canonicalCitation(ref), label)
