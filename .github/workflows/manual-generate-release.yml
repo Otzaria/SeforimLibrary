@@ -1201,8 +1201,26 @@ jobs:
           # content-addressed compressed handoff in RAM.
           RAW_SNAPSHOT="$RUNNER_TEMP/lines-snapshot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.db"
           rm -f "$RAW_SNAPSHOT"
-          trap 'rm -f "$RAW_SNAPSHOT"' EXIT
+          # The dump JVM's heap comes from this control plane, not from the pinned
+          # payload's `-Xmx1g`: a source_commit that still loads every line_note body
+          # into one map ran out of 1g on the last books (2026-12-03), and the pinned
+          # build file cannot be fixed after the fact.  Heap size is byte-neutral.
+          HEAP_INIT="$RUNNER_TEMP/dumplines-heap-${GITHUB_RUN_ID}.init.gradle"
+          trap 'rm -f "$RAW_SNAPSHOT" "$HEAP_INIT"' EXIT
+          cat > "$HEAP_INIT" <<'GRADLE'
+          allprojects { p ->
+            p.afterEvaluate {
+              if (p.tasks.names.contains('dumpLines')) {
+                p.tasks.named('dumpLines', JavaExec).configure { t ->
+                  t.jvmArgs = t.jvmArgs.findAll { !it.startsWith('-Xmx') }
+                  t.maxHeapSize = '3g'
+                }
+              }
+            }
+          }
+          GRADLE
           "$GRADLE" :packaging:dumpLines \
+            --init-script "$HEAP_INIT" \
             -PseforimDb=$PWD/build/seforim.db \
             -PlinesSnapshot="$RAW_SNAPSHOT" \
             --no-daemon --stacktrace
