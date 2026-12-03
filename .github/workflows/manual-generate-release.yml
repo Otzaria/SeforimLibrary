@@ -267,10 +267,8 @@ jobs:
             [[ "$SAGA_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             [[ "$SAGA_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           fi
-      # Acronyms deliberately follow the latest SeforimAcronymizer release, but
-      # each run resolves it exactly once, here: "re-run failed jobs" keeps these
-      # outputs, the build downloads and sha256-verifies exactly this asset, and
-      # the release provenance records it as part of the reuse identity.
+      # Acronyms follow the latest SeforimAcronymizer on purpose, resolved once per run
+      # (re-run failed jobs keeps these outputs); part of the reuse identity.
       - name: Resolve this run's acronymizer release
         id: acronymizer
         env:
@@ -372,10 +370,8 @@ jobs:
               [[ "$tag" =~ ^v[1-9][0-9]*-[0-9]{14}$ ]]
               encoded_tag="$(jq -rn --arg value "$tag" '$value|@uri')"
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$encoded_tag" --jq .object.sha)" = "$SOURCE_COMMIT"
-              # Every asset needs exactly one owner: the DB assets this provenance
-              # declares (+ itself) by name+size+digest, library-changes.md from the
-              # announcement, and otzaria-library-index.* only as its own provenance
-              # describes them for this tag and this DB. Anything else fails.
+              # Every asset needs exactly one owner: this DB provenance, the announcement,
+              # or the index provenance (for this tag and this DB). Anything else fails.
               python3 .github/scripts/verify_release_asset_ownership.py \
                 --repo "$GITHUB_REPOSITORY" --releases "$RUNNER_TEMP/releases.json" \
                 --release-id "$release_id" --provenance "$file" \
@@ -872,10 +868,8 @@ jobs:
           INPUTS="$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           rm -rf "$INPUTS"
           mkdir -p "$INPUTS/sefaria-assets" "$INPUTS/sefaria-extract" "$INPUTS/otzaria-assets" "$INPUTS/otzaria-extract"
-          # T26: each pinned archive is read from the runner's digest-keyed input
-          # cache when a copy there re-hashes to the pin; otherwise <fetch> downloads
-          # it, it is verified against the pin and stored. Extraction always writes
-          # a fresh tree for this attempt. Private books are never cached.
+          # T26: a pinned archive comes from the digest-keyed runner cache, or is fetched,
+          # verified against the pin and stored. Extraction is always fresh per attempt.
           cached_input() {  # <sha256> <dest> <fetch-function>
             local rc=0
             python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$1" --dest "$2" || rc=$?
@@ -2041,9 +2035,8 @@ jobs:
           set -euo pipefail
           # The uploader creates the draft: mark it so any later failure deletes it.
           echo "DRAFT_RELEASE_CREATED=1" >> "$GITHUB_ENV"
-          # T30: then it uploads each patch the fan marks verified in
-          # patches/.verified (contract: upload_early_release_assets.sh), until
-          # the publish step's `wait`. No marker may predate this attempt.
+          # T29/T30: then each verified patch / full-DB marker (contract in the script)
+          # until the publish step's `wait`; no marker may predate this attempt.
           rm -rf patches/.verified full-db
           bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
             start buildstate --watch patches/.verified --watch full-db/.verified build/seforim.db.buildstate.zst
@@ -2148,15 +2141,8 @@ jobs:
             dump build/seforim.db > build/db_schema.json
           echo "db_schema.json: $(wc -c < build/db_schema.json) bytes"
 
-      # ─── T29: the full DB compresses while the patch fan runs ─────────────
-      # Final from here: Phase-2, compress line text, VACUUM and QA are done and
-      # nothing later writes build/seforim.db (finish re-checks its stat identity).
-      # Same `zstd -19` bytes as the synchronous step it replaces; the worker
-      # count is byte-neutral, so it leaves two cores per concurrent anchor and
-      # runs at nice 10, and it writes to the workspace disk, not the tmpfs. The
-      # staged asset is announced to the early uploader, which pushes it up the
-      # otherwise idle uplink during the fan. The relink child is terminal and this
-      # job holds the host lease again — checked, never assumed.
+      # T29: the DB is final here; it compresses (same -19 bytes, byte-neutral -T) and
+      # uploads during the fan, only while this job holds the host lease again.
       - name: Start full-DB compression during the patch fan (background)
         env:
           PATCH_FAN_PARALLELISM: ${{ vars.PATCH_FAN_PARALLELISM || '2' }}
@@ -2378,11 +2364,8 @@ jobs:
             fi
           fi
 
-      # The full DB for the release, compressed and staged in the background since
-      # before the fan (full_db_early.sh). `-22` was silently clamped to 19: levels
-      # above 19 require --ultra, which was never passed, so `-19` is BYTE-IDENTICAL
-      # to every seforim.db.zst this pipeline has ever published. Fails unless the
-      # background run succeeded and build/seforim.db is unchanged since it began.
+      # Waits for full_db_early.sh; fails unless it succeeded and build/seforim.db is
+      # unchanged since it began. (`-19`, not the clamped `-22`, as ever.)
       - name: Compress Seforim Database (zstd)
         run: |
           set -euo pipefail
@@ -2466,9 +2449,7 @@ jobs:
           mkdir -p "$STAGE"
           # Full DB, compressed — canonical source of the DB.
           # Future releases reconstitute the prev DB from this. Above 1.9 GiB it
-          # is staged as parts + manifest (db_asset_names.sh: stage_full_db), which
-          # full_db_early.sh already did; hard links, so the staged bytes are the
-          # very files it verified and the early uploader read.
+          # is staged as parts + manifest; full_db_early.sh did that, hard-linked here.
           ln full-db/staged/* "$STAGE/"
           # E1: the IdAllocator seed for the NEXT build, compressed (~2x).
           cp build/seforim.db.buildstate.zst "$STAGE/"
@@ -2507,9 +2488,8 @@ jobs:
             exit 1
           fi
 
-          # T31: the staged bytes are hashed exactly once, here. Publish, its
-          # verification retries and the child result read these descriptors,
-          # and prove by stat identity that nothing changed since.
+          # T31: staged bytes are hashed once, here; later steps read the descriptors and
+          # prove by stat identity that nothing changed.
           DESCRIPTORS=release-staging.descriptors.json
           python3 .pipeline-control/.github/scripts/step_metrics.py run --name stage-freeze-descriptors -- \
             python3 .pipeline-control/.github/scripts/release_descriptors.py freeze "$STAGE" "$DESCRIPTORS"
