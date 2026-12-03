@@ -11,6 +11,8 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.sql.Connection
 import java.sql.DriverManager
+import java.sql.PreparedStatement
+import java.sql.ResultSet
 import kotlin.system.exitProcess
 
 /**
@@ -171,8 +173,13 @@ fun main(args: Array<String>) {
             }
             // The view of a book whose source has no fixed one, decided before its first line.
             val labelledLines = labelledLineCounts(src, split, bookCondition)
-            val notes = loadLineNotes(src)
-            src.createStatement().use { s ->
+            // Note bodies are read one book at a time: the whole line_note table held in one map
+            // grew with every merged notes book until it no longer fit the -Xmx1g heap (OOM on
+            // the last books of the 2026-12-03 build, a week after the same dump finished).
+            val bookNotes = BookLineNotes(src)
+            var notesBookId = Long.MIN_VALUE
+            var notes: Map<Long, List<LineNoteRehydration.NoteAt>> = emptyMap()
+            bookNotes.use { src.createStatement().use { s ->
                 s.fetchSize = 10_000
                 s.executeQuery(
                     """
@@ -203,6 +210,11 @@ fun main(args: Array<String>) {
                                 ?: LinkerInputView.modeForLabelledLines(labelledLines[rs.getLong(6)] ?: 0)
                             strippedLines = 0
                         }
+                        val bookId = rs.getLong(6)
+                        if (bookId != notesBookId) {
+                            notes = bookNotes.forBook(bookId)
+                            notesBookId = bookId
+                        }
                         val stored = notes[rs.getLong(7)]
                             ?.let { LineNoteRehydration.rehydrate(rs.getString(4) ?: "", it) }
                             ?: (rs.getString(4) ?: "")
@@ -223,7 +235,7 @@ fun main(args: Array<String>) {
                     }
                     finishBook()
                 }
-            }
+            } }
             insert.executeBatch()
             out.commit()
             insert.close()
@@ -268,21 +280,54 @@ private fun resolveSnapshotOutPath(srcDb: Path): Path {
     return Paths.get(out).toAbsolutePath()
 }
 
-/** `line_note` bodies by line id, in noteIndex order; empty for a DB without the table. */
-internal fun loadLineNotes(src: Connection): Map<Long, List<LineNoteRehydration.NoteAt>> {
-    val exists = src.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='line_note'")
+private fun hasLineNoteTable(src: Connection): Boolean =
+    src.prepareStatement("SELECT 1 FROM sqlite_master WHERE type='table' AND name='line_note'")
         .use { ps -> ps.executeQuery().use { it.next() } }
-    if (!exists) return emptyMap()
+
+/** Rows of (lineId, charPos, body, hasMarker), already in (lineId, noteIndex) order. */
+private fun readLineNotes(rs: ResultSet): Map<Long, List<LineNoteRehydration.NoteAt>> {
     val out = HashMap<Long, MutableList<LineNoteRehydration.NoteAt>>()
-    src.createStatement().use { s ->
-        s.executeQuery("SELECT lineId, charPos, body, hasMarker FROM line_note ORDER BY lineId, noteIndex").use { rs ->
-            while (rs.next()) {
-                out.getOrPut(rs.getLong(1)) { ArrayList() } +=
-                    LineNoteRehydration.NoteAt(rs.getInt(2), rs.getString(3), LineNoteRehydration.hasMarker(rs.getObject(4)))
-            }
-        }
+    while (rs.next()) {
+        out.getOrPut(rs.getLong(1)) { ArrayList() } +=
+            LineNoteRehydration.NoteAt(rs.getInt(2), rs.getString(3), LineNoteRehydration.hasMarker(rs.getObject(4)))
     }
     return out
+}
+
+/** `line_note` bodies by line id, in noteIndex order; empty for a DB without the table. */
+internal fun loadLineNotes(src: Connection): Map<Long, List<LineNoteRehydration.NoteAt>> {
+    if (!hasLineNoteTable(src)) return emptyMap()
+    return src.createStatement().use { s ->
+        s.executeQuery("SELECT lineId, charPos, body, hasMarker FROM line_note ORDER BY lineId, noteIndex")
+            .use(::readLineNotes)
+    }
+}
+
+/**
+ * [loadLineNotes] for one book at a time, so the dump holds a single book's note bodies
+ * instead of the whole table. Served by idx_line_book_index and line_note's primary key.
+ */
+internal class BookLineNotes(src: Connection) : AutoCloseable {
+    private val query: PreparedStatement? =
+        if (!hasLineNoteTable(src)) null
+        else src.prepareStatement(
+            """
+            SELECT ln.lineId, ln.charPos, ln.body, ln.hasMarker
+            FROM line l JOIN line_note ln ON ln.lineId = l.id
+            WHERE l.bookId = ?
+            ORDER BY ln.lineId, ln.noteIndex
+            """.trimIndent(),
+        )
+
+    fun forBook(bookId: Long): Map<Long, List<LineNoteRehydration.NoteAt>> {
+        val ps = query ?: return emptyMap()
+        ps.setLong(1, bookId)
+        return ps.executeQuery().use(::readLineNotes)
+    }
+
+    override fun close() {
+        query?.close()
+    }
 }
 
 /**
