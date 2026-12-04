@@ -72,7 +72,8 @@ jobs:
             test_validate_linker_corrections_report \
             test_release_asset_ownership \
             test_step_metrics \
-            test_input_cache; do
+            test_input_cache \
+            test_release_checkpoint; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"

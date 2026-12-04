@@ -198,7 +198,8 @@ jobs:
             test_validate_linker_corrections_report \
             test_release_asset_ownership \
             test_step_metrics \
-            test_input_cache; do
+            test_input_cache \
+            test_release_checkpoint; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -672,6 +673,16 @@ jobs:
             exit 1
           fi
 
+      # T27: a re-run of this run whose earlier attempt sealed its staged assets goes
+      # straight to publish; any mismatch, corruption or competing release is the full path.
+      - name: Resume from the staged-assets checkpoint
+        id: resume
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          CONTROL_COMMIT: ${{ github.sha }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: python3 .pipeline-control/.github/scripts/release_checkpoint.py resume release-staging release-staging.descriptors.json
+
       - name: Bootstrap durable cross-repo host lease
         run: >-
           bash .pipeline-control/.github/scripts/bootstrap_host_lock.sh
@@ -718,6 +729,7 @@ jobs:
       #     clean abort + rerun beats a mid-build OOM, which is the real "fall".
       #   • A stale mount from a canceled run is released in a pre-checkout step.
       - name: Mount RAM-backed build dir (tmpfs)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           BUILD="$GITHUB_WORKSPACE/build"
@@ -768,6 +780,7 @@ jobs:
           findmnt "$BUILD" || df -h "$BUILD"
 
       - name: Bridle daemon heaps + generator forks for the 16 GB runner
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           # ~/.gradle is the RUNNER's home and survives every run, so the old
@@ -801,6 +814,7 @@ jobs:
           echo "gradle.properties: $(wc -l < "$PROPS") lines, exactly one managed block"
 
       - name: Verify durable Java 25 toolchain
+        if: steps.resume.outputs.resume != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -820,10 +834,12 @@ jobs:
       # source_commit may be an old tree pinning an older Gradle; the selector comes
       # from pipeline control because that tree may predate it.
       - name: Select the durable Gradle toolchain for source_commit
+        if: steps.resume.outputs.resume != 'true'
         shell: bash
         run: bash .pipeline-control/.github/scripts/select_gradle_toolchain.sh "$GITHUB_WORKSPACE"
 
       - name: Grant execute permission for gradlew
+        if: steps.resume.outputs.resume != 'true'
         run: chmod +x gradlew
 
       - name: Install DB workflow dependencies
@@ -832,6 +848,7 @@ jobs:
       # Resolve both source archives by immutable tag and digest before any DB
       # work. No fetcher in the build is allowed to consult /releases/latest.
       - name: Verify pinned lineage and extract exact inputs
+        if: steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
@@ -1018,7 +1035,7 @@ jobs:
       # Optional private books (RELEASE.md "Private books"): merged into the Otzaria
       # extract as extra source folder(s). Its own step keeps the token out of the rest.
       - name: Merge private books
-        if: inputs.private_repo != ''
+        if: inputs.private_repo != '' && steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_BOOKS_TOKEN }}
           PRIVATE_REPO: ${{ inputs.private_repo }}
@@ -1043,6 +1060,7 @@ jobs:
       # against a pre-release predecessor and vice-versa.
       - name: Auto-discover prior releases
         id: discover
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -1073,14 +1091,22 @@ jobs:
 
       - name: Compute release tag (v<dbVersion>-<timestamp>)
         id: release_meta
+        env:
+          RESUME: ${{ steps.resume.outputs.resume }}
+          RESUMED_TAG: ${{ steps.resume.outputs.release_tag }}
+          DB_VERSION: ${{ steps.discover.outputs.db_version }}
         run: |
-          STAMP=$(date -u +"%Y%m%d%H%M%S")
-          TAG="v${{ steps.discover.outputs.db_version }}-${STAMP}"
+          set -euo pipefail
+          if [ "$RESUME" = true ]; then
+            TAG="$RESUMED_TAG"
+          else
+            TAG="v${DB_VERSION}-$(date -u +"%Y%m%d%H%M%S")"
+          fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Release tag: ${TAG}"
 
       - name: Seed allocator from offset-1 release
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           SEED_TAG="${{ steps.discover.outputs.seed_tag }}"
@@ -1151,7 +1177,7 @@ jobs:
       # build/. The fan keeps its unchanged serial download as the fallback for
       # every anchor this does not deliver verified.
       - name: Prefetch patch-fan anchor DBs (background)
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         env:
           THIS_VER: ${{ steps.discover.outputs.db_version }}
         run: |
@@ -1190,6 +1216,7 @@ jobs:
       # "The operation was canceled"). Reading the DB from disk keeps the peak
       # bounded; the indexing stays well within budget.
       - name: Generate Seforim Database
+        if: steps.resume.outputs.resume != 'true'
         run: |
           # -PlinkerSidecar makes the Sefaria import dump the RefEntry→lineId sidecar
           # this build's LINKER Phase-2 needs (see next step).
@@ -1246,6 +1273,7 @@ jobs:
       # (delta — minutes), and Phase-2 injects the fresh artifacts back into this same DB.
       # The published release therefore always carries a COMPLETE link set (no one-cycle lag).
       - name: Dump lines snapshot for the linker
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           # zstd policy, stated once for both compress steps in this job:
@@ -1320,7 +1348,7 @@ jobs:
       # branch. The dump above still runs: the semantic compare in "Apply LINKER
       # links (Phase-2)" needs build/lines_snapshot.db.zst and its digest.
       - name: Publish immutable snapshot release for the relink run
-        if: inputs.relink_recovery_run_id == ''
+        if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
         env:
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
@@ -1467,6 +1495,7 @@ jobs:
       # Cross-repo dispatch/watch/download needs PIPELINE_TOKEN (PAT), not GITHUB_TOKEN.
       - name: Run LinkerToOtzaria relink on this snapshot (and wait)
         id: relink
+        if: steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           # Operator toggle (repo variable, no code change to flip): 'local' (default)
@@ -1783,7 +1812,7 @@ jobs:
       # and make the one exact heap substitution
       # required by the pinned task; all other payload code remains pinned.
       - name: Overlay pinned recovery Phase-2 implementation
-        if: inputs.relink_recovery_run_id != ''
+        if: inputs.relink_recovery_run_id != '' && steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           files=(
@@ -1845,6 +1874,7 @@ jobs:
       # -PlinkerStrict: in the serial cycle every source line must map and hash-match;
       # any stale/unmapped source means broken lineage → fail the build.
       - name: Apply LINKER links (Phase-2)
+        if: steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           SEFARIA_TAG: ${{ inputs.sefaria_tag }}
@@ -2013,6 +2043,7 @@ jobs:
       # .zst now also sits on the tmpfs through compress line text and VACUUM
       # (~12 GiB there), still below the ~15.2 GiB generation-time peak.
       - name: Compress buildstate for the release (zstd)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           . .pipeline-control/.github/scripts/zstd_workers.sh
@@ -2025,7 +2056,7 @@ jobs:
       # Gated like the fan that used to start it: a first release is unchanged.
       - name: Start early buildstate upload (background)
         id: early_buildstate
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         env:
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
@@ -2047,6 +2078,7 @@ jobs:
       # Byte-deterministic for a given input regardless of -Pthreads. A
       # source_commit from before this step stays uncompressed; readers handle both.
       - name: Compress line text (zstd dictionary)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           if ! grep -q 'register<JavaExec>("compressLineContent")' generator/common/build.gradle.kts; then
@@ -2091,6 +2123,7 @@ jobs:
       # deleted before the copy moves back, so the tmpfs never holds two
       # DBs. A no-op when the freelist is empty.
       - name: Compact Seforim Database (VACUUM INTO)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           ls -l build/seforim.db
@@ -2114,6 +2147,7 @@ jobs:
       # python3 (stdlib only) is the runtime; verify it like the deps script does
       # for sqlite3, then fail the job on any nonzero exit.
       - name: QA — run §10 checks on the full DB (required)
+        if: steps.resume.outputs.resume != 'true'
         env:
           # Reference-snapshot drift gate for the §10 checks (scripts/qa/common.py,
           # gate_snapshot_drift). Every check carrying a hard-coded baseline used
@@ -2159,6 +2193,7 @@ jobs:
       # releases for its own pre-check. Must run while build/seforim.db still
       # exists, i.e. before the fan and before the compress step.
       - name: Fingerprint published DB schema
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           python3 .pipeline-control/.github/scripts/patch_anchor_schema.py \
@@ -2168,6 +2203,7 @@ jobs:
       # T29: the DB is final here; it compresses (same -19 bytes, byte-neutral -T) and
       # uploads during the fan, only while this job holds the host lease again.
       - name: Start full-DB compression during the patch fan (background)
+        if: steps.resume.outputs.resume != 'true'
         env:
           PATCH_FAN_PARALLELISM: ${{ vars.PATCH_FAN_PARALLELISM || '2' }}
           HAS_PREV: ${{ steps.discover.outputs.has_prev }}
@@ -2202,7 +2238,7 @@ jobs:
       # patchPipelineLauncher task leaves no spec behind, and the fan falls back
       # to the unchanged serial Gradle invocation, one anchor at a time.
       - name: Materialise the patch-pipeline launcher
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           LAUNCHER=generator/common/build/patch-pipeline-launcher.properties
@@ -2222,7 +2258,7 @@ jobs:
       # everything so disk peak stays bounded; PATCH_FAN_PARALLELISM anchors
       # are in flight at once.
       - name: Produce + verify patch fan
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         env:
           # Patch compression level. At L22 zstd's job size exceeds a whole
           # patch (0.5–0.9 GB), so the in-JVM compressor runs on ONE core for
@@ -2391,6 +2427,7 @@ jobs:
       # Waits for full_db_early.sh; fails unless it succeeded and build/seforim.db is
       # unchanged since it began. (`-19`, not the clamped `-22`, as ever.)
       - name: Compress Seforim Database (zstd)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           python3 .pipeline-control/.github/scripts/step_metrics.py run --name full-db-finish-wait --kind wait -- \
@@ -2414,6 +2451,7 @@ jobs:
       # than this build's) each emit a ::warning:: and leave NO file behind — the
       # release then ships exactly the asset set it shipped before this step.
       - name: Compute library stats (advisory)
+        if: steps.resume.outputs.resume != 'true'
         env:
           EXPECTED_DB_VERSION: ${{ steps.discover.outputs.db_version }}
         run: |
@@ -2451,6 +2489,7 @@ jobs:
 
       # ─── Stage release assets ──────────────────────────────────────────────
       - name: Stage release assets
+        if: steps.resume.outputs.resume != 'true'
         env:
           CORRELATION_ID: ${{ inputs.correlation_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
@@ -2515,6 +2554,8 @@ jobs:
           # T31: staged bytes are hashed once, here; later steps read the descriptors and
           # prove by stat identity that nothing changed.
           DESCRIPTORS=release-staging.descriptors.json
+          # T27: held for a retry before the freeze (linking moves ctime); never fatal.
+          python3 .pipeline-control/.github/scripts/release_checkpoint.py prepare "$STAGE" || echo "::warning::staged-assets checkpoint not prepared; a retry would rebuild"
           python3 .pipeline-control/.github/scripts/step_metrics.py run --name stage-freeze-descriptors -- \
             python3 .pipeline-control/.github/scripts/release_descriptors.py freeze "$STAGE" "$DESCRIPTORS"
           # Canonical, timestamp-free provenance. Asset hashes cover every
@@ -2596,8 +2637,21 @@ jobs:
           )
           PY
           python3 .pipeline-control/.github/scripts/validate_build_provenance.py "$STAGE/build_provenance.json"
+          python3 .pipeline-control/.github/scripts/release_checkpoint.py prepare "$STAGE" || echo "::warning::staged-assets checkpoint not prepared; a retry would rebuild"
           python3 .pipeline-control/.github/scripts/release_descriptors.py add "$STAGE" "$DESCRIPTORS" build_provenance.json
           python3 .pipeline-control/.github/scripts/release_descriptors.py check "$STAGE" "$DESCRIPTORS"
+
+      - name: Seal the staged-assets checkpoint (durable)
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          CONTROL_COMMIT: ${{ github.sha }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
+          DB_VERSION: ${{ steps.discover.outputs.db_version }}
+        run: |
+          python3 .pipeline-control/.github/scripts/release_checkpoint.py seal release-staging release-staging.descriptors.json --tag "$RELEASE_TAG" --db-version "$DB_VERSION" \
+            || echo "::warning::staged-assets checkpoint not sealed; a retry of this run would rebuild"
 
       - name: Create draft, verify every uploaded asset, then publish
         id: publish
@@ -2763,6 +2817,9 @@ jobs:
             "pipeline-result-run-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             "Immutable Seforim pipeline result ${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
             "$GITHUB_SHA" pipeline-result/pipeline-result.json pipeline-result/pipeline-result.sha256
+
+      - name: Drop the staged-assets checkpoint after publishing
+        run: python3 .pipeline-control/.github/scripts/release_checkpoint.py drop
 
       - name: Retain correction diagnostics after a failed import
         if: failure()

@@ -1295,7 +1295,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # Gated exactly like the fan that used to start it.
         self.assertIn(
             "        id: early_buildstate\n"
-            "        if: steps.discover.outputs.has_prev == 'true'\n",
+            "        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'\n",
             early,
         )
         for secret in (
@@ -2599,7 +2599,9 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         apply_links = self.step("Apply LINKER links (Phase-2)")
 
         self.assertIn("if: inputs.relink_recovery_run_id == ''", publish)
-        self.assertNotIn("if:", dump)
+        # Only the T27 resume gate, which recovery never trips: the dump always runs on a build.
+        self.assertIn("        if: steps.resume.outputs.resume != 'true'\n", dump)
+        self.assertEqual(dump.count("if:"), 1)
         self.assertIn(
             'echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst', dump
         )
@@ -3707,6 +3709,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_release_asset_ownership",
             "test_step_metrics",
             "test_input_cache",
+            "test_release_checkpoint",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))
