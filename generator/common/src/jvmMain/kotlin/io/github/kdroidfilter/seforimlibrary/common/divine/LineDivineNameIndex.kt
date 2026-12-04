@@ -385,7 +385,9 @@ internal fun divineThreads(): Int =
 /**
  * Runs [detect] on worker threads while the calling thread reads rows and consumes the
  * results strictly in read order, so every callback and report matches a sequential scan.
- * Unconsumed text is capped at [budgetChars]; JDBC stays on the calling thread.
+ * Unconsumed text plus a per-row allowance is capped at [budgetChars], apart
+ * from the current batch and a single oversized row. The allowance bounds the
+ * number of rows/results even for empty strings; JDBC stays on the calling thread.
  */
 internal class OrderedDetection<T, R>(
     threads: Int,
@@ -395,6 +397,8 @@ internal class OrderedDetection<T, R>(
 ) : AutoCloseable {
     private val pool = run {
         require(threads > 0) { "threads=$threads must be positive" }
+        require(budgetChars > 0) { "budgetChars=$budgetChars must be positive" }
+        require(batchChars > 0) { "batchChars=$batchChars must be positive" }
         Executors.newFixedThreadPool(threads) { r -> Thread(r, "divine-detect").apply { isDaemon = true } }
     }
     private val inFlight = ArrayDeque<Triple<List<T>, Long, Future<List<R>>>>()
@@ -405,8 +409,9 @@ internal class OrderedDetection<T, R>(
         var chars = 0L
         while (true) {
             val (row, length) = read() ?: break
+            require(length >= 0) { "row length=$length must be nonnegative" }
             batch += row
-            chars += length
+            chars += length.toLong() + DETECTION_ROW_OVERHEAD_CHARS
             if (chars >= batchChars) {
                 submit(batch, chars, consume)
                 batch = ArrayList()
@@ -443,6 +448,9 @@ internal class OrderedDetection<T, R>(
 
 internal const val DETECTION_BATCH_CHARS: Long = 1L shl 20
 internal const val DETECTION_BUDGET_CHARS: Long = 64L shl 20
+
+/** Character-equivalent allowance for a row, its result and the batch bookkeeping. */
+internal const val DETECTION_ROW_OVERHEAD_CHARS: Long = 256
 
 // ── Report (dry run) ─────────────────────────────────────────────────────────
 
