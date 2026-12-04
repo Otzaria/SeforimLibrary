@@ -906,7 +906,7 @@ private const val MAX_REPORTED_UNRECORDED_HASHES = 20
  * Anything the blacklist does not explain is a genuinely unaccounted book and
  * says so rather than being folded into a plausible-looking bucket.
  */
-internal fun classifyUnimportedSefariaBook(key: BookKey, blacklist: BlacklistFilterResult): String =
+internal fun classifyUnimportedSefariaBook(key: BookKey, blacklist: BlacklistFilterResult<*>): String =
     if (key.canonicalHeTitle in blacklist.skippedHeTitles) {
         "skipped by the book/author blacklist"
     } else {

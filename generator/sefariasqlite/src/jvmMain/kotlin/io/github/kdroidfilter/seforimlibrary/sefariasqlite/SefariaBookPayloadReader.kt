@@ -201,182 +201,272 @@ internal class SefariaBookPayloadReader(
         textPath: Path,
         schemaDir: Path,
         schemaLookup: Map<String, Path>
-    ): BookPayload? {
-        return runCatching {
-            val mergedJson = json.parseToJsonElement(textPath.readText()).jsonObject
-            val preferredPath = preferredVersions.resolve(
-                mergedPath = textPath,
-                enTitle = mergedJson["title"]?.stringOrNull(),
-                heTitle = mergedJson["heTitle"]?.stringOrNull(),
-            )
-            val textJson = preferredPath
-                ?.let { json.parseToJsonElement(it.readText()).jsonObject }
-                ?: mergedJson
-            val fileTitle = textJson["title"]?.stringOrNull()
-            val fileHeTitle = textJson["heTitle"]?.stringOrNull()
-            val folderName = textPath.parent?.fileName?.name
+    ): BookPayload? = prepareBook(textPath) {
+        readHeader(textPath, schemaDir, schemaLookup)?.let(::buildPayload)
+    }
 
-            val schemaPath = resolveSchemaPath(
-                title = fileTitle,
-                heTitle = fileHeTitle,
-                folderName = folderName,
-                schemaDir = schemaDir,
-                lookup = schemaLookup
-            ) ?: return@runCatching null
+    /**
+     * Everything [parseBookFile] reads except the text walk, with the same failure
+     * handling: null when it would be null before walking, the same fatal exceptions.
+     */
+    internal fun readBookHeader(
+        textPath: Path,
+        schemaDir: Path,
+        schemaLookup: Map<String, Path>,
+    ): BookHeader? = prepareBook(textPath) { readHeader(textPath, schemaDir, schemaLookup) }
 
-            val schemaJson = json.parseToJsonElement(schemaPath.readText()).jsonObject
-            val schemaObj = schemaJson["schema"]?.jsonObject ?: return@runCatching null
-            val englishTitle = schemaObj["title"]?.stringOrNull() ?: fileTitle ?: folderName ?: return@runCatching null
-            val hebrewTitle = schemaObj["heTitle"]?.stringOrNull() ?: fileHeTitle ?: englishTitle
-
-            val textElement = textJson["text"] ?: return@runCatching null
-            val categories = schemaJson["heCategories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                ?: schemaObj["heCategories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                ?: textJson["categories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                ?: emptyList()
-
-            // Unsanitized: the whole-unit ref sets gate on Sefaria's own
-            // English category paths ("Talmud/Bavli", "Mishnah", …).
-            val categoriesEn = schemaJson["categories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                ?: schemaObj["categories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
-                ?: emptyList()
-
-            // `slug` is the topic id authors.json is keyed by; it is what lets a
-            // bare "אברהם יצחק הכהן קוק" become "הרב אברהם יצחק הכהן קוק".
-            // Without authors.json this resolves to the schema name unchanged.
-            val authorEntries = schemaJson["authors"]?.jsonArray?.mapNotNull { author ->
-                resolveSefariaAuthorName(author)?.let { he ->
-                    he to author.jsonObject["slug"]?.stringOrNull()
-                }
-            }.orEmpty()
-            // Keep one body line per source author, even when canonical names
-            // coincide. Removing a line shifts every later manual-link coordinate.
-            val authorLines = authorEntries.map { (he, slug) ->
-                val displayName = authorTitles.displayName(slug, he)
-                try {
-                    canonicalAuthorName(displayName)
-                } catch (e: Exception) {
-                    throw SefariaAuthorMappingException(e)
-                }
-            }
-            val authors = authorLines.distinct()
-            // Keep every form for blacklist matching — see BookPayload.authorMatchKeys.
-            val authorMatchKeys = (authorEntries.flatMap { (he, slug) ->
-                listOf(he) + authorTitles.allNameForms(slug)
-            } + authors).distinct()
-
-            val sameTractateHeTitle = sameTractateHeTitle(schemaJson, schemaObj, schemaDir, schemaLookup)
-            fun build(preservedTitleRefs: Set<String> = emptySet(), recordStats: Boolean = true) =
-                buildBookContent(
-                    schemaObj = schemaObj,
-                    textElement = textElement,
-                    bookHeTitle = hebrewTitle,
-                    bookEnTitle = englishTitle,
-                    authors = authorLines,
-                    preservedTitleRefs = preservedTitleRefs,
-                    recordStats = recordStats,
-                )
-            val initial = build()
-            // A heading cannot carry an edition's text overlay. Only fold a title
-            // when no Hebrew edition has different text at the same address.
-            val preservedTitleRefs = findTitleVariantRefs(initial, textPath.parent, schemaObj, hebrewTitle, englishTitle)
-            val normalized = SefariaSameTractateRefs.apply(
-                if (preservedTitleRefs.isEmpty()) initial else build(preservedTitleRefs, recordStats = false),
-                sameTractateHeTitle,
-            )
-            val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
-            val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = completed
-            // merged.json "versions" is a list of [title, url] pairs. A single
-            // entry means the merged text IS that version verbatim — the
-            // precondition for exact charLevelData offsets.
-            val singleVersionTitle = (textJson["versions"] as? JsonArray)
-                ?.takeIf { it.size == 1 }
-                ?.let { (it.first() as? JsonArray)?.firstOrNull()?.stringOrNull() }
-                ?.trim()?.takeIf { it.isNotEmpty() }
-            val versionsMeta = (textJson["versions"] as? JsonArray)?.mapNotNull { el ->
-                val pair = el as? JsonArray ?: return@mapNotNull null
-                val title = pair.getOrNull(0)?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-                    ?: return@mapNotNull null
-                VersionMeta(title = title, source = pair.getOrNull(1)?.stringOrNull())
-            } ?: emptyList()
-            val description = extractDescription(schemaJson, schemaObj).let {
-                if (completed === normalized) it else SefariaKetubotSourceCompletion.withAttribution(it)
-            }
-            val heShortDesc = extractShortDescription(schemaJson, schemaObj)
-            val pubDates = extractPubDates(schemaJson, schemaObj)
-            val altStructures = SefariaAltNodeNameFixes.apply(englishTitle, parseAltStructures(schemaJson), logger)
-            val rawDependence = extractRawDependence(schemaJson, schemaObj)
-            val dependence = rawDependence?.let(::mapDependence)
-            val declaredBaseTextTitles = schemaJson["base_text_titles"]?.jsonArray
-                ?: schemaObj["base_text_titles"]?.jsonArray
-            val declaredBaseTextTitleKeys = extractBaseTextTitleKeys(declaredBaseTextTitles)
-            // When Sefaria didn't ship `base_text_titles` (≈ 74 books, e.g.
-            // Nachalat Avot on Avot, Bartenura on Torah, Ralbag on Torah),
-            // try to recover the base from the title's "X on Y" / "X על Y"
-            // pattern. Kept separate from declared keys — provenance INFERRED.
-            val inferredBaseTextTitleKeys = if (declaredBaseTextTitleKeys.isEmpty() && dependence != null) {
-                extractBaseKeysFromTitle(englishTitle, hebrewTitle)
-            } else {
-                emptyList()
-            }
-            val collectiveTitleObj = schemaJson["collective_title"] as? JsonObject
-            val collectiveTitleEn = collectiveTitleObj?.get("en")?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            val collectiveTitleHe = collectiveTitleObj?.get("he")?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-            val titleAliasKeys = extractTitleAliasKeys(schemaJson, schemaObj)
-            val isReferenceWork = schemaJson["categories"]?.jsonArray
-                ?.firstOrNull()?.jsonPrimitive?.contentOrNull == "Reference"
-
-            BookPayload(
-                heTitle = hebrewTitle,
-                enTitle = englishTitle,
-                categoriesHe = flattenTalmudCategories(categories.map { sanitizeFolder(it) }),
-                lines = lines,
-                refEntries = refs,
-                headings = headings,
-                authors = authors,
-                authorMatchKeys = authorMatchKeys,
-                description = description,
-                heShortDesc = heShortDesc,
-                pubDates = pubDates,
-                altStructures = altStructures,
-                dependence = dependence,
-                rawDependence = rawDependence,
-                declaredBaseTextTitleKeys = declaredBaseTextTitleKeys,
-                baseTextMapping = if (declaredBaseTextTitles?.size == 1) extractBaseTextMapping(schemaJson, schemaObj) else null,
-                inferredBaseTextTitleKeys = inferredBaseTextTitleKeys,
-                collectiveTitleHe = collectiveTitleHe,
-                collectiveTitleEn = collectiveTitleEn,
-                titleAliasKeys = titleAliasKeys,
-                singleVersionTitle = singleVersionTitle,
-                sourceVersionTitle = if (preferredPath != null) {
-                    textJson["versionTitle"]?.stringOrNull()?.trim()
-                } else {
-                    singleVersionTitle
-                },
-                cleanShiftByLineIndex = cleanShifts,
-                lineKeyHashOverrides = lineKeyHashOverrides,
-                omittedLinesBefore = omittedLinesBefore,
-                titleSegmentHeadingLines = titleSegmentHeadingLines,
-                simanTopicLines = simanTopicLines,
-                versionsMeta = versionsMeta,
-                sourceDirPath = textPath.parent?.toString(),
-                schemaFilePath = schemaPath.toString(),
-                preferredVersionFileName = preferredPath?.fileName?.name,
-                categoriesEn = categoriesEn,
-                boldDashDibburim = SefariaTalmudDibburBold.appliesTo(categoriesEn, dependence, lines),
-                isReferenceWork = isReferenceWork,
-                sameTractateHeTitle = sameTractateHeTitle,
-                paragraphLineIndexes = paragraphLineIndexes,
-                turCmSeifLineIndexes = turCmSeifLineIndexes,
-                generatedInsertionByLineIndex = generatedInsertions,
-            )
-        }.onFailure { e ->
+    private inline fun <T : Any> prepareBook(textPath: Path, read: () -> T?): T? =
+        runCatching(read).onFailure { e ->
             // גרסה מוצהרת שחסרה בייצוא היא שגיאת קלט — לא בולעים אותה.
             if (e is MissingPreferredVersionException) throw e
             if (e is SefariaSchemaException) throw e
             if (e is SefariaAuthorMappingException) throw e
             logger.w(e) { "Failed to prepare book from $textPath" }
         }.getOrNull()
+
+    internal class BookHeader(
+        val textPath: Path,
+        val preferredPath: Path?,
+        val textJson: JsonObject,
+        val textElement: JsonElement,
+        val schemaPath: Path,
+        val schemaObj: JsonObject,
+        override val heTitle: String,
+        override val enTitle: String,
+        override val categoriesHe: List<String>,
+        val categoriesEn: List<String>,
+        val authorLines: List<String>,
+        override val authors: List<String>,
+        override val authorMatchKeys: List<String>,
+        val sameTractateHeTitle: String?,
+        val singleVersionTitle: String?,
+        val versionsMeta: List<VersionMeta>,
+        val description: String?,
+        val heShortDesc: String?,
+        val pubDates: List<PubDate>,
+        val altStructures: List<AltStructurePayload>,
+        val rawDependence: String?,
+        val dependence: Dependence?,
+        val declaredBaseTextTitleKeys: List<String>,
+        val baseTextMapping: String?,
+        val inferredBaseTextTitleKeys: List<String>,
+        val collectiveTitleHe: String?,
+        val collectiveTitleEn: String?,
+        val titleAliasKeys: List<String>,
+        val isReferenceWork: Boolean,
+    ) : SefariaBookIdentity
+
+    private fun readHeader(
+        textPath: Path,
+        schemaDir: Path,
+        schemaLookup: Map<String, Path>
+    ): BookHeader? {
+        val mergedJson = json.parseToJsonElement(textPath.readText()).jsonObject
+        val preferredPath = preferredVersions.resolve(
+            mergedPath = textPath,
+            enTitle = mergedJson["title"]?.stringOrNull(),
+            heTitle = mergedJson["heTitle"]?.stringOrNull(),
+        )
+        val textJson = preferredPath
+            ?.let { json.parseToJsonElement(it.readText()).jsonObject }
+            ?: mergedJson
+        val fileTitle = textJson["title"]?.stringOrNull()
+        val fileHeTitle = textJson["heTitle"]?.stringOrNull()
+        val folderName = textPath.parent?.fileName?.name
+
+        val schemaPath = resolveSchemaPath(
+            title = fileTitle,
+            heTitle = fileHeTitle,
+            folderName = folderName,
+            schemaDir = schemaDir,
+            lookup = schemaLookup
+        ) ?: return null
+
+        val schemaJson = json.parseToJsonElement(schemaPath.readText()).jsonObject
+        val schemaObj = schemaJson["schema"]?.jsonObject ?: return null
+        val englishTitle = schemaObj["title"]?.stringOrNull() ?: fileTitle ?: folderName ?: return null
+        val hebrewTitle = schemaObj["heTitle"]?.stringOrNull() ?: fileHeTitle ?: englishTitle
+
+        val textElement = textJson["text"] ?: return null
+        val categories = schemaJson["heCategories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?: schemaObj["heCategories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?: textJson["categories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?: emptyList()
+
+        // Unsanitized: the whole-unit ref sets gate on Sefaria's own
+        // English category paths ("Talmud/Bavli", "Mishnah", …).
+        val categoriesEn = schemaJson["categories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?: schemaObj["categories"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?: emptyList()
+
+        // `slug` is the topic id authors.json is keyed by; it is what lets a
+        // bare "אברהם יצחק הכהן קוק" become "הרב אברהם יצחק הכהן קוק".
+        // Without authors.json this resolves to the schema name unchanged.
+        val authorEntries = schemaJson["authors"]?.jsonArray?.mapNotNull { author ->
+            resolveSefariaAuthorName(author)?.let { he ->
+                he to author.jsonObject["slug"]?.stringOrNull()
+            }
+        }.orEmpty()
+        // Keep one body line per source author, even when canonical names
+        // coincide. Removing a line shifts every later manual-link coordinate.
+        val authorLines = authorEntries.map { (he, slug) ->
+            val displayName = authorTitles.displayName(slug, he)
+            try {
+                canonicalAuthorName(displayName)
+            } catch (e: Exception) {
+                throw SefariaAuthorMappingException(e)
+            }
+        }
+        val authors = authorLines.distinct()
+        // Keep every form for blacklist matching — see BookPayload.authorMatchKeys.
+        val authorMatchKeys = (authorEntries.flatMap { (he, slug) ->
+            listOf(he) + authorTitles.allNameForms(slug)
+        } + authors).distinct()
+
+        val sameTractateHeTitle = sameTractateHeTitle(schemaJson, schemaObj, schemaDir, schemaLookup)
+        // merged.json "versions" is a list of [title, url] pairs. A single
+        // entry means the merged text IS that version verbatim — the
+        // precondition for exact charLevelData offsets.
+        val singleVersionTitle = (textJson["versions"] as? JsonArray)
+            ?.takeIf { it.size == 1 }
+            ?.let { (it.first() as? JsonArray)?.firstOrNull()?.stringOrNull() }
+            ?.trim()?.takeIf { it.isNotEmpty() }
+        val versionsMeta = (textJson["versions"] as? JsonArray)?.mapNotNull { el ->
+            val pair = el as? JsonArray ?: return@mapNotNull null
+            val title = pair.getOrNull(0)?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: return@mapNotNull null
+            VersionMeta(title = title, source = pair.getOrNull(1)?.stringOrNull())
+        } ?: emptyList()
+        val description = extractDescription(schemaJson, schemaObj)
+        val heShortDesc = extractShortDescription(schemaJson, schemaObj)
+        val pubDates = extractPubDates(schemaJson, schemaObj)
+        val altStructures = SefariaAltNodeNameFixes.apply(englishTitle, parseAltStructures(schemaJson), logger)
+        val rawDependence = extractRawDependence(schemaJson, schemaObj)
+        val dependence = rawDependence?.let(::mapDependence)
+        val declaredBaseTextTitles = schemaJson["base_text_titles"]?.jsonArray
+            ?: schemaObj["base_text_titles"]?.jsonArray
+        val declaredBaseTextTitleKeys = extractBaseTextTitleKeys(declaredBaseTextTitles)
+        // When Sefaria didn't ship `base_text_titles` (≈ 74 books, e.g.
+        // Nachalat Avot on Avot, Bartenura on Torah, Ralbag on Torah),
+        // try to recover the base from the title's "X on Y" / "X על Y"
+        // pattern. Kept separate from declared keys — provenance INFERRED.
+        val inferredBaseTextTitleKeys = if (declaredBaseTextTitleKeys.isEmpty() && dependence != null) {
+            extractBaseKeysFromTitle(englishTitle, hebrewTitle)
+        } else {
+            emptyList()
+        }
+        val collectiveTitleObj = schemaJson["collective_title"] as? JsonObject
+        val collectiveTitleEn = collectiveTitleObj?.get("en")?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val collectiveTitleHe = collectiveTitleObj?.get("he")?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+        val titleAliasKeys = extractTitleAliasKeys(schemaJson, schemaObj)
+        val isReferenceWork = schemaJson["categories"]?.jsonArray
+            ?.firstOrNull()?.jsonPrimitive?.contentOrNull == "Reference"
+
+        return BookHeader(
+            textPath = textPath,
+            preferredPath = preferredPath,
+            textJson = textJson,
+            textElement = textElement,
+            schemaPath = schemaPath,
+            schemaObj = schemaObj,
+            heTitle = hebrewTitle,
+            enTitle = englishTitle,
+            categoriesHe = flattenTalmudCategories(categories.map { sanitizeFolder(it) }),
+            categoriesEn = categoriesEn,
+            authorLines = authorLines,
+            authors = authors,
+            authorMatchKeys = authorMatchKeys,
+            sameTractateHeTitle = sameTractateHeTitle,
+            singleVersionTitle = singleVersionTitle,
+            versionsMeta = versionsMeta,
+            description = description,
+            heShortDesc = heShortDesc,
+            pubDates = pubDates,
+            altStructures = altStructures,
+            rawDependence = rawDependence,
+            dependence = dependence,
+            declaredBaseTextTitleKeys = declaredBaseTextTitleKeys,
+            baseTextMapping = if (declaredBaseTextTitles?.size == 1) extractBaseTextMapping(schemaJson, schemaObj) else null,
+            inferredBaseTextTitleKeys = inferredBaseTextTitleKeys,
+            collectiveTitleHe = collectiveTitleHe,
+            collectiveTitleEn = collectiveTitleEn,
+            titleAliasKeys = titleAliasKeys,
+            isReferenceWork = isReferenceWork,
+        )
+    }
+
+    private fun buildPayload(header: BookHeader): BookPayload {
+        val textPath = header.textPath
+        val englishTitle = header.enTitle
+        val hebrewTitle = header.heTitle
+        fun build(preservedTitleRefs: Set<String> = emptySet(), recordStats: Boolean = true) =
+            buildBookContent(
+                schemaObj = header.schemaObj,
+                textElement = header.textElement,
+                bookHeTitle = hebrewTitle,
+                bookEnTitle = englishTitle,
+                authors = header.authorLines,
+                preservedTitleRefs = preservedTitleRefs,
+                recordStats = recordStats,
+            )
+        val initial = build()
+        // A heading cannot carry an edition's text overlay. Only fold a title
+        // when no Hebrew edition has different text at the same address.
+        val preservedTitleRefs = findTitleVariantRefs(initial, textPath.parent, header.schemaObj, hebrewTitle, englishTitle)
+        val normalized = SefariaSameTractateRefs.apply(
+            if (preservedTitleRefs.isEmpty()) initial else build(preservedTitleRefs, recordStats = false),
+            header.sameTractateHeTitle,
+        )
+        val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
+        val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = completed
+        val description = header.description.let {
+            if (completed === normalized) it else SefariaKetubotSourceCompletion.withAttribution(it)
+        }
+
+        return BookPayload(
+            heTitle = hebrewTitle,
+            enTitle = englishTitle,
+            categoriesHe = header.categoriesHe,
+            lines = lines,
+            refEntries = refs,
+            headings = headings,
+            authors = header.authors,
+            authorMatchKeys = header.authorMatchKeys,
+            description = description,
+            heShortDesc = header.heShortDesc,
+            pubDates = header.pubDates,
+            altStructures = header.altStructures,
+            dependence = header.dependence,
+            rawDependence = header.rawDependence,
+            declaredBaseTextTitleKeys = header.declaredBaseTextTitleKeys,
+            baseTextMapping = header.baseTextMapping,
+            inferredBaseTextTitleKeys = header.inferredBaseTextTitleKeys,
+            collectiveTitleHe = header.collectiveTitleHe,
+            collectiveTitleEn = header.collectiveTitleEn,
+            titleAliasKeys = header.titleAliasKeys,
+            singleVersionTitle = header.singleVersionTitle,
+            sourceVersionTitle = if (header.preferredPath != null) {
+                header.textJson["versionTitle"]?.stringOrNull()?.trim()
+            } else {
+                header.singleVersionTitle
+            },
+            cleanShiftByLineIndex = cleanShifts,
+            lineKeyHashOverrides = lineKeyHashOverrides,
+            omittedLinesBefore = omittedLinesBefore,
+            titleSegmentHeadingLines = titleSegmentHeadingLines,
+            simanTopicLines = simanTopicLines,
+            versionsMeta = header.versionsMeta,
+            sourceDirPath = textPath.parent?.toString(),
+            schemaFilePath = header.schemaPath.toString(),
+            preferredVersionFileName = header.preferredPath?.fileName?.name,
+            categoriesEn = header.categoriesEn,
+            boldDashDibburim = SefariaTalmudDibburBold.appliesTo(header.categoriesEn, header.dependence, lines),
+            isReferenceWork = header.isReferenceWork,
+            sameTractateHeTitle = header.sameTractateHeTitle,
+            paragraphLineIndexes = paragraphLineIndexes,
+            turCmSeifLineIndexes = turCmSeifLineIndexes,
+            generatedInsertionByLineIndex = generatedInsertions,
+        )
     }
 
     private fun resolveSchemaPath(
