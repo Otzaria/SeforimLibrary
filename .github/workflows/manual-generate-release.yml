@@ -2053,11 +2053,8 @@ jobs:
             echo "::notice::source_commit predates compressLineContent; the DB stays uncompressed"
             exit 0
           fi
-          # #183 T12: rows whose text is unchanged keep the frames of the nearest prefetched
-          # anchor (normally the previous release) instead of a level-19 encode. The CLI uses
-          # them only when this runner attested that exact frame set for this codec; otherwise
-          # every row is encoded. Either way the bytes are those of a fresh encode. Never waits
-          # for the prefetch.
+          # #183 T12: unchanged rows reuse the prefetched anchor's frames, only when this runner
+          # attested that frame set for this codec; the bytes always equal a fresh encode.
           CODEC_ARGS=()
           REUSE_DIR="$RUNNER_TEMP/line-frame-source"
           rm -rf "$REUSE_DIR"
