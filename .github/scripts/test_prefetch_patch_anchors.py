@@ -14,6 +14,8 @@ seconds while exercising the same digest/size/eviction code paths.
 """
 
 import functools
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -1406,6 +1408,7 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
                 esac
                 : > "$out"
                 head -c 200000 /dev/zero | tr '\0' 'z' > "$out.zst"
+                echo '{"fullRebase": false}' > "$out.zst.manifest.json"
                 echo "Info: (PatchPipelineCli) Patch apply verified: target hash matches new (deadbeef)"
                 exit 0
                 """,
@@ -1453,6 +1456,15 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
             result.java = _lines(root / "java.log")
             result.events = _lines(root / "events.log")
             result.runner_temp = sorted(p.name for p in (root / "runner-temp").iterdir())
+            verified = root / "patches" / ".verified"
+            result.markers = {}
+            for marker in sorted(verified.iterdir()) if verified.is_dir() else ():
+                value = json.loads(marker.read_text(encoding="utf-8"))
+                for asset in value["assets"]:
+                    data = (root / "patches" / asset["name"]).read_bytes()
+                    asset["matches"] = (asset.pop("size"), asset.pop("sha256")) == (
+                        len(data), hashlib.sha256(data).hexdigest())
+                result.markers[marker.name] = value
             return result
 
     def test_the_fan_narrates_every_anchor_from_start_to_end(self):
@@ -1517,6 +1529,19 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
         # Hashed before any anchor runs, and gone with the attempt.
         self.assertLess(result.java.index(reports[0]), result.java.index(anchors[0]))
         self.assertNotIn(Path(out).name, result.runner_temp)
+
+    def test_every_landed_patch_gets_a_verified_marker_for_the_early_uploader(self):
+        result = self.run_fan(fail_versions=(25,))
+        self.assertNotEqual(result.returncode, 0)
+        # v26 landed: its final patch + manifest are announced; failed v25 is not.
+        self.assertEqual(list(result.markers), ["patch-v26-v27.db.zst.json"], result.markers)
+        self.assertEqual(result.markers["patch-v26-v27.db.zst.json"], {
+            "format": "otzaria-verified-patch-v1",
+            "assets": [
+                {"name": "patch-v26-v27.db.zst", "matches": True},
+                {"name": "patch-v26-v27.db.zst.manifest.json", "matches": True},
+            ],
+        })
 
     def test_a_payload_without_the_report_cli_still_hashes_per_anchor(self):
         result = self.run_fan(target_report=False)

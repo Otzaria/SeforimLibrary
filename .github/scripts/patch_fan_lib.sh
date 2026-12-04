@@ -445,6 +445,28 @@ POOL_RUNNING=0
 POOL_PRINTED=0
 POOL_FAILED=0
 POOL_FAILURE=0
+# T30: announce a landed anchor's final patch + manifest to the early uploader
+# (upload_early_release_assets.sh --watch); the tmp name never matches its glob.
+mark_verified_patch() {  # <target-version>
+  local patch="patch-v$1-v${THIS_VER}.db.zst"
+  [ -s "patches/$patch" ] && [ -s "patches/$patch.manifest.json" ] || return 0
+  mkdir -p patches/.verified
+  python3 - "patches" "$patch" <<'PY'
+import hashlib, json, os, sys
+root, patch = sys.argv[1], sys.argv[2]
+def describe(name):
+    digest = hashlib.sha256()
+    with open(os.path.join(root, name), "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"name": name, "size": os.path.getsize(os.path.join(root, name)), "sha256": digest.hexdigest()}
+marker = os.path.join(root, ".verified", patch + ".json")
+tmp = os.path.join(root, ".verified", "." + patch + ".tmp")
+with open(tmp, "w", encoding="utf-8") as out:
+    json.dump({"format": "otzaria-verified-patch-v1", "assets": [describe(patch), describe(patch + ".manifest.json")]}, out)
+os.replace(tmp, marker)
+PY
+}
 pool_launch() {  # <offset> <target-version> <tag> <label> <log>
   local status_file="$RUNNER_TEMP/patch-fan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-anchor-$1.status"
   rm -f "$status_file"
@@ -484,6 +506,7 @@ pool_wait() {  # blocks until at least one running anchor lands, then reports
       if [ -f "${POOL_STATUS_FILES[$i]}" ] || ! kill -0 "${POOL_PIDS[$i]}" 2>/dev/null; then
         status=0
         wait "${POOL_PIDS[$i]}" || status=$?
+        [ "$status" -ne 0 ] || mark_verified_patch "${POOL_TARGETS[$i]}" || status=1
         POOL_STATUS[$i]="$status"
         POOL_ENDS[$i]=$(date +%s)
         POOL_RUNNING=$((POOL_RUNNING - 1))
