@@ -150,6 +150,61 @@ class LineDivineNameIndexTest {
     }
 
     @Test
+    fun `parallel detection writes the rows and report of a single thread`() {
+        val texts = listOf(
+            "<b>א</b>&nbsp;ה' אלהינו", "ויגביהוהו", "שמע ישראל יהוה", "יְהוָה אֱלֹהֵי יִשְׂרָאֵל", "סימן ה' סעיף ב",
+            "<i>יהוה</i> צבאות", "אֵל שַׁדַּי", "טקסט בלי שם", "",
+        )
+        val lines = List(400) { texts[it % texts.size] + " " + it }
+        fun run(threads: Int): Pair<DivineNameIndexReport, List<List<Any>>> {
+            val path = db(lines)
+            DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+                conn.prepareStatement("INSERT INTO line_note VALUES (?, ?, 0, 0, ?)").use { ps ->
+                    lines.forEachIndexed { i, text ->
+                        ps.setLong(1, 100L + i); ps.setInt(2, i % 3); ps.setString(3, text); ps.executeUpdate()
+                    }
+                }
+                val report = rebuildLineDivineNameIndex(conn, logger, overrides = null, requireTanach = false, threads = threads)
+                val stored = conn.createStatement().use { st ->
+                    st.executeQuery(
+                        "SELECT lineId, -1, charStart, span FROM line_divine_name UNION ALL " +
+                            "SELECT lineId, noteIndex, charStart, span FROM line_note_divine_name ORDER BY 1, 2, 3",
+                    ).use { rs -> buildList { while (rs.next()) add(listOf<Any>(rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getLong(4))) } }
+                }
+                return report to stored
+            }
+        }
+
+        val single = run(1)
+        assertTrue(single.second.size > 100, "${single.second.size}")
+        assertEquals(single, run(4))
+    }
+
+    @Test
+    fun `ordered detection consumes in read order across batches and stops at the first failure`() {
+        val consumed = ArrayList<Int>()
+        OrderedDetection<Int, Int>(threads = 4, budgetChars = 10, batchChars = 3) { n ->
+            Thread.sleep((n * 7 % 5).toLong())
+            n * 2
+        }.use { pipeline ->
+            var next = 0
+            pipeline.run(read = { if (next < 200) next++ to 1 else null }, consume = { n, r -> assertEquals(n * 2, r); consumed += n })
+        }
+        assertEquals((0 until 200).toList(), consumed)
+
+        consumed.clear()
+        val failure = assertFailsWith<IllegalStateException> {
+            OrderedDetection<Int, Int>(threads = 4, budgetChars = 10, batchChars = 3) { n -> check(n != 57) { "row $n" }; n }.use { pipeline ->
+                var next = 0
+                pipeline.run(read = { if (next < 200) next++ to 1 else null }, consume = { n, _ -> consumed += n })
+            }
+        }
+        assertEquals("row 57", failure.message)
+        assertEquals((0 until consumed.size).toList(), consumed)
+        assertTrue(consumed.size <= 57)
+    }
+
+    @Test
     fun `tanach verses resolve from heRef`() {
         val path = db(listOf("x"), listOf("בראשית, יט, יח"), title = "בראשית")
         DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
