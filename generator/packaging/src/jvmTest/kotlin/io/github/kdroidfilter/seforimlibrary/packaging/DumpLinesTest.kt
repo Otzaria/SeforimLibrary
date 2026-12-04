@@ -47,6 +47,55 @@ class DumpLinesTest {
     }
 
     @Test
+    fun `each book gets only its own note bodies, read one book at a time`() {
+        val marked = "א<sup class=\"footnote-marker\">1</sup> ב"
+        val books = listOf(
+            TestBook(1, "src", "First", listOf(marked, "ג")),
+            TestBook(2, "src", "Second", listOf("ד", marked)),
+        )
+        for (split in listOf(false, true)) {
+            val snapshot = dumpBooks(split, books) { c ->
+                c.createStatement().use { st ->
+                    st.execute(
+                        "CREATE TABLE line_note (lineId INTEGER NOT NULL, noteIndex INTEGER NOT NULL, " +
+                            "charPos INTEGER NOT NULL, hasMarker INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (lineId, noteIndex))",
+                    )
+                    st.execute(
+                        "INSERT INTO line_note SELECT id, 0, 1, 1, 'הערת ' || bookId FROM line " +
+                            "WHERE (bookId = 1 AND lineIndex = 0) OR (bookId = 2 AND lineIndex = 1)",
+                    )
+                }
+                BookLineNotes(c).use { notes ->
+                    assertEquals(listOf("הערת 1"), notes.forBook(1).values.flatten().map { it.body })
+                    assertEquals(listOf("הערת 2"), notes.forBook(2).values.flatten().map { it.body })
+                    assertEquals(emptyMap(), notes.forBook(3))
+                }
+            }
+            assertEquals(
+                listOf(
+                    "src|First|0|א<sup class=\"footnote-marker\">1</sup><i class=\"footnote\">הערת 1</i> ב|First",
+                    "src|First|1|ג|First",
+                    "src|Second|0|ד|Second",
+                    "src|Second|1|א<sup class=\"footnote-marker\">1</sup><i class=\"footnote\">הערת 2</i> ב|Second",
+                ),
+                snapshot.rows,
+            )
+        }
+    }
+
+    @Test
+    fun `a missing line_note table reads as no notes for every book`() {
+        val db = Files.createTempFile("line-note-absent", ".db")
+        try {
+            DriverManager.getConnection("jdbc:sqlite:$db").use { c ->
+                BookLineNotes(c).use { assertEquals(emptyMap(), it.forBook(1)) }
+            }
+        } finally {
+            Files.deleteIfExists(db)
+        }
+    }
+
+    @Test
     fun `a hasMarker that is not INTEGER 0 or 1 fails the read`() {
         val db = Files.createTempFile("line-note-flag", ".db")
         try {
