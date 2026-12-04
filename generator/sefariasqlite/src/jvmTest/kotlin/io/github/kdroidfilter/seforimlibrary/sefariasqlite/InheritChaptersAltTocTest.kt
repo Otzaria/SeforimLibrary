@@ -22,6 +22,7 @@ import java.sql.DriverManager
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -695,7 +696,9 @@ class InheritChaptersAltTocIntegrationTest {
         DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
             val attached = state?.let { attachEmptyBuildState(conn, it) }
             val ids = attached?.let { AttachedBuildStateIds(conn) }
-            synthesizeInheritedChapters(conn, readInheritChaptersSnapshots(conn), ids) to attached
+            val stats = InheritChaptersStats()
+            val snapshots = readInheritChaptersSnapshots(conn, stats)
+            synthesizeInheritedChapters(conn, snapshots, ids, stats.unreliableBases) to attached
         }
 
     private fun entries(bookId: Long): List<AltTocEntry> = runBlocking {
@@ -741,6 +744,8 @@ class InheritChaptersAltTocIntegrationTest {
             "SELECT * FROM alt_toc_structure ORDER BY id",
             "SELECT * FROM alt_toc_entry ORDER BY id",
             "SELECT * FROM line_alt_toc ORDER BY lineId, structureId",
+            "SELECT * FROM alt_toc_entry_number ORDER BY altTocEntryId",
+            "SELECT * FROM schema_meta ORDER BY key",
             "SELECT * FROM tocText ORDER BY id",
             "SELECT id, hasAltStructures FROM book ORDER BY id",
         ).flatMap { sql ->
@@ -1086,6 +1091,281 @@ class InheritChaptersAltTocIntegrationTest {
         run()
         assertEquals(listOf("מאימתי", "היה קורא", "מי שמתו"), chapters(milId).map { it.first })
         assertEquals(INHERITED_CHAPTERS_TITLE_EN, repo.getAltTocStructuresForBook(milId).single().title)
+    }
+
+    @Test
+    fun `successive unreliable native structures are all corrected`() = runBlocking {
+        val seeded = seed()
+        val base = repo.getBook(seeded.baseId)!!
+        suspend fun book(title: String) = repo.insertBook(Book(categoryId = base.categoryId, sourceId = base.sourceId, title = title, heRef = title))
+        val amuds = listOf("א.", "א.", "א:", "ב.", "ב.", "ב:", "ג.", "ג.", "ג:")
+        fun pagedLines(bookId: Long, title: String) = runBlocking {
+            amuds.mapIndexed { i, amud -> repo.insertLine(Line(bookId = bookId, lineIndex = i, content = "$title $i", heRef = "$title, $amud, ${i + 1}")) }
+        }
+        fun chapters(bookId: Long, lines: List<Long>, starts: List<Pair<String, Int>>) = runBlocking {
+            val structure = repo.upsertAltTocStructure(AltTocStructure(bookId = bookId, key = "Chapters"))
+            starts.forEach { (text, line) -> repo.insertAltTocEntry(AltTocEntry(structureId = structure, text = text, level = 0, lineId = lines[line])) }
+            repo.updateHasAltStructures(bookId, true)
+        }
+        fun link(source: Long, sourceLine: Long, target: Long, targetLine: Long, line: Int) = runBlocking {
+            repo.insertLink(Link(sourceBookId = source, targetBookId = target, sourceLineId = sourceLine, targetLineId = targetLine, targetLineIndex = line, connectionType = ConnectionType.COMMENTARY))
+        }
+        val dependentId = book("פירוש השרשרת על ברכות")
+        val dependentLines = pagedLines(dependentId, "פירוש השרשרת על ברכות")
+        val rifId = book("רי״ף ברכות")
+        val rifLines = pagedLines(rifId, "רי״ף ברכות")
+        val maorId = book("המאור על ברכות")
+        val maorLines = pagedLines(maorId, "המאור על ברכות")
+        // מלחמת השם: the same shifted chapters as המאור, which alone links enough of it.
+        val milId = book("מלחמת השם על ברכות")
+        val milLines = pagedLines(milId, "מלחמת השם על ברכות")
+        val fourthId = book("מפרש נוסף על ברכות")
+        val fourthLines = pagedLines(fourthId, "מפרש נוסף על ברכות")
+        val later = (1..2).map { i -> book("מפרש חוליה $i על ברכות").let { it to pagedLines(it, "מפרש חוליה $i על ברכות") } }
+        for ((id, lines) in later) chapters(id, lines, listOf("היה קורא" to 0, "מי שמתו" to 3))
+        chapters(fourthId, fourthLines, listOf("היה קורא" to 0, "מי שמתו" to 3))
+        chapters(rifId, rifLines, listOf("מאימתי" to 0, "היה קורא" to 3, "מי שמתו" to 6))
+        chapters(maorId, maorLines, listOf("היה קורא" to 0, "מי שמתו" to 3))
+        chapters(milId, milLines, listOf("היה קורא" to 0, "מי שמתו" to 3))
+        rifLines.indices.forEach { link(rifId, rifLines[it], maorId, maorLines[it], it) }
+        maorLines.indices.forEach { link(maorId, maorLines[it], milId, milLines[it], it) }
+        milLines.indices.forEach { link(milId, milLines[it], fourthId, fourthLines[it], it) }
+
+        var previous = fourthId to fourthLines
+        for ((id, lines) in later + listOf(dependentId to dependentLines)) {
+            lines.indices.forEach { link(previous.first, previous.second[it], id, lines[it], it) }
+            previous = id to lines
+        }
+
+        val stats = InheritChaptersStats()
+        val snapshots = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { readInheritChaptersSnapshots(it, stats) }
+        assertEquals(listOf(maorId, milId, fourthId) + later.map { it.first }, stats.unreliableBases)
+        assertTrue(snapshots.single { it.bookId == milId }.replacesNative)
+        run()
+        assertEquals(listOf("מאימתי", "היה קורא", "מי שמתו"), chapters(milId).map { it.first })
+        for (id in listOf(maorId, milId, fourthId, dependentId) + later.map { it.first }) {
+            assertEquals(listOf("מאימתי", "היה קורא", "מי שמתו"), chapters(id).map { it.first })
+            assertEquals(INHERITED_CHAPTERS_TITLE_EN, repo.getAltTocStructuresForBook(id).single().title)
+        }
+        val (rerun, _) = run()
+        assertEquals(InheritChaptersResult(0, 0), rerun)
+    }
+
+    @Test
+    fun `rerun preserves a native structure accepted by a corrected shadow`() = runBlocking {
+        val seeded = seed()
+        val base = repo.getBook(seeded.baseId)!!
+        suspend fun book(title: String) = repo.insertBook(Book(categoryId = base.categoryId, sourceId = base.sourceId, title = title, heRef = title))
+        val amuds = List(9) { "א." }
+        fun pagedLines(bookId: Long, title: String) = runBlocking {
+            amuds.mapIndexed { i, amud -> repo.insertLine(Line(bookId = bookId, lineIndex = i, content = "$title $i", heRef = "$title, $amud, ${i + 1}")) }
+        }
+        fun chapters(bookId: Long, lines: List<Long>, starts: List<Pair<String, Int>>) = runBlocking {
+            val structure = repo.upsertAltTocStructure(AltTocStructure(bookId = bookId, key = "Chapters"))
+            starts.forEach { (text, line) -> repo.insertAltTocEntry(AltTocEntry(structureId = structure, text = text, level = 0, lineId = lines[line])) }
+            repo.updateHasAltStructures(bookId, true)
+        }
+        fun link(source: Long, sourceLine: Long, target: Long, targetLine: Long, line: Int) = runBlocking {
+            repo.insertLink(Link(sourceBookId = source, targetBookId = target, sourceLineId = sourceLine, targetLineId = targetLine, targetLineIndex = line, connectionType = ConnectionType.COMMENTARY))
+        }
+        val rifId = book("רי״ף ברכות")
+        val rifLines = pagedLines(rifId, "רי״ף ברכות")
+        val maorId = book("המאור על ברכות")
+        val maorLines = pagedLines(maorId, "המאור על ברכות")
+        // מלחמת השם: the same shifted chapters as המאור, which alone links enough of it.
+        val milId = book("מלחמת השם על ברכות")
+        val milLines = pagedLines(milId, "מלחמת השם על ברכות")
+        chapters(rifId, rifLines, listOf("מאימתי" to 0, "היה קורא" to 3, "מי שמתו" to 6))
+        chapters(maorId, maorLines, listOf("מאימתי" to 0, "היה קורא" to 1, "מי שמתו" to 2))
+        chapters(milId, milLines, listOf("מאימתי" to 0, "היה קורא" to 3, "מי שמתו" to 6))
+        rifLines.indices.forEach { link(rifId, rifLines[it], maorId, maorLines[it], it) }
+        listOf(0 to 0, 6 to 6, 7 to 7, 8 to 8, 6 to 7).forEach { (a,b) -> link(maorId, maorLines[a], milId, milLines[b], b) }
+        listOf(0 to 3, 1 to 4, 2 to 5, 3 to 6, 4 to 7).forEach { (a,b) -> link(rifId, rifLines[a], milId, milLines[b], b) }
+        val stats = InheritChaptersStats()
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { readInheritChaptersSnapshots(it, stats) }
+        assertEquals(listOf(maorId), stats.unreliableBases)
+        run()
+        assertEquals(listOf("מאימתי" to 0L, "היה קורא" to 3L, "מי שמתו" to 6L), chapters(milId))
+        val before = dump()
+        val (rerun, _) = run()
+        assertEquals(InheritChaptersResult(0, 0), rerun, "the accepted native structure must survive a rerun")
+        assertEquals(before, dump(), "a rerun preserves entries, line owners, numbers and judging metadata")
+    }
+
+    @Test
+    fun `unreliable judges can inherit through a first-pass ordinary commentary`() = runBlocking {
+        val seeded = seed()
+        suspend fun book(title: String, count: Int): Pair<Long, List<Long>> {
+            val id = bookWithLines(seeded.baseId, title, count)
+            DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                conn.createStatement().use { it.executeUpdate("UPDATE line SET heRef = 'ברכות, א., א' WHERE bookId = $id") }
+            }
+            val lines = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                conn.createStatement().use { st -> st.executeQuery("SELECT id FROM line WHERE bookId = $id ORDER BY lineIndex").use { rs ->
+                    buildList { while (rs.next()) add(rs.getLong(1)) }
+                } }
+            }
+            return id to lines
+        }
+        val (rif, rifLines) = book("רי״ף ברכות", 9)
+        val (ordinary, ordinaryLines) = book("פירוש ראשון על ברכות", 18)
+        val (first, firstLines) = book("המאור על ברכות", 9)
+        val (second, secondLines) = book("מלחמת השם על ברכות", 9)
+        suspend fun chapters(id: Long, lines: List<Long>, starts: List<Pair<String, Int>>) {
+            val structure = repo.upsertAltTocStructure(AltTocStructure(bookId = id, key = "Chapters"))
+            for ((text, line) in starts) repo.insertAltTocEntry(AltTocEntry(structureId = structure, text = text, level = 0, lineId = lines[line]))
+            repo.updateHasAltStructures(id, true)
+        }
+        suspend fun link(source: Long, sourceLine: Long, target: Long, targetLine: Long, index: Int) {
+            repo.insertLink(Link(sourceBookId = source, sourceLineId = sourceLine, targetBookId = target,
+                targetLineId = targetLine, targetLineIndex = index, connectionType = ConnectionType.COMMENTARY))
+        }
+        chapters(rif, rifLines, listOf("מאימתי" to 0, "היה קורא" to 3, "מי שמתו" to 6))
+        for ((id, lines) in listOf(first to firstLines, second to secondLines)) {
+            chapters(id, lines, listOf("היה קורא" to 0, "מי שמתו" to 3))
+        }
+        for (i in ordinaryLines.indices) {
+            link(rif, rifLines[i / 2], ordinary, ordinaryLines[i], i)
+            link(ordinary, ordinaryLines[i], first, firstLines[i / 2], i / 2)
+        }
+        // Enough reliable links to disprove the native structure, but fewer
+        // than a third of all links: only crediting the ordinary book recovers it.
+        for (i in listOf(0, 1, 3, 4, 6)) link(rif, rifLines[i], first, firstLines[i], i)
+        for (i in firstLines.indices) link(first, firstLines[i], second, secondLines[i], i)
+        val stats = InheritChaptersStats()
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            val snapshots = readInheritChaptersSnapshots(conn, stats)
+            assertEquals(listOf(first, second), stats.unreliableBases)
+            assertTrue(snapshots.single { it.bookId == second }.replacesNative)
+            synthesizeInheritedChapters(conn, snapshots, unreliableBases = stats.unreliableBases)
+        }
+        for (id in listOf(first, second)) assertEquals(listOf("מאימתי", "היה קורא", "מי שמתו"), chapters(id).map { it.first })
+        val before = dump()
+        assertEquals(InheritChaptersResult(0, 0), run().first)
+        assertEquals(before, dump())
+    }
+
+    @Test
+    fun `unreliable cycles without a reliable donor terminate without inventing chapters`() = runBlocking {
+        val seeded = seed()
+        val first = bookWithLines(seeded.baseId, "מחזור אחד", 5)
+        val second = bookWithLines(seeded.baseId, "מחזור שני", 5)
+        for ((id, text) in listOf(first to "מאימתי", second to "היה קורא")) {
+            DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                conn.createStatement().use { it.executeUpdate("UPDATE line SET heRef = 'ברכות, א., א' WHERE bookId = $id") }
+            }
+            val lines = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                conn.createStatement().use { st -> st.executeQuery("SELECT id FROM line WHERE bookId = $id ORDER BY lineIndex").use { rs ->
+                    buildList { while (rs.next()) add(rs.getLong(1)) }
+                } }
+            }
+            val other = if (id == first) second else first
+            val otherLines = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+                conn.createStatement().use { st -> st.executeQuery("SELECT id FROM line WHERE bookId = $other ORDER BY lineIndex").use { rs ->
+                    buildList { while (rs.next()) add(rs.getLong(1)) }
+                } }
+            }
+            val structure = repo.upsertAltTocStructure(AltTocStructure(bookId = id, key = "Chapters"))
+            repo.insertAltTocEntry(AltTocEntry(structureId = structure, text = text, level = 0, lineId = lines.first()))
+            repo.updateHasAltStructures(id, true)
+            lines.indices.forEach { i -> repo.insertLink(Link(
+                sourceBookId = id, sourceLineId = lines[i], targetBookId = other, targetLineId = otherLines[i],
+                targetLineIndex = i, connectionType = ConnectionType.COMMENTARY,
+            )) }
+        }
+        val stats = InheritChaptersStats()
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            val snapshots = readInheritChaptersSnapshots(conn, stats)
+            assertEquals(listOf(first, second), stats.unreliableBases)
+            assertTrue(snapshots.none { it.bookId == first || it.bookId == second })
+            synthesizeInheritedChapters(conn, snapshots, unreliableBases = stats.unreliableBases)
+        }
+        for (id in listOf(first, second)) {
+            assertTrue(repo.getAltTocStructuresForBook(id).isEmpty())
+            assertFalse(repo.getBook(id)!!.hasAltStructures)
+        }
+    }
+
+    @Test
+    fun `replacement judges preserve link anchors separately from the drawn layout`() = runBlocking {
+        val seeded = seed()
+        val replacement = bookWithLines(seeded.baseId, "תיקון על ברכות", 5)
+        val ordinary = bookWithLines(seeded.baseId, "פירוש חדש על ברכות", 5)
+        val chapter = BaseChapter("היה קורא", 8, 6, 2)
+        val snapshot = InheritChaptersSnapshot(
+            bookId = replacement, title = "תיקון על ברכות", baseId = seeded.baseId,
+            rule = ChaptersBaseRule.LINKS,
+            anchors = listOf(ChapterAnchor(chapter, 0, 0)),
+            lineAnchors = listOf(ChapterAnchor(chapter, 2, 0)),
+            replacesNative = true,
+        )
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            synthesizeInheritedChapters(conn, listOf(snapshot, snapshot.copy(bookId = ordinary, replacesNative = false)))
+            val judges = readInheritedChaptersJudges(conn)
+            assertEquals(setOf(replacement), judges.keys, "ordinary inherited structures never become judges")
+            assertEquals(listOf(BaseChapter("היה קורא", 2, null, 2)), judges.getValue(replacement).chapters)
+            assertFalse(replacement in readChaptersBases(conn), "a stored judge is never an ordinary base")
+            assertEquals(listOf("היה קורא" to 0L), chapters(replacement), "layout and link anchors deliberately differ")
+            conn.createStatement().use { st ->
+                st.executeUpdate("UPDATE line SET lineIndex = 1 WHERE id IN (SELECT lineId FROM alt_toc_entry WHERE structureId IN (SELECT id FROM alt_toc_structure WHERE bookId = $replacement))")
+            }
+            assertFailsWith<IllegalStateException>("a modified structure cannot reuse stale judging anchors") {
+                readInheritedChaptersJudges(conn)
+            }
+            Unit
+        }
+    }
+
+    @Test
+    fun `removed or reimported native structures do not retain inherited judges`() = runBlocking {
+        val seeded = seed()
+        val book = bookWithLines(seeded.baseId, "תיקון על ברכות", 5)
+        val snapshot = InheritChaptersSnapshot(
+            bookId = book, title = "תיקון על ברכות", baseId = seeded.baseId,
+            rule = ChaptersBaseRule.LINKS,
+            anchors = listOf(ChapterAnchor(BaseChapter("היה קורא", 8, 6, 2), 0, 0)),
+            replacesNative = true,
+        )
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            synthesizeInheritedChapters(conn, listOf(snapshot))
+            assertEquals(setOf(book), readInheritedChaptersJudges(conn).keys)
+            conn.createStatement().use { it.executeUpdate("UPDATE alt_toc_structure SET title = 'native' WHERE bookId = $book") }
+            assertTrue(readInheritedChaptersJudges(conn).isEmpty(), "reimported native data is judged on its own")
+            assertTrue(book in readChaptersBases(conn))
+            synthesizeInheritedChapters(conn, emptyList(), unreliableBases = listOf(book))
+            assertTrue(readInheritedChaptersJudges(conn).isEmpty())
+        }
+    }
+
+    @Test
+    fun `a failed replacement rolls back native chapters numbers and persisted judges`() = runBlocking {
+        val seeded = seed()
+        val book = seeded.ownAltId
+        val lineId = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            conn.createStatement().use { st -> st.executeQuery("SELECT id FROM line WHERE bookId = $book AND lineIndex = 0").use { rs -> rs.next(); rs.getLong(1) } }
+        }
+        val structure = repo.upsertAltTocStructure(AltTocStructure(bookId = book, key = "Chapters"))
+        val original = repo.insertAltTocEntry(AltTocEntry(structureId = structure, text = "ישן", level = 0, lineId = lineId))
+        repo.setAltTocEntryNumber(original, 7)
+        val snapshot = InheritChaptersSnapshot(
+            bookId = book, title = "תיקון על ברכות", baseId = seeded.baseId,
+            rule = ChaptersBaseRule.LINKS,
+            anchors = listOf(ChapterAnchor(BaseChapter("היה קורא", 8, 6, 2), 0, 0)),
+            replacesNative = true,
+        )
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            assertFailsWith<NoSuchElementException> {
+                synthesizeInheritedChapters(conn, listOf(snapshot, snapshot.copy(
+                    bookId = seeded.linkedId,
+                    anchors = listOf(ChapterAnchor(BaseChapter("שגוי", 0, null), 999, 0)),
+                )))
+            }
+            assertTrue(conn.autoCommit)
+            assertTrue(readInheritedChaptersJudges(conn).isEmpty(), "the first replacement's proof rolled back too")
+        }
+        assertEquals(listOf("ישן" to 0L), chapters(book))
+        assertEquals(7, repo.getAltTocEntryNumber(original))
+        assertEquals(listOf("Chapters", "Topic"), repo.getAltTocStructuresForBook(book).map { it.key }.sorted())
     }
 
     @Test
