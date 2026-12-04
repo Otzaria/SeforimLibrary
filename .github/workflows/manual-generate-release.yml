@@ -2053,9 +2053,36 @@ jobs:
             echo "::notice::source_commit predates compressLineContent; the DB stays uncompressed"
             exit 0
           fi
+          # #183 T12: rows whose text is unchanged keep the frames of the nearest prefetched
+          # anchor (normally the previous release) instead of a level-19 encode. The CLI uses
+          # them only when this runner attested that exact frame set for this codec; otherwise
+          # every row is encoded. Either way the bytes are those of a fresh encode. Never waits
+          # for the prefetch.
+          CODEC_ARGS=()
+          REUSE_DIR="$RUNNER_TEMP/line-frame-source"
+          rm -rf "$REUSE_DIR"
+          if grep -q '"reuseDb"' generator/common/build.gradle.kts; then
+            CODEC_ARGS=(-PattestDir="${XDG_CACHE_HOME:-$HOME/.cache}/seforimlibrary/line-frame-attestations")
+            ANCHORS="$RUNNER_TEMP/patch-fan-anchors.tsv"
+            TAG=$( [ -f "$ANCHORS" ] && awk -F'\t' '$1 == "ANCHOR" { print $4; exit }' "$ANCHORS" || true)
+            if [ -n "$TAG" ] && [ -f "prefetch/$TAG/.done" ] && [ "$(head -n1 "prefetch/$TAG/.done")" = ok ] \
+              && [ -s "prefetch/$TAG/seforim.db.zst" ]; then
+              mkdir -p "$REUSE_DIR"
+              if unzstd -q -c "prefetch/$TAG/seforim.db.zst" > "$REUSE_DIR/seforim.db"; then
+                CODEC_ARGS+=(-PreuseDb="$REUSE_DIR/seforim.db")
+                echo "line frame reuse: source $TAG"
+              else
+                echo "::warning::line frame reuse: could not decompress the prefetched $TAG — every row is encoded"
+              fi
+            else
+              echo "line frame reuse: no verified prefetched anchor${TAG:+ for $TAG} yet — every row is encoded"
+            fi
+          fi
           "$GRADLE" :generator-common:compressLineContent \
             -PdbPath=$PWD/build/seforim.db \
+            ${CODEC_ARGS[@]+"${CODEC_ARGS[@]}"} \
             --no-daemon --stacktrace
+          rm -rf "$REUSE_DIR"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist

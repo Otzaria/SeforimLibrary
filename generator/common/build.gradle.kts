@@ -227,7 +227,7 @@ tasks.register<JavaExec>("compressLineContent") {
         ?: System.getenv("SEFORIM_DB")
         ?: rootProject.layout.buildDirectory.file("seforim.db").get().asFile.absolutePath
     systemProperty("dbPath", dbPath)
-    listOf("chunkRows", "threads").forEach { key ->
+    listOf("chunkRows", "threads", "attestDir", "reuseDb").forEach { key ->
         project.findProperty(key)?.let { systemProperty(key, it as String) }
     }
     jvmArgs = listOf("-Xmx2g")
