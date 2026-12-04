@@ -106,12 +106,21 @@ fun main(args: Array<String>) = runBlocking {
         // fresh metrics report next to a missing/stale DB.
         File(persistedDbPath).absoluteFile.parentFile?.mkdirs()
 
+        // The Otzaria library the pipeline appends next (-PsourceDir): check ForDB against it first.
+        val otzariaSourceDir = System.getProperty("sourceDir")?.takeIf { it.isNotBlank() }
         val importer = SefariaDirectImporter(
             exportRoot = exportRoot,
             repository = repository,
             allocator = allocator,
             buildVersion = buildVersion,
-            logger = Logger.withTag("SefariaDirect")
+            logger = Logger.withTag("SefariaDirect"),
+            beforeWrites = { categoryPaths ->
+                if (otzariaSourceDir == null) {
+                    logger.i { "No -PsourceDir: ForDB early check skipped" }
+                } else {
+                    ForDbEarlyCheck.run(categoryPaths, Paths.get(otzariaSourceDir).resolve("אוצריא"), Logger.withTag("ForDbEarlyCheck"))
+                }
+            },
         )
         importer.import()
 
