@@ -6,6 +6,7 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from unittest import mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).with_name("step_metrics.py")
@@ -19,15 +20,20 @@ class StepMetricsTest(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp)
         self.summary = self.tmp / "summary.md"
-        self.env = {**os.environ, "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(self.summary)}
+        self.env = {**os.environ, "RUNNER_TEMP": str(self.tmp), "GITHUB_STEP_SUMMARY": str(self.summary),
+                    "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_JOB": "build"}
         self.env.pop("JAVA_TOOL_OPTIONS", None)
 
     def run_cli(self, *args, script=SCRIPT, env=None):
         return subprocess.run([sys.executable, str(script), *args], env=env or self.env, cwd=self.tmp,
                               capture_output=True, text=True)
 
-    def records(self):
-        path = self.tmp / "step-metrics.jsonl"
+    def records_path(self, env=None):
+        with mock.patch.dict(os.environ, env or self.env, clear=True):
+            return step_metrics.records_path()
+
+    def records(self, env=None):
+        path = self.records_path(env)
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
     def test_the_command_runs_unchanged_and_one_record_is_appended(self):
@@ -59,6 +65,7 @@ class StepMetricsTest(unittest.TestCase):
         options = result.stdout.splitlines()[0]
         self.assertTrue(options.startswith("-Djavax.net.ssl.trustStore=/x -Xlog:gc:file="), options)
         self.assertTrue(options.endswith("/gc-%p.log"), options)
+        self.assertIn(str(self.records_path().parent / "step-metrics-gc"), options)
         (record,) = self.records()
         # No JVM ran, so the missing GC log is an explicit measurement error.
         self.assertEqual(record["jvms"], [])
@@ -125,7 +132,7 @@ class StepMetricsTest(unittest.TestCase):
         self.assertEqual(self.run_cli("begin", "--name", "publish-upload").returncode, 0)
         self.assertEqual(self.run_cli("end", "--name", "publish-upload", "--kind", "network").returncode, 0)
         self.assertEqual(self.run_cli("begin", "--name", "publish-verify").returncode, 0)
-        with (self.tmp / "step-metrics.jsonl").open("a", encoding="utf-8") as stream:
+        with self.records_path().open("a", encoding="utf-8") as stream:
             stream.write("not json\n")
         result = self.run_cli("summary")
         self.assertEqual(result.returncode, 0)
@@ -142,6 +149,63 @@ class StepMetricsTest(unittest.TestCase):
         missing = self.run_cli("end", "--name", "never-begun")
         self.assertEqual(missing.returncode, 0)
         self.assertIn("::warning::step metrics: never-begun: span not recorded", missing.stdout)
+
+    def test_runs_attempts_and_jobs_are_isolated_in_the_same_runner_temp(self):
+        environments = [
+            {**self.env, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1"},
+            {**self.env, "GITHUB_RUN_ID": "124", "GITHUB_RUN_ATTEMPT": "1"},
+            {**self.env, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2"},
+            {**self.env, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_JOB": "other-job"},
+        ]
+        # A previous attempt can leave an open span and a previous implementation's
+        # shared log behind. Neither should appear in another scope's summary.
+        self.assertEqual(self.run_cli("begin", "--name", "old-open-span", env=environments[0]).returncode, 0)
+        (self.tmp / "step-metrics.jsonl").write_text("not json\n", encoding="utf-8")
+        paths = set()
+        for index, env in enumerate(environments):
+            name = f"scope-{index}"
+            result = self.run_cli("run", "--name", name, "--", sys.executable, "-c", "pass", env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual([record["name"] for record in self.records(env)], [name])
+            paths.add(self.records_path(env))
+            summary = self.tmp / f"summary-{index}.md"
+            result = self.run_cli("summary", env={**env, "GITHUB_STEP_SUMMARY": str(summary)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn(f"| {name} |", text)
+            for other in range(len(environments)):
+                if other != index:
+                    self.assertNotIn(f"scope-{other}", text)
+            self.assertNotIn("unreadable record", text)
+            self.assertEqual("old-open-span" in text, index == 0)
+        self.assertEqual(len(paths), len(environments))
+        # An end in the new attempt must not consume an old attempt's begin.
+        result = self.run_cli("end", "--name", "old-open-span", env=environments[2])
+        self.assertIn("span not recorded", result.stdout)
+        result = self.run_cli("end", "--name", "old-open-span", env=environments[0])
+        self.assertNotIn("span not recorded", result.stdout)
+
+    def test_local_cli_keeps_a_shared_log_across_invocations_outside_actions(self):
+        env = {key: value for key, value in self.env.items()
+               if key not in ("GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB")}
+        self.assertEqual(self.records_path(env), self.tmp / "step-metrics.jsonl")
+        self.assertEqual(self.run_cli("begin", "--name", "local-span", env=env).returncode, 0)
+        self.assertEqual(self.run_cli("end", "--name", "local-span", env=env).returncode, 0)
+        result = self.run_cli("run", "--name", "local-run", "--", sys.executable, "-c", "pass", env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([record["name"] for record in self.records(env)], ["local-span", "local-run"])
+
+    def test_invalid_scope_never_escapes_runner_temp_or_changes_command_exit_status(self):
+        for key, value in (("GITHUB_RUN_ID", "../other"), ("GITHUB_RUN_ATTEMPT", "../other"),
+                           ("GITHUB_JOB", "../other")):
+            env = {**self.env, key: value}
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError):
+                    step_metrics.records_path()
+            result = self.run_cli("run", "--name", "invalid-scope", "--", sys.executable,
+                                  "-c", "import sys; sys.exit(3)", env=env)
+            self.assertEqual(result.returncode, 3, result.stderr)
+            self.assertIn("record lost (ValueError)", result.stdout)
 
     def test_the_release_job_measures_its_heavy_commands_and_waits_separately(self):
         workflow = WORKFLOW.read_text(encoding="utf-8")

@@ -6,7 +6,9 @@
   step_metrics.py summary
 
 `run` executes COMMAND unchanged (same process group, stdio, environment and
-exit status) and appends one JSON record to $RUNNER_TEMP/step-metrics.jsonl:
+exit status) and appends one JSON record beneath $RUNNER_TEMP/step-metrics,
+isolated by GitHub run ID, attempt and job (or $RUNNER_TEMP/step-metrics.jsonl
+outside Actions):
 wall, CPU and max single-process RSS of the waited tree, sampled tree RSS and
 filesystem growth (vectors/resource_sampler.py), disk block I/O, host network
 bytes and, with --jvm, a GC summary per JVM from -Xlog:gc added through
@@ -39,8 +41,22 @@ GC_USING = re.compile(r"\bUsing (?P<name>[A-Za-z0-9 ]+)$")
 UNIT = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
 
 
+def metrics_dir() -> Path:
+    root = Path(os.environ.get("RUNNER_TEMP") or "/tmp")
+    run_id = os.environ.get("GITHUB_RUN_ID")
+    if not run_id:
+        return root  # Keep the local CLI's shared log across separate invocations.
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT") or "1"
+    job = os.environ.get("GITHUB_JOB") or "job"
+    if not re.fullmatch(r"[0-9]+", run_id) or not re.fullmatch(r"[0-9]+", attempt):
+        raise ValueError("invalid GitHub run ID or attempt")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", job):
+        raise ValueError("invalid GitHub job ID")
+    return root / "step-metrics" / f"{run_id}-{attempt}" / job
+
+
 def records_path() -> Path:
-    return Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "step-metrics.jsonl"
+    return metrics_dir() / "step-metrics.jsonl"
 
 
 def network_bytes(proc_net=Path("/proc/net/dev")):
@@ -141,7 +157,9 @@ def gc_summary(path: Path) -> dict:
 def append_record(record: dict) -> None:
     # One O_APPEND write per record: a background run and a step may append at once.
     data = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(records_path(), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    path = records_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
     try:
         if os.write(fd, data) != len(data):
             raise OSError("short write")
@@ -154,7 +172,7 @@ def run(name: str, kind: str, jvm: bool, command: list) -> int:
     env = dict(os.environ)
     try:
         if jvm:
-            gc_dir = Path(os.environ.get("RUNNER_TEMP") or "/tmp") / "step-metrics-gc" / f"{name}-{os.getpid()}"
+            gc_dir = metrics_dir() / "step-metrics-gc" / f"{name}-{os.getpid()}"
             gc_dir.mkdir(parents=True, exist_ok=True)
             flag = f"-Xlog:gc:file={gc_dir}/gc-%p.log"
             env["JAVA_TOOL_OPTIONS"] = (env.get("JAVA_TOOL_OPTIONS", "") + " " + flag).strip()
@@ -257,7 +275,9 @@ def span_path(name: str) -> Path:
 
 def begin(name: str) -> int:
     try:
-        span_path(name).write_text(json.dumps(
+        path = span_path(name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
             {"monotonic": time.monotonic(), "unix": time.time(), "net": network_bytes()}), encoding="utf-8")
     except Exception as error:
         print(f"::warning::step metrics: {name}: span not started ({type(error).__name__})")
