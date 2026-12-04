@@ -89,7 +89,8 @@ fun main(args: Array<String>) = runBlocking {
         check(Files.exists(buildStatePath)) {
             "build_state not found at $buildStatePath; run the DB generation pipeline first"
         }
-        val allocator = InMemoryIdAllocator.load(buildStatePath, Logger.withTag("IdAllocator"))
+        // Only topic/pub-place/pub-date ids are allocated here; line and link keys stay on disk.
+        val allocator = InMemoryIdAllocator.loadForLookups(buildStatePath, Logger.withTag("IdAllocator"))
         val bindings = IdAllocatorBindings(allocator, repository)
 
         // Resolve every fatal category-path assertion before the first metadata

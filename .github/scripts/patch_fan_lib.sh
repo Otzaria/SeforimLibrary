@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared machinery for the weekly DB release's "Produce + verify patch fan"
 # step: one anchor start to finish, the heartbeat that keeps the step from
-# going dark, and the batch driver's drain. Sourced, not run.
+# going dark, and the driver's bounded pool. Sourced, not run.
 #
 # WHY THIS EXISTS
 # ---------------
@@ -27,7 +27,7 @@
 # reads for it).
 # Read at CALL time, from the driver's globals: THIS_VER, THIS_SCHEMA,
 # PREFETCH_DIR, PREFETCH_WAIT_SECONDS, PATCH_MAIN_CLASS, PATCH_JVM_ARGS,
-# PATCH_CLASSPATH and the BATCH_* arrays.
+# PATCH_CLASSPATH and FAN_PARALLELISM.
 
 # This step runs after the relink wait, which can outlive the job's automatic
 # GITHUB_TOKEN; every `gh` below uses the preflighted release credential instead.
@@ -100,6 +100,30 @@ rm -rf "$SKIP_DIR"
 mkdir -p "$SKIP_DIR"
 record_skip() {  # <oversized|structural> <target-version> <reason>
   printf 'anchor v%s: %s\n' "$2" "$3" > "$SKIP_DIR/v$2.$1"
+}
+
+# One hash report of the target per fan (#183 T21); each anchor's CLI refuses it unless
+# build/seforim.db is the very file hashed. A payload without the CLI leaves it empty.
+TARGET_REPORT=""
+compute_target_report() {
+  local main out rc=0
+  main=$(sed -n 's/^targetReportMainClass=//p' \
+    generator/common/build/patch-pipeline-launcher.properties 2>/dev/null || true)
+  if [ -z "$PATCH_MAIN_CLASS" ] || [ -z "$main" ]; then
+    echo "no target-report launcher in this payload — every anchor hashes the target itself"
+    return 0
+  fi
+  out="$RUNNER_TEMP/patch-fan-target-report-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.json"
+  rm -f "$out"
+  java $PATCH_JVM_ARGS -cp "$PATCH_CLASSPATH" \
+    -DnewDb="$PWD/build/seforim.db" -Dout="$out" "$main" || rc=$?
+  if [ "$rc" -ne 0 ] || [ ! -s "$out" ]; then
+    echo "::error::patch fan: hashing the target DB for the shared report failed (exit $rc)"
+    rm -f "$out"
+    return 1
+  fi
+  chmod a-w "$out"
+  TARGET_REPORT="$out"
 }
 
 # One anchor, start to finish: pre-check, reconstitute, produce,
@@ -298,11 +322,13 @@ produce_anchor() {  # <offset> <target-version> <tag>
     # the -D system properties the task sets on the fork. ZSTD_LEVEL
     # reaches the CLI through the step env either way. Keeping Gradle
     # out of the loop is what lets two of these run at once.
+    # TARGET_REPORT: the fan's one hash of build/seforim.db (compute_target_report).
     java $PATCH_JVM_ARGS -cp "$PATCH_CLASSPATH" \
       -DprevDb=$PWD/$PREV_DB \
       -DnewDb=$PWD/build/seforim.db \
       -Dout=$PATCH_OUT \
       -DfromVersion=$TARGET_VER -DtoVersion=$THIS_VER \
+      ${TARGET_REPORT:+"-DtargetReport=$TARGET_REPORT"} \
       "$PATCH_MAIN_CLASS" || PRODUCE_RC=$?
   else
     "${GRADLE:?no Gradle toolchain selected}" :generator-common:producePatchAndVerify \
@@ -310,6 +336,7 @@ produce_anchor() {  # <offset> <target-version> <tag>
       -PnewDb=$PWD/build/seforim.db \
       -Pout=$PATCH_OUT \
       -PfromVersion=$TARGET_VER -PtoVersion=$THIS_VER \
+      ${TARGET_REPORT:+"-PtargetReport=$TARGET_REPORT"} \
       --no-daemon --stacktrace || PRODUCE_RC=$?
   fi
   # The Gradle task maps the CLI's exit 3 onto a warning and a
@@ -364,8 +391,8 @@ HEARTBEAT_POLL=5
 HEARTBEAT_PID=""
 HEARTBEAT_FLAG="$RUNNER_TEMP/patch-fan-heartbeat-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 # Which anchors the heartbeat is allowed to claim are still running.
-# A file, because the heartbeat is a subshell: drain_batch rewrites it
-# as each anchor lands, so the line never names an anchor that has
+# A file, because the heartbeat is a subshell: the pool rewrites it
+# as each anchor starts and lands, so the line never names an anchor that has
 # already finished.
 HEARTBEAT_INFLIGHT="$HEARTBEAT_FLAG.inflight"
 heartbeat_inflight() {  # <label>... — the anchors still being waited on
@@ -404,51 +431,136 @@ heartbeat_stop() {
   wait "$HEARTBEAT_PID" 2>/dev/null || true
   HEARTBEAT_PID=""
 }
-drain_batch() {
-  local i j status rc=0 elapsed shipped verify columns
-  [ "${#BATCH_PIDS[@]}" -gt 0 ] || return 0
-  heartbeat_start "${BATCH_NAMES[@]}"
-  for i in "${!BATCH_PIDS[@]}"; do
-    status=0
-    wait "${BATCH_PIDS[$i]}" || status=$?
-    # This one has landed; the heartbeat must stop claiming it.
-    : > "$HEARTBEAT_INFLIGHT"
-    for ((j = i + 1; j < ${#BATCH_NAMES[@]}; j++)); do
-      printf '%s\n' "${BATCH_NAMES[$j]}" >> "$HEARTBEAT_INFLIGHT"
+# Bounded pool (#183 T25): an anchor starts as soon as one lands, never more than FAN_PARALLELISM;
+# logs replay in launch order, and after a failure nothing starts while the running ones finish.
+POOL_PIDS=()
+POOL_LOGS=()
+POOL_NAMES=()
+POOL_TARGETS=()
+POOL_STARTS=()
+POOL_ENDS=()
+POOL_STATUS=()
+POOL_STATUS_FILES=()
+POOL_RUNNING=0
+POOL_PRINTED=0
+POOL_FAILED=0
+POOL_FAILURE=0
+# T30: announce a landed anchor's final patch + manifest to the early uploader
+# (upload_early_release_assets.sh --watch); the tmp name never matches its glob.
+mark_verified_patch() {  # <target-version>
+  local patch="patch-v$1-v${THIS_VER}.db.zst"
+  [ -s "patches/$patch" ] && [ -s "patches/$patch.manifest.json" ] || return 0
+  mkdir -p patches/.verified
+  python3 - "patches" "$patch" <<'PY'
+import hashlib, json, os, sys
+root, patch = sys.argv[1], sys.argv[2]
+def describe(name):
+    digest = hashlib.sha256()
+    with open(os.path.join(root, name), "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return {"name": name, "size": os.path.getsize(os.path.join(root, name)), "sha256": digest.hexdigest()}
+marker = os.path.join(root, ".verified", patch + ".json")
+tmp = os.path.join(root, ".verified", "." + patch + ".tmp")
+with open(tmp, "w", encoding="utf-8") as out:
+    json.dump({"format": "otzaria-verified-patch-v1", "assets": [describe(patch), describe(patch + ".manifest.json")]}, out)
+os.replace(tmp, marker)
+PY
+}
+pool_launch() {  # <offset> <target-version> <tag> <label> <log>
+  local status_file="$RUNNER_TEMP/patch-fan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-anchor-$1.status"
+  rm -f "$status_file"
+  # produce_anchor keeps the step's errexit; the status file, written last, marks it landed.
+  (
+    set +e
+    (set -e; produce_anchor "$1" "$2" "$3")
+    rc=$?
+    printf '%s\n' "$rc" > "$status_file"
+    exit "$rc"
+  ) > "$5" 2>&1 < /dev/null &
+  POOL_PIDS+=("$!")
+  POOL_LOGS+=("$5")
+  POOL_NAMES+=("$4")
+  POOL_TARGETS+=("$2")
+  POOL_STARTS+=("$(date +%s)")
+  POOL_ENDS+=("")
+  POOL_STATUS+=("")
+  POOL_STATUS_FILES+=("$status_file")
+  POOL_RUNNING=$((POOL_RUNNING + 1))
+  [ -n "$HEARTBEAT_PID" ] || heartbeat_start
+  pool_inflight
+}
+pool_inflight() {  # what the heartbeat may claim: exactly the running anchors
+  local i names=()
+  for i in "${!POOL_PIDS[@]}"; do
+    [ -n "${POOL_STATUS[$i]}" ] || names+=("${POOL_NAMES[$i]}")
+  done
+  heartbeat_inflight ${names[@]+"${names[@]}"}
+}
+pool_wait() {  # blocks until at least one running anchor lands, then reports
+  local i status landed=0
+  [ "$POOL_RUNNING" -gt 0 ] || return 0
+  while :; do
+    for i in "${!POOL_PIDS[@]}"; do
+      [ -z "${POOL_STATUS[$i]}" ] || continue
+      if [ -f "${POOL_STATUS_FILES[$i]}" ] || ! kill -0 "${POOL_PIDS[$i]}" 2>/dev/null; then
+        status=0
+        wait "${POOL_PIDS[$i]}" || status=$?
+        [ "$status" -ne 0 ] || mark_verified_patch "${POOL_TARGETS[$i]}" || status=1
+        POOL_STATUS[$i]="$status"
+        POOL_ENDS[$i]=$(date +%s)
+        POOL_RUNNING=$((POOL_RUNNING - 1))
+        landed=1
+        [ "$status" -eq 0 ] || POOL_FAILED=1
+      fi
     done
-    cat "${BATCH_LOGS[$i]}" || true
-    elapsed=$(( $(date +%s) - BATCH_STARTS[$i] ))
+    [ "$landed" -eq 0 ] || break
+    sleep 1
+  done
+  pool_inflight
+  pool_report
+  return 0
+}
+pool_report() {  # replays every landed anchor whose predecessors have all been replayed
+  local i status elapsed shipped verify columns
+  while [ "$POOL_PRINTED" -lt "${#POOL_PIDS[@]}" ] && [ -n "${POOL_STATUS[$POOL_PRINTED]}" ]; do
+    i=$POOL_PRINTED
+    POOL_PRINTED=$((POOL_PRINTED + 1))
+    status=${POOL_STATUS[$i]}
+    cat "${POOL_LOGS[$i]}" || true
+    elapsed=$(( POOL_ENDS[$i] - POOL_STARTS[$i] ))
     # What this anchor actually shipped, said by the driver: the
     # producer's own lines are buffered in the log above, so without
-    # this the batch ends with no summary of its own.
-    shipped="patches/patch-v${BATCH_TARGETS[$i]}-v${THIS_VER}.db.zst"
+    # this the anchor ends with no summary of its own.
+    shipped="patches/patch-v${POOL_TARGETS[$i]}-v${THIS_VER}.db.zst"
     if [ -s "$shipped" ]; then
       shipped="$(basename "$shipped") $(du -h "$shipped" 2>/dev/null | cut -f1)"
     else
       shipped="no patch (anchor skipped)"
     fi
     verify=not-reported
-    grep -q 'Patch apply verified' "${BATCH_LOGS[$i]}" && verify=ok
-    grep -q 'published the schema barrier' "${BATCH_LOGS[$i]}" && verify=barrier
+    grep -q 'Patch apply verified' "${POOL_LOGS[$i]}" && verify=ok
+    grep -q 'published the schema barrier' "${POOL_LOGS[$i]}" && verify=barrier
     # The producer repeats one Info line per anchor, every cycle, for
     # the same standing condition (a column added since that anchor,
     # e.g. line_dh.dhDisplay in v27): it is what explains a 454 MB
     # offset-1 patch, so it belongs on the size line, not on its own.
     columns=$(sed -n "s/.*Table '\([^']*\)': prev lacks \[\([^]]*\)\].*full snapshot.*/\1[\2]/p" \
-      "${BATCH_LOGS[$i]}" | tr '\n' ' ')
-    rm -f "${BATCH_LOGS[$i]}"
+      "${POOL_LOGS[$i]}" | tr '\n' ' ')
+    rm -f "${POOL_LOGS[$i]}" "${POOL_STATUS_FILES[$i]}"
     if [ "$status" -ne 0 ]; then
-      echo "::error::${BATCH_NAMES[$i]} failed after ${elapsed}s with exit code $status"
-      rc="$status"
+      echo "::error::${POOL_NAMES[$i]} failed after ${elapsed}s with exit code $status"
+      [ "$POOL_FAILURE" -ne 0 ] || POOL_FAILURE="$status"
     else
-      echo "${BATCH_NAMES[$i]} done in ${elapsed}s: $shipped, verify=$verify${columns:+, full-snapshot columns: ${columns% }}"
+      echo "${POOL_NAMES[$i]} done in ${elapsed}s: $shipped, verify=$verify${columns:+, full-snapshot columns: ${columns% }}"
     fi
   done
+  return 0
+}
+pool_drain() {  # waits for every running anchor; returns the first failure in launch order
+  while [ "$POOL_RUNNING" -gt 0 ]; do
+    pool_wait
+  done
   heartbeat_stop
-  BATCH_PIDS=()
-  BATCH_LOGS=()
-  BATCH_NAMES=()
-  BATCH_TARGETS=()
-  BATCH_STARTS=()
-  return "$rc"
+  return "$POOL_FAILURE"
 }

@@ -8,6 +8,10 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /*
@@ -53,6 +57,7 @@ fun rebuildLineDivineNameIndex(
     logger: Logger,
     overrides: DivineNameOverrides?,
     requireTanach: Boolean = true,
+    threads: Int = divineThreads(),
 ): DivineNameIndexReport {
     check(conn.autoCommit) { "rebuildLineDivineNameIndex requires an unowned JDBC connection" }
     conn.autoCommit = false
@@ -70,7 +75,7 @@ fun rebuildLineDivineNameIndex(
             "INSERT INTO line_divine_name (lineId, charStart, span) VALUES (?, ?, ?)",
         ).use { insert ->
             var pending = 0
-            val report = scanCorpus(conn, overrides, logger, requireTanach) { line, result ->
+            val report = scanCorpus(conn, overrides, logger, requireTanach, threads) { line, result ->
                 for (span in result.spans) {
                     insert.setLong(1, line.id)
                     insert.setInt(2, span.charStart)
@@ -86,7 +91,7 @@ fun rebuildLineDivineNameIndex(
             "INSERT INTO line_note_divine_name (lineId, noteIndex, charStart, span) VALUES (?, ?, ?, ?)",
         ).use { insert ->
             var pending = 0
-            val report = scanNoteBodies(conn, logger, requireTanach) { lineId, noteIndex, result ->
+            val report = scanNoteBodies(conn, logger, requireTanach, threads) { lineId, noteIndex, result ->
                 for (span in result.spans) {
                     insert.setLong(1, lineId)
                     insert.setInt(2, noteIndex)
@@ -237,6 +242,7 @@ internal fun scanNoteBodies(
     conn: Connection,
     logger: Logger,
     requireTanach: Boolean,
+    threads: Int = divineThreads(),
     onNote: (lineId: Long, noteIndex: Int, DivineNameDetector.Result) -> Unit,
 ): DivineNameIndexReport {
     val tanach = resolveTanachBooks(conn, requireTanach)
@@ -248,30 +254,40 @@ internal fun scanNoteBodies(
     var hvyhNotEmitted = 0L
     val counts = sortedMapOf<String, Long>()
     val dropped = sortedMapOf<String, Long>()
+    class Note(val lineId: Long, val noteIndex: Int, val body: String, val bookId: Long)
     conn.prepareStatement(
         "SELECT n.lineId, n.noteIndex, n.body, l.bookId FROM line_note n JOIN line l ON l.id = n.lineId " +
             "ORDER BY n.lineId, n.noteIndex",
     ).use { ps ->
         ps.fetchSize = 2_000
         ps.executeQuery().use { rs ->
-            while (rs.next()) {
-                val bookId = rs.getLong(4)
-                val prayer = bookId in prayerBooks
-                val result = detector.detect(
-                    rs.getString(3),
-                    verse = null,
-                    nonHvyh = tanach[bookId] == null,
-                    elScope = DivineNameDetector.EL_NIKUD_IN_PRAYER_BOOK && prayer,
-                    prayerBook = prayer,
+            OrderedDetection<Note, Pair<DivineNameDetector.Result, Int>>(threads) { note ->
+                val prayer = note.bookId in prayerBooks
+                detected(
+                    detector.detect(
+                        note.body,
+                        verse = null,
+                        nonHvyh = tanach[note.bookId] == null,
+                        elScope = DivineNameDetector.EL_NIKUD_IN_PRAYER_BOOK && prayer,
+                        prayerBook = prayer,
+                    ),
                 )
-                bodies++
-                total += result.spans.size
-                appHvyh += result.appHvyh.size
-                val emitted = result.spans.filter { it.kind == DivineKind.HVYH }.mapTo(HashSet()) { it.rawStart until it.rawEnd }
-                hvyhNotEmitted += result.appHvyh.count { it !in emitted }
-                for (span in result.spans) counts.merge("${span.kind.name}/${span.source.name}", 1L, Long::plus)
-                for ((k, v) in result.dropped) dropped.merge(k, v.toLong(), Long::plus)
-                onNote(rs.getLong(1), rs.getInt(2), result)
+            }.use { pipeline ->
+                pipeline.run(
+                    read = {
+                        if (!rs.next()) null
+                        else Note(rs.getLong(1), rs.getInt(2), rs.getString(3), rs.getLong(4)).let { it to it.body.length }
+                    },
+                    consume = { note, (result, notEmitted) ->
+                        bodies++
+                        total += result.spans.size
+                        appHvyh += result.appHvyh.size
+                        hvyhNotEmitted += notEmitted
+                        for (span in result.spans) counts.merge("${span.kind.name}/${span.source.name}", 1L, Long::plus)
+                        for ((k, v) in result.dropped) dropped.merge(k, v.toLong(), Long::plus)
+                        onNote(note.lineId, note.noteIndex, result)
+                    },
+                )
             }
         }
     }
@@ -285,6 +301,7 @@ internal fun scanCorpus(
     overrides: DivineNameOverrides?,
     logger: Logger,
     requireTanach: Boolean,
+    threads: Int = divineThreads(),
     onLine: (CorpusLine, DivineNameDetector.Result) -> Unit,
 ): DivineNameIndexReport {
     val tanach = resolveTanachBooks(conn, requireTanach)
@@ -311,36 +328,129 @@ internal fun scanCorpus(
     conn.prepareStatement(sql).use { ps ->
         ps.fetchSize = 2_000
         ps.executeQuery().use { rs ->
-            while (rs.next()) {
-                val content = rs.getString(4) ?: continue
-                val bookId = rs.getLong(2)
-                val heRef = rs.getString(3)
-                val tanachTitle = tanach[bookId]
-                val verse = if (tanachTitle != null && heRef != null) parseTanachHeRef(heRef, tanachTitle) else null
-                val line = CorpusLine(rs.getLong(1), bookId, heRef, content, verse)
+            OrderedDetection<CorpusLine, Pair<DivineNameDetector.Result, Int>>(threads) { line ->
+                val tanachTitle = tanach[line.bookId]
                 // A Tanach line whose verse or override list is missing cannot honour the profane list: HVYH only.
-                val result = detector.detect(
-                    content,
-                    verse,
-                    nonHvyh = tanachTitle == null || (verse != null && overrides != null),
-                    elScope = (verse != null && overrides != null) ||
-                        (DivineNameDetector.EL_NIKUD_IN_PRAYER_BOOK && bookId in prayerBooks),
-                    prayerBook = bookId in prayerBooks,
+                detected(
+                    detector.detect(
+                        line.content,
+                        line.verse,
+                        nonHvyh = tanachTitle == null || (line.verse != null && overrides != null),
+                        elScope = (line.verse != null && overrides != null) ||
+                            (DivineNameDetector.EL_NIKUD_IN_PRAYER_BOOK && line.bookId in prayerBooks),
+                        prayerBook = line.bookId in prayerBooks,
+                    ),
                 )
-                lines++
-                total += result.spans.size
-                appHvyh += result.appHvyh.size
-                val emitted = result.spans.filter { it.kind == DivineKind.HVYH }.mapTo(HashSet()) { it.rawStart until it.rawEnd }
-                hvyhNotEmitted += result.appHvyh.count { it !in emitted }
-                for (span in result.spans) counts.merge("${span.kind.name}/${span.source.name}", 1L, Long::plus)
-                for ((k, v) in result.dropped) dropped.merge(k, v.toLong(), Long::plus)
-                onLine(line, result)
-                if (lines % 500_000 == 0L) logger.i { "line_divine_name: $lines lines, $total spans" }
+            }.use { pipeline ->
+                pipeline.run(
+                    read = read@{
+                        while (rs.next()) {
+                            val content = rs.getString(4) ?: continue
+                            val bookId = rs.getLong(2)
+                            val heRef = rs.getString(3)
+                            val tanachTitle = tanach[bookId]
+                            val verse = if (tanachTitle != null && heRef != null) parseTanachHeRef(heRef, tanachTitle) else null
+                            return@read CorpusLine(rs.getLong(1), bookId, heRef, content, verse) to content.length
+                        }
+                        null
+                    },
+                    consume = { line, (result, notEmitted) ->
+                        lines++
+                        total += result.spans.size
+                        appHvyh += result.appHvyh.size
+                        hvyhNotEmitted += notEmitted
+                        for (span in result.spans) counts.merge("${span.kind.name}/${span.source.name}", 1L, Long::plus)
+                        for ((k, v) in result.dropped) dropped.merge(k, v.toLong(), Long::plus)
+                        onLine(line, result)
+                        if (lines % 500_000 == 0L) logger.i { "line_divine_name: $lines lines, $total spans" }
+                    },
+                )
             }
         }
     }
     return DivineNameIndexReport(lines, total, counts, appHvyh, hvyhNotEmitted, dropped)
 }
+
+/** A detection result and its count of app HVYH matches that no emitted HVYH span covers. */
+private fun detected(result: DivineNameDetector.Result): Pair<DivineNameDetector.Result, Int> {
+    val emitted = result.spans.filter { it.kind == DivineKind.HVYH }.mapTo(HashSet()) { it.rawStart until it.rawEnd }
+    return result to result.appHvyh.count { it !in emitted }
+}
+
+/** Detection threads; `-DdivineThreads` overrides the processor count. */
+internal fun divineThreads(): Int =
+    System.getProperty("divineThreads")?.let { requireNotNull(it.toIntOrNull()?.takeIf { n -> n > 0 }) { "divineThreads=$it" } }
+        ?: Runtime.getRuntime().availableProcessors()
+
+/**
+ * Runs [detect] on worker threads while the calling thread reads rows and consumes the
+ * results strictly in read order, so every callback and report matches a sequential scan.
+ * Unconsumed text plus a per-row allowance is capped at [budgetChars], apart
+ * from the current batch and a single oversized row. The allowance bounds the
+ * number of rows/results even for empty strings; JDBC stays on the calling thread.
+ */
+internal class OrderedDetection<T, R>(
+    threads: Int,
+    private val budgetChars: Long = DETECTION_BUDGET_CHARS,
+    private val batchChars: Long = DETECTION_BATCH_CHARS,
+    private val detect: (T) -> R,
+) : AutoCloseable {
+    private val pool = run {
+        require(threads > 0) { "threads=$threads must be positive" }
+        require(budgetChars > 0) { "budgetChars=$budgetChars must be positive" }
+        require(batchChars > 0) { "batchChars=$batchChars must be positive" }
+        Executors.newFixedThreadPool(threads) { r -> Thread(r, "divine-detect").apply { isDaemon = true } }
+    }
+    private val inFlight = ArrayDeque<Triple<List<T>, Long, Future<List<R>>>>()
+    private var inFlightChars = 0L
+
+    fun run(read: () -> Pair<T, Int>?, consume: (T, R) -> Unit) {
+        var batch = ArrayList<T>()
+        var chars = 0L
+        while (true) {
+            val (row, length) = read() ?: break
+            require(length >= 0) { "row length=$length must be nonnegative" }
+            batch += row
+            chars += length.toLong() + DETECTION_ROW_OVERHEAD_CHARS
+            if (chars >= batchChars) {
+                submit(batch, chars, consume)
+                batch = ArrayList()
+                chars = 0L
+            }
+        }
+        if (batch.isNotEmpty()) submit(batch, chars, consume)
+        while (inFlight.isNotEmpty()) drainOne(consume)
+    }
+
+    private fun submit(batch: List<T>, chars: Long, consume: (T, R) -> Unit) {
+        inFlight.addLast(Triple(batch, chars, pool.submit<List<R>> { batch.map(detect) }))
+        inFlightChars += chars
+        while (inFlightChars > budgetChars) drainOne(consume)
+    }
+
+    private fun drainOne(consume: (T, R) -> Unit) {
+        val (batch, chars, future) = inFlight.removeFirst()
+        val results = try {
+            future.get()
+        } catch (failure: ExecutionException) {
+            throw failure.cause ?: failure
+        }
+        inFlightChars -= chars
+        batch.forEachIndexed { i, row -> consume(row, results[i]) }
+    }
+
+    override fun close() {
+        inFlight.forEach { it.third.cancel(true) }
+        pool.shutdownNow()
+        pool.awaitTermination(1, TimeUnit.MINUTES)
+    }
+}
+
+internal const val DETECTION_BATCH_CHARS: Long = 1L shl 20
+internal const val DETECTION_BUDGET_CHARS: Long = 64L shl 20
+
+/** Character-equivalent allowance for a row, its result and the batch bookkeeping. */
+internal const val DETECTION_ROW_OVERHEAD_CHARS: Long = 256
 
 // ── Report (dry run) ─────────────────────────────────────────────────────────
 

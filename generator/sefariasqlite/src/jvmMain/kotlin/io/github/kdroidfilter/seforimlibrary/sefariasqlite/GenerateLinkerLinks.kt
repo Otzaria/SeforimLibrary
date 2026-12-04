@@ -160,25 +160,39 @@ fun main(args: Array<String>) = runBlocking {
         // ── sidecar → refsByCanonical / refsByBase + exact target identity ──
         logger.i { "Loading sidecar…" }
         val allRefs = ArrayList<RefEntry>()
-        val lineIdByRefKey = HashMap<Pair<String, Int>, Long>()
+        // (path, lineIndex) → lineId as one primitive array per book path, indexed by lineIndex (0 = none).
+        val lineIdsByPath = HashMap<String, LongArray>()
         // Stable book identity is invariant for every row of one sidecar path. Store it once
         // per path instead of once per line: the full corpus has ≈2.8M ref rows but only
         // thousands of paths.
         val stableBookKeyByPath = HashMap<String, Pair<String, String>>()
+        val pathPool = HashMap<String, String>()
         for (row in readLinkerSidecar(sidecarPath)) {
-            val key = row.path to row.lineIndex
-            val previousLineId = lineIdByRefKey.putIfAbsent(key, row.lineId)
-            check(previousLineId == null || previousLineId == row.lineId) {
-                "Conflicting line IDs in linker sidecar for $key"
+            // One String per path, not per row.
+            val path = pathPool.getOrPut(row.path) { row.path }
+            var ids = lineIdsByPath[path] ?: LongArray(0)
+            if (row.lineIndex >= ids.size) {
+                ids = ids.copyOf(maxOf(row.lineIndex + 1, ids.size * 2))
+                lineIdsByPath[path] = ids
             }
+            val previousLineId = ids[row.lineIndex]
+            check(previousLineId == 0L || previousLineId == row.lineId) {
+                "Conflicting line IDs in linker sidecar for ${path to row.lineIndex}"
+            }
+            ids[row.lineIndex] = row.lineId
             val stableBookKey = row.sourceName to row.canonicalHeTitle
-            val previousBookKey = stableBookKeyByPath.putIfAbsent(row.path, stableBookKey)
+            val previousBookKey = stableBookKeyByPath.putIfAbsent(path, stableBookKey)
             check(previousBookKey == null || previousBookKey == stableBookKey) {
-                "Conflicting stable book identities in linker sidecar for ${row.path}"
+                "Conflicting stable book identities in linker sidecar for $path"
             }
-            allRefs.add(RefEntry(row.ref, row.heRef, row.path, row.lineIndex))
+            allRefs.add(RefEntry(row.ref, row.heRef, path, row.lineIndex))
         }
-        val refsByCanonical = allRefs.groupBy { canonicalCitation(it.ref) }
+        allRefs.trimToSize()
+        for (entry in lineIdsByPath.entries) entry.setValue(entry.value.copyOf(entry.value.indexOfLast { it != 0L } + 1))
+        fun lineIdOf(path: String, lineIndex: Int): Long? =
+            lineIdsByPath[path]?.getOrNull(lineIndex)?.takeIf { it != 0L }
+        val refsByCanonical = HashMap<String, MutableList<RefEntry>>()
+        for (entry in allRefs) refsByCanonical.getOrPut(canonicalCitation(entry.ref)) { ArrayList(1) }.add(entry)
         // A whole daf, chapter or amud of a commentary is not a segment ref (otzaria#2490).
         val sections = SectionRefIndex.build(allRefs)
         logger.i { "Sidecar: ${allRefs.size} refs, ${refsByCanonical.size} canonical keys" }
@@ -201,17 +215,15 @@ fun main(args: Array<String>) = runBlocking {
         // throughout the artifact stream. Source lines, however, are ordered by book/line in the
         // artifacts and are fetched through the one-entry cache below; a second 5.9M-entry
         // (bookId,lineIndex)→lineId HashMap duplicated the database index and consumed >1 GiB.
-        data class TargetLineMeta(val bookId: Long, val lineIndex: Int, val heRef: String?)
-        val lineMeta = HashMap<Long, TargetLineMeta>()
-        driver.executeQuery(null, "SELECT id, bookId, lineIndex, heRef FROM line",
-            { c ->
-                while (c.next().value) {
-                    val id = c.getLong(0)!!; val bookId = c.getLong(1)!!; val idx = c.getLong(2)!!.toInt()
-                    lineMeta[id] = TargetLineMeta(bookId, idx, c.getString(3))
-                }
-                QueryResult.Value(Unit)
-            }, 0)
-        logger.i { "DB maps: ${bookIdByKey.size} books, ${lineMeta.size} lines" }
+        // Only sidecar lines can be targets here (local headings carry their own), so only they are kept.
+        val lineMeta = SidecarLineMeta.load(allRefs, ::lineIdOf) { row ->
+            driver.executeQuery(null, "SELECT id, bookId, lineIndex, heRef FROM line",
+                { c ->
+                    while (c.next().value) row.visit(c.getLong(0)!!, c.getLong(1)!!, c.getLong(2)!!.toInt(), c.getString(3))
+                    QueryResult.Value(Unit)
+                }, 0)
+        }
+        logger.i { "DB maps: ${bookIdByKey.size} books, ${lineMeta.size} sidecar target lines" }
         val turBookId = bookIdByKey["Sefaria" to "טור"]
 
         // Resolve and cache exactly ONE source line. Artifact records are written per book in line
@@ -293,19 +305,35 @@ fun main(args: Array<String>) = runBlocking {
             }
             return cachedSourceLine
         }
+        // Citations on one line mostly share a source hash: hash its views once per (line, hash).
+        var shiftLine: SourceLine? = null
+        val shiftByHash = HashMap<Triple<String, String, String?>, Int?>()
+        fun sourceOffsetShift(line: SourceLine, sourceName: String, bookTitle: String, sourceHash: String?): Int? {
+            if (line !== shiftLine) { shiftByHash.clear(); shiftLine = line }
+            val key = Triple(sourceName, bookTitle, sourceHash)
+            if (shiftByHash.containsKey(key)) return shiftByHash[key]
+            return linkerOffsetShift(sourceName, line.content, sourceHash, bookTitle, line.contextRef)
+                .also { shiftByHash[key] = it }
+        }
 
         // Only books actually cited through the local namespace need a heading
         // lookup. Stream one indexed book query and retain its headings only; do
         // not build a second corpus-sized line/content map. Artifact files are
         // per book, so a single-book cache covers consecutive local citations.
         val localHeadingSql = if (lineContentSplit) {
-            "SELECT l.id, l.lineIndex, lc.content FROM line l JOIN line_content lc ON lc.id = l.id " +
+            "SELECT l.id, l.lineIndex, lc.content, l.heRef FROM line l JOIN line_content lc ON lc.id = l.id " +
                 "WHERE l.bookId = ? ORDER BY l.lineIndex"
         } else {
-            "SELECT l.id, l.lineIndex, l.content FROM line l WHERE l.bookId = ? ORDER BY l.lineIndex"
+            "SELECT l.id, l.lineIndex, l.content, l.heRef FROM line l WHERE l.bookId = ? ORDER BY l.lineIndex"
         }
-        data class LocalHeadingScope(val firstLineId: Long, val lastLineId: Long)
-        data class PendingHeading(val level: Int, val lineId: Long, val contentHash: String)
+        // Each end carries its own line identity: heading lines need not be sidecar lines.
+        data class LocalHeadingScope(
+            val firstLineId: Long,
+            val firstMeta: TargetLineMeta,
+            val lastLineId: Long,
+            val lastMeta: TargetLineMeta,
+        )
+        data class PendingHeading(val level: Int, val lineId: Long, val meta: TargetLineMeta, val contentHash: String)
         var cachedHeadingBookId = Long.MIN_VALUE
         var cachedHeadingScopes: Map<String, LocalHeadingScope?> = emptyMap()
         fun localHeadingScope(bookId: Long, contentHash: String): LocalHeadingScope? {
@@ -313,18 +341,20 @@ fun main(args: Array<String>) = runBlocking {
                 val byHash = HashMap<String, LocalHeadingScope?>()
                 val openHeadings = ArrayList<PendingHeading>()
                 var previousLineId: Long? = null
-                fun closeHeading(lastLineId: Long) {
+                var previousMeta: TargetLineMeta? = null
+                fun closeHeading(lastLineId: Long, lastMeta: TargetLineMeta) {
                     val heading = openHeadings.removeAt(openHeadings.lastIndex)
                     // A repeated heading hash is ambiguous, even if one
                     // occurrence happens to be in the requested direction.
                     byHash[heading.contentHash] = if (byHash.containsKey(heading.contentHash)) null else
-                        LocalHeadingScope(heading.lineId, lastLineId)
+                        LocalHeadingScope(heading.lineId, heading.meta, lastLineId, lastMeta)
                 }
                 sourceLineDb.prepareStatement(localHeadingSql).use { statement ->
                     statement.setLong(1, bookId)
                     statement.executeQuery().use { result ->
                         while (result.next()) {
                             val id = result.getLong(1)
+                            val meta = TargetLineMeta(bookId, result.getInt(2), result.getString(4))
                             val stored = result.getString(3).orEmpty()
                             if (localHeadingLevel(stored) != null) {
                                 val content = if (hasLineNotes) {
@@ -333,16 +363,17 @@ fun main(args: Array<String>) = runBlocking {
                                 val level = content?.let(::localHeadingLevel)
                                 if (content != null && level != null) {
                                     while (openHeadings.lastOrNull()?.let { it.level >= level } == true) {
-                                        closeHeading(checkNotNull(previousLineId))
+                                        closeHeading(checkNotNull(previousLineId), checkNotNull(previousMeta))
                                     }
-                                    openHeadings.add(PendingHeading(level, id, linkerContentHash(content)))
+                                    openHeadings.add(PendingHeading(level, id, meta, linkerContentHash(content)))
                                 }
                             }
                             previousLineId = id
+                            previousMeta = meta
                         }
                     }
                 }
-                previousLineId?.let { last -> while (openHeadings.isNotEmpty()) closeHeading(last) }
+                previousLineId?.let { last -> while (openHeadings.isNotEmpty()) closeHeading(last, checkNotNull(previousMeta)) }
                 cachedHeadingBookId = bookId
                 cachedHeadingScopes = byHash
             }
@@ -406,8 +437,8 @@ fun main(args: Array<String>) = runBlocking {
             } else null
             val tgtLineId = if (localTarget != null) {
                 localScope?.firstLineId
-            } else tgtEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
-            val tgtMeta = tgtLineId?.let { lineMeta[it] }
+            } else tgtEntry?.let { lineIdOf(it.path, it.lineIndex) }
+            val tgtMeta = if (localTarget != null) localScope?.firstMeta else tgtLineId?.let { lineMeta[it] }
             if (tgtLineId == null || tgtMeta == null) { if (countFailures) unresolvedTarget++; return null }
             if (localTarget != null) {
                 val inDirection = when (rec.relative_direction) {
@@ -433,8 +464,9 @@ fun main(args: Array<String>) = runBlocking {
             val endEntry = target?.last
             val endLineId = if (localScope != null) {
                 localScope.lastLineId.takeIf { it != tgtLineId }
-            } else endEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
-            val endMeta = endLineId?.let { lineMeta[it] }
+            } else endEntry?.let { lineIdOf(it.path, it.lineIndex) }
+            val endMeta = if (localScope != null) localScope.lastMeta.takeIf { endLineId != null }
+                else endLineId?.let { lineMeta[it] }
             if (localScope != null && endLineId != null &&
                 (endMeta == null || endMeta.bookId != srcBookId || endMeta.lineIndex < tgtMeta.lineIndex)) {
                 if (countFailures) targetIdentityMismatch++
@@ -467,7 +499,7 @@ fun main(args: Array<String>) = runBlocking {
             val line = sourceLineFor(bookId, rec.line_index) ?: return false
             if (isHeadingContent(line.content) ||
                 (rec.context_ref != null && rec.context_ref != line.contextRef)) return false
-            val shift = linkerOffsetShift(key.first, line.content, rec.source_hash, key.second, line.contextRef)
+            val shift = sourceOffsetShift(line, key.first, key.second, rec.source_hash)
                 ?: return false
             val start = rec.start.toLong() + shift
             val end = rec.end.toLong() + shift
@@ -481,6 +513,14 @@ fun main(args: Array<String>) = runBlocking {
         // Unary + on the book predicate prevents SQLite choosing that index before ANALYZE.
         // Include coverage on either side: an interior paragraph is not a new, unique citation.
         val linkedLinesStatement = sourceLineDb.prepareStatement(LINKED_VERSE_EVIDENCE_SQL)
+        // Evidence lines come from the DB, not the sidecar: read any line the sparse map lacks.
+        val anyLineStatement = sourceLineDb.prepareStatement("SELECT bookId, lineIndex, heRef FROM line WHERE id = ?")
+        fun anyLineMeta(id: Long): TargetLineMeta? = lineMeta[id] ?: run {
+            anyLineStatement.setLong(1, id)
+            anyLineStatement.executeQuery().use { rs ->
+                if (rs.next()) TargetLineMeta(rs.getLong(1), rs.getInt(2), rs.getString(3)) else null
+            }
+        }
         data class LinkedBibleLine(
             val lineId: Long,
             val endLineId: Long?,
@@ -562,7 +602,7 @@ fun main(args: Array<String>) = runBlocking {
             if (evidence.none { it.exactCitationAnchor && !it.rangedSource && it.endLineId == null }) return null
             if (chapterCitationsOnLine(rec, citation.bibleTitle to citation.chapter) != 1) return null
             fun verifiedBibleLine(entry: RefEntry): Long? {
-                val lineId = lineIdByRefKey[entry.path to entry.lineIndex] ?: return null
+                val lineId = lineIdOf(entry.path, entry.lineIndex) ?: return null
                 val meta = lineMeta[lineId] ?: return null
                 return lineId.takeIf {
                     targetIdentityMatches(entry, meta.bookId, meta.lineIndex, meta.heRef, bibleBookId)
@@ -584,9 +624,9 @@ fun main(args: Array<String>) = runBlocking {
             var hasExactCitationAnchor = false
             val verses = buildList<Int?> {
                 for (linked in evidence) {
-                    val start = lineMeta[linked.lineId] ?: return null
+                    val start = anyLineMeta(linked.lineId) ?: return null
                     if (start.bookId != bibleBookId) return null
-                    val end = linked.endLineId?.let { lineMeta[it] ?: return null } ?: start
+                    val end = linked.endLineId?.let { anyLineMeta(it) ?: return null } ?: start
                     if (end.bookId != bibleBookId || end.lineIndex < start.lineIndex ||
                         (linked.endLineIndex != null && end.lineIndex != linked.endLineIndex)) return null
                     // Compare the full extent: a range starting in the previous chapter can
@@ -677,7 +717,7 @@ fun main(args: Array<String>) = runBlocking {
 
         val correctionTurRefsByLine by lazy {
             allRefs.asSequence().filter { stableBookKeyByPath[it.path] == ("Sefaria" to "טור") }
-                .groupBy { lineIdByRefKey[it.path to it.lineIndex] }
+                .groupBy { lineIdOf(it.path, it.lineIndex) }
         }
         fun deterministicTurScopes(location: CorrectionSourceLocation): List<CorrectionTargetScope> {
             if (location.bookKey != ArtifactBookKey("Sefaria", "טור") || turBookId == null) return emptyList()
@@ -692,7 +732,7 @@ fun main(args: Array<String>) = runBlocking {
             return turSeifTargets(entry.ref, source.content).mapNotNull { marker ->
                 val target = refsByCanonical[canonicalCitation(marker.ref)].orEmpty()
                     .distinctBy { it.path to it.lineIndex }.singleOrNull() ?: return@mapNotNull null
-                val id = lineIdByRefKey[target.path to target.lineIndex] ?: return@mapNotNull null
+                val id = lineIdOf(target.path, target.lineIndex) ?: return@mapNotNull null
                 val meta = lineMeta[id] ?: return@mapNotNull null
                 val expectedBook = stableBookKeyByPath[target.path]?.let { bookIdByKey[it] }
                 if (id == source.id || !targetIdentityMatches(target, meta.bookId, meta.lineIndex, meta.heRef, expectedBook)) null
@@ -715,7 +755,7 @@ fun main(args: Array<String>) = runBlocking {
                 if (!correctionSourceEligible(rec, requireSourceHash = false)) null else {
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
                     val line = sourceLineFor(bookIdByKey.getValue(sourceKey), rec.line_index)!!
-                    val shift = linkerOffsetShift(sourceKey.first, line.content, rec.source_hash, sourceKey.second, line.contextRef)!!
+                    val shift = sourceOffsetShift(line, sourceKey.first, sourceKey.second, rec.source_hash)!!
                     countVisibleChars(line.content, rec.start + shift)
                 }
             },
@@ -801,9 +841,8 @@ fun main(args: Array<String>) = runBlocking {
                     if (isHeadingContent(content)) { headingSource++; continue }
                     // The offsets index the text the linker was handed (LinkerInputView), not
                     // necessarily the stored line; the hash says which of the two it was.
-                    val shift = linkerOffsetShift(
-                        rec.book_key.source_name, content, rec.source_hash,
-                        rec.book_key.canonical_he_title, srcLine.contextRef,
+                    val shift = sourceOffsetShift(
+                        srcLine, rec.book_key.source_name, rec.book_key.canonical_he_title, rec.source_hash,
                     )
                     if (shift == null) { staleSource++; continue }
                     if (rec.context_ref != null && srcLine.contextRef != rec.context_ref) { staleContext++; continue }
@@ -914,7 +953,7 @@ fun main(args: Array<String>) = runBlocking {
         if (turBookId != null) {
             val turRefsByLine = allRefs.asSequence()
                 .filter { stableBookKeyByPath[it.path] == turBookKey }
-                .groupBy { lineIdByRefKey[it.path to it.lineIndex] }
+                .groupBy { lineIdOf(it.path, it.lineIndex) }
             for ((sourceId, sourceRefs) in turRefsByLine) {
                 // A source line must have one semantic address. Never pick the first
                 // of two conflicting sidecar addresses and silently change its siman.
@@ -935,7 +974,7 @@ fun main(args: Array<String>) = runBlocking {
                     // a structural marker cannot widen to a chapter/range fallback.
                     val targetEntry = refsByCanonical[canonicalCitation(marker.ref)].orEmpty()
                         .distinctBy { it.path to it.lineIndex }.singleOrNull()
-                    val targetId = targetEntry?.let { lineIdByRefKey[it.path to it.lineIndex] }
+                    val targetId = targetEntry?.let { lineIdOf(it.path, it.lineIndex) }
                     val targetMeta = targetId?.let { lineMeta[it] }
                     val expectedBook = targetEntry?.let { stableBookKeyByPath[it.path] }?.let { bookIdByKey[it] }
                     if (targetEntry == null || targetId == null || targetMeta == null ||
@@ -1384,6 +1423,61 @@ private val headingContentRegex = Regex(
 
 internal fun isHeadingContent(content: String): Boolean =
     headingContentRegex.containsMatchIn(content)
+
+internal data class TargetLineMeta(val bookId: Long, val lineIndex: Int, val heRef: String?)
+
+/** The DB identity of exactly the sidecar's lines, in primitive arrays sorted by line id. */
+internal class SidecarLineMeta private constructor(
+    private val ids: LongArray,
+    private val bookIds: LongArray,
+    private val lineIndexes: IntArray,
+    private val heRefs: Array<String?>,
+    private val present: BooleanArray,
+) {
+    val size: Int = present.count { it }
+
+    operator fun get(id: Long): TargetLineMeta? {
+        val slot = ids.binarySearch(id)
+        return if (slot >= 0 && present[slot]) TargetLineMeta(bookIds[slot], lineIndexes[slot], heRefs[slot]) else null
+    }
+
+    fun interface LineRow {
+        fun visit(id: Long, bookId: Long, lineIndex: Int, heRef: String?)
+    }
+
+    companion object {
+        /** [scan] streams every DB line; rows outside the sidecar are dropped. */
+        fun load(refs: List<RefEntry>, lineIdOf: (String, Int) -> Long?, scan: (LineRow) -> Unit): SidecarLineMeta {
+            val all = LongArray(refs.size)
+            var n = 0
+            for (ref in refs) lineIdOf(ref.path, ref.lineIndex)?.let { all[n++] = it }
+            all.sort(0, n)
+            var unique = 0
+            for (i in 0 until n) if (unique == 0 || all[i] != all[unique - 1]) all[unique++] = all[i]
+            val ids = all.copyOf(unique)
+            // The DB heRef usually equals the sidecar's: keep that one String instead of a copy.
+            val sidecarHeRefs = arrayOfNulls<String>(unique)
+            for (ref in refs) {
+                val slot = ids.binarySearch(lineIdOf(ref.path, ref.lineIndex) ?: continue)
+                if (sidecarHeRefs[slot] == null) sidecarHeRefs[slot] = ref.heRef
+            }
+            val bookIds = LongArray(unique)
+            val lineIndexes = IntArray(unique)
+            val heRefs = arrayOfNulls<String>(unique)
+            val present = BooleanArray(unique)
+            scan { id, bookId, lineIndex, heRef ->
+                val slot = ids.binarySearch(id)
+                if (slot >= 0) {
+                    bookIds[slot] = bookId
+                    lineIndexes[slot] = lineIndex
+                    heRefs[slot] = if (heRef != null && heRef == sidecarHeRefs[slot]) sidecarHeRefs[slot] else heRef
+                    present[slot] = true
+                }
+            }
+            return SidecarLineMeta(ids, bookIds, lineIndexes, heRefs, present)
+        }
+    }
+}
 
 internal fun targetIdentityMatches(
     entry: RefEntry,

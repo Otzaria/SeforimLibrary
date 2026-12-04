@@ -99,6 +99,16 @@ class LinkerLinkedVerseNarrowingTest {
     }
 
     @Test
+    fun evidenceOnABibleLineOutsideTheSidecarIsReadFromTheDb() {
+        // A heading-like Genesis line beyond the chapter, absent from the sidecar: outside evidence, not a veto.
+        Fixture("Genesis 16", listOf(SefariaLink(16 to 14))).use { fixture ->
+            fixture.addOffSidecarBibleEvidence(lineIndex = 40)
+            assertNull(fixture.run())
+            assertEquals(listOf(Hit(1, index(16, 14), ranAnchor.first, ranAnchor.second, null)), fixture.hits())
+        }
+    }
+
+    @Test
     fun twoLinksToTheSameVerseStillNameOneVerse() {
         Fixture("Genesis 16", listOf(SefariaLink(16 to 14), SefariaLink(16 to 14, bibleIsSource = false))).use { fixture ->
             assertNull(fixture.run())
@@ -435,6 +445,14 @@ class LinkerLinkedVerseNarrowingTest {
                     statement.executeQuery(sql).use { result -> buildList { while (result.next()) add(row(result)) } }
                 }
             }
+
+        fun addOffSidecarBibleEvidence(lineIndex: Int) {
+            val otherTypeId = scalar("SELECT id FROM connection_type WHERE name = 'OTHER'")
+            val line = lineId(1, lineIndex)
+            execute("INSERT INTO line(id, bookId, lineIndex, content, heRef) VALUES ($line, 1, $lineIndex, 'כותרת', NULL)")
+            execute("INSERT INTO link(id, sourceBookId, targetBookId, sourceLineId, targetLineId, targetLineIndex, " +
+                "targetBookOrderIndex, connectionTypeId) VALUES (900, 1, 3, $line, $ranLineId, 5, 0, $otherTypeId)")
+        }
 
         fun editArtifacts(transform: (String) -> String) {
             val path = artifacts.resolve("ran.jsonl")

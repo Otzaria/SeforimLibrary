@@ -60,7 +60,7 @@ fun main(args: Array<String>) = runBlocking {
     }
 
     val jdbcUrl = if (useMemoryDb) "jdbc:sqlite::memory:" else "jdbc:sqlite:$dbPath"
-    val driver = JdbcSqliteDriver(url = jdbcUrl)
+    val driver = if (useMemoryDb) JdbcSqliteDriver(url = jdbcUrl) else SingleConnectionSqliteDriver(jdbcUrl)
     // Must run before any table is created so the DB is born with 16 KiB pages.
     // For the in-memory path, VACUUM INTO carries this page size to the on-disk file.
     driver.execute(null, SEFORIM_DB_PAGE_SIZE_PRAGMA, 0)
@@ -106,12 +106,21 @@ fun main(args: Array<String>) = runBlocking {
         // fresh metrics report next to a missing/stale DB.
         File(persistedDbPath).absoluteFile.parentFile?.mkdirs()
 
+        // The Otzaria library the pipeline appends next (-PsourceDir): check ForDB against it first.
+        val otzariaSourceDir = System.getProperty("sourceDir")?.takeIf { it.isNotBlank() }
         val importer = SefariaDirectImporter(
             exportRoot = exportRoot,
             repository = repository,
             allocator = allocator,
             buildVersion = buildVersion,
-            logger = Logger.withTag("SefariaDirect")
+            logger = Logger.withTag("SefariaDirect"),
+            beforeWrites = { categoryPaths ->
+                if (otzariaSourceDir == null) {
+                    logger.i { "No -PsourceDir: ForDB early check skipped" }
+                } else {
+                    ForDbEarlyCheck.run(categoryPaths, Paths.get(otzariaSourceDir).resolve("אוצריא"), Logger.withTag("ForDbEarlyCheck"))
+                }
+            },
         )
         importer.import()
 

@@ -30,6 +30,7 @@ kotlin {
             implementation(libs.jsoup)
             implementation(libs.zstd)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.jackson.core)
         }
 
         jvmTest.dependencies {
@@ -54,6 +55,8 @@ val patchPipelineMainClass = "io.github.kdroidfilter.seforimlibrary.common.patch
 // The fan writes a schema barrier (writeSchemaBarrier) instead of a delta for an
 // anchor no delta can leave, on the same classpath and JVM args.
 val schemaBarrierMainClass = "io.github.kdroidfilter.seforimlibrary.common.patch.SchemaBarrierCliKt"
+// The fan hashes its target once with this and hands every anchor -DtargetReport.
+val targetHashReportMainClass = "io.github.kdroidfilter.seforimlibrary.common.patch.TargetHashReportCliKt"
 // --enable-native-access: the fan runs this CLI through `java` directly (see
 // the launcher below), so it never passes through the root build's JavaExec
 // argument provider; without the flag every fan fork re-prints JDK 25's
@@ -107,7 +110,7 @@ tasks.register<JavaExec>("producePatchAndVerify") {
     listOf(
         "releaseMeta", "fullBundleUrl", "fullBundleSha", "fullBundleSize",
         "manifestBaseUrl", "fromSchemaVersion", "toSchemaVersion",
-        "catalogPb", "zstdLevel", "maxDeltaUncompressedRatio",
+        "catalogPb", "zstdLevel", "maxDeltaUncompressedRatio", "targetReport",
     ).forEach { key ->
         project.findProperty(key)?.let { systemProperty(key, it as String) }
     }
@@ -154,12 +157,14 @@ tasks.register("patchPipelineLauncher") {
     dependsOn("jvmJar")
     val launcherMainClass = patchPipelineMainClass
     val launcherBarrierMainClass = schemaBarrierMainClass
+    val launcherTargetReportMainClass = targetHashReportMainClass
     val launcherJvmArgs = patchPipelineJvmArgs
     val launcherClasspath = patchPipelineClasspath()
     val launcherJavaVersion = libs.versions.jvmToolchain.get()
     val specFile = layout.buildDirectory.file("patch-pipeline-launcher.properties")
     inputs.property("mainClass", launcherMainClass)
     inputs.property("barrierMainClass", launcherBarrierMainClass)
+    inputs.property("targetReportMainClass", launcherTargetReportMainClass)
     inputs.property("jvmArgs", launcherJvmArgs)
     inputs.property("javaVersion", launcherJavaVersion)
     inputs.files(launcherClasspath)
@@ -172,6 +177,7 @@ tasks.register("patchPipelineLauncher") {
                 "jvmArgs=${launcherJvmArgs.joinToString(" ")}\n" +
                 "javaVersion=$launcherJavaVersion\n" +
                 "barrierMainClass=$launcherBarrierMainClass\n" +
+                "targetReportMainClass=$launcherTargetReportMainClass\n" +
                 "classpath=${launcherClasspath.asPath}\n",
         )
     }
@@ -222,7 +228,7 @@ tasks.register<JavaExec>("compressLineContent") {
         ?: System.getenv("SEFORIM_DB")
         ?: rootProject.layout.buildDirectory.file("seforim.db").get().asFile.absolutePath
     systemProperty("dbPath", dbPath)
-    listOf("chunkRows", "threads").forEach { key ->
+    listOf("chunkRows", "threads", "attestDir", "reuseDb").forEach { key ->
         project.findProperty(key)?.let { systemProperty(key, it as String) }
     }
     jvmArgs = listOf("-Xmx2g")

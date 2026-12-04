@@ -40,7 +40,7 @@ kotlin {
     }
 }
 
-// Download latest Acronymizer DB into build/acronymizer/acronymizer.db
+// Download the latest (or the -Pacronymizer* pinned) Acronymizer DB into build/acronymizer/acronymizer.db
 tasks.register<JavaExec>("downloadAcronymizer") {
     group = "application"
     description = "Download latest SeforimAcronymizer .db (used to populate book acronyms) into build/acronymizer/acronymizer.db"
@@ -50,6 +50,10 @@ tasks.register<JavaExec>("downloadAcronymizer") {
     classpath = files(tasks.named("jvmJar")) + configurations.getByName("jvmRuntimeClasspath")
 
     jvmArgs = listOf("-Xmx512m")
+    // -PacronymizerTag/-PacronymizerAsset/-PacronymizerSha256 (all or none): a release resolved once per run.
+    listOf("acronymizerTag", "acronymizerAsset", "acronymizerSha256").forEach { key ->
+        project.findProperty(key)?.let { systemProperty(key, it.toString()) }
+    }
 }
 
 // Alias: clearer name for the Acronymizer DB download task

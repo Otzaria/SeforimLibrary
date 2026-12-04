@@ -51,9 +51,11 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
         // A verse without its override list cannot honour the profane entries.
         if (nonHvyh && !(verse != null && overrides == null)) {
             val words = line.words
-            for (i in words.indices) nikudRules(words, i, elScope, candidates, ::drop)
-            collocations(words, candidates, ::drop)
-            if (prayerBook) prayerPhrases(words, candidates, ::drop)
+            // Built once per line, on first use.
+            val context = lazy(LazyThreadSafetyMode.NONE) { WordContext(words) }
+            for (i in words.indices) nikudRules(words, context, i, elScope, candidates, ::drop)
+            collocations(words, context, candidates, ::drop)
+            if (prayerBook) prayerPhrases(words, context, candidates, ::drop)
             if (verse != null && overrides != null) {
                 for (kind in overrides.sacredKinds(verse)) {
                     for (word in words) {
@@ -89,6 +91,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
 
     private fun nikudRules(
         words: List<Word>,
+        context: Lazy<WordContext>,
         i: Int,
         elScope: Boolean,
         out: MutableList<Candidate>,
@@ -117,7 +120,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
                 drop(kind, DivineSource.NIKUD_RULE, "outside-scope")
                 return
             }
-            val guard = profaneContext(words, i, kind)
+            val guard = profaneContext(words, context, i, kind)
             if (guard != null) {
                 drop(kind, DivineSource.NIKUD_RULE, guard)
             } else {
@@ -170,13 +173,14 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
 
     private fun collocations(
         words: List<Word>,
+        context: Lazy<WordContext>,
         out: MutableList<Candidate>,
         drop: (DivineKind, DivineSource, String) -> Unit,
     ) {
         fun usable(j: Int) = j in words.indices && !words[j].glued && !words[j].hasPresentation
         fun joined(j: Int) = usable(j) && words[j].softBefore
         fun add(body: List<WordLetter>, kind: DivineKind, at: Int) {
-            val guard = if (kind in GUARDED) profaneContext(words, at, kind) else null
+            val guard = if (kind in GUARDED) profaneContext(words, context, at, kind) else null
             if (guard != null) drop(kind, DivineSource.COLLOCATION, guard)
             else out += Candidate(body.first().start, body.last().end, kind, DivineSource.COLLOCATION)
         }
@@ -186,7 +190,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
             val w = words[i]
 
             // Anchor (יהוה, ה', יי) + אלהי… [+ צבאות], or anchor + צבאות.
-            if (isAnchor(words, i) && joined(i + 1)) {
+            if (isAnchor(words, context, i) && joined(i + 1)) {
                 val elohim = elohimBody(words[i + 1], allowVav = true)
                 if (elohim != null) {
                     add(elohim, DivineKind.ELOHIM, i + 1)
@@ -201,18 +205,17 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
             // never ביה/ליה + ה' (Aramaic "in/to him": דכתב ביה ה', מהדרו ליה ה').
             yahBody(w)?.let { yah ->
                 if (w.hasVowels) return@let
-                val context = WordContext(words)
-                val prev = context.skeleton(i, -1)
+                val prev = context.value.skeleton(i, -1)
                 val next = if (joined(i + 1)) words[i + 1].skeleton else null
                 val proven = when (w.skeleton) {
                     // יה ה' צבאות, עזי וזמרת יה ה' (Isa 12:2); שם יה / בשם יה.
-                    "יה" -> (joined(i + 1) && isAnchor(words, i + 1)) ||
+                    "יה" -> (joined(i + 1) && isAnchor(words, context, i + 1)) ||
                         (w.softBefore && prev in YAH_SHEM_WORDS) ||
                         // לשכן יה אלהים (Ps 68:19).
                         (next == "אלהים" && w.softBefore && prev in YAH_SHOCHEN_WORDS)
                     // כי ביה ה' צור עולמים (Isa 26:4).
                     "ביה" -> w.softBefore && prev == "כי" &&
-                        (next in YAH_AFTER_KI_BEYAH || (joined(i + 1) && isAnchor(words, i + 1)))
+                        (next in YAH_AFTER_KI_BEYAH || (joined(i + 1) && isAnchor(words, context, i + 1)))
                     else -> false
                 }
                 // סימן יה ה', יד יה ה': the numeral fifteen.
@@ -252,7 +255,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
                     val prefix = w.letters.size - el.size
                     val proven = prefix <= 1 && (
                         w.hasVowels || next.hasVowels || prefix == 1 || !w.softBefore ||
-                            (WordContext(words).skeleton(i, -1) in setOf("אני", "ואני", "אנכי", "שם", "בשם", "ושם"))
+                            (context.value.skeleton(i, -1) in setOf("אני", "ואני", "אנכי", "שם", "בשם", "ושם"))
                         )
                     if (proven) {
                         add(el, DivineKind.EL, i)
@@ -263,7 +266,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
                 } else if (next.skeleton == "עליון") {
                     val prefix = w.letters.size - el.size
                     val unvocalizedProof = (prefix == 1 && w.letters[0].ch == 'ל') ||
-                        (WordContext(words).skeleton(i, -1) in setOf("ברוך", "וברוך", "כהן")) ||
+                        (context.value.skeleton(i, -1) in setOf("ברוך", "וברוך", "כהן")) ||
                         (joined(i + 2) && words[i + 2].skeleton in setOf("קנה", "קונה"))
                     if (w.hasVowels || unvocalizedProof) add(el, DivineKind.EL, i)
                     else drop(DivineKind.EL, DivineSource.COLLOCATION, "el-elyon-unproven")
@@ -310,14 +313,14 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
         return null
     }
 
-    private fun isAnchor(words: List<Word>, i: Int): Boolean {
+    private fun isAnchor(words: List<Word>, context: Lazy<WordContext>, i: Int): Boolean {
         val word = words[i]
         for (k in prefixLengths(word, PREFIXES)) {
             val rest = skeletonOf(word.letters.subList(k, word.letters.size))
             if (rest !in ANCHORS) continue
             if (rest.startsWith('ה') && i > 0) {
                 // ה' after a reference word or another numeral is the number five.
-                val prev = WordContext(words).skeleton(i, -1) ?: return true
+                val prev = context.value.skeleton(i, -1) ?: return true
                 if (isNumeralLike(prev) || inWithPrefix(prev, REFERENCE_WORDS, "ובלמ", 2)) return false
             }
             return true
@@ -364,6 +367,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
     /** Whitelisted prayer-book phrases ([PRAYER_EL_PHRASES], [PRAYER_ELOAH_PHRASES]). */
     private fun prayerPhrases(
         words: List<Word>,
+        context: Lazy<WordContext>,
         out: MutableList<Candidate>,
         drop: (DivineKind, DivineSource, String) -> Unit,
     ) {
@@ -385,7 +389,7 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
                         else -> skeletonOf(body) == "אלוה" || isEloah(body)
                     }
                     if (!shapeOk) { drop(kind, DivineSource.COLLOCATION, "prayer-phrase-vocalization"); continue }
-                    val guard = profaneContext(words, i + phrase.nameIndex, kind)
+                    val guard = profaneContext(words, context, i + phrase.nameIndex, kind)
                     if (guard != null) drop(kind, DivineSource.COLLOCATION, guard)
                     else out += Candidate(body.first().start, body.last().end, kind, DivineSource.COLLOCATION)
                 }
@@ -425,8 +429,8 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
     // ── Guards ───────────────────────────────────────────────────────────────
 
     /** Why the context makes this occurrence profane or doubtful, or null when it does not. */
-    private fun profaneContext(words: List<Word>, i: Int, kind: DivineKind): String? {
-        val context = WordContext(words)
+    private fun profaneContext(words: List<Word>, lazyContext: Lazy<WordContext>, i: Int, kind: DivineKind): String? {
+        val context = lazyContext.value
         val next = context.skeleton(i, 1)
         val prev = context.skeleton(i, -1)
         if (next != null && next in NEXT_PROFANE) return "next-other-god"
@@ -625,8 +629,6 @@ internal class DivineNameDetector(private val overrides: DivineNameOverrides?) {
             }
             return true
         }
-
-        private fun skeletonOf(letters: List<WordLetter>): String = letters.joinToString("") { it.ch.toString() }
 
         /** Prefix lengths 0..3 whose letters all come from [allowed], always leaving a body. */
         private fun prefixLengths(word: Word, allowed: Set<Char>): List<Int> {

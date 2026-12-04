@@ -98,7 +98,9 @@ class ManualGenerateReleaseWorkflowContractTest {
         assertTrue(workflow.contains("fordb_tag:"), "ForDB immutable tag must be a required input")
         assertTrue(workflow.contains("gh release download \"\$FORDB_TAG\" -R otzaria/otzaria-library"))
         assertTrue(workflow.contains("[[ \"\${FORDB_TAG#fordb-sha256-}\" == \"\$FORDB_ARCHIVE_SHA\" ]]"))
-        assertTrue(workflow.contains("echo \"\$FORDB_ARCHIVE_SHA  \$FORDB_ARCHIVE\" | sha256sum -c -"))
+        // Served by the digest-keyed input cache or downloaded; either way checked against the pin.
+        assertTrue(workflow.contains("cached_input \"\$FORDB_ARCHIVE_SHA\" \"\$FORDB_ARCHIVE\" fetch_fordb_archive"))
+        assertTrue(workflow.contains("echo \"\$1  \$2\" | sha256sum -c -"))
         // The one verified archive is handed to every ForDB post-process JVM. The
         // digest reaches the command line via env only (never a raw ${{ inputs }}
         // interpolation inside a run body — script-injection hardening).

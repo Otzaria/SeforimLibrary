@@ -23,7 +23,7 @@ import java.sql.Connection
  *  6a. Install the patch's `stat1_snapshot`, when present, clear stale STAT4
  *      histograms, and reload planner statistics on the applying connection.
  *  7. Verify the FK violation count did not grow.
- *  8. (Optional) verify logical content hash.
+ *  8. (Optional) verify logical content hash, and the per-table hashes when given.
  *  9. COMMIT.
  */
 class PatchApplier(
@@ -34,6 +34,8 @@ class PatchApplier(
         val migrationsApplied: Int,
         val upsertCounts: Map<String, Int>,
         val deleteCounts: Map<String, Int>,
+        /** The pre-commit report the expected hashes were checked against; null when none was expected. */
+        val verifiedReport: LogicalContentHasher.Report? = null,
     )
 
     fun apply(
@@ -41,7 +43,11 @@ class PatchApplier(
         patchDb: Path,
         expectedToContentHash: String? = null,
         expectedToSchemaVersion: Int? = null,
+        expectedToTableContentHashes: Map<String, String>? = null,
     ): Result {
+        require(expectedToTableContentHashes == null || expectedToContentHash != null) {
+            "expectedToTableContentHashes requires expectedToContentHash"
+        }
         val wasAutoCommit = conn.autoCommit
         conn.autoCommit = false
         try {
@@ -61,22 +67,33 @@ class PatchApplier(
                 logger.w { "DB carries $preFkCount pre-existing FK violations — tolerated, not introduced by this patch." }
             }
 
-            if (expectedToContentHash != null) {
+            val verifiedReport = if (expectedToContentHash != null) {
                 val schemaVersion = expectedToSchemaVersion
                     ?: error("expectedToSchemaVersion is required with expectedToContentHash")
-                val actual = LogicalContentHasher.forSchemaVersion(schemaVersion).compute(conn)
+                val report = LogicalContentHasher.forSchemaVersion(schemaVersion).computeReport(conn)
+                val actual = report.wholeHash
                 if (actual != expectedToContentHash) {
                     throw IllegalStateException(
                         "Logical content hash after apply ($actual) does not match expected ($expectedToContentHash)",
                     )
                 }
+                if (expectedToTableContentHashes != null) {
+                    val divergent = (expectedToTableContentHashes.keys + report.tableHashes.keys)
+                        .filter { expectedToTableContentHashes[it] != report.tableHashes[it] }
+                    check(divergent.isEmpty()) {
+                        "Per-table logical hashes after apply diverge for ${divergent.joinToString(", ")}"
+                    }
+                }
+                report
+            } else {
+                null
             }
 
             conn.commit()
             conn.autoCommit = true
             detach(conn)
             logger.i { "Patch applied — migrations=$migrations, upserts=$upserts, deletes=$deletes" }
-            return Result(migrations, upserts, deletes)
+            return Result(migrations, upserts, deletes, verifiedReport)
         } catch (t: Throwable) {
             runCatching { conn.rollback() }
             runCatching { detach(conn) }

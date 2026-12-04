@@ -144,6 +144,9 @@ jobs:
       source_links_tree_sha256: ${{ steps.lookup.outputs.source_links_tree_sha256 }}
       packaged_links_tree_sha256: ${{ steps.lookup.outputs.packaged_links_tree_sha256 }}
       assets_json: ${{ steps.lookup.outputs.assets_json }}
+      acronymizer_tag: ${{ steps.acronymizer.outputs.tag }}
+      acronymizer_asset: ${{ steps.acronymizer.outputs.asset }}
+      acronymizer_sha256: ${{ steps.acronymizer.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -192,7 +195,11 @@ jobs:
             test_prefetch_patch_anchors \
             test_split_full_db \
             test_merge_private_books \
-            test_validate_linker_corrections_report; do
+            test_validate_linker_corrections_report \
+            test_release_asset_ownership \
+            test_step_metrics \
+            test_input_cache \
+            test_release_checkpoint; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -261,10 +268,34 @@ jobs:
             [[ "$SAGA_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             [[ "$SAGA_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           fi
+      # Acronyms follow the latest SeforimAcronymizer on purpose, resolved once per run
+      # (re-run failed jobs keeps these outputs); part of the reuse identity.
+      - name: Resolve this run's acronymizer release
+        id: acronymizer
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api repos/Otzaria/SeforimAcronymizer/releases/latest > "$RUNNER_TEMP/acronymizer-latest.json"
+          IFS=$'\t' read -r TAG ASSET SHA < <(jq -er '
+            select(.draft == false and .prerelease == false) |
+            [.assets[] | select(.name | endswith(".db"))] as $dbs |
+            select(($dbs | length) == 1 and $dbs[0].size > 0) |
+            [.tag_name, $dbs[0].name, ($dbs[0].digest // "" | ltrimstr("sha256:"))] | @tsv
+          ' "$RUNNER_TEMP/acronymizer-latest.json") || {
+            echo "::error::the latest Otzaria/SeforimAcronymizer release is not a published release with exactly one non-empty .db asset"; exit 1; }
+          [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || { echo "::error::invalid acronymizer tag '$TAG'"; exit 1; }
+          [[ "$ASSET" =~ ^[A-Za-z0-9._-]{1,100}\.db$ ]] || { echo "::error::invalid acronymizer asset '$ASSET'"; exit 1; }
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::acronymizer $TAG/$ASSET publishes no sha256 digest"; exit 1; }
+          { echo "tag=$TAG"; echo "asset=$ASSET"; echo "sha256=$SHA"; } >> "$GITHUB_OUTPUT"
+          echo "acronymizer for this run: $TAG/$ASSET sha256=$SHA"
       - name: Find and verify exact provenance
         id: lookup
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACRONYMIZER_TAG: ${{ steps.acronymizer.outputs.tag }}
+          ACRONYMIZER_ASSET: ${{ steps.acronymizer.outputs.asset }}
+          ACRONYMIZER_SHA256: ${{ steps.acronymizer.outputs.sha256 }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           SEFARIA_TAG: ${{ inputs.sefaria_tag }}
           SEFARIA_METADATA_SHA: ${{ inputs.sefaria_release_metadata_sha256 }}
@@ -287,6 +318,8 @@ jobs:
             PRIVATE_BOOKS=$(jq -cn --arg r "$PRIVATE_REPO" --arg t "$PRIVATE_TAG" --arg s "$PRIVATE_ASSET_SHA" \
               '{repo:$r, tag:$t, asset_sha256:$s}')
           fi
+          ACRONYMIZER=$(jq -cn --arg t "$ACRONYMIZER_TAG" --arg a "$ACRONYMIZER_ASSET" --arg s "$ACRONYMIZER_SHA256" \
+            '{tag:$t, asset:$a, sha256:$s}')
           mkdir -p "$RUNNER_TEMP/provenance-scan"
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add' > "$RUNNER_TEMP/releases.json"
           MATCHES=0
@@ -327,8 +360,8 @@ jobs:
               --arg ec "$EXPECTED_LINKS_COMMIT" --arg tc "$OTZARIA_TARGET_COMMIT" \
               --arg fd "$FORDB_ARCHIVE_SHA" --arg ft "$FORDB_TAG" \
               --arg phase2 "$PHASE2_IMPLEMENTATION_COMMIT" \
-              --argjson private "$PRIVATE_BOOKS" \
-              '(.private_books // null)==$private and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
+              --argjson private "$PRIVATE_BOOKS" --argjson acronymizer "$ACRONYMIZER" \
+              '(.private_books // null)==$private and .acronymizer==$acronymizer and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
                .sefaria_archive_sha256==$sa and .otzaria_tag==$ot and .otzaria_asset_sha256==$oa and
                .expected_links_commit==$ec and .otzaria_target_commit==$tc and
                .fordb_archive_sha256==$fd and .fordb_tag==$ft and
@@ -338,26 +371,14 @@ jobs:
               [[ "$tag" =~ ^v[1-9][0-9]*-[0-9]{14}$ ]]
               encoded_tag="$(jq -rn --arg value "$tag" '$value|@uri')"
               test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$encoded_tag" --jq .object.sha)" = "$SOURCE_COMMIT"
-              # GitHub exposes sha256 digests for uploaded release assets. Every
-              # payload declared by provenance must exist exactly once and match.
-              while IFS=$'\t' read -r name size sha; do
-                COUNT=$(jq --argjson id "$release_id" --arg name "$name" '[.[]|select(.id==$id)|.assets[]|select(.name==$name)]|length' "$RUNNER_TEMP/releases.json")
-                test "$COUNT" -eq 1
-                REMOTE_SIZE=$(jq -r --argjson id "$release_id" --arg name "$name" '.[]|select(.id==$id)|.assets[]|select(.name==$name)|.size' "$RUNNER_TEMP/releases.json")
-                REMOTE_DIGEST=$(jq -r --argjson id "$release_id" --arg name "$name" '.[]|select(.id==$id)|.assets[]|select(.name==$name)|.digest' "$RUNNER_TEMP/releases.json")
-                test "$REMOTE_SIZE" = "$size"
-                test "$REMOTE_DIGEST" = "sha256:$sha"
-              done < <(jq -r '.assets[]|[.name,(.size|tostring),.sha256]|@tsv' "$file")
+              # Every asset needs exactly one owner: this DB provenance, the announcement,
+              # or the index provenance (for this tag and this DB). Anything else fails.
+              python3 .github/scripts/verify_release_asset_ownership.py \
+                --repo "$GITHUB_REPOSITORY" --releases "$RUNNER_TEMP/releases.json" \
+                --release-id "$release_id" --provenance "$file" \
+                --work "$RUNNER_TEMP/provenance-scan/owned-$release_id"
               PROVENANCE_SIZE=$(stat -c %s "$file")
               PROVENANCE_SHA=$(sha256sum "$file" | cut -d' ' -f1)
-              REMOTE_PROVENANCE_SIZE=$(jq -r --argjson id "$release_id" '.[]|select(.id==$id)|.assets[]|select(.name=="build_provenance.json")|.size' "$RUNNER_TEMP/releases.json")
-              REMOTE_PROVENANCE_DIGEST=$(jq -r --argjson id "$release_id" '.[]|select(.id==$id)|.assets[]|select(.name=="build_provenance.json")|.digest' "$RUNNER_TEMP/releases.json")
-              test "$REMOTE_PROVENANCE_SIZE" = "$PROVENANCE_SIZE"
-              test "$REMOTE_PROVENANCE_DIGEST" = "sha256:$PROVENANCE_SHA"
-              # library-changes.md is attached after publishing, with the book-changes announcement.
-              REMOTE_ASSET_COUNT=$(jq --argjson id "$release_id" '.[]|select(.id==$id)|[.assets[]|select(.name!="library-changes.md")]|length' "$RUNNER_TEMP/releases.json")
-              EXPECTED_ASSET_COUNT=$(jq '.assets|length + 1' "$file")
-              test "$REMOTE_ASSET_COUNT" -eq "$EXPECTED_ASSET_COUNT"
               MATCHES=$((MATCHES+1))
               MATCH_TAG="$tag"
               MATCH_SHA="$PROVENANCE_SHA"
@@ -551,6 +572,10 @@ jobs:
       # started answering 418 for everything — fails loudly.
       IMAGE_EMBED_MAX_FAILURES: "20"
       PHASE2_IMPLEMENTATION_COMMIT: ${{ inputs.relink_recovery_run_id != '' && github.sha || inputs.source_commit }}
+      # Resolved once per run by the reconcile job; recorded in build_provenance.json.
+      ACRONYMIZER_TAG: ${{ needs.reconcile.outputs.acronymizer_tag }}
+      ACRONYMIZER_ASSET: ${{ needs.reconcile.outputs.acronymizer_asset }}
+      ACRONYMIZER_SHA256: ${{ needs.reconcile.outputs.acronymizer_sha256 }}
 
     steps:
       # MUST run before checkout. actions/checkout cleans the workspace with
@@ -648,6 +673,16 @@ jobs:
             exit 1
           fi
 
+      # T27: a re-run of this run whose earlier attempt sealed its staged assets goes
+      # straight to publish; any mismatch, corruption or competing release is the full path.
+      - name: Resume from the staged-assets checkpoint
+        id: resume
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          CONTROL_COMMIT: ${{ github.sha }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: python3 .pipeline-control/.github/scripts/release_checkpoint.py resume release-staging release-staging.descriptors.json
+
       - name: Bootstrap durable cross-repo host lease
         run: >-
           bash .pipeline-control/.github/scripts/bootstrap_host_lock.sh
@@ -694,6 +729,7 @@ jobs:
       #     clean abort + rerun beats a mid-build OOM, which is the real "fall".
       #   • A stale mount from a canceled run is released in a pre-checkout step.
       - name: Mount RAM-backed build dir (tmpfs)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           BUILD="$GITHUB_WORKSPACE/build"
@@ -744,6 +780,7 @@ jobs:
           findmnt "$BUILD" || df -h "$BUILD"
 
       - name: Bridle daemon heaps + generator forks for the 16 GB runner
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           # ~/.gradle is the RUNNER's home and survives every run, so the old
@@ -777,6 +814,7 @@ jobs:
           echo "gradle.properties: $(wc -l < "$PROPS") lines, exactly one managed block"
 
       - name: Verify durable Java 25 toolchain
+        if: steps.resume.outputs.resume != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -796,10 +834,12 @@ jobs:
       # source_commit may be an old tree pinning an older Gradle; the selector comes
       # from pipeline control because that tree may predate it.
       - name: Select the durable Gradle toolchain for source_commit
+        if: steps.resume.outputs.resume != 'true'
         shell: bash
         run: bash .pipeline-control/.github/scripts/select_gradle_toolchain.sh "$GITHUB_WORKSPACE"
 
       - name: Grant execute permission for gradlew
+        if: steps.resume.outputs.resume != 'true'
         run: chmod +x gradlew
 
       - name: Install DB workflow dependencies
@@ -808,6 +848,7 @@ jobs:
       # Resolve both source archives by immutable tag and digest before any DB
       # work. No fetcher in the build is allowed to consult /releases/latest.
       - name: Verify pinned lineage and extract exact inputs
+        if: steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
@@ -844,6 +885,21 @@ jobs:
           INPUTS="$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           rm -rf "$INPUTS"
           mkdir -p "$INPUTS/sefaria-assets" "$INPUTS/sefaria-extract" "$INPUTS/otzaria-assets" "$INPUTS/otzaria-extract"
+          # T26: a pinned archive comes from the digest-keyed runner cache, or is fetched,
+          # verified against the pin and stored. Extraction is always fresh per attempt.
+          cached_input() {  # <sha256> <dest> <fetch-function>
+            local rc=0
+            python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$1" --dest "$2" || rc=$?
+            case "$rc" in
+              0) ;;
+              3)
+                "$3"
+                echo "$1  $2" | sha256sum -c -
+                python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$1" --src "$2"
+                ;;
+              *) echo "::error::input cache lookup failed (exit $rc)"; return 1 ;;
+            esac
+          }
 
           gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
             --pattern release_metadata.json --dir "$INPUTS/sefaria-assets"
@@ -851,17 +907,19 @@ jobs:
           echo "$SEFARIA_METADATA_SHA  $SEFARIA_METADATA" | sha256sum -c -
           python3 .pipeline-control/.github/scripts/validate-sefaria-release-metadata.py \
             "$SEFARIA_METADATA" "$SEFARIA_TAG" "$SEFARIA_ARCHIVE_SHA"
-          : > "$INPUTS/sefaria-archive.tar.zst"
-          while IFS=$'\t' read -r name size sha; do
-            test "$(basename "$name")" = "$name"
-            gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
-              --pattern "$name" --dir "$INPUTS/sefaria-assets"
-            test "$(stat -c %s "$INPUTS/sefaria-assets/$name")" = "$size"
-            echo "$sha  $INPUTS/sefaria-assets/$name" | sha256sum -c -
-            cat "$INPUTS/sefaria-assets/$name" >> "$INPUTS/sefaria-archive.tar.zst"
-          done < <(jq -r '.archive.parts[] | [.name, (.size|tostring), .sha256] | @tsv' "$SEFARIA_METADATA")
-          test "$(stat -c %s "$INPUTS/sefaria-archive.tar.zst")" = "$(jq -r .archive.size "$SEFARIA_METADATA")"
-          echo "$SEFARIA_ARCHIVE_SHA  $INPUTS/sefaria-archive.tar.zst" | sha256sum -c -
+          fetch_sefaria_archive() {
+            : > "$INPUTS/sefaria-archive.tar.zst"
+            while IFS=$'\t' read -r name size sha; do
+              test "$(basename "$name")" = "$name"
+              gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
+                --pattern "$name" --dir "$INPUTS/sefaria-assets"
+              test "$(stat -c %s "$INPUTS/sefaria-assets/$name")" = "$size"
+              echo "$sha  $INPUTS/sefaria-assets/$name" | sha256sum -c -
+              cat "$INPUTS/sefaria-assets/$name" >> "$INPUTS/sefaria-archive.tar.zst"
+            done < <(jq -r '.archive.parts[] | [.name, (.size|tostring), .sha256] | @tsv' "$SEFARIA_METADATA")
+            test "$(stat -c %s "$INPUTS/sefaria-archive.tar.zst")" = "$(jq -r .archive.size "$SEFARIA_METADATA")"
+          }
+          cached_input "$SEFARIA_ARCHIVE_SHA" "$INPUTS/sefaria-archive.tar.zst" fetch_sefaria_archive
           tar --use-compress-program=unzstd -xf "$INPUTS/sefaria-archive.tar.zst" -C "$INPUTS/sefaria-extract"
           # The immutable Sefaria archive contract places json/ and schemas/
           # directly at its root.  Do not rediscover that root with `find`: a
@@ -907,10 +965,12 @@ jobs:
           test "$RELEASE_TARGET" = "$OTZARIA_TARGET_COMMIT"
           OTZARIA_TAG_COMMIT=$(gh api "repos/otzaria/otzaria-library/commits/$OTZARIA_TAG" --jq .sha)
           test "$OTZARIA_TAG_COMMIT" = "$OTZARIA_TARGET_COMMIT"
-          gh release download "$OTZARIA_TAG" -R otzaria/otzaria-library \
-            --pattern "$OTZARIA_ASSET_NAME" --dir "$INPUTS/otzaria-assets"
+          fetch_otzaria_asset() {
+            gh release download "$OTZARIA_TAG" -R otzaria/otzaria-library \
+              --pattern "$OTZARIA_ASSET_NAME" --dir "$INPUTS/otzaria-assets"
+          }
+          cached_input "$OTZARIA_ASSET_SHA" "$INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME" fetch_otzaria_asset
           test "$(stat -c %s "$INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME")" = "$(jq -r .asset.size "$PROVENANCE")"
-          echo "$OTZARIA_ASSET_SHA  $INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME" | sha256sum -c -
           unzip -q "$INPUTS/otzaria-assets/$OTZARIA_ASSET_NAME" -d "$INPUTS/otzaria-extract"
           mapfile -t LINEAGES < <(find "$INPUTS/otzaria-extract" -maxdepth 2 -type f -name manual_links_lineage.json)
           test "${#LINEAGES[@]}" -eq 1
@@ -956,9 +1016,11 @@ jobs:
           # ForDB post-process so all three JVMs read byte-identical rules instead of
           # each re-fetching the moving `fordb-latest` tag. Fail closed on any drift.
           FORDB_ARCHIVE="$INPUTS/fordb_latest.zip"
-          gh release download "$FORDB_TAG" -R otzaria/otzaria-library \
-            --pattern fordb_latest.zip --dir "$INPUTS"
-          echo "$FORDB_ARCHIVE_SHA  $FORDB_ARCHIVE" | sha256sum -c -
+          fetch_fordb_archive() {
+            gh release download "$FORDB_TAG" -R otzaria/otzaria-library \
+              --pattern fordb_latest.zip --dir "$INPUTS"
+          }
+          cached_input "$FORDB_ARCHIVE_SHA" "$FORDB_ARCHIVE" fetch_fordb_archive
 
           {
             echo "SEFARIA_EXTRACT_ROOT=$SEFARIA_EXTRACT_ROOT"
@@ -973,7 +1035,7 @@ jobs:
       # Optional private books (RELEASE.md "Private books"): merged into the Otzaria
       # extract as extra source folder(s). Its own step keeps the token out of the rest.
       - name: Merge private books
-        if: inputs.private_repo != ''
+        if: inputs.private_repo != '' && steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PRIVATE_BOOKS_TOKEN }}
           PRIVATE_REPO: ${{ inputs.private_repo }}
@@ -998,6 +1060,7 @@ jobs:
       # against a pre-release predecessor and vice-versa.
       - name: Auto-discover prior releases
         id: discover
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -1028,14 +1091,22 @@ jobs:
 
       - name: Compute release tag (v<dbVersion>-<timestamp>)
         id: release_meta
+        env:
+          RESUME: ${{ steps.resume.outputs.resume }}
+          RESUMED_TAG: ${{ steps.resume.outputs.release_tag }}
+          DB_VERSION: ${{ steps.discover.outputs.db_version }}
         run: |
-          STAMP=$(date -u +"%Y%m%d%H%M%S")
-          TAG="v${{ steps.discover.outputs.db_version }}-${STAMP}"
+          set -euo pipefail
+          if [ "$RESUME" = true ]; then
+            TAG="$RESUMED_TAG"
+          else
+            TAG="v${DB_VERSION}-$(date -u +"%Y%m%d%H%M%S")"
+          fi
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Release tag: ${TAG}"
 
       - name: Seed allocator from offset-1 release
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           SEED_TAG="${{ steps.discover.outputs.seed_tag }}"
@@ -1052,23 +1123,46 @@ jobs:
           # fallback branch once v27 is published (i.e. once no seed_tag this
           # workflow can pick predates the compressed asset).
           SEED_ZST="$RUNNER_TEMP/seed-buildstate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zst"
-          SEED_ERR="$RUNNER_TEMP/seed-buildstate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.err"
-          rm -f "$SEED_ZST" "$SEED_ERR"
-          # gh prints a bare "no assets match the file pattern" on stderr and
-          # never says WHICH asset it looked for (run 34024655297). Capture it
-          # and fold it into the warning below, which does name the asset.
-          if gh release download "$SEED_TAG" \
-               --pattern 'seforim.db.buildstate.zst' \
-               -O "$SEED_ZST" 2>"$SEED_ERR"; then
+          rm -f "$SEED_ZST"
+          # The seed is recorded in build_provenance.json, verified against the
+          # digest GitHub publishes for the exact asset.
+          seed_digest() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$SEED_TAG" \
+              --jq "[.assets[] | select(.name == \"$1\") | .digest] | select(length == 1) | .[0]"
+          }
+          ZST_DIGEST=$(seed_digest seforim.db.buildstate.zst)
+          if [[ "$ZST_DIGEST" =~ ^sha256:([0-9a-f]{64})$ ]]; then
+            SEED_ASSET=seforim.db.buildstate.zst
+            SEED_SHA="${BASH_REMATCH[1]}"
+            # T26: a verified copy in the runner's input cache spares the download;
+            # the writable buildstate below is always a fresh unzstd of it.
+            rc=0
+            python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$SEED_SHA" --dest "$SEED_ZST" || rc=$?
+            if [ "$rc" -eq 3 ]; then
+              gh release download "$SEED_TAG" --pattern 'seforim.db.buildstate.zst' -O "$SEED_ZST"
+              echo "$SEED_SHA  $SEED_ZST" | sha256sum -c - || {
+                echo "::error::seed $SEED_TAG/$SEED_ASSET does not match the digest the release publishes"; exit 1; }
+              python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$SEED_SHA" --src "$SEED_ZST"
+            elif [ "$rc" -ne 0 ]; then
+              echo "::error::input cache lookup failed (exit $rc)"; exit 1
+            fi
             unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate
-            rm -f "$SEED_ZST" "$SEED_ERR"
+            rm -f "$SEED_ZST"
           else
-            echo "::warning::release $SEED_TAG carries no seforim.db.buildstate.zst ($(tr -d '\r' < "$SEED_ERR" | head -n1)) — seeding from the pre-v27 uncompressed asset"
-            rm -f "$SEED_ERR"
+            echo "::warning::release $SEED_TAG carries no seforim.db.buildstate.zst — seeding from the pre-v27 uncompressed asset"
             gh release download "$SEED_TAG" \
               --pattern 'seforim.db.buildstate' \
               --dir build
+            SEED_ASSET=seforim.db.buildstate
+            SEED_SHA=$(sha256sum build/seforim.db.buildstate | cut -d' ' -f1)
+            [ "$(seed_digest "$SEED_ASSET")" = "sha256:$SEED_SHA" ] || {
+              echo "::error::seed $SEED_TAG/$SEED_ASSET downloaded as sha256:$SEED_SHA, not the digest the release publishes"; exit 1; }
           fi
+          {
+            echo "ALLOCATOR_SEED_TAG=$SEED_TAG"
+            echo "ALLOCATOR_SEED_ASSET=$SEED_ASSET"
+            echo "ALLOCATOR_SEED_SHA256=$SEED_SHA"
+          } >> "$GITHUB_ENV"
           # Buildstate goes where generateSeforimDb expects it.
           ls -lh build/seforim.db.buildstate
 
@@ -1083,7 +1177,7 @@ jobs:
       # build/. The fan keeps its unchanged serial download as the fallback for
       # every anchor this does not deliver verified.
       - name: Prefetch patch-fan anchor DBs (background)
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         env:
           THIS_VER: ${{ steps.discover.outputs.db_version }}
         run: |
@@ -1122,6 +1216,7 @@ jobs:
       # "The operation was canceled"). Reading the DB from disk keeps the peak
       # bounded; the indexing stays well within budget.
       - name: Generate Seforim Database
+        if: steps.resume.outputs.resume != 'true'
         run: |
           # -PlinkerSidecar makes the Sefaria import dump the RefEntry→lineId sidecar
           # this build's LINKER Phase-2 needs (see next step).
@@ -1132,7 +1227,8 @@ jobs:
           # image — a line change the relink recovery comparison must reject.
           IMAGE_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/seforimlibrary/textimages"
           mkdir -p "$IMAGE_CACHE_DIR"
-          "$GRADLE" generateSeforimDb \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name generate-db --jvm -- \
+            "$GRADLE" generateSeforimDb \
             -PexportDir="$SEFARIA_EXTRACT_ROOT" \
             -PsourceDir="$OTZARIA_EXTRACT_ROOT" \
             -PreleaseName=${{ steps.release_meta.outputs.release_tag }} \
@@ -1143,7 +1239,13 @@ jobs:
             -PforDbSha256="$FORDB_ARCHIVE_SHA" \
             -PimageCacheDir="$IMAGE_CACHE_DIR" \
             -PimageEmbedReport=$PWD/build/image-embed-report.json \
+            -PacronymizerTag="$ACRONYMIZER_TAG" \
+            -PacronymizerAsset="$ACRONYMIZER_ASSET" \
+            -PacronymizerSha256="$ACRONYMIZER_SHA256" \
             --no-daemon --stacktrace
+          # A source_commit older than the pinned fetcher still downloads latest:
+          # it must have produced exactly the release this run resolved.
+          echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -
           # Every image the embedder could not inline stays in the line as a
           # live https://textimages.sefaria.org/... <img src>, which renders as a
           # broken placeholder for an offline client. The count used to be an
@@ -1171,6 +1273,7 @@ jobs:
       # (delta — minutes), and Phase-2 injects the fresh artifacts back into this same DB.
       # The published release therefore always carries a COMPLETE link set (no one-cycle lag).
       - name: Dump lines snapshot for the linker
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           # zstd policy, stated once for both compress steps in this job:
@@ -1219,12 +1322,14 @@ jobs:
             }
           }
           GRADLE
-          "$GRADLE" :packaging:dumpLines \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name dump-lines-snapshot --jvm -- \
+            "$GRADLE" :packaging:dumpLines \
             --init-script "$HEAP_INIT" \
             -PseforimDb=$PWD/build/seforim.db \
             -PlinesSnapshot="$RAW_SNAPSHOT" \
             --no-daemon --stacktrace
-          zstd -T"$(zstd_workers)" -12 -f -o build/lines_snapshot.db.zst "$RAW_SNAPSHOT"
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compress-lines-snapshot -- \
+            zstd -T"$(zstd_workers)" -12 -f -o build/lines_snapshot.db.zst "$RAW_SNAPSHOT"
           # Pin the snapshot handoff: the relink verifies the release asset it downloads
           # against this digest, so it can only link the exact snapshot we produced.
           echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst | cut -d' ' -f1)" >> "$GITHUB_ENV"
@@ -1243,7 +1348,7 @@ jobs:
       # branch. The dump above still runs: the semantic compare in "Apply LINKER
       # links (Phase-2)" needs build/lines_snapshot.db.zst and its digest.
       - name: Publish immutable snapshot release for the relink run
-        if: inputs.relink_recovery_run_id == ''
+        if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
         env:
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
@@ -1353,14 +1458,14 @@ jobs:
           ensure_release
           state=$(release_state)
           if [ "$state" = empty ]; then
-            if ! gh release upload "$tag" "$snapshot"; then
+            if ! python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot"; then
               state=$(release_state) || state=query-error
               case "$state" in
                 exact|pending) ;;
                 conflict) exit 1 ;;
                 *)
                   switch_token
-                  gh release upload "$tag" "$snapshot"
+                  python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot"
                   ;;
               esac
             fi
@@ -1390,6 +1495,7 @@ jobs:
       # Cross-repo dispatch/watch/download needs PIPELINE_TOKEN (PAT), not GITHUB_TOKEN.
       - name: Run LinkerToOtzaria relink on this snapshot (and wait)
         id: relink
+        if: steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           # Operator toggle (repo variable, no code change to flip): 'local' (default)
@@ -1683,6 +1789,7 @@ jobs:
           # handed over explicitly; everything else it reads is already step env.
           RELINK_RUN_ID="$RUN" RELINK_RUN_URL="$RUN_URL" \
             RELINK_REQUEST_ID="$RELINK_REQUEST_ID" \
+            python3 .pipeline-control/.github/scripts/step_metrics.py run --name relink-child-wait --kind wait -- \
             bash .pipeline-control/.github/scripts/wait_for_relink_run.sh
           # E2: there is no early upload to reap here any more — this step no
           # longer starts one (see the A2/E2 note above). The 'buildstate' label
@@ -1705,7 +1812,7 @@ jobs:
       # and make the one exact heap substitution
       # required by the pinned task; all other payload code remains pinned.
       - name: Overlay pinned recovery Phase-2 implementation
-        if: inputs.relink_recovery_run_id != ''
+        if: inputs.relink_recovery_run_id != '' && steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           files=(
@@ -1767,6 +1874,7 @@ jobs:
       # -PlinkerStrict: in the serial cycle every source line must map and hash-match;
       # any stale/unmapped source means broken lineage → fail the build.
       - name: Apply LINKER links (Phase-2)
+        if: steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           SEFARIA_TAG: ${{ inputs.sefaria_tag }}
@@ -1894,7 +2002,8 @@ jobs:
           test -f "$CORRECTIONS"
           export LINKERCORRECTIONSSHA256="$(sha256sum "$CORRECTIONS" | cut -d' ' -f1)"
           export LINKERCORRECTIONSREPORT="$PWD/build/linker-corrections-report.json"
-          "$GRADLE" :sefariasqlite:generateLinkerLinks \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name phase2-linker-links --jvm -- \
+            "$GRADLE" :sefariasqlite:generateLinkerLinks \
             -PseforimDb=$PWD/build/seforim.db \
             -PlinkerArtifacts=$PWD/build/linker/artifacts \
             -PlinkerSidecar=$PWD/build/linker_sidecar.tsv \
@@ -1934,6 +2043,7 @@ jobs:
       # .zst now also sits on the tmpfs through compress line text and VACUUM
       # (~12 GiB there), still below the ~15.2 GiB generation-time peak.
       - name: Compress buildstate for the release (zstd)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           . .pipeline-control/.github/scripts/zstd_workers.sh
@@ -1946,7 +2056,7 @@ jobs:
       # Gated like the fan that used to start it: a first release is unchanged.
       - name: Start early buildstate upload (background)
         id: early_buildstate
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         env:
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
@@ -1956,8 +2066,11 @@ jobs:
           set -euo pipefail
           # The uploader creates the draft: mark it so any later failure deletes it.
           echo "DRAFT_RELEASE_CREATED=1" >> "$GITHUB_ENV"
+          # T29/T30: then each verified patch / full-DB marker (contract in the script)
+          # until the publish step's `wait`; no marker may predate this attempt.
+          rm -rf patches/.verified full-db
           bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
-            start buildstate build/seforim.db.buildstate.zst
+            start buildstate --watch patches/.verified --watch full-db/.verified build/seforim.db.buildstate.zst
 
       # ─── Compress line text (zstd + bundled dictionary) ───────────────────
       # One frame per line_content / version_line row and line_note body. Runs after Phase-2, the
@@ -1965,15 +2078,40 @@ jobs:
       # Byte-deterministic for a given input regardless of -Pthreads. A
       # source_commit from before this step stays uncompressed; readers handle both.
       - name: Compress line text (zstd dictionary)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           if ! grep -q 'register<JavaExec>("compressLineContent")' generator/common/build.gradle.kts; then
             echo "::notice::source_commit predates compressLineContent; the DB stays uncompressed"
             exit 0
           fi
+          # #183 T12: unchanged rows reuse the prefetched anchor's frames, only when this runner
+          # attested that frame set for this codec; the bytes always equal a fresh encode.
+          CODEC_ARGS=()
+          REUSE_DIR="$RUNNER_TEMP/line-frame-source"
+          rm -rf "$REUSE_DIR"
+          if grep -q '"reuseDb"' generator/common/build.gradle.kts; then
+            CODEC_ARGS=(-PattestDir="${XDG_CACHE_HOME:-$HOME/.cache}/seforimlibrary/line-frame-attestations")
+            ANCHORS="$RUNNER_TEMP/patch-fan-anchors.tsv"
+            TAG=$( [ -f "$ANCHORS" ] && awk -F'\t' '$1 == "ANCHOR" { print $4; exit }' "$ANCHORS" || true)
+            if [ -n "$TAG" ] && [ -f "prefetch/$TAG/.done" ] && [ "$(head -n1 "prefetch/$TAG/.done")" = ok ] \
+              && [ -s "prefetch/$TAG/seforim.db.zst" ]; then
+              mkdir -p "$REUSE_DIR"
+              if unzstd -q -c "prefetch/$TAG/seforim.db.zst" > "$REUSE_DIR/seforim.db"; then
+                CODEC_ARGS+=(-PreuseDb="$REUSE_DIR/seforim.db")
+                echo "line frame reuse: source $TAG"
+              else
+                echo "::warning::line frame reuse: could not decompress the prefetched $TAG — every row is encoded"
+              fi
+            else
+              echo "line frame reuse: no verified prefetched anchor${TAG:+ for $TAG} yet — every row is encoded"
+            fi
+          fi
           "$GRADLE" :generator-common:compressLineContent \
             -PdbPath=$PWD/build/seforim.db \
+            ${CODEC_ARGS[@]+"${CODEC_ARGS[@]}"} \
             --no-daemon --stacktrace
+          rm -rf "$REUSE_DIR"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist
@@ -1985,10 +2123,12 @@ jobs:
       # deleted before the copy moves back, so the tmpfs never holds two
       # DBs. A no-op when the freelist is empty.
       - name: Compact Seforim Database (VACUUM INTO)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           ls -l build/seforim.db
-          "$GRADLE" :generator-common:compactSeforimDb \
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compact-db --jvm -- \
+            "$GRADLE" :generator-common:compactSeforimDb \
             -PdbPath=$PWD/build/seforim.db \
             -PscratchDir="$RUNNER_TEMP" \
             --no-daemon --stacktrace
@@ -2007,6 +2147,7 @@ jobs:
       # python3 (stdlib only) is the runtime; verify it like the deps script does
       # for sqlite3, then fail the job on any nonzero exit.
       - name: QA — run §10 checks on the full DB (required)
+        if: steps.resume.outputs.resume != 'true'
         env:
           # Reference-snapshot drift gate for the §10 checks (scripts/qa/common.py,
           # gate_snapshot_drift). Every check carrying a hard-coded baseline used
@@ -2033,7 +2174,10 @@ jobs:
         run: |
           set -euo pipefail
           command -v python3
-          python3 scripts/qa/run_all.py \
+          # check9 compares against the exact acronymizer release this run pinned.
+          echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name qa-full-db -- \
+            python3 scripts/qa/run_all.py \
             --db build/seforim.db \
             --sefaria-dir "$SEFARIA_EXTRACT_ROOT" \
             --metrics build/seforim.db.link-import-metrics.json \
@@ -2049,11 +2193,36 @@ jobs:
       # releases for its own pre-check. Must run while build/seforim.db still
       # exists, i.e. before the fan and before the compress step.
       - name: Fingerprint published DB schema
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           python3 .pipeline-control/.github/scripts/patch_anchor_schema.py \
             dump build/seforim.db > build/db_schema.json
           echo "db_schema.json: $(wc -c < build/db_schema.json) bytes"
+
+      # T29: the DB is final here; it compresses (same -19 bytes, byte-neutral -T) and
+      # uploads during the fan, only while this job holds the host lease again.
+      - name: Start full-DB compression during the patch fan (background)
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          PATCH_FAN_PARALLELISM: ${{ vars.PATCH_FAN_PARALLELISM || '2' }}
+          HAS_PREV: ${{ steps.discover.outputs.has_prev }}
+        run: |
+          set -euo pipefail
+          python3 .pipeline-control/.github/scripts/host_lease.py held --state "$HOST_LEASE_STATE"
+          . .pipeline-control/.github/scripts/zstd_workers.sh
+          # seforim.db.zst names a schema <= 5 DB forever (old updaters match it);
+          # schema 6+ ships as seforim-schema<N>.db.zst. db_schema.json is this DB's dump.
+          . .pipeline-control/.github/scripts/db_asset_names.sh
+          FULL_DB_ASSET=$(full_db_asset_name "$(jq -er .db_schema_version build/db_schema.json)")
+          WORKERS=$(zstd_workers)
+          if [ "$HAS_PREV" = true ] && [ "$WORKERS" -gt 0 ]; then
+            case "$PATCH_FAN_PARALLELISM" in ''|*[!0-9]*|0) PATCH_FAN_PARALLELISM=1 ;; esac
+            WORKERS=$(( WORKERS - 2 * PATCH_FAN_PARALLELISM ))
+            [ "$WORKERS" -ge 1 ] || WORKERS=1
+          fi
+          bash .pipeline-control/.github/scripts/full_db_early.sh start "$FULL_DB_ASSET" "$WORKERS"
+          echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"
 
       # ─── One Gradle run so the fan below needs none ────────────────────────
       # The fan produces PATCH_FAN_PARALLELISM anchors at a time. Two concurrent
@@ -2069,7 +2238,7 @@ jobs:
       # patchPipelineLauncher task leaves no spec behind, and the fan falls back
       # to the unchanged serial Gradle invocation, one anchor at a time.
       - name: Materialise the patch-pipeline launcher
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
           LAUNCHER=generator/common/build/patch-pipeline-launcher.properties
@@ -2089,7 +2258,7 @@ jobs:
       # everything so disk peak stays bounded; PATCH_FAN_PARALLELISM anchors
       # are in flight at once.
       - name: Produce + verify patch fan
-        if: steps.discover.outputs.has_prev == 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
         env:
           # Patch compression level. At L22 zstd's job size exceeds a whole
           # patch (0.5–0.9 GB), so the in-JVM compressor runs on ONE core for
@@ -2107,7 +2276,7 @@ jobs:
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
         run: |
           set -euo pipefail
-          # read_schema, produce_anchor, the heartbeat machinery and drain_batch are
+          # read_schema, produce_anchor, the heartbeat machinery and the anchor pool are
           # sourced from one library so this body stays well under the 21,000-character
           # ceiling GitHub Actions puts on a single `run:` template — at 22,592 it
           # refused to load the whole workflow (run 34195296928). Sourced, not run: the
@@ -2189,19 +2358,14 @@ jobs:
           # fan is left without counting `starting anchor` lines by hand.
           ANCHOR_TOTAL=$(awk -F'\t' '$1 == "ANCHOR"' "$ANCHORS" | wc -l | tr -d ' ')
           ANCHOR_INDEX=0
+          # Hash build/seforim.db once for every anchor (#183 T21); nothing writes it from here on.
+          if [ "$ANCHOR_TOTAL" -gt 0 ]; then compute_target_report || exit 1; fi
 
-          # Drive the anchors FAN_PARALLELISM at a time. Each batch's logs are
-          # printed in offset order once the whole batch is done, so the step's
-          # output stays readable and `anchor vNN timings:` keeps its shape and
-          # its own line. A failing anchor does not kill its sibling: the batch
-          # is drained, every log is printed, and only then does the step fail —
-          # the same failure the serial loop produced, at most one concurrent
-          # anchor's work later, and with no producer killed mid-write.
-          BATCH_PIDS=()
-          BATCH_LOGS=()
-          BATCH_NAMES=()
-          BATCH_TARGETS=()
-          BATCH_STARTS=()
+          # Keep FAN_PARALLELISM anchors running (pool_* in the library): logs are
+          # printed in offset order, so `anchor vNN timings:` keeps its shape and
+          # its own line. A failing anchor does not kill its siblings: nothing new
+          # starts, the running ones finish and print, and only then does the step
+          # fail, with no producer killed mid-write.
           FAN_FAILURE=0
 
           for ROW in ${ANCHOR_ROWS[@]+"${ANCHOR_ROWS[@]}"}; do
@@ -2216,27 +2380,21 @@ jobs:
                 continue
                 ;;
             esac
-            ANCHOR_LOG="$RUNNER_TEMP/patch-fan-anchor-$OFFSET.log"
+            while [ "$POOL_FAILED" -eq 0 ] && [ "$POOL_RUNNING" -ge "$FAN_PARALLELISM" ]; do
+              pool_wait
+            done
+            [ "$POOL_FAILED" -eq 0 ] || break
+            ANCHOR_LOG="$RUNNER_TEMP/patch-fan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-anchor-$OFFSET.log"
             ANCHOR_INDEX=$((ANCHOR_INDEX + 1))
             ANCHOR_LABEL="anchor $ANCHOR_INDEX/$ANCHOR_TOTAL $TAG (offset $OFFSET, v${TARGET_VER} → v${THIS_VER})"
-            echo "$ANCHOR_LABEL: starting; its log follows when this batch of $FAN_PARALLELISM finishes"
+            echo "$ANCHOR_LABEL: starting; its log follows once it and every earlier anchor have finished"
             # Concurrent forks are the one new pressure on this box's RAM;
             # leave the evidence in the log for the next tuning pass.
             awk '/MemAvailable/ {printf "MemAvailable: %.1f GiB\n", $2/1048576}' /proc/meminfo || true
-            produce_anchor "$OFFSET" "$TARGET_VER" "$TAG" > "$ANCHOR_LOG" 2>&1 < /dev/null &
-            BATCH_PIDS+=("$!")
-            BATCH_LOGS+=("$ANCHOR_LOG")
-            BATCH_NAMES+=("$ANCHOR_LABEL")
-            BATCH_TARGETS+=("$TARGET_VER")
-            BATCH_STARTS+=("$(date +%s)")
-            if [ "${#BATCH_PIDS[@]}" -ge "$FAN_PARALLELISM" ]; then
-              drain_batch || FAN_FAILURE=$?
-              [ "$FAN_FAILURE" -eq 0 ] || break
-            fi
+            pool_launch "$OFFSET" "$TARGET_VER" "$TAG" "$ANCHOR_LABEL" "$ANCHOR_LOG"
           done
-          if [ "$FAN_FAILURE" -eq 0 ]; then
-            drain_batch || FAN_FAILURE=$?
-          fi
+          pool_drain || FAN_FAILURE=$?
+          [ -z "$TARGET_REPORT" ] || rm -f "$TARGET_REPORT"
           if [ "$FAN_FAILURE" -ne 0 ]; then
             echo "::error::patch fan: an anchor failed (exit $FAN_FAILURE) — see its log above"
             exit "$FAN_FAILURE"
@@ -2266,25 +2424,14 @@ jobs:
             fi
           fi
 
-      # Compress the full DB into a single .zst for the release. Done after the
-      # delta phase so build/seforim.db (the diff ground-truth) and the .zst
-      # don't both sit on disk during the patch fan.
+      # Waits for full_db_early.sh; fails unless it succeeded and build/seforim.db is
+      # unchanged since it began. (`-19`, not the clamped `-22`, as ever.)
       - name: Compress Seforim Database (zstd)
+        if: steps.resume.outputs.resume != 'true'
         run: |
           set -euo pipefail
-          # `-22` was silently clamped to 19: levels above 19 require --ultra,
-          # which this step never passed, so `-19` is BYTE-IDENTICAL to every
-          # seforim.db.zst this pipeline has ever published — no level change
-          # here, and no published digest moves.  The worker count is likewise
-          # byte-neutral (see "Dump lines snapshot for the linker" above); it
-          # only stops `-T0` from parking on 8 of the runner's 16 vCPUs.
-          . .pipeline-control/.github/scripts/zstd_workers.sh
-          # seforim.db.zst names a schema <= 5 DB forever (old updaters match it);
-          # schema 6+ ships as seforim-schema<N>.db.zst. db_schema.json is this DB's dump.
-          . .pipeline-control/.github/scripts/db_asset_names.sh
-          FULL_DB_ASSET=$(full_db_asset_name "$(jq -er .db_schema_version build/db_schema.json)")
-          zstd -T"$(zstd_workers)" -19 -f -o "build/$FULL_DB_ASSET" build/seforim.db
-          echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name full-db-finish-wait --kind wait -- \
+            bash .pipeline-control/.github/scripts/full_db_early.sh finish 7200
 
       # ─── Library stats (advisory) ──────────────────────────────────────────
       # One line of JSON — {"schema_version":1,"db_version":N,"books":…,
@@ -2295,8 +2442,8 @@ jobs:
       # provenance is computed, so it is an ordinary staged asset: listed with
       # its sha256 in build_provenance.json, uploaded by the same
       # draft → verify → publish loop (verify_remote demands remote == staged),
-      # and the reuse scan's `provenance assets + 1` count still holds. An asset
-      # uploaded to the release afterwards would break both of those.
+      # and the reuse scan proves it DB-owned (verify_release_asset_ownership.py).
+      # An asset uploaded to the release afterwards would break both of those.
       #
       # Advisory by design: the numbers are display-only, so no failure here may
       # cost the weekly release. sqlite3 missing, a failing query, or a result
@@ -2304,6 +2451,7 @@ jobs:
       # than this build's) each emit a ::warning:: and leave NO file behind — the
       # release then ships exactly the asset set it shipped before this step.
       - name: Compute library stats (advisory)
+        if: steps.resume.outputs.resume != 'true'
         env:
           EXPECTED_DB_VERSION: ${{ steps.discover.outputs.db_version }}
         run: |
@@ -2341,6 +2489,7 @@ jobs:
 
       # ─── Stage release assets ──────────────────────────────────────────────
       - name: Stage release assets
+        if: steps.resume.outputs.resume != 'true'
         env:
           CORRELATION_ID: ${{ inputs.correlation_id }}
           SOURCE_COMMIT: ${{ inputs.source_commit }}
@@ -2363,9 +2512,8 @@ jobs:
           mkdir -p "$STAGE"
           # Full DB, compressed — canonical source of the DB.
           # Future releases reconstitute the prev DB from this. Above 1.9 GiB it
-          # is staged as parts + manifest (db_asset_names.sh: stage_full_db).
-          . .pipeline-control/.github/scripts/db_asset_names.sh
-          stage_full_db "build/$FULL_DB_ASSET" "$STAGE"
+          # is staged as parts + manifest; full_db_early.sh did that, hard-linked here.
+          ln full-db/staged/* "$STAGE/"
           # E1: the IdAllocator seed for the NEXT build, compressed (~2x).
           cp build/seforim.db.buildstate.zst "$STAGE/"
           # Required even for an empty registry: every reviewed ID and the
@@ -2403,10 +2551,17 @@ jobs:
             exit 1
           fi
 
+          # T31: staged bytes are hashed once, here; later steps read the descriptors and
+          # prove by stat identity that nothing changed.
+          DESCRIPTORS=release-staging.descriptors.json
+          # T27: held for a retry before the freeze (linking moves ctime); never fatal.
+          python3 .pipeline-control/.github/scripts/release_checkpoint.py prepare "$STAGE" || echo "::warning::staged-assets checkpoint not prepared; a retry would rebuild"
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name stage-freeze-descriptors -- \
+            python3 .pipeline-control/.github/scripts/release_descriptors.py freeze "$STAGE" "$DESCRIPTORS"
           # Canonical, timestamp-free provenance. Asset hashes cover every
           # payload file; build_provenance.json itself is covered by the
           # release verification and pipeline result to avoid a hash cycle.
-          python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json <<'PY'
+          python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json "$DESCRIPTORS" <<'PY'
           import hashlib, json, os, pathlib, sys
           stage, lineage_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
           lineage = json.loads(lineage_path.read_text(encoding="utf-8"))
@@ -2414,14 +2569,9 @@ jobs:
           # build's anchor pre-check compares against, so the published block
           # and the compared block can never drift apart.
           db_schema = json.loads(pathlib.Path(sys.argv[3]).read_text(encoding="utf-8"))
-          def file_sha256(path):
-              digest=hashlib.sha256()
-              with path.open("rb") as source:
-                  for chunk in iter(lambda: source.read(1024*1024),b""): digest.update(chunk)
-              return digest.hexdigest()
-          assets = []
-          for path in sorted(stage.iterdir(), key=lambda p: p.name.encode()):
-              assets.append({"name": path.name, "size": path.stat().st_size, "sha256": file_sha256(path)})
+          # Bytewise name order, exactly as the descriptors are stored.
+          frozen = json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8"))["assets"]
+          assets = [{"name": item["name"], "size": item["size"], "sha256": item["sha256"]} for item in frozen]
           # E2: this release no longer carries lines_snapshot.db.zst, so the
           # provenance names the immutable pre-release that does. The tag is
           # derived from the digest exactly as the publishing step derives it, and
@@ -2436,8 +2586,17 @@ jobs:
           # line-for-line equivalent by the semantic compare in Phase-2.  Naming
           # the unpublished rebuild here would hand every consumer a 404.
           snapshot_sha256 = os.environ["EXPECTED_LINKER_SNAPSHOT_ZST_SHA256"]
+          # v7: the acronymizer release resolved once for this run, and the
+          # allocator seed (null only for a first release).
+          seed = None
+          if os.environ.get("ALLOCATOR_SEED_TAG"):
+              seed = {"tag": os.environ["ALLOCATOR_SEED_TAG"], "asset": os.environ["ALLOCATOR_SEED_ASSET"],
+                      "sha256": os.environ["ALLOCATOR_SEED_SHA256"]}
           value = {
-              "schema_version": 5,
+              "schema_version": 7,
+              "acronymizer": {"tag": os.environ["ACRONYMIZER_TAG"], "asset": os.environ["ACRONYMIZER_ASSET"],
+                              "sha256": os.environ["ACRONYMIZER_SHA256"]},
+              "allocator_seed": seed,
               "snapshot_zst_sha256": snapshot_sha256,
               "snapshot_release_tag": "lines-snapshot-sha256-" + snapshot_sha256,
               "correlation_id": os.environ["CORRELATION_ID"],
@@ -2465,9 +2624,8 @@ jobs:
               "db_schema": db_schema,
               "assets": assets,
           }
-          # Only a build with private books records them (v6); otherwise v5 as before.
+          # Only a build with private books records them.
           if os.environ.get("PRIVATE_REPO"):
-              value["schema_version"] = 6
               value["private_books"] = {
                   "repo": os.environ["PRIVATE_REPO"],
                   "tag": os.environ["PRIVATE_TAG"],
@@ -2479,6 +2637,21 @@ jobs:
           )
           PY
           python3 .pipeline-control/.github/scripts/validate_build_provenance.py "$STAGE/build_provenance.json"
+          python3 .pipeline-control/.github/scripts/release_checkpoint.py prepare "$STAGE" || echo "::warning::staged-assets checkpoint not prepared; a retry would rebuild"
+          python3 .pipeline-control/.github/scripts/release_descriptors.py add "$STAGE" "$DESCRIPTORS" build_provenance.json
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check "$STAGE" "$DESCRIPTORS"
+
+      - name: Seal the staged-assets checkpoint (durable)
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          CONTROL_COMMIT: ${{ github.sha }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
+          DB_VERSION: ${{ steps.discover.outputs.db_version }}
+        run: |
+          python3 .pipeline-control/.github/scripts/release_checkpoint.py seal release-staging release-staging.descriptors.json --tag "$RELEASE_TAG" --db-version "$DB_VERSION" \
+            || echo "::warning::staged-assets checkpoint not sealed; a retry of this run would rebuild"
 
       - name: Create draft, verify every uploaded asset, then publish
         id: publish
@@ -2495,7 +2668,8 @@ jobs:
           # Reap the early buildstate upload before anything here touches the
           # draft, so no upload is in flight once this step talks to the release.
           if [ "$EARLY_UPLOAD_STEP" = success ]; then
-            bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
+            python3 .pipeline-control/.github/scripts/step_metrics.py run --name early-upload-wait --kind wait -- \
+              bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
               wait buildstate 3600
           fi
           # One implementation of create/adopt/reconcile/upload, shared with the
@@ -2520,31 +2694,29 @@ jobs:
           # size, digest prefix, elapsed, MB/s) and release_upload_summary closes
           # the ~27-minute step with the totals, so a stall, a retry and a fast
           # upload are no longer the same silence.
-          for asset_path in release-staging/*; do upload_asset "$asset_path"; done
+          DESCRIPTORS=release-staging.descriptors.json
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging "$DESCRIPTORS"
+          python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-upload
+          for asset_path in release-staging/*; do
+            upload_asset "$asset_path" "$(python3 .pipeline-control/.github/scripts/release_descriptors.py sha256 "$DESCRIPTORS" "${asset_path##*/}")"
+          done
           release_upload_summary
+          python3 .pipeline-control/.github/scripts/step_metrics.py end --name publish-upload --kind network
+          # Remote metadata only: the staged bytes were hashed once, at freeze.
           verify_remote() {
             release_assets_json > "$RUNNER_TEMP/release-assets.json"
-            python3 - "$RUNNER_TEMP/release-assets.json" release-staging <<'PY'
-          import hashlib,json,sys
-          from pathlib import Path
-          remote=json.loads(Path(sys.argv[1]).read_text())["assets"]
-          actual={item["name"]:(item["size"],item.get("digest")) for item in remote}
-          root=Path(sys.argv[2])
-          def file_sha256(path):
-              digest=hashlib.sha256()
-              with path.open("rb") as source:
-                  for chunk in iter(lambda: source.read(1024*1024),b""): digest.update(chunk)
-              return digest.hexdigest()
-          local={p.name:(p.stat().st_size,"sha256:"+file_sha256(p)) for p in root.iterdir() if p.is_file()}
-          if actual!=local: raise SystemExit("remote release descriptors do not exactly match staged bytes")
-          PY
+            python3 .pipeline-control/.github/scripts/release_descriptors.py verify-remote "$DESCRIPTORS" "$RUNNER_TEMP/release-assets.json"
           }
+          python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-verify
           verified=false
           for _ in $(seq 1 12); do
             if verify_remote; then verified=true; break; fi
             sleep 5  # asset digest metadata is briefly eventually consistent
           done
           [ "$verified" = true ] || { echo "::error::uploaded release descriptors never matched local bytes"; exit 1; }
+          # Nothing staged may have changed while it was uploaded and verified.
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging "$DESCRIPTORS"
+          python3 .pipeline-control/.github/scripts/step_metrics.py end --name publish-verify
           if ! gh release edit "$RELEASE_TAG" --draft=false --prerelease="$PRERELEASE"; then
             echo "::warning::Release publish failed with $CURRENT_TOKEN_KIND; retrying once before credential fallback."
             sleep 2
@@ -2587,19 +2759,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p pipeline-result
+          # The published set, from the frozen descriptors, proven unchanged.
+          python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging release-staging.descriptors.json
           python3 - <<'PY'
           import hashlib, json, os, pathlib
           stage = pathlib.Path("release-staging")
           provenance_path = stage / "build_provenance.json"
           provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
-          def file_sha256(path):
-              digest=hashlib.sha256()
-              with path.open("rb") as source:
-                  for chunk in iter(lambda: source.read(1024*1024),b""): digest.update(chunk)
-              return digest.hexdigest()
-          assets = []
-          for path in sorted(stage.iterdir(), key=lambda item: item.name.encode("utf-8")):
-              assets.append({"name": path.name, "size": path.stat().st_size, "sha256": file_sha256(path)})
+          frozen = json.loads(pathlib.Path("release-staging.descriptors.json").read_text(encoding="utf-8"))["assets"]
+          assets = [{"name": item["name"], "size": item["size"], "sha256": item["sha256"]} for item in frozen]
           value = {
               "schema_version": 1,
               "status": "published",
@@ -2650,6 +2818,9 @@ jobs:
             "Immutable Seforim pipeline result ${GITHUB_RUN_ID}:${GITHUB_RUN_ATTEMPT}" \
             "$GITHUB_SHA" pipeline-result/pipeline-result.json pipeline-result/pipeline-result.sha256
 
+      - name: Drop the staged-assets checkpoint after publishing
+        run: python3 .pipeline-control/.github/scripts/release_checkpoint.py drop
+
       - name: Retain correction diagnostics after a failed import
         if: failure()
         run: |
@@ -2673,6 +2844,13 @@ jobs:
           else
             echo '::notice::No corrections report was produced; failure preceded a valid registry/import.'
           fi
+
+      # Wall, CPU, RSS, bytes and GC of the measured commands, rendered into the
+      # job summary. Diagnostics only: never fails or changes the build.
+      - name: Summarise step metrics
+        if: always()
+        continue-on-error: true
+        run: python3 .pipeline-control/.github/scripts/step_metrics.py summary
 
       # Release the RAM tmpfs no matter how the job ended. By now assets are
       # already uploaded and staged on real disk, so discarding build/ is safe;
@@ -2716,7 +2894,11 @@ jobs:
             bash .pipeline-control/.github/scripts/prefetch_patch_anchors.sh abort prefetch
           abort_background "early release-asset upload 'buildstate'" \
             bash .pipeline-control/.github/scripts/upload_early_release_assets.sh abort buildstate
+          abort_background "full-DB background compression" \
+            bash .pipeline-control/.github/scripts/full_db_early.sh abort
+          rm -rf full-db
           rm -rf prev-dbs prev-meta patches release-staging prior-versions.tsv prefetch
+          rm -f release-staging.descriptors.json
           # prefetch/ is run-scoped and goes with the rest. The DURABLE anchor
           # cache it fed is NOT under the workspace, is bounded by the script
           # itself, and is deliberately kept: deleting it is what made run
@@ -2727,6 +2909,8 @@ jobs:
           # checkout an unguarded `bash <missing>` would exit 127 and turn this
           # `if: always()` cleanup red on top of the real failure.
           bash .pipeline-control/.github/scripts/prefetch_patch_anchors.sh cache-report || echo "patch-fan anchor cache: not reported (the prefetch helper is not in this workspace)"
+          # The durable input cache (T26) is kept too, bounded by input_cache.py.
+          python3 .pipeline-control/.github/scripts/input_cache.py report || echo "input cache: not reported (the helper is not in this workspace)"
           # $RUNNER_TEMP is NOT run-scoped on this self-hosted runner either, and
           # the two biggest temp trees are removed only by traps inside their own
           # steps — a job that dies elsewhere (or is cancelled) leaks them: the

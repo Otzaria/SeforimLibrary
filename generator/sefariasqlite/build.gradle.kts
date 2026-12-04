@@ -146,6 +146,10 @@ tasks.register<JavaExec>("generateSefariaSqlite") {
     if (project.hasProperty("imageEmbedReport")) {
         systemProperty("imageEmbedReport", project.property("imageEmbedReport") as String)
     }
+    // The Otzaria library appendOtzaria reads; ForDB is checked against it before any write.
+    if (project.hasProperty("sourceDir")) {
+        systemProperty("sourceDir", project.property("sourceDir") as String)
+    }
 
     // Optional JVM tuning (similar to generator)
     jvmArgs = listOf(

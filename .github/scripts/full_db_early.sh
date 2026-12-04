@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Compress and stage the finished full DB in the background while the patch fan
+# runs, then announce it to the early uploader (T29).
+#
+#   full_db_early.sh start  <full-db-asset> <workers>   (from the workflow)
+#   full_db_early.sh finish [timeout-seconds]           waits; fails unless it is exact
+#   full_db_early.sh abort
+#   full_db_early.sh run    <full-db-asset> <workers>   (internal)
+#
+# By "start" the DB is final: Phase-2, compress line text, VACUUM and QA have
+# run, and no later step writes it. Its stat identity (dev, inode, size,
+# mtime/ctime ns) is recorded at start and re-checked by `finish`, so a writer
+# that touched it meanwhile fails the build instead of shipping a stale .zst.
+# The bytes are those of the synchronous step: same level, and zstd's -T worker
+# count is byte-neutral (see zstd_workers.sh); `nice` only yields CPU to the fan.
+#
+# Output, all on the workspace disk (not the tmpfs build/):
+#   full-db/staged/    the asset exactly as stage_full_db lays it out
+#   full-db/.verified/<full-db-asset>.json, renamed into place when staged:
+#     {"format":"otzaria-verified-full-db-v1","assets":[{name,size,sha256}...]}
+#     listing every file of full-db/staged in bytewise name order.
+set -uo pipefail
+
+self="${BASH_SOURCE[0]}"
+here="$(cd "$(dirname "$self")" && pwd)"
+root="${FULL_DB_EARLY_DIR:-full-db}"
+db="${FULL_DB_EARLY_SOURCE:-build/seforim.db}"
+mode="${1:-}"
+shift || true
+
+identity() {  # <file> -> one line naming the exact inode state of the file
+  python3 -c 'import os,sys; s=os.stat(sys.argv[1]); print(s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)' "$1"
+}
+
+alive() {
+  local pid
+  pid=$(cat "$root/run.pid" 2>/dev/null || true)
+  [ -n "${pid:-}" ] && ps -o args= -p "$pid" 2>/dev/null | grep -q 'full_db_early\.sh'
+}
+
+case "$mode" in
+  start)
+    asset="${1:?usage: full_db_early.sh start <full-db-asset> <workers>}"
+    workers="${2:?usage: full_db_early.sh start <full-db-asset> <workers>}"
+    rm -rf "$root"
+    mkdir -p "$root/staged" "$root/.verified"
+    identity "$db" > "$root/db-identity"
+    setsid nohup bash "$self" run "$asset" "$workers" > "$root/run.log" 2>&1 &
+    echo "full-DB compression of $db into $asset started in the background (-T$workers, nice 10)"
+    ;;
+  run)
+    asset="$1"
+    workers="$2"
+    echo "$$" > "$root/run.pid"
+    # shellcheck source=db_asset_names.sh
+    . "$here/db_asset_names.sh"
+    started=$SECONDS
+    if python3 "$here/step_metrics.py" run --name compress-full-db-background -- \
+         nice -n 10 zstd -T"$workers" -19 -f -o "$root/$asset" "$db" \
+       && stage_full_db "$root/$asset" "$root/staged" \
+       && rm -f "$root/$asset" \
+       && python3 - "$root/staged" "$root/.verified/$asset.json" <<'PY'
+import hashlib, json, os, sys
+from pathlib import Path
+staged, marker = Path(sys.argv[1]), Path(sys.argv[2])
+assets = []
+for path in sorted(staged.iterdir(), key=lambda p: p.name.encode()):
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    assets.append({"name": path.name, "size": path.stat().st_size, "sha256": digest.hexdigest()})
+tmp = marker.with_name(marker.name + ".tmp")
+tmp.write_text(json.dumps({"format": "otzaria-verified-full-db-v1", "assets": assets}) + "\n", encoding="utf-8")
+os.replace(tmp, marker)
+PY
+    then
+      echo "full DB compressed and staged in $((SECONDS - started))s"
+      echo ok > "$root/run.done"
+    else
+      echo "full-DB background compression failed after $((SECONDS - started))s"
+      echo failed > "$root/run.done"
+    fi
+    ;;
+  finish)
+    timeout="${1:-7200}"
+    waited=0
+    [ -f "$root/db-identity" ] || { echo "::error::the background full-DB compression was never started"; exit 1; }
+    while [ ! -f "$root/run.done" ]; do
+      if ! alive; then
+        sleep 2
+        [ -f "$root/run.done" ] || { cat "$root/run.log" 2>/dev/null; echo "::error::the background full-DB compression died without a verdict"; exit 1; }
+        break
+      fi
+      [ "$waited" -lt "$timeout" ] || { cat "$root/run.log"; echo "::error::the background full-DB compression did not finish within ${timeout}s"; exit 1; }
+      sleep 5
+      waited=$((waited + 5))
+    done
+    cat "$root/run.log"
+    [ "$(head -n1 "$root/run.done")" = ok ] || { echo "::error::the background full-DB compression failed"; exit 1; }
+    [ "$(identity "$db")" = "$(cat "$root/db-identity")" ] || {
+      echo "::error::$db changed after its compression started — the staged full DB would not be this build's"; exit 1; }
+    echo "full DB ready after waiting ${waited}s here; $db unchanged since its compression started"
+    ;;
+  abort)
+    pid=$(cat "$root/run.pid" 2>/dev/null || true)
+    if [ -z "${pid:-}" ]; then
+      echo "full-DB background compression: nothing to abort"
+    elif ! alive; then
+      echo "full-DB background compression: nothing to abort — it had already finished ($(head -n1 "$root/run.done" 2>/dev/null || echo no verdict))"
+    else
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 60); do kill -0 -- "-$pid" 2>/dev/null || break; sleep 1; done
+      if kill -0 -- "-$pid" 2>/dev/null; then
+        echo "::warning::full-DB background compression: pid $pid still alive 60s after the signal"
+      else
+        echo "full-DB background compression aborted: process group $pid is gone"
+      fi
+    fi
+    ;;
+  *)
+    echo "usage: ${0##*/} start|finish|abort ..." >&2
+    exit 2
+    ;;
+esac

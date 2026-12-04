@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -372,7 +373,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertGreaterEqual(self.workflow.count(f"PHASE2_IMPLEMENTATION_COMMIT: {expression}"), 3)
         self.assertIn('--arg phase2 "$PHASE2_IMPLEMENTATION_COMMIT"', lookup)
         self.assertIn(".phase2_implementation_commit==$phase2", lookup)
-        self.assertIn('"schema_version": 5', stage)
+        self.assertIn('"schema_version": 7', stage)
         self.assertIn(
             '"phase2_implementation_commit": os.environ["PHASE2_IMPLEMENTATION_COMMIT"]',
             stage,
@@ -649,7 +650,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn('local META_DIR="prev-meta/anchor-$OFFSET"', lib)
         self.assertIn('local PREV_DB="$ANCHOR_DIR/seforim.db"', lib)
         self.assertIn(
-            'ANCHOR_LOG="$RUNNER_TEMP/patch-fan-anchor-$OFFSET.log"', patch_fan
+            'ANCHOR_LOG="$RUNNER_TEMP/patch-fan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-anchor-$OFFSET.log"',
+            patch_fan,
         )
         # The shared prev-dbs/ and prev-meta/ working dirs of the serial loop
         # must be gone — one anchor wiping them would pull the DB out from
@@ -662,24 +664,24 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn(': > "$PREFETCH_DIR/.abandoned"', lib)
         self.assertIn('if [ -f "$PREFETCH_DIR/.abandoned" ]; then', lib)
 
-        # Dispatch: background, own log, no shared stdin to swallow.
+        # Dispatch: background, own log, no shared stdin to swallow, and the
+        # step's errexit kept inside produce_anchor.
         self.assertIn(
-            'produce_anchor "$OFFSET" "$TARGET_VER" "$TAG" > "$ANCHOR_LOG" 2>&1 '
-            "< /dev/null &",
+            'pool_launch "$OFFSET" "$TARGET_VER" "$TAG" "$ANCHOR_LABEL" "$ANCHOR_LOG"',
             patch_fan,
         )
+        self.assertIn('(set -e; produce_anchor "$1" "$2" "$3")', lib)
+        self.assertIn(') > "$5" 2>&1 < /dev/null &', lib)
         # Exit codes are collected per job — `wait <pid>` one at a time, never a
-        # bare `wait` that would throw the statuses away. drain_batch is in the
-        # library now, so the bare-`wait` check reads its lines rather than one
-        # indentation the step no longer uses.
-        self.assertIn('wait "${BATCH_PIDS[$i]}" || status=$?', lib)
+        # bare `wait` that would throw the statuses away.
+        self.assertIn('wait "${POOL_PIDS[$i]}" || status=$?', lib)
         self.assertEqual(
-            [line for line in lib.splitlines() if line.strip() == "wait"], []
+            [line for line in lib.splitlines() if line.strip() in ("wait", "wait -n")], []
         )
-        # Logs are replayed in offset order once the batch drains, so
+        # Logs are replayed in offset order as the pool lands them, so
         # `anchor vNN timings:` (which the pipeline tracker greps) keeps its
         # exact shape on a line of its own.
-        self.assertIn('cat "${BATCH_LOGS[$i]}" || true', lib)
+        self.assertIn('cat "${POOL_LOGS[$i]}" || true', lib)
         self.assertIn(
             'echo "anchor v${TARGET_VER} timings: download=$((T_DOWNLOADED - T_START))s '
             "extract=$((T_EXTRACTED - T_DOWNLOADED))s "
@@ -687,11 +689,15 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             'total=$((T_DONE - T_START))s"',
             lib,
         )
-        # A genuine failure still fails the step: the sibling is drained first
-        # (never killed mid-write), no further batch starts, and the step exits
-        # with the anchor's own code.
-        self.assertIn("drain_batch || FAN_FAILURE=$?", patch_fan)
-        self.assertIn('[ "$FAN_FAILURE" -eq 0 ] || break', patch_fan)
+        # A genuine failure still fails the step: the running anchors finish
+        # first (never killed mid-write), no further anchor starts, and the step
+        # exits with the anchor's own code.
+        self.assertIn("pool_drain || FAN_FAILURE=$?", patch_fan)
+        self.assertIn('[ "$POOL_FAILED" -eq 0 ] || break', patch_fan)
+        self.assertIn(
+            'while [ "$POOL_FAILED" -eq 0 ] && [ "$POOL_RUNNING" -ge "$FAN_PARALLELISM" ]; do',
+            patch_fan,
+        )
         self.assertIn('exit "$FAN_FAILURE"', patch_fan)
         # Legitimate skips and produced patches alike come back as 0.
         self.assertIn(
@@ -793,7 +799,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         gradle_args = re.findall(r"-P(\w+)=", produce)
         self.assertEqual(java_args, gradle_args)
         self.assertEqual(
-            java_args, ["prevDb", "newDb", "out", "fromVersion", "toVersion"]
+            java_args, ["prevDb", "newDb", "out", "fromVersion", "toVersion", "targetReport"]
         )
         # The schema barrier runs the same way: launcher class when published,
         # else the Gradle task, with the same properties on both paths.
@@ -887,7 +893,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # A draft is adopted only when its identity is exactly this build's and
         # it carries nothing but the assets this build uploads early.
         self.assertIn('EARLY_RELEASE_ASSETS="seforim.db.buildstate.zst"', machinery)
-        self.assertIn("set(names) <= allowed", machinery)
+        self.assertIn(
+            "all(name in allowed or (sys.argv[5] and re.fullmatch(sys.argv[5], str(name))) for name in names)",
+            machinery,
+        )
         self.assertIn("len(names)==len(set(names))", machinery)
 
     def test_patch_fan_anchors_are_prefetched_while_the_db_is_generated(self):
@@ -1112,7 +1121,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # inside this one step, with nothing on stdout.
         fan = self.step("Produce + verify patch fan")
         # The end line per anchor, the heartbeat and the download failures all
-        # live in drain_batch/produce_anchor, which the step sources.
+        # live in the pool and produce_anchor, which the step sources.
         lib = self.fan_lib
         prefetch = self.step("Prefetch patch-fan anchor DBs (background)")
 
@@ -1143,13 +1152,13 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         )
         self.assertIn('echo "$ANCHOR_LABEL: starting;', fan)
         self.assertIn(
-            'echo "${BATCH_NAMES[$i]} done in ${elapsed}s: $shipped, verify=$verify'
+            'echo "${POOL_NAMES[$i]} done in ${elapsed}s: $shipped, verify=$verify'
             '${columns:+, full-snapshot columns: ${columns% }}"',
             lib,
         )
         self.assertIn("prev lacks \\[\\([^]]*\\)\\].*full snapshot", lib)
         self.assertIn(
-            'echo "::error::${BATCH_NAMES[$i]} failed after ${elapsed}s with exit'
+            'echo "::error::${POOL_NAMES[$i]} failed after ${elapsed}s with exit'
             ' code $status"',
             lib,
         )
@@ -1162,7 +1171,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             lib,
         )
         # It must never claim an anchor that has already landed…
-        self.assertIn('heartbeat_start "${BATCH_NAMES[@]}"', lib)
+        self.assertIn('[ -n "${POOL_STATUS[$i]}" ] || names+=("${POOL_NAMES[$i]}")', lib)
         self.assertIn(': > "$HEARTBEAT_INFLIGHT"', lib)
         self.assertIn('[ -n "$names" ] || continue', lib)
         # …and it must never outlive the batch it was started for.
@@ -1276,7 +1285,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         early = self.step("Start early buildstate upload (background)")
         start_buildstate = (
             "upload_early_release_assets.sh \\\n"
-            "            start buildstate build/seforim.db.buildstate.zst"
+            "            start buildstate --watch patches/.verified --watch full-db/.verified"
+            " build/seforim.db.buildstate.zst"
         )
         self.assertIn(start_buildstate, early)
         self.assertEqual(self.workflow.count("start buildstate"), 1)
@@ -1285,7 +1295,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # Gated exactly like the fan that used to start it.
         self.assertIn(
             "        id: early_buildstate\n"
-            "        if: steps.discover.outputs.has_prev == 'true'\n",
+            "        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'\n",
             early,
         )
         for secret in (
@@ -1307,7 +1317,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 "          # Reap the early buildstate upload before anything here touches the\n"
                 "          # draft, so no upload is in flight once this step talks to the release.\n"
                 '          if [ "$EARLY_UPLOAD_STEP" = success ]; then\n'
-                "            bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \\\n"
+                "            python3 .pipeline-control/.github/scripts/step_metrics.py run --name early-upload-wait --kind wait -- \\\n"
+                "              bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \\\n"
                 "              wait buildstate 3600\n"
                 "          fi\n"
             ),
@@ -1354,13 +1365,169 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
 
         # The publish step still uploads the rest and re-verifies everything by
         # name+size+digest against the staged bytes.
-        self.assertIn(
-            'for asset_path in release-staging/*; do upload_asset "$asset_path"; done',
-            publish,
-        )
+        self.assertIn('for asset_path in release-staging/*; do\n            upload_asset "$asset_path" "$(python3 .pipeline-control/.github/scripts/release_descriptors.py sha256 "$DESCRIPTORS" "${asset_path##*/}")"\n          done', publish)
         self.assertIn("verify_remote", publish)
         self.assertIn(
-            "remote release descriptors do not exactly match staged bytes", publish
+            "remote release descriptors do not exactly match staged bytes",
+            (SCRIPTS_DIR / "release_descriptors.py").read_text(encoding="utf-8"),
+        )
+
+    # A gh stand-in on PATH for the early uploader, which runs in its own bash.
+    _RELEASE_STUB = textwrap.dedent(
+        """\
+        #!{python}
+        import hashlib, json, os, sys
+        from pathlib import Path
+        state = Path(os.environ["STUB_STATE"])
+        doc = json.loads(state.read_text())
+        args = sys.argv[1:]
+        def save():
+            state.write_text(json.dumps(doc))
+        if args[:2] == ["api", "--paginate"]:
+            print(json.dumps(doc["releases"]))
+        elif args[:2] == ["release", "create"]:
+            doc["releases"].append({{"id": 7, "tag_name": args[2], "name": args[2],
+                "target_commitish": args[4], "draft": True, "assets": []}})
+            save()
+        elif args[:1] == ["api"] and args[1].endswith("/releases/7"):
+            print(json.dumps({{"assets": [{{k: a[k] for k in ("name", "size", "digest")}}
+                                          for a in doc["releases"][0]["assets"]]}}))
+        elif args[:2] == ["release", "upload"]:
+            path = Path(args[3])
+            doc["releases"][0]["assets"].append({{"name": path.name, "size": path.stat().st_size,
+                "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}})
+            doc["uploads"].append(path.name)
+            save()
+        else:
+            sys.stderr.write("stub gh: unexpected invocation %r\\n" % args)
+            raise SystemExit(90)
+        """
+    )
+
+    def _early_upload_sandbox(self, root):
+        scripts = root / "scripts"
+        scripts.mkdir()
+        shutil.copy(RELEASE_DRAFT, scripts / "release_draft.sh")
+        shutil.copy(EARLY_UPLOAD, scripts / "upload_early_release_assets.sh")
+        stub_dir = root / "bin"
+        stub_dir.mkdir()
+        (stub_dir / "gh").write_text(self._RELEASE_STUB.format(python=sys.executable), encoding="utf-8")
+        (stub_dir / "gh").chmod(0o755)
+        (root / "state.json").write_text(json.dumps({"releases": [], "uploads": []}))
+        (root / "runner-temp").mkdir()
+        (root / "build").mkdir()
+        (root / "build" / "seforim.db.buildstate.zst").write_bytes(b"state" * 50)
+        (root / "patches" / ".verified").mkdir(parents=True)
+        env = {
+            **os.environ, "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
+            "STUB_STATE": str(root / "state.json"), "RUNNER_TEMP": str(root / "runner-temp"),
+            "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary", "RELEASE_TAG": "v42-20261203101010",
+            "SOURCE_COMMIT": "0123456789abcdef0123456789abcdef01234567",
+            "RELEASE_TOKEN_KIND": "automatic", "RELEASE_AUTOMATIC_WRITABLE": "true",
+            "RELEASE_CROSS_REPO_WRITABLE": "false", "AUTOMATIC_TOKEN": "stub", "CROSS_REPO_TOKEN": "stub",
+            "EARLY_UPLOAD_WATCH_POLL_SECONDS": "1",
+        }
+        return scripts / "upload_early_release_assets.sh", env
+
+    def _verified_patch(self, root, source, target=42, corrupt=False):
+        import hashlib  # noqa: PLC0415 - stdlib, only these tests need it
+        name = f"patch-v{source}-v{target}.db.zst"
+        assets = []
+        for asset, data in ((name, b"patch" * (source + 10)), (name + ".manifest.json", b'{"m":%d}' % source)):
+            (root / "patches" / asset).write_bytes(data)
+            assets.append({"name": asset, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        if corrupt:
+            assets[0]["sha256"] = "0" * 64
+        marker = root / "patches" / ".verified" / (name + ".json")
+        marker.with_suffix(".tmp").write_text(
+            json.dumps({"format": "otzaria-verified-patch-v1", "assets": assets}), encoding="utf-8")
+        marker.with_suffix(".tmp").rename(marker)
+
+    def test_verified_patches_ride_the_early_upload_and_nothing_else(self):
+        if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
+            self.skipTest("bash/jq unavailable")
+        for case in ("verified", "corrupt", "foreign-version", "late-marker"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                uploader, env = self._early_upload_sandbox(root)
+                if case != "late-marker":
+                    self._verified_patch(root, 41, corrupt=case == "corrupt")
+                    self._verified_patch(root, 40, target=43 if case == "foreign-version" else 42)
+                # What `start` does, minus setsid (absent on macOS): log to the label's file.
+                log = (root / "runner-temp" / "early-upload-buildstate.log").open("w")
+                worker = subprocess.Popen(
+                    ["bash", str(uploader), "run", "buildstate", "--watch", "patches/.verified",
+                     "build/seforim.db.buildstate.zst"], cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+                pid_file = root / "runner-temp" / "early-upload-buildstate.pid"
+                for _ in range(600):
+                    if pid_file.exists() or worker.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                if case == "late-marker":
+                    # Written while the watcher polls, before the stop request.
+                    time.sleep(1.5)
+                    self._verified_patch(root, 41)
+                waited = subprocess.run(["bash", str(uploader), "wait", "buildstate", "60"],
+                                        cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(worker.wait(timeout=60), 0)
+                log.close()
+                self.assertEqual(waited.returncode, 0, waited.stderr)
+                uploads = json.loads((root / "state.json").read_text())["uploads"]
+                if case in ("verified", "late-marker"):
+                    expected = ["seforim.db.buildstate.zst", "patch-v41-v42.db.zst",
+                                "patch-v41-v42.db.zst.manifest.json"]
+                    if case == "verified":
+                        expected[1:1] = ["patch-v40-v42.db.zst", "patch-v40-v42.db.zst.manifest.json"]
+                    self.assertEqual(uploads, expected)
+                    self.assertIn("completed", waited.stdout)
+                else:
+                    # A marker that does not prove this build's exact bytes stops
+                    # the watch; the publish step uploads the rest as before.
+                    self.assertNotIn("patch-v41-v42.db.zst" if case == "corrupt" else "patch-v40-v43.db.zst", uploads)
+                    self.assertIn("ended 'failed'", waited.stdout)
+                    self.assertIn("refusing marker", waited.stdout)
+
+    def test_the_draft_contract_admits_only_this_builds_patches_early(self):
+        if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
+            self.skipTest("bash/jq unavailable")
+        draft = {"id": 7, "tag_name": "v42-20261203101010", "name": "v42-20261203101010",
+                 "target_commitish": "0123456789abcdef0123456789abcdef01234567", "draft": True}
+        for names, adopted in (
+            (["seforim.db.buildstate.zst", "patch-v41-v42.db.zst", "patch-v41-v42.db.zst.manifest.json"], True),
+            (["patch-v38-v42.db.zst"], True),
+            (["patch-v41-v43.db.zst"], False),
+            (["patch-v41-v42.db.zst.verified"], False),
+            (["seforim-schema7.db.zst"], False),
+            (["build_provenance.json"], False),
+        ):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, env = self._early_upload_sandbox(root)
+                (root / "state.json").write_text(json.dumps({
+                    "releases": [dict(draft, assets=[{"name": n, "size": 1, "digest": "sha256:" + "a" * 64}
+                                                     for n in names])], "uploads": []}))
+                script = (f'source "{root}/scripts/release_draft.sh"\n'
+                          'use_token automatic\nrelease_state\nresolve_release_id || echo no-id\n')
+                result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=120)
+                lines = result.stdout.split()
+                self.assertEqual(lines[0], "exact-draft" if adopted else "conflict", result.stderr)
+                self.assertEqual(lines[1], "7" if adopted else "no-id", result.stderr)
+
+    def test_cleanup_waits_for_the_early_uploader_to_be_gone(self):
+        uploader = EARLY_UPLOAD.read_text(encoding="utf-8")
+        abort = uploader.split("  abort)\n", 1)[1]
+        self.assertLess(abort.index('touch "$stop_file"'), abort.index("kill_group || abort_rc=$?"))
+        self.assertLess(abort.index("kill_group || abort_rc=$?"), abort.index("reap_group"))
+        wait = uploader.split("  wait)\n", 1)[1].split("  abort)\n", 1)[0]
+        self.assertIn('touch "$stop_file"', wait)
+        self.assertLess(wait.index("kill_group"), wait.index("reap_group"))
+        cleanup = self.step("Clean run-scoped disk leftovers (workspace persists on self-hosted)")
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        self.assertIn("upload_early_release_assets.sh abort buildstate", cleanup)
+        self.assertLess(
+            names.index("Clean run-scoped disk leftovers (workspace persists on self-hosted)"),
+            names.index("Delete this build's unpublished draft release on failure"),
         )
 
     def test_a_failed_build_deletes_the_draft_release_it_created(self):
@@ -1600,6 +1767,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn(
             'RELINK_RUN_ID="$RUN" RELINK_RUN_URL="$RUN_URL" \\\n'
             '            RELINK_REQUEST_ID="$RELINK_REQUEST_ID" \\\n'
+            "            python3 .pipeline-control/.github/scripts/step_metrics.py run --name relink-child-wait --kind wait -- \\\n"
             "            bash .pipeline-control/.github/scripts/wait_for_relink_run.sh",
             relink,
         )
@@ -1934,6 +2102,321 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 errors="replace",
             )
 
+    def run_body(self, body, tmp, env, gh_script):
+        """Run a step body under bash with `gh` replaced by a shell function."""
+        script = Path(tmp) / "step.sh"
+        script.write_text(
+            "gh() {\n" + gh_script + "\n}\n" + textwrap.dedent(body), encoding="utf-8"
+        )
+        return subprocess.run(
+            ["bash", "-e", str(script)], cwd=tmp, env={**os.environ, **env},
+            capture_output=True, text=True,
+        )
+
+    def test_the_acronymizer_is_resolved_once_verified_and_recorded(self):
+        resolve = self.step("Resolve this run's acronymizer release")
+        lookup = self.step("Find and verify exact provenance")
+        generate = self.step("Generate Seforim Database")
+        qa = self.step("QA — run §10 checks on the full DB (required)")
+        stage = self.step("Stage release assets")
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        self.assertLess(
+            names.index("Resolve this run's acronymizer release"),
+            names.index("Find and verify exact provenance"),
+        )
+        for key in ("tag", "asset", "sha256"):
+            self.assertIn(
+                f"acronymizer_{key}: ${{{{ steps.acronymizer.outputs.{key} }}}}", self.workflow
+            )
+        # The build consumes the reconcile job's outputs, so a re-run of failed
+        # jobs downloads the very release the first attempt resolved.
+        for env, key in (("TAG", "tag"), ("ASSET", "asset"), ("SHA256", "sha256")):
+            self.assertIn(
+                f"      ACRONYMIZER_{env}: ${{{{ needs.reconcile.outputs.acronymizer_{key} }}}}\n",
+                self.workflow,
+            )
+        self.assertEqual(self.workflow.count("gh api repos/Otzaria/SeforimAcronymizer/releases/latest"), 1)
+        self.assertIn("gh api repos/Otzaria/SeforimAcronymizer/releases/latest", resolve)
+        self.assertIn(".acronymizer==$acronymizer", lookup)
+        for prop in ("Tag", "Asset", "Sha256"):
+            self.assertIn(f'-Pacronymizer{prop}="$ACRONYMIZER_', generate)
+        check = 'echo "$ACRONYMIZER_SHA256  generator/otzariasqlite/build/acronymizer/acronymizer.db" | sha256sum -c -'
+        self.assertIn(check, generate)
+        self.assertLess(qa.index(check), qa.index("python3 scripts/qa/run_all.py"))
+
+        run = resolve.split("        run: |\n", 1)[1]
+        latest = {
+            "tag_name": "20261203", "draft": False, "prerelease": False,
+            "assets": [{"name": "acronymizer.db", "size": 9543680, "digest": "sha256:" + "b" * 64}],
+        }
+        for case, release, ok in (
+            ("valid", latest, True),
+            ("no digest", {**latest, "assets": [dict(latest["assets"][0], digest=None)]}, False),
+            ("two dbs", {**latest, "assets": latest["assets"] * 2}, False),
+            ("empty db", {**latest, "assets": [dict(latest["assets"][0], size=0)]}, False),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "latest.json").write_text(json.dumps(release), encoding="utf-8")
+                out = Path(tmp, "out")
+                result = self.run_body(
+                    run, tmp, {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(out)},
+                    '[ "$*" = "api repos/Otzaria/SeforimAcronymizer/releases/latest" ] || return 90; cat "$RUNNER_TEMP/latest.json"',
+                )
+                self.assertEqual(result.returncode == 0, ok, (case, result.stdout, result.stderr))
+                if ok:
+                    self.assertEqual(
+                        out.read_text(encoding="utf-8"),
+                        f"tag=20261203\nasset=acronymizer.db\nsha256={'b' * 64}\n",
+                    )
+
+        # The staged provenance is v7 and records both pins; the validator accepts it.
+        provenance = stage.split(
+            "python3 - \"$STAGE\" \"$MANUAL_LINKS_LINEAGE\" build/db_schema.json \"$DESCRIPTORS\" <<'PY'\n", 1)[1]
+        provenance = textwrap.dedent(provenance.split("\n          PY\n", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_dir = root / "stage"
+            stage_dir.mkdir()
+            (stage_dir / "seforim-schema7.db.zst").write_bytes(b"db")
+            (stage_dir / "seforim.db.buildstate.zst").write_bytes(b"state")
+            lineage = root / "lineage.json"
+            lineage.write_text(json.dumps({
+                "config_sha256": "5" * 64, "source_links_tree_sha256": "6" * 64,
+                "packaged_links_tree_sha256": "7" * 64}), encoding="utf-8")
+            schema = root / "db_schema.json"
+            schema.write_text(json.dumps({"db_schema_version": 7, "tables": {"line": ["id"]}}), encoding="utf-8")
+            (root / "stage.py").write_text(provenance, encoding="utf-8")
+            env = {
+                "EXPECTED_LINKER_SNAPSHOT_ZST_SHA256": "1" * 64,
+                "CORRELATION_ID": "sefaria:1:2:export-v1:" + "a" * 64, "SOURCE_COMMIT": "b" * 40,
+                "SEFARIA_TAG": "export-v1", "SEFARIA_METADATA_SHA": "a" * 64,
+                "SEFARIA_ARCHIVE_SHA": "c" * 64, "OTZARIA_TAG": "library-1",
+                "OTZARIA_ASSET_SHA": "d" * 64, "FORDB_ARCHIVE_SHA": "e" * 64,
+                "FORDB_TAG": "fordb-sha256-" + "e" * 64, "EXPECTED_LINKS_COMMIT": "f" * 40,
+                "OTZARIA_TARGET_COMMIT": "f" * 40, "LINKER_PAYLOAD_SHA256": "2" * 64,
+                "LINKER_ENGINE_FINGERPRINT": "engine=test", "LINKER_RELINK_RUN_ID": "3",
+                "LINKER_COMMIT": "4" * 40, "LINKER_RELINK_RUN_ATTEMPT": "1",
+                "RELINK_REQUEST_ID": "5" * 64, "PHASE2_IMPLEMENTATION_COMMIT": "b" * 40,
+                "ACRONYMIZER_TAG": "20261203", "ACRONYMIZER_ASSET": "acronymizer.db",
+                "ACRONYMIZER_SHA256": "9" * 64, "ALLOCATOR_SEED_TAG": "v41-20261126162443",
+                "ALLOCATOR_SEED_ASSET": "seforim.db.buildstate.zst", "ALLOCATOR_SEED_SHA256": "8" * 64,
+                "PRIVATE_REPO": "",
+            }
+            descriptors = root / "descriptors.json"
+            subprocess.run([sys.executable, str(SCRIPTS_DIR / "release_descriptors.py"), "freeze",
+                            str(stage_dir), str(descriptors)], check=True)
+            subprocess.run([sys.executable, str(root / "stage.py"), str(stage_dir), str(lineage), str(schema),
+                            str(descriptors)], env={**os.environ, **env}, check=True)
+            check = subprocess.run([sys.executable, str(VALIDATOR), str(stage_dir / "build_provenance.json")],
+                                   capture_output=True, text=True)
+            self.assertEqual(check.returncode, 0, check.stderr)
+            value = json.loads((stage_dir / "build_provenance.json").read_text(encoding="utf-8"))
+            self.assertEqual(value["schema_version"], 7)
+            self.assertEqual(value["acronymizer"], {"tag": "20261203", "asset": "acronymizer.db", "sha256": "9" * 64})
+            self.assertEqual(value["allocator_seed"]["sha256"], "8" * 64)
+            # Exactly the asset list the per-file hashing used to produce.
+            import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+            self.assertEqual(value["assets"], [
+                {"name": p.name, "size": p.stat().st_size, "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                for p in sorted(stage_dir.iterdir(), key=lambda p: p.name.encode()) if p.name != "build_provenance.json"
+            ])
+
+    def test_the_full_db_compresses_and_uploads_during_the_fan(self):
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        start = self.step("Start full-DB compression during the patch fan (background)")
+        finish = self.step("Compress Seforim Database (zstd)")
+        stage = self.step("Stage release assets")
+        cleanup = self.step("Clean run-scoped disk leftovers (workspace persists on self-hosted)")
+        order = ["QA — run §10 checks on the full DB (required)", "Fingerprint published DB schema",
+                 "Start full-DB compression during the patch fan (background)",
+                 "Materialise the patch-pipeline launcher", "Produce + verify patch fan",
+                 "Compress Seforim Database (zstd)", "Compute library stats (advisory)",
+                 "Stage release assets", "Create draft, verify every uploaded asset, then publish"]
+        positions = [names.index(name) for name in order]
+        self.assertEqual(positions, sorted(positions))
+        # Only while this job holds the host lease, i.e. never under the linker.
+        self.assertLess(start.index("host_lease.py held --state \"$HOST_LEASE_STATE\""),
+                        start.index("full_db_early.sh start"))
+        self.assertIn('WORKERS=$(( WORKERS - 2 * PATCH_FAN_PARALLELISM ))', start)
+        self.assertIn('echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"', start)
+        self.assertIn("full_db_early.sh finish 7200", finish)
+        self.assertNotIn("zstd ", finish)
+        self.assertIn('ln full-db/staged/* "$STAGE/"', stage)
+        self.assertNotIn('stage_full_db "build/$FULL_DB_ASSET"', stage)
+        self.assertLess(cleanup.index("full_db_early.sh abort"), cleanup.index("rm -rf full-db"))
+
+    def test_the_early_uploader_takes_this_builds_full_db_marker(self):
+        if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
+            self.skipTest("bash/jq unavailable")
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+        for case in ("split", "whole", "other-schema", "corrupt"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                uploader, env = self._early_upload_sandbox(root)
+                shutil.copy(VALIDATOR, root / "scripts" / "validate_build_provenance.py")
+                (root / "build" / "db_schema.json").write_text(json.dumps({"db_schema_version": 7}))
+                full = "seforim-schema8.db.zst" if case == "other-schema" else "seforim-schema7.db.zst"
+                staged = root / "full-db" / "staged"
+                staged.mkdir(parents=True)
+                (root / "full-db" / ".verified").mkdir()
+                files = ({full: b"whole"} if case == "whole" else
+                         {full + ".manifest.json": b"{}", full + ".part-000": b"p0", full + ".part-001": b"p1"})
+                for name, data in files.items():
+                    (staged / name).write_bytes(data)
+                assets = [{"name": n, "size": len(d), "sha256": hashlib.sha256(d).hexdigest()}
+                          for n, d in sorted(files.items())]
+                if case == "corrupt":
+                    assets[-1]["sha256"] = "0" * 64
+                (root / "full-db" / ".verified" / (full + ".json")).write_text(
+                    json.dumps({"format": "otzaria-verified-full-db-v1", "assets": assets}))
+                log = (root / "runner-temp" / "early-upload-buildstate.log").open("w")
+                worker = subprocess.Popen(
+                    ["bash", str(uploader), "run", "buildstate", "--watch", "patches/.verified",
+                     "--watch", "full-db/.verified", "build/seforim.db.buildstate.zst"],
+                    cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+                for _ in range(600):
+                    if (root / "runner-temp" / "early-upload-buildstate.pid").exists() or worker.poll() is not None:
+                        break
+                    time.sleep(0.05)
+                waited = subprocess.run(["bash", str(uploader), "wait", "buildstate", "60"],
+                                        cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(worker.wait(timeout=60), 0)
+                log.close()
+                uploads = json.loads((root / "state.json").read_text())["uploads"]
+                if case in ("split", "whole"):
+                    self.assertEqual(uploads, ["seforim.db.buildstate.zst"] + sorted(files))
+                else:
+                    self.assertEqual(uploads, ["seforim.db.buildstate.zst"], waited.stdout)
+                    self.assertIn("refusing marker", waited.stdout)
+
+    def test_the_draft_admits_this_builds_full_db_only_once_it_is_named(self):
+        if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
+            self.skipTest("bash/jq unavailable")
+        draft = {"id": 7, "tag_name": "v42-20261203101010", "name": "v42-20261203101010",
+                 "target_commitish": "0123456789abcdef0123456789abcdef01234567", "draft": True}
+        names = ["seforim.db.buildstate.zst", "seforim-schema7.db.zst.manifest.json",
+                 "seforim-schema7.db.zst.part-000", "patch-v41-v42.db.zst"]
+        for full, adopted in (("seforim-schema7.db.zst", True), ("", False), ("seforim-schema8.db.zst", False)):
+            with self.subTest(full=full), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _, env = self._early_upload_sandbox(root)
+                env["FULL_DB_ASSET"] = full
+                (root / "state.json").write_text(json.dumps({
+                    "releases": [dict(draft, assets=[{"name": n, "size": 1, "digest": "sha256:" + "a" * 64}
+                                                     for n in names])], "uploads": []}))
+                script = (f'source "{root}/scripts/release_draft.sh"\n'
+                          'use_token automatic\nrelease_state\nresolve_release_id || echo no-id\n')
+                result = subprocess.run(["bash", "-c", script], cwd=root, env=env,
+                                        capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.stdout.split(), ["exact-draft", "7"] if adopted else ["conflict", "no-id"],
+                                 result.stderr)
+
+    def test_staged_assets_are_hashed_once_and_proven_unchanged(self):
+        tool = SCRIPTS_DIR / "release_descriptors.py"
+        stage = self.step("Stage release assets")
+        publish = self.step("Create draft, verify every uploaded asset, then publish")
+        result = self.workflow.split("\n  reuse-result:\n", 1)[0].split(
+            "      - name: Write exact child result\n", 1)[1].split("\n      - ", 1)[0]
+        for body in (stage, publish, result):
+            self.assertNotIn("def file_sha256", body)
+        self.assertLess(stage.index("release_descriptors.py freeze"), stage.index('python3 - "$STAGE"'))
+        self.assertLess(stage.index("validate_build_provenance.py"),
+                        stage.index('release_descriptors.py add "$STAGE" "$DESCRIPTORS" build_provenance.json'))
+        # Checked before the first upload, after the last verification, and
+        # before the child result names the published set.
+        self.assertLess(publish.index("release_descriptors.py check release-staging"),
+                        publish.index('upload_asset "$asset_path"'))
+        self.assertLess(publish.index("for _ in $(seq 1 12)"),
+                        publish.rindex("release_descriptors.py check release-staging"))
+        self.assertLess(publish.rindex("release_descriptors.py check release-staging"),
+                        publish.index("--draft=false"))
+        self.assertIn("release_descriptors.py check release-staging release-staging.descriptors.json", result)
+        verify = publish.split("verify_remote() {", 1)[1].split("}", 1)[0]
+        self.assertIn('release_descriptors.py verify-remote "$DESCRIPTORS"', verify)
+
+        def run(*args):
+            return subprocess.run([sys.executable, str(tool), *map(str, args)], capture_output=True, text=True)
+
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stage_dir = root / "stage"
+            stage_dir.mkdir()
+            for name, data in (("seforim-schema7.db.zst.part-000", b"a" * 4096), ("library_stats.json", b"{}\n")):
+                (stage_dir / name).write_bytes(data)
+            desc = root / "descriptors.json"
+            self.assertEqual(run("freeze", stage_dir, desc).returncode, 0)
+            (stage_dir / "build_provenance.json").write_bytes(b"{}\n")
+            self.assertEqual(run("add", stage_dir, desc, "build_provenance.json").returncode, 0)
+            self.assertEqual(run("check", stage_dir, desc).returncode, 0, run("check", stage_dir, desc).stderr)
+            sha = run("sha256", desc, "library_stats.json")
+            self.assertEqual(sha.stdout.strip(), hashlib.sha256(b"{}\n").hexdigest())
+            remote = root / "remote.json"
+            assets = [{"name": p.name, "size": p.stat().st_size,
+                       "digest": "sha256:" + hashlib.sha256(p.read_bytes()).hexdigest()} for p in stage_dir.iterdir()]
+            remote.write_text(json.dumps({"assets": assets}))
+            self.assertEqual(run("verify-remote", desc, remote).returncode, 0)
+            for broken in (assets[:-1], assets + [dict(assets[0], name="foreign.bin")],
+                           [dict(assets[0], digest=None)] + assets[1:], assets + [assets[0]]):
+                remote.write_text(json.dumps({"assets": broken}))
+                self.assertNotEqual(run("verify-remote", desc, remote).returncode, 0, broken)
+            # A same-size rewrite after the freeze is caught without hashing.
+            os.utime(stage_dir / "library_stats.json", ns=(1, 1))
+            (stage_dir / "library_stats.json").write_bytes(b"[]\n")
+            changed = run("check", stage_dir, desc)
+            self.assertNotEqual(changed.returncode, 0)
+            self.assertIn("library_stats.json changed after its assets were frozen", changed.stderr)
+            self.assertEqual(run("sha256", desc, "missing.bin").returncode, 1)
+            (stage_dir / "extra.bin").write_bytes(b"x")
+            self.assertIn("added ['extra.bin']", run("check", stage_dir, desc).stderr)
+
+    def test_the_allocator_seed_is_digest_verified_before_it_is_recorded(self):
+        seed = self.step("Seed allocator from offset-1 release")
+        run = seed.split("        run: |\n", 1)[1].replace(
+            '${{ steps.discover.outputs.seed_tag }}', 'v41-20261126162443'
+        )
+        if shutil.which("zstd") is None:  # pragma: no cover - zstd ships on the runners
+            self.skipTest("zstd unavailable")
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        # A matching digest downloads and stores; the same seed again is served by
+        # the input cache (the stub refuses a second download); a foreign digest fails.
+        for case, published_ok, downloads in (("matching digest", True, True),
+                                              ("cached", True, False),
+                                              ("foreign digest", False, True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                control = Path(tmp, ".pipeline-control/.github/scripts")
+                control.mkdir(parents=True)
+                shutil.copy(SCRIPTS_DIR / "input_cache.py", control / "input_cache.py")
+                raw = Path(tmp, "state.raw")
+                raw.write_bytes(b"buildstate" * 100)
+                subprocess.run(["zstd", "-q", str(raw), "-o", str(Path(tmp, "seed.zst"))], check=True)
+                import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+                digest = hashlib.sha256(Path(tmp, "seed.zst").read_bytes()).hexdigest()
+                published = digest if published_ok else "0" * 64
+                env_file = Path(tmp, "github_env")
+                result = self.run_body(
+                    run, tmp,
+                    {"RUNNER_TEMP": tmp, "GITHUB_ENV": str(env_file), "GITHUB_RUN_ID": "1",
+                     "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary",
+                     "PUBLISHED": "sha256:" + published, "INPUT_CACHE_DIR": cache.name,
+                     "DOWNLOADS": "yes" if downloads else "no"},
+                    'case "$1 $2" in\n'
+                    '  "release download") [ "$DOWNLOADS" = yes ] || return 90; cp "$RUNNER_TEMP/seed.zst" "$7" ;;\n'
+                    '  "api repos/Otzaria/SeforimLibrary/releases/tags/v41-20261126162443") echo "$PUBLISHED" ;;\n'
+                    '  *) return 90 ;;\n'
+                    'esac',
+                )
+                self.assertEqual(result.returncode == 0, published_ok, (case, result.stdout, result.stderr))
+                if published_ok:
+                    self.assertEqual(
+                        env_file.read_text(encoding="utf-8"),
+                        "ALLOCATOR_SEED_TAG=v41-20261126162443\n"
+                        "ALLOCATOR_SEED_ASSET=seforim.db.buildstate.zst\n"
+                        f"ALLOCATOR_SEED_SHA256={digest}\n",
+                    )
+                    self.assertEqual(Path(tmp, "build/seforim.db.buildstate").read_bytes(), raw.read_bytes())
+
     def test_weekly_database_releases_default_to_final(self):
         prerelease_input = self.workflow.split("      prerelease:\n", 1)[1].split(
             "      source_commit:\n", 1
@@ -1959,7 +2442,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         helper = ZSTD_WORKERS_HELPER.read_text(encoding="utf-8")
         source = ". .pipeline-control/.github/scripts/zstd_workers.sh"
         snapshot = self.step("Dump lines snapshot for the linker")
-        compress = self.step("Compress Seforim Database (zstd)")
+        compress = self.step("Start full-DB compression during the patch fan (background)")
+        background = (SCRIPTS_DIR / "full_db_early.sh").read_text(encoding="utf-8")
         buildstate = self.step("Compress buildstate for the release (zstd)")
 
         # `-T0` resolves to PHYSICAL cores (8 of the runner's 16 vCPUs), so it
@@ -2002,11 +2486,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             snapshot,
         )
 
-        # Published DB: explicit -19 is byte-identical to the clamped -22.
-        self.assertIn(
-            'zstd -T"$(zstd_workers)" -19 -f -o "build/$FULL_DB_ASSET" build/seforim.db',
-            compress,
-        )
+        # Published DB: explicit -19 is byte-identical to the clamped -22. It now
+        # runs in the background during the fan, at a byte-neutral worker count.
+        self.assertIn('nice -n 10 zstd -T"$workers" -19 -f -o "$root/$asset" "$db"', background)
+        self.assertIn('WORKERS=$(zstd_workers)', compress)
         # The name is the schema's: seforim.db.zst only up to schema 5.
         self.assertIn(
             'FULL_DB_ASSET=$(full_db_asset_name "$(jq -er .db_schema_version build/db_schema.json)")',
@@ -2032,7 +2515,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         seed = self.step("Seed allocator from offset-1 release")
         stage = self.step("Stage release assets")
 
-        self.assertIn("--pattern 'seforim.db.buildstate.zst' \\", seed)
+        self.assertIn("--pattern 'seforim.db.buildstate.zst' -O \"$SEED_ZST\"", seed)
         self.assertIn('unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate', seed)
         # …and generateSeforimDb still finds the uncompressed file where it
         # always was, never a half-written one from an earlier attempt.
@@ -2067,7 +2550,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
 
         # The staging step copies the buildstate and the DB, never the snapshot.
         self.assertNotIn('cp build/lines_snapshot.db.zst', stage)
-        self.assertIn('"schema_version": 5,', stage)
+        self.assertIn('"schema_version": 7,', stage)
         self.assertIn('"snapshot_zst_sha256": snapshot_sha256,', stage)
         self.assertIn(
             '"snapshot_release_tag": "lines-snapshot-sha256-" + snapshot_sha256,', stage
@@ -2116,7 +2599,9 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         apply_links = self.step("Apply LINKER links (Phase-2)")
 
         self.assertIn("if: inputs.relink_recovery_run_id == ''", publish)
-        self.assertNotIn("if:", dump)
+        # Only the T27 resume gate, which recovery never trips: the dump always runs on a build.
+        self.assertIn("        if: steps.resume.outputs.resume != 'true'\n", dump)
+        self.assertEqual(dump.count("if:"), 1)
         self.assertIn(
             'echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst', dump
         )
@@ -2308,11 +2793,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             '${RELEASE_UPLOAD_BYTES} bytes, ${RELEASE_UPLOAD_SECONDS}s"',
             machinery,
         )
-        self.assertIn(
-            'for asset_path in release-staging/*; do upload_asset "$asset_path"; done\n'
-            "          release_upload_summary",
-            publish,
-        )
+        self.assertIn('for asset_path in release-staging/*; do\n            upload_asset "$asset_path" "$(python3 .pipeline-control/.github/scripts/release_descriptors.py sha256 "$DESCRIPTORS" "${asset_path##*/}")"\n          done\n          release_upload_summary', publish)
         self.assertIn("release_upload_summary", uploader)
         # The early uploader must not restate what upload_asset already printed.
         self.assertNotIn("early upload ${path##*/}", uploader)
@@ -2819,8 +3300,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
     def test_library_stats_are_an_advisory_staged_asset(self):
         # library_stats.json is display-only (the website's stats banner), so it
         # must never cost the release — and it must still be a STAGED asset:
-        # verify_remote demands remote == staged, and the reuse scan counts
-        # `provenance assets + 1`, so an asset uploaded after publish breaks both.
+        # verify_remote demands remote == staged, and the reuse scan owns only
+        # what provenance declares, so an asset uploaded after publish breaks both.
         stats = self.step("Compute library stats (advisory)")
         stage = self.step("Stage release assets")
 
@@ -3225,6 +3706,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_split_full_db",
             "test_merge_private_books",
             "test_validate_linker_corrections_report",
+            "test_release_asset_ownership",
+            "test_step_metrics",
+            "test_input_cache",
+            "test_release_checkpoint",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))

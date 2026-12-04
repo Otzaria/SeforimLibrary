@@ -6,6 +6,8 @@ import io.github.kdroidfilter.seforimlibrary.common.buildstate.AltTocStructureKe
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BookAlias
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BookKey
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BookSourceHash
+import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateBase
+import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateDelta
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateReader
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateSchema
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateSnapshot
@@ -28,29 +30,32 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class InMemoryIdAllocator private constructor(
     previous: BuildStateSnapshot,
+    // The file [previous] was read from; snapshotTo then writes only what changed.
+    private val base: BuildStateBase?,
     private val logger: Logger,
 ) : IdAllocator {
 
-    // Lookup tables — share a single map type because keys are all single strings.
-    private val lookupMaps: Map<IdTable, ConcurrentHashMap<String, Long>> = IdTable.values()
-        .filter { it.lookupKind != null }
-        .associateWith { table ->
-            ConcurrentHashMap<String, Long>().apply {
-                previous.lookups[table]?.let { putAll(it) }
-            }
-        }
+    private val track = base != null
 
-    private val books = ConcurrentHashMap<BookKey, Long>().apply { putAll(previous.books) }
-    private val lines = ConcurrentHashMap<LineKey, Long>().apply { putAll(previous.lines) }
-    private val tocEntries = ConcurrentHashMap<TocEntryKey, Long>().apply { putAll(previous.tocEntries) }
-    private val altTocStructures =
-        ConcurrentHashMap<AltTocStructureKey, Long>().apply { putAll(previous.altTocStructures) }
-    private val altTocEntries = ConcurrentHashMap<AltTocEntryKey, Long>().apply { putAll(previous.altTocEntries) }
-    private val links = ConcurrentHashMap<LinkKey, Long>().apply { putAll(previous.links) }
+    // Lookup tables — share a single map type because keys are all single strings.
+    private val lookupMaps: Map<IdTable, TrackedIdMap<String>> = IdTable.values()
+        .filter { it.lookupKind != null }
+        .associateWith { table -> TrackedIdMap(previous.lookups[table].orEmpty(), track) }
+
+    private val books = TrackedIdMap(previous.books, track)
+    private val lines = TrackedIdMap(previous.lines, track)
+    private val tocEntries = TrackedIdMap(previous.tocEntries, track)
+    private val altTocStructures = TrackedIdMap(previous.altTocStructures, track)
+    private val altTocEntries = TrackedIdMap(previous.altTocEntries, track)
+    private val links = TrackedIdMap(previous.links, track)
+
+    // False after a lookups-only load: the line/toc/alt-toc/link families stayed on disk.
+    private val compositeLoaded = base?.compositeLoaded ?: true
 
     private val bookAliases = ConcurrentHashMap<BookKey, BookAlias>().apply {
         previous.bookAliases.forEach { put(it.oldKey, it) }
     }
+    private val previousBookAliases: Map<BookKey, BookAlias> = previous.bookAliases.associateBy { it.oldKey }
 
     // Snapshot of source hashes recorded by previous builds; immutable in this run.
     private val previousSourceHashes: Map<BookKey, BookSourceHash> = previous.sourceHashes
@@ -70,6 +75,7 @@ class InMemoryIdAllocator private constructor(
         maxByTable[IdTable.ALT_TOC_STRUCTURE] = altTocStructures.values.maxOrNull() ?: 0L
         maxByTable[IdTable.ALT_TOC_ENTRY] = altTocEntries.values.maxOrNull() ?: 0L
         maxByTable[IdTable.LINK] = links.values.maxOrNull() ?: 0L
+        base?.unloadedMaxIds?.let { maxByTable.putAll(it) }
 
         IdTable.values().associateWith { table ->
             val fromSnapshot = previous.counters[table] ?: 1L
@@ -199,6 +205,7 @@ class InMemoryIdAllocator private constructor(
         occurrenceIdx: Int,
         legacy: LegacyLineKey?,
     ): Long {
+        requireCompositeLoaded()
         require(contentHash.size == 20) { "contentHash must be 20-byte sha1, got ${contentHash.size}" }
         val key = LineKey(bookId, contentHash, occurrenceIdx)
         lines[key]?.let {
@@ -253,6 +260,7 @@ class InMemoryIdAllocator private constructor(
     }
 
     override fun tocEntryId(bookId: Long, ancestorPath: String): Long {
+        requireCompositeLoaded()
         val key = TocEntryKey(bookId, ancestorPath)
         tocEntries[key]?.let {
             reusedCount.getValue(IdTable.TOC_ENTRY).incrementAndGet()
@@ -265,6 +273,7 @@ class InMemoryIdAllocator private constructor(
     }
 
     override fun altTocStructureId(bookId: Long, key: String): Long {
+        requireCompositeLoaded()
         val k = AltTocStructureKey(bookId, key)
         altTocStructures[k]?.let {
             reusedCount.getValue(IdTable.ALT_TOC_STRUCTURE).incrementAndGet()
@@ -277,6 +286,7 @@ class InMemoryIdAllocator private constructor(
     }
 
     override fun altTocEntryId(structureId: Long, ancestorPath: String): Long {
+        requireCompositeLoaded()
         val key = AltTocEntryKey(structureId, ancestorPath)
         altTocEntries[key]?.let {
             reusedCount.getValue(IdTable.ALT_TOC_ENTRY).incrementAndGet()
@@ -289,6 +299,7 @@ class InMemoryIdAllocator private constructor(
     }
 
     override fun linkId(srcLineId: Long, tgtLineId: Long, connectionTypeId: Long): Long {
+        requireCompositeLoaded()
         val key = LinkKey(srcLineId, tgtLineId, connectionTypeId)
         links[key]?.let {
             reusedCount.getValue(IdTable.LINK).incrementAndGet()
@@ -306,6 +317,7 @@ class InMemoryIdAllocator private constructor(
     override fun bookIds(): Map<BookKey, Long> = books.toMap()
 
     override fun lineHashesByBook(bookIds: Set<Long>): Map<Long, List<ByteArray>> {
+        requireCompositeLoaded()
         val out = HashMap<Long, MutableList<ByteArray>>()
         lines.keys.forEach { key ->
             if (key.bookId in bookIds) out.getOrPut(key.bookId) { ArrayList() } += key.contentHash
@@ -365,6 +377,7 @@ class InMemoryIdAllocator private constructor(
     }
 
     override fun lineContentHashes(bookIds: Set<Long>): Map<Long, List<ByteArray>> {
+        requireCompositeLoaded()
         if (bookIds.isEmpty()) return emptyMap()
         val out = HashMap<Long, MutableList<ByteArray>>()
         // The keys a book issued this run are all the lines it now has; its other
@@ -403,21 +416,22 @@ class InMemoryIdAllocator private constructor(
         // their line/tocEntry/link/altToc entries into build_state forever.
         // Source hashes for removed books are pruned along with them — a
         // future re-add would be classified as `added`, not `unchanged`.
+        // After a lookups-only load the line/toc/alt-toc/link families are pruned on disk by writeDelta.
         val liveBookIds = books.values.toHashSet()
-        val gcLines = lines.entries.removeIfMatches { it.key.bookId !in liveBookIds }
+        val gcLines = lines.removeIf { key, _ -> key.bookId !in liveBookIds }
         // A book processed this build allocated every line it has; any other key of that
         // book is a leftover (a legacy key whose id went elsewhere) and must not be reseeded.
         val touchedBookIds = issuedLineIds.values.mapTo(HashSet()) { it.bookId }
-        val gcStaleLineKeys = lines.entries.removeIfMatches {
-            it.key.bookId in touchedBookIds && issuedLineIds[it.value] != it.key
+        val gcStaleLineKeys = lines.removeIf { key, id ->
+            key.bookId in touchedBookIds && issuedLineIds[id] != key
         }
-        val gcTocs = tocEntries.entries.removeIfMatches { it.key.bookId !in liveBookIds }
-        val gcAltStructs = altTocStructures.entries.removeIfMatches { it.key.bookId !in liveBookIds }
+        val gcTocs = tocEntries.removeIf { key, _ -> key.bookId !in liveBookIds }
+        val gcAltStructs = altTocStructures.removeIf { key, _ -> key.bookId !in liveBookIds }
         val liveStructureIds = altTocStructures.values.toHashSet()
-        val gcAltEntries = altTocEntries.entries.removeIfMatches { it.key.structureId !in liveStructureIds }
+        val gcAltEntries = altTocEntries.removeIf { key, _ -> key.structureId !in liveStructureIds }
         val liveLineIds = lines.values.toHashSet()
-        val gcLinks = links.entries.removeIfMatches { k ->
-            k.key.srcLineId !in liveLineIds || k.key.tgtLineId !in liveLineIds
+        val gcLinks = links.removeIf { key, _ ->
+            key.srcLineId !in liveLineIds || key.tgtLineId !in liveLineIds
         }
         val liveBookKeys = books.keys.toHashSet()
         val gcSourceHashes = mergedSourceHashes.entries.removeIfMatches { it.key !in liveBookKeys }
@@ -430,22 +444,28 @@ class InMemoryIdAllocator private constructor(
             }
         }
 
-        val snapshot = BuildStateSnapshot(
-            schemaVersion = BuildStateSchema.CURRENT_VERSION,
-            meta = previousMeta + extraMeta,
-            counters = counters.mapValues { it.value.get() },
-            lookups = lookupMaps.mapValues { it.value.toMap() },
-            books = books.toMap(),
-            lines = lines.toMap(),
-            tocEntries = tocEntries.toMap(),
-            altTocStructures = altTocStructures.toMap(),
-            altTocEntries = altTocEntries.toMap(),
-            links = links.toMap(),
-            bookAliases = bookAliases.values.toList(),
-            sourceHashes = mergedSourceHashes,
-        )
         logLegacyLineKeyTransition()
-        BuildStateWriter(logger).write(snapshot, target)
+        val written = base != null && BuildStateWriter(logger).writeDelta(base, delta(extraMeta, mergedSourceHashes), target)
+        if (!written) {
+            check(compositeLoaded) {
+                "build_state at ${base?.path} changed after its lookups-only load; its line/link keys cannot be rewritten"
+            }
+            val snapshot = BuildStateSnapshot(
+                schemaVersion = BuildStateSchema.CURRENT_VERSION,
+                meta = previousMeta + extraMeta,
+                counters = counters.mapValues { it.value.get() },
+                lookups = lookupMaps.mapValues { it.value.toMap() },
+                books = books.toMap(),
+                lines = lines.toMap(),
+                tocEntries = tocEntries.toMap(),
+                altTocStructures = altTocStructures.toMap(),
+                altTocEntries = altTocEntries.toMap(),
+                links = links.toMap(),
+                bookAliases = bookAliases.values.toList(),
+                sourceHashes = mergedSourceHashes,
+            )
+            BuildStateWriter(logger).write(snapshot, target)
+        }
         val stats = stats()
         logger.i {
             "IdAllocator snapshot: " + stats.perTable
@@ -453,6 +473,30 @@ class InMemoryIdAllocator private constructor(
                 .entries
                 .joinToString { (t, s) -> "${t.tableName}(reused=${s.reused}, fresh=${s.freshlyAllocated})" }
         }
+    }
+
+    /** Everything snapshotTo would write, as the change against [base]. */
+    private fun delta(extraMeta: Map<String, String>, sourceHashes: Map<BookKey, BookSourceHash>) = BuildStateDelta(
+        schemaVersion = BuildStateSchema.CURRENT_VERSION,
+        meta = previousMeta + extraMeta,
+        counters = counters.mapValues { it.value.get() },
+        lookups = lookupMaps.mapValues { it.value.delta(naturalOrder()) },
+        books = books.delta(compareBy<BookKey> { it.sourceName }.thenBy { it.canonicalHeTitle }),
+        lines = lines.delta(LINE_KEY_ORDER),
+        tocEntries = tocEntries.delta(compareBy<TocEntryKey> { it.bookId }.thenBy { it.ancestorPath }),
+        altTocStructures = altTocStructures.delta(compareBy<AltTocStructureKey> { it.bookId }.thenBy { it.key }),
+        altTocEntries = altTocEntries.delta(compareBy<AltTocEntryKey> { it.structureId }.thenBy { it.ancestorPath }),
+        links = links.delta(compareBy<LinkKey> { it.srcLineId }.thenBy { it.tgtLineId }.thenBy { it.connectionTypeId }),
+        bookAliases = bookAliases.toMap().takeIf { it != previousBookAliases }?.values?.toList(),
+        sourceHashes = sourceHashes.takeIf { it != previousSourceHashes },
+        bookCount = books.size,
+        lineCount = lines.size.takeIf { compositeLoaded },
+        tocEntryCount = tocEntries.size.takeIf { compositeLoaded },
+        linkCount = links.size.takeIf { compositeLoaded },
+    )
+
+    private fun requireCompositeLoaded() {
+        check(compositeLoaded) { "this allocator was loaded for lookups only; its line/toc/alt-toc/link keys stayed on disk" }
     }
 
     /**
@@ -500,20 +544,33 @@ class InMemoryIdAllocator private constructor(
         /** Above this share of re-keyed lines missing from the seed, the transition warns. */
         private const val LEGACY_MISS_WARN_FRACTION = 0.01
 
+        private val LINE_KEY_ORDER = Comparator<LineKey> { a, b ->
+            compareValues(a.bookId, b.bookId).takeIf { it != 0 }
+                ?: java.util.Arrays.compareUnsigned(a.contentHash, b.contentHash).takeIf { it != 0 }
+                ?: compareValues(a.occurrenceIdx, b.occurrenceIdx)
+        }
+
         /** Loads a previous build_state from [path] (empty if missing) and returns an allocator. */
         fun load(path: Path?, logger: Logger = Logger.withTag("IdAllocator")): InMemoryIdAllocator {
-            val previous = if (path == null) {
-                BuildStateSnapshot.empty()
-            } else {
-                BuildStateReader(logger).read(path)
-            }
-            return InMemoryIdAllocator(previous, logger)
+            if (path == null) return InMemoryIdAllocator(BuildStateSnapshot.empty(), null, logger)
+            val loaded = BuildStateReader(logger).readForDelta(path)
+            return InMemoryIdAllocator(loaded.snapshot, loaded.base, logger)
+        }
+
+        /**
+         * [load] without the line/toc/alt-toc/link keys, for a stage that allocates
+         * only lookup and book ids; those families are then served by nothing and
+         * kept exactly as on disk, orphan GC included.
+         */
+        fun loadForLookups(path: Path, logger: Logger = Logger.withTag("IdAllocator")): InMemoryIdAllocator {
+            val loaded = BuildStateReader(logger).readForDelta(path, loadComposite = false)
+            return if (loaded.base != null) InMemoryIdAllocator(loaded.snapshot, loaded.base, logger) else load(path, logger)
         }
 
         /** Test helper: build an allocator from an in-memory snapshot. */
         fun fromSnapshot(
             snapshot: BuildStateSnapshot,
             logger: Logger = Logger.withTag("IdAllocator"),
-        ): InMemoryIdAllocator = InMemoryIdAllocator(snapshot, logger)
+        ): InMemoryIdAllocator = InMemoryIdAllocator(snapshot, null, logger)
     }
 }

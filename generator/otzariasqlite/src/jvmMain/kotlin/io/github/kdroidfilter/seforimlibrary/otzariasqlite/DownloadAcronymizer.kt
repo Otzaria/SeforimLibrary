@@ -4,8 +4,8 @@ import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 
 /**
- * Standalone entrypoint that downloads the latest SeforimAcronymizer .db
- * and saves it under build/acronymizer/acronymizer.db. Prints the path.
+ * Standalone entrypoint that downloads the latest (or the pinned) SeforimAcronymizer .db,
+ * verified by sha256, to build/acronymizer/acronymizer.db. Prints the path.
  */
 fun main() {
     Logger.setMinSeverity(Severity.Info)

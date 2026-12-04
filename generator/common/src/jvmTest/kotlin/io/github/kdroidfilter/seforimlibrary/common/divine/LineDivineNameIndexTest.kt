@@ -150,6 +150,125 @@ class LineDivineNameIndexTest {
     }
 
     @Test
+    fun `parallel detection writes the rows and report of a single thread`() {
+        val texts = listOf(
+            "<b>א</b>&nbsp;ה' אלהינו", "ויגביהוהו", "שמע ישראל יהוה", "יְהוָה אֱלֹהֵי יִשְׂרָאֵל", "סימן ה' סעיף ב",
+            "<i>יהוה</i> צבאות", "אֵל שַׁדַּי", "טקסט בלי שם", "",
+        )
+        val lines = List(400) { texts[it % texts.size] + " " + it }
+        fun run(threads: Int): Pair<DivineNameIndexReport, List<List<Any>>> {
+            val path = db(lines)
+            DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+                conn.prepareStatement("INSERT INTO line_note VALUES (?, ?, 0, 0, ?)").use { ps ->
+                    lines.forEachIndexed { i, text ->
+                        ps.setLong(1, 100L + i); ps.setInt(2, i % 3); ps.setString(3, text); ps.executeUpdate()
+                    }
+                }
+                val report = rebuildLineDivineNameIndex(conn, logger, overrides = null, requireTanach = false, threads = threads)
+                val stored = conn.createStatement().use { st ->
+                    st.executeQuery(
+                        "SELECT lineId, -1, charStart, span FROM line_divine_name UNION ALL " +
+                            "SELECT lineId, noteIndex, charStart, span FROM line_note_divine_name ORDER BY 1, 2, 3",
+                    ).use { rs -> buildList { while (rs.next()) add(listOf<Any>(rs.getLong(1), rs.getInt(2), rs.getInt(3), rs.getLong(4))) } }
+                }
+                return report to stored
+            }
+        }
+
+        val single = run(1)
+        assertTrue(single.second.size > 100, "${single.second.size}")
+        assertEquals(single, run(4))
+    }
+
+    @Test
+    fun `ordered detection consumes in read order across batches and stops at the first failure`() {
+        val consumed = ArrayList<Int>()
+        OrderedDetection<Int, Int>(threads = 4, budgetChars = 10, batchChars = 3) { n ->
+            Thread.sleep((n * 7 % 5).toLong())
+            n * 2
+        }.use { pipeline ->
+            var next = 0
+            pipeline.run(read = { if (next < 200) next++ to 1 else null }, consume = { n, r -> assertEquals(n * 2, r); consumed += n })
+        }
+        assertEquals((0 until 200).toList(), consumed)
+
+        consumed.clear()
+        val failure = assertFailsWith<IllegalStateException> {
+            OrderedDetection<Int, Int>(threads = 4, budgetChars = 10, batchChars = 3) { n -> check(n != 57) { "row $n" }; n }.use { pipeline ->
+                var next = 0
+                pipeline.run(read = { if (next < 200) next++ to 1 else null }, consume = { n, _ -> consumed += n })
+            }
+        }
+        assertEquals("row 57", failure.message)
+        assertEquals((0 until consumed.size).toList(), consumed)
+        assertTrue(consumed.size <= 57)
+    }
+
+    @Test
+    fun `empty rows are consumed before an entire corpus can be buffered`() {
+        var read = 0
+        var consumed = 0
+        var maxBuffered = 0
+        OrderedDetection<Int, Int>(threads = 2, budgetChars = 8, batchChars = 2) { it }.use { pipeline ->
+            pipeline.run(
+                read = {
+                    if (read == 100_000) null else {
+                        maxBuffered = maxOf(maxBuffered, ++read - consumed)
+                        read to 0
+                    }
+                },
+                consume = { row, result ->
+                    assertEquals(++consumed, row)
+                    assertEquals(row, result)
+                },
+            )
+        }
+        assertEquals(100_000, consumed)
+        assertTrue(maxBuffered < 100, "buffered $maxBuffered rows with an eight-character budget")
+    }
+
+    @Test
+    fun `short empty and oversized rows remain bounded and ordered together`() {
+        var read = 0
+        var consumed = 0
+        var maxBuffered = 0
+        val lengths = listOf(0, 1, 3, 0, 8192, 0)
+        OrderedDetection<Pair<Int, String>, Int>(threads = 4, budgetChars = 4096, batchChars = 512) { (id, text) ->
+            if (id % 13 == 0) Thread.sleep(1)
+            text.length
+        }.use { pipeline ->
+            pipeline.run(
+                read = {
+                    if (read == 2000) null else {
+                        val id = read++
+                        val length = lengths[id % lengths.size]
+                        maxBuffered = maxOf(maxBuffered, read - consumed)
+                        (id to "x".repeat(length)) to length
+                    }
+                },
+                consume = { (id, text), length ->
+                    assertEquals(consumed++, id)
+                    assertEquals(text.length, length)
+                },
+            )
+        }
+        assertEquals(2000, consumed)
+        assertTrue(maxBuffered < 100, "buffered $maxBuffered rows despite the bounded budget")
+    }
+
+    @Test
+    fun `ordered detection rejects invalid budgets and negative row lengths`() {
+        for ((budget, batch) in listOf(0L to 1L, -1L to 1L, 1L to 0L, 1L to -1L)) {
+            assertFailsWith<IllegalArgumentException> {
+                OrderedDetection<Int, Int>(threads = 1, budgetChars = budget, batchChars = batch) { it }.close()
+            }
+        }
+        OrderedDetection<Int, Int>(threads = 1) { it }.use { pipeline ->
+            assertFailsWith<IllegalArgumentException> { pipeline.run(read = { 1 to -1 }, consume = { _, _ -> }) }
+        }
+    }
+
+    @Test
     fun `tanach verses resolve from heRef`() {
         val path = db(listOf("x"), listOf("בראשית, יט, יח"), title = "בראשית")
         DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->

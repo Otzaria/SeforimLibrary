@@ -46,12 +46,8 @@ fun main(args: Array<String>) = runBlocking {
     val acronymDbPath = args.getOrNull(2)
         ?: System.getProperty("acronymDb")
         ?: System.getenv("ACRONYM_DB")
-        ?: run {
-            // Prefer an already-downloaded DB under build/; otherwise fetch latest
-            val defaultPath = Paths.get("build", "acronymizer", "acronymizer.db").toFile()
-            if (defaultPath.exists() && defaultPath.isFile) defaultPath.absolutePath
-            else AcronymizerFetcher.ensureLocalDb(logger).toAbsolutePath().toString()
-        }
+        // A file already under build/ is reused only when it matches the resolved release.
+        ?: AcronymizerFetcher.ensureLocalDb(logger).toAbsolutePath().toString()
     val appendExistingDb = listOf(
         System.getProperty("appendExistingDb"),
         System.getenv("APPEND_EXISTING_DB")

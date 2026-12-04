@@ -5,6 +5,7 @@ import com.github.luben.zstd.ZstdCompressCtx
 import com.github.luben.zstd.ZstdDecompressCtx
 import com.github.luben.zstd.ZstdDictCompress
 import com.github.luben.zstd.ZstdDictDecompress
+import com.github.luben.zstd.util.ZstdVersion
 import java.security.MessageDigest
 import java.sql.Connection
 
@@ -37,6 +38,32 @@ object LineContentCompression {
 
     val bundledDictionaryId: Long by lazy { Zstd.getDictIdFromDict(bundledDictionary) }
 
+    private const val CHECKSUM = false
+    private const val CONTENT_SIZE = true
+    private const val DICT_ID = true
+
+    /**
+     * Identifies everything that decides a frame's bytes: zstd-jni (and its bundled native
+     * build), the frame parameters, the dictionary, and the frames of fixed probe texts.
+     */
+    fun codecFingerprint(dictionary: ByteArray = bundledDictionary): String {
+        val probes = Compressor(dictionary).use { c ->
+            CODEC_PROBES.map { c.compress(it.toByteArray(Charsets.UTF_8)) }.fold(ByteArray(0)) { acc, f -> acc + f }
+        }
+        val descriptor = "zstd-jni=${ZstdVersion.VERSION};native=${System.getProperty("os.name")}/" +
+            "${System.getProperty("os.arch")};level=$LEVEL;checksum=$CHECKSUM;contentSize=$CONTENT_SIZE;" +
+            "dictID=$DICT_ID;dict=${sha256(dictionary)};probes=${sha256(probes)}"
+        return sha256(descriptor.toByteArray(Charsets.UTF_8))
+    }
+
+    private val CODEC_PROBES = listOf(
+        "",
+        "plain ascii",
+        "בְּרֵאשִׁית בָּרָא אֱלֹהִים אֵת הַשָּׁמַיִם וְאֵת הָאָרֶץ",
+        "<b>אמר רבי יוחנן</b> משום רבי שמעון בן יוחי",
+        "ד\"ה ".repeat(500),
+    )
+
     /** 1 when the DB keeps line text compressed (it has [DICT_TABLE]). */
     fun isCompressed(conn: Connection, schema: String = "main"): Boolean =
         conn.prepareStatement("SELECT 1 FROM $schema.sqlite_master WHERE type='table' AND name=?").use { ps ->
@@ -67,9 +94,9 @@ object LineContentCompression {
 
         private val ctx = ZstdCompressCtx().apply {
             setLevel(LEVEL)
-            setChecksum(false)
-            setContentSize(true)
-            setDictID(true)
+            setChecksum(CHECKSUM)
+            setContentSize(CONTENT_SIZE)
+            setDictID(DICT_ID)
             loadDict(dict)
         }
 

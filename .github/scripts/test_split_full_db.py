@@ -169,5 +169,90 @@ class SplitFullDbTest(unittest.TestCase):
         self.assertEqual(list(out.iterdir()), [])
 
 
+@unittest.skipIf(BASH is None or shutil.which("zstd") is None, "needs bash, jq, sha256sum, split and zstd")
+class FullDbEarlyTest(unittest.TestCase):
+    """full_db_early.sh (T29): the background run must stage exactly what the
+    synchronous `zstd -19` + stage_full_db produced, and refuse a changed DB."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        scripts = self.tmp / "scripts"
+        scripts.mkdir()
+        for name in ("full_db_early.sh", "db_asset_names.sh", "split_release_asset.sh", "step_metrics.py"):
+            shutil.copy(SCRIPTS / name, scripts / name)
+        (self.tmp / "build").mkdir()
+        self.db = self.tmp / "build" / "seforim.db"
+        # Compressible but not trivial, so the split threshold below is crossed.
+        self.db.write_bytes(b"".join(hashlib.sha256(str(i).encode()).digest() * 3 for i in range(4000)))
+        self.env = dict(os.environ, RUNNER_TEMP=str(self.tmp), FULL_DB_SPLIT_THRESHOLD="20000",
+                        FULL_DB_PART_SIZE="16384")
+
+    def sh(self, *args):
+        return subprocess.run([BASH, str(self.tmp / "scripts" / "full_db_early.sh"), *args],
+                              cwd=self.tmp, env=self.env, capture_output=True, text=True)
+
+    def start_without_setsid(self):
+        # `start` minus setsid (absent on macOS): identity first, then the run.
+        root = self.tmp / "full-db"
+        (root / "staged").mkdir(parents=True)
+        (root / ".verified").mkdir()
+        identity = subprocess.run(
+            [BASH, "-c", 'python3 -c \'import os,sys; s=os.stat(sys.argv[1]); '
+             'print(s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)\' build/seforim.db'],
+            cwd=self.tmp, capture_output=True, text=True, check=True).stdout
+        (root / "db-identity").write_text(identity)
+        return self.sh("run", NAME, "3")
+
+    def test_the_background_run_stages_the_synchronous_bytes(self):
+        run = self.start_without_setsid()
+        self.assertEqual(run.returncode, 0, run.stderr)
+        finish = self.sh("finish", "60")
+        self.assertEqual(finish.returncode, 0, finish.stdout + finish.stderr)
+        self.assertIn("unchanged since its compression started", finish.stdout)
+        # The reference: the synchronous step, at another (byte-neutral) worker count.
+        reference = self.tmp / "reference"
+        reference.mkdir()
+        subprocess.run(["zstd", "-q", "-T1", "-19", "-f", "-o", str(self.tmp / NAME), str(self.db)], check=True)
+        done = subprocess.run([BASH, "-c", f'set -euo pipefail; . "$0"; stage_full_db "$1" "$2"',
+                               str(SCRIPTS / "db_asset_names.sh"), str(self.tmp / NAME), str(reference)],
+                              env=self.env, capture_output=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        staged = self.tmp / "full-db" / "staged"
+        names = sorted(p.name for p in staged.iterdir())
+        self.assertEqual(names, sorted(p.name for p in reference.iterdir()))
+        self.assertGreater(len(names), 2, "the threshold must force a split")
+        for name in names:
+            self.assertEqual((staged / name).read_bytes(), (reference / name).read_bytes(), name)
+        marker = json.loads((self.tmp / "full-db" / ".verified" / f"{NAME}.json").read_text())
+        self.assertEqual(marker["format"], "otzaria-verified-full-db-v1")
+        self.assertEqual([a["name"] for a in marker["assets"]], names)
+        for asset in marker["assets"]:
+            data = (staged / asset["name"]).read_bytes()
+            self.assertEqual((asset["size"], asset["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))
+        self.assertFalse((self.tmp / "full-db" / NAME).exists())
+
+    def test_a_db_written_after_the_start_fails_the_finish(self):
+        self.assertEqual(self.start_without_setsid().returncode, 0)
+        with self.db.open("ab") as stream:
+            stream.write(b"late writer")
+        finish = self.sh("finish", "60")
+        self.assertNotEqual(finish.returncode, 0)
+        self.assertIn("changed after its compression started", finish.stdout)
+
+    def test_a_failed_or_missing_run_fails_the_finish(self):
+        self.assertIn("never started", self.sh("finish", "5").stdout)
+        self.db.unlink()
+        (self.tmp / "build" / "seforim.db").mkdir()  # zstd cannot read a directory
+        (self.tmp / "full-db" / "staged").mkdir(parents=True)
+        (self.tmp / "full-db" / ".verified").mkdir()
+        (self.tmp / "full-db" / "db-identity").write_text("x\n")
+        self.sh("run", NAME, "2")
+        finish = self.sh("finish", "5")
+        self.assertNotEqual(finish.returncode, 0)
+        self.assertIn("compression failed", finish.stdout)
+        self.assertEqual(list((self.tmp / "full-db" / ".verified").iterdir()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

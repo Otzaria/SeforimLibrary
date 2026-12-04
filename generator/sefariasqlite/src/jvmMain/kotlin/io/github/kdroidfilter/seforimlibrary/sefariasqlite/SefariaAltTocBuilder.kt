@@ -604,12 +604,14 @@ internal class SefariaAltTocBuilder(
             }
 
             val sortedKeys = headingLineToToc.keys.sorted()
+            val lineMappings = ArrayList<Pair<Long, Long>>()
             for (lineIdx in 0 until totalLines) {
                 val key = sortedKeys.lastOrNull { it <= lineIdx } ?: continue
                 val tocId = headingLineToToc[key] ?: continue
                 val lineId = lineKeyToId[bookPath to lineIdx] ?: continue
-                repository.upsertLineAltToc(lineId, structureId, tocId)
+                lineMappings += lineId to tocId
             }
+            repository.upsertLineAltTocBatch(structureId, lineMappings)
         }
         return hasGeneratedAltStructures
     }
@@ -742,6 +744,7 @@ internal class SefariaAltTocBuilder(
         val ownerLines = lineToTocId.keys.sorted()
         var oi = 0
         var currentTocId: Long? = null
+        val lineMappings = ArrayList<Pair<Long, Long>>()
         for (lineIdx in 0 until totalLines) {
             while (oi < ownerLines.size && ownerLines[oi] <= lineIdx) {
                 currentTocId = lineToTocId[ownerLines[oi]]
@@ -749,8 +752,9 @@ internal class SefariaAltTocBuilder(
             }
             val tocId = currentTocId ?: continue
             val lineId = lineKeyToId[bookPath to lineIdx] ?: continue
-            repository.upsertLineAltToc(lineId, structureId, tocId)
+            lineMappings += lineId to tocId
         }
+        repository.upsertLineAltTocBatch(structureId, lineMappings)
         return true
     }
 

@@ -47,6 +47,9 @@ V5_KEYS = V4_KEYS | {"snapshot_zst_sha256", "snapshot_release_tag"}
 # v6 is written only by a build that merged a private books release (repo, tag
 # and asset digest); a build without one keeps publishing v5 byte-for-byte.
 V6_KEYS = V5_KEYS | {"private_books"}
+# v7 records the acronymizer release this run resolved (acronyms follow its latest on
+# purpose) and the allocator seed asset; private_books is present only for a private build.
+V7_KEYS = V5_KEYS | {"acronymizer", "allocator_seed"}
 PRIVATE_REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 LEGACY_FULL_DB_ASSET = "seforim.db.zst"
@@ -71,9 +74,11 @@ def load(path: Path) -> dict:
     if not isinstance(value, dict):
         raise ValueError("build provenance must be an object")
     version = value.get("schema_version")
-    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6):
-        raise ValueError("schema_version must be integer 1, 2, 3, 4, 5 or 6")
-    expected_keys = {1: V1_KEYS, 2: V2_KEYS, 3: V3_KEYS, 4: V4_KEYS, 5: V5_KEYS, 6: V6_KEYS}[version]
+    if type(version) is not int or version not in (1, 2, 3, 4, 5, 6, 7):
+        raise ValueError("schema_version must be integer 1, 2, 3, 4, 5, 6 or 7")
+    expected_keys = {1: V1_KEYS, 2: V2_KEYS, 3: V3_KEYS, 4: V4_KEYS, 5: V5_KEYS, 6: V6_KEYS, 7: V7_KEYS}[version]
+    if version == 7 and "private_books" in value:
+        expected_keys = V7_KEYS | {"private_books"}
     if set(value) != expected_keys:
         raise ValueError("unknown build provenance key set")
     canonical = json.dumps(
@@ -156,7 +161,11 @@ def validate(value: dict) -> None:
             raise ValueError("invalid snapshot_zst_sha256")
         if value["snapshot_release_tag"] != "lines-snapshot-sha256-" + snapshot_sha256:
             raise ValueError("snapshot release tag does not match the snapshot digest")
-    if version >= 6:
+    if version >= 7:
+        validate_pinned_asset(value["acronymizer"], "acronymizer", r"[A-Za-z0-9._-]{1,100}\.db")
+        if value["allocator_seed"] is not None:
+            validate_pinned_asset(value["allocator_seed"], "allocator_seed", r"seforim\.db\.buildstate(\.zst)?")
+    if "private_books" in value:
         private = value["private_books"]
         if not isinstance(private, dict) or set(private) != {"repo", "tag", "asset_sha256"}:
             raise ValueError("private_books must carry exactly repo, tag and asset_sha256")
@@ -205,6 +214,17 @@ def validate(value: dict) -> None:
         raise ValueError("the full DB is published both whole and in parts")
     if forbidden & set(names):
         raise ValueError("build assets superseded by this schema version are still published")
+
+
+def validate_pinned_asset(pinned, field: str, asset_pattern: str) -> None:
+    if not isinstance(pinned, dict) or set(pinned) != {"tag", "asset", "sha256"}:
+        raise ValueError(f"{field} must carry exactly tag, asset and sha256")
+    if not isinstance(pinned["tag"], str) or not TAG.fullmatch(pinned["tag"]):
+        raise ValueError(f"invalid {field}.tag")
+    if not isinstance(pinned["asset"], str) or not re.fullmatch(asset_pattern, pinned["asset"]):
+        raise ValueError(f"invalid {field}.asset")
+    if not isinstance(pinned["sha256"], str) or not SHA64.fullmatch(pinned["sha256"]):
+        raise ValueError(f"invalid {field}.sha256")
 
 
 def full_db_asset_forms(full_db: str, names) -> list:

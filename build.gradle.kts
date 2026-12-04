@@ -67,7 +67,6 @@ tasks.register("generateSeforimDb") {
     dependsOn(":sefariasqlite:buildGemaraDafAltToc")
     dependsOn(":sefariasqlite:buildTiferetYisraelAltToc")
     dependsOn(":packaging:writeReleaseInfo")
-    dependsOn(":packaging:downloadLexicalDb")
     // Stamps schema_meta.db_version into the produced seforim.db so the
     // delta client can read it. Without this, every client reads
     // db_version=0 (default) and the path chooser always picks FullBundle

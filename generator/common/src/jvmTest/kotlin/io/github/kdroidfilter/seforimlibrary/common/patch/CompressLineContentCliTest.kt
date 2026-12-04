@@ -1,6 +1,8 @@
 package io.github.kdroidfilter.seforimlibrary.common.patch
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import com.github.luben.zstd.ZstdCompressCtx
+import com.github.luben.zstd.ZstdDictCompress
 import io.github.kdroidfilter.seforimlibrary.common.db.LineContentCompression
 import io.github.kdroidfilter.seforimlibrary.db.SeforimDb
 import kotlinx.serialization.json.Json
@@ -17,6 +19,7 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.util.Base64
+import java.util.concurrent.ExecutionException
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -355,6 +358,209 @@ class CompressLineContentCliTest {
         }
         val error = assertFailsWith<IllegalStateException> { connect(db).use { compressLineContent(it) } }
         assertTrue("already holds dictionaries" in error.message.orEmpty(), error.message)
+    }
+
+    @Test
+    fun `frames reused from an attested source are the bytes of a fresh encode`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("source.db", withNotes = true)
+        connect(source).use { compressLineContent(it, threads = 2, attestations = attestations) }
+        val fresh = schemaSixDb("fresh.db", changeLine2 = true, withNotes = true, changeNote = true)
+        connect(fresh).use { compressLineContent(it, threads = 2) }
+        val reusing = schemaSixDb("reusing.db", changeLine2 = true, withNotes = true, changeNote = true)
+
+        val report = connect(reusing).use {
+            compressLineContent(it, chunkRows = 2, threads = 3, reuseDb = source, attestations = attestations)
+        }
+
+        assertEquals(2L, report.framesEncoded, "the changed line and the changed note")
+        assertEquals(lines.size + 2L + notes.size - 2L, report.framesReused)
+        assertFrameColumnsEqual(fresh, reusing)
+        connect(reusing).use { assertNull(rows(it, "SELECT lineId, content FROM version_line").getValue(1L)) }
+    }
+
+    @Test
+    fun `a schema six source reuses existing frames and cold encodes new schema seven notes`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("schema6-source.db")
+        connect(source).use { conn ->
+            conn.createStatement().use { it.execute("DROP TABLE line_note") }
+            compressLineContent(conn, threads = 2, attestations = attestations)
+        }
+        val fresh = schemaSixDb("schema7-fresh.db", withNotes = true)
+        connect(fresh).use { compressLineContent(it, threads = 1) }
+        val reusing = schemaSixDb("schema7-reusing.db", withNotes = true)
+
+        val report = connect(reusing).use {
+            compressLineContent(it, chunkRows = 1, threads = 3, reuseDb = source, attestations = attestations)
+        }
+
+        assertEquals(lines.size + 2L, report.framesReused, "the old schema's line and version frames still serve")
+        assertEquals(notes.size.toLong(), report.framesEncoded, "the absent note table supplies no candidates")
+        assertEquals(notes.size.toLong(), report.noteRowsCompressed)
+        assertFrameColumnsEqual(fresh, reusing)
+        connect(reusing).use { conn ->
+            assertEquals(LineContentCompression.codecFingerprint(), attestations.fingerprintOf(frameSetDigest(conn)))
+        }
+        val next = schemaSixDb("schema7-next.db", withNotes = true)
+        val nextReport = connect(next).use {
+            compressLineContent(it, threads = 2, reuseDb = reusing, attestations = attestations)
+        }
+        assertEquals(0L, nextReport.framesEncoded, "the newly encoded note frames are attested for the next run too")
+        assertFrameColumnsEqual(fresh, next)
+    }
+
+    @Test
+    fun `a reusing run attests its own result for the next run`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val first = schemaSixDb("first.db")
+        connect(first).use { compressLineContent(it, attestations = attestations) }
+        val second = schemaSixDb("second.db", changeLine2 = true)
+        connect(second).use { compressLineContent(it, reuseDb = first, attestations = attestations) }
+        val third = schemaSixDb("third.db", changeLine2 = true)
+
+        val report = connect(third).use { compressLineContent(it, reuseDb = second, attestations = attestations) }
+
+        assertEquals(0L, report.framesEncoded)
+    }
+
+    @Test
+    fun `an unattested source or one attested for another codec is not used`() {
+        val dir = tmp.root.toPath().resolve("attest")
+        val source = schemaSixDb("source.db").also { db -> connect(db).use { compressLineContent(it) } }
+        val digest = connect(source).use { frameSetDigest(it) }
+        val unattested = schemaSixDb("unattested.db")
+        val unattestedReport = connect(unattested).use {
+            compressLineContent(it, reuseDb = source, attestations = FrameAttestations(dir))
+        }
+        FrameAttestations(dir).attest(digest, "another-codec")
+        val foreign = schemaSixDb("foreign.db")
+        val foreignReport = connect(foreign).use { compressLineContent(it, reuseDb = source, attestations = FrameAttestations(dir)) }
+
+        assertEquals(0L, unattestedReport.framesReused)
+        assertEquals(0L, foreignReport.framesReused)
+        assertFrameColumnsEqual(source, unattested)
+        assertFrameColumnsEqual(source, foreign)
+    }
+
+    @Test
+    fun `a source frame that decodes to the same text with other bytes rejects the whole source`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("source.db")
+        connect(source).use { compressLineContent(it, attestations = attestations) }
+        val reference = tmp.root.toPath().resolve("reference.db").also { Files.copy(source, it) }
+        val other = ZstdCompressCtx().use { ctx ->
+            ctx.setLevel(3); ctx.setContentSize(true); ctx.setDictID(true)
+            ZstdDictCompress(LineContentCompression.bundledDictionary, 3).use { dict ->
+                ctx.loadDict(dict); ctx.compress(lines.getValue(1L).toByteArray())
+            }
+        }
+        connect(source).use { conn ->
+            val stored = blobs(conn, "SELECT id, content FROM line_content WHERE id = 1").getValue(1L)
+            assertFalse(stored.contentEquals(other))
+            conn.prepareStatement("UPDATE line_content SET content = ? WHERE id = 1").use { ps ->
+                ps.setBytes(1, other); ps.executeUpdate()
+            }
+            validateCompressed(conn)
+        }
+        val target = schemaSixDb("target.db")
+
+        val report = connect(target).use { compressLineContent(it, reuseDb = source, attestations = attestations) }
+
+        assertEquals(0L, report.framesReused)
+        assertFrameColumnsEqual(reference, target)
+    }
+
+    @Test
+    fun `a source holding another dictionary is not used`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("source.db")
+        connect(source).use { compressLineContent(it, attestations = attestations) }
+        connect(source).use { conn -> conn.createStatement().use { it.execute("INSERT INTO zstd_dict VALUES (7, x'00')") } }
+        val target = schemaSixDb("target.db")
+
+        val report = connect(target).use { compressLineContent(it, reuseDb = source, attestations = attestations) }
+
+        assertEquals(0L, report.framesReused)
+    }
+
+    @Test
+    fun `frames stored before the run are not attested`() {
+        val dir = tmp.root.toPath().resolve("attest")
+        val db = schemaSixDb("resumed.db")
+        connect(db).use { conn ->
+            compressLineContent(conn, threads = 1)
+            conn.createStatement().use { it.execute("UPDATE line_content SET content = 'placeholder' WHERE id <> 2") }
+        }
+
+        connect(db).use { compressLineContent(it, attestations = FrameAttestations(dir)) }
+
+        val digest = connect(db).use { frameSetDigest(it) }
+        assertNull(FrameAttestations(dir).fingerprintOf(digest))
+    }
+
+    @Test
+    fun `a failure mid-column keeps the committed chunks and a rerun ends byte-identical`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("source.db")
+        connect(source).use { compressLineContent(it, attestations = attestations) }
+        val reference = tmp.root.toPath().resolve("reference.db").also { Files.copy(source, it) }
+        // An attested source whose frame for line 4 does not decode: the worker fails mid-column.
+        connect(source).use { conn ->
+            conn.createStatement().use { it.execute("UPDATE line_content SET content = X'28B52FFD00' WHERE id = 4") }
+            attestations.attest(frameSetDigest(conn), LineContentCompression.codecFingerprint())
+        }
+        val target = schemaSixDb("target.db")
+
+        val failure = assertFailsWith<ExecutionException> {
+            connect(target).use { compressLineContent(it, chunkRows = 1, threads = 2, reuseDb = source, attestations = attestations) }
+        }
+
+        assertTrue(failure.cause is IllegalStateException, "${failure.cause}")
+        connect(target).use { conn ->
+            val types = conn.createStatement().use { st ->
+                st.executeQuery("SELECT id, typeof(content) FROM line_content ORDER BY id").use { rs ->
+                    buildMap { while (rs.next()) put(rs.getLong(1), rs.getString(2)) }
+                }
+            }
+            assertEquals(mapOf(1L to "blob", 2L to "blob", 3L to "blob", 4L to "text", 5L to "text"), types)
+            compressLineContent(conn, threads = 2)
+        }
+        assertFrameColumnsEqual(reference, target)
+    }
+
+    @Test
+    fun `the codec fingerprint follows the dictionary`() {
+        val other = ByteArray(LineContentCompression.bundledDictionary.size).also {
+            LineContentCompression.bundledDictionary.copyInto(it)
+            it[it.lastIndex] = (it.last() + 1).toByte()
+        }
+        assertEquals(LineContentCompression.codecFingerprint(), LineContentCompression.codecFingerprint())
+        assertTrue(LineContentCompression.codecFingerprint() != LineContentCompression.codecFingerprint(other))
+    }
+
+    /** Every frame column of [b] holds byte for byte what [a] holds. */
+    private fun assertFrameColumnsEqual(a: Path, b: Path) {
+        val sql = listOf(
+            "SELECT id, content FROM line_content ORDER BY id",
+            "SELECT versionId, lineId, content FROM version_line ORDER BY versionId, lineId",
+            "SELECT lineId, noteIndex, body FROM line_note ORDER BY lineId, noteIndex",
+        )
+        fun dump(db: Path) = connect(db).use { conn ->
+            sql.map { q ->
+                conn.createStatement().use { st ->
+                    st.executeQuery(q).use { rs ->
+                        buildList {
+                            while (rs.next()) {
+                                val n = rs.metaData.columnCount
+                                add((1 until n).map { rs.getLong(it) } + listOf(rs.getBytes(n)?.let(Base64.getEncoder()::encodeToString)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assertEquals(dump(a), dump(b))
     }
 
     /**

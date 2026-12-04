@@ -6,6 +6,10 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Path
 
@@ -32,17 +36,13 @@ internal data class SefariaBookDescriptor(
 
 internal data class SefariaBookScan(
     val books: List<SefariaBookDescriptor>,
-    val blacklistResult: BlacklistFilterResult,
+    val blacklistResult: BlacklistFilterResult<*>,
 )
 
 /**
- * Discovery deliberately holds just metadata. Reuse the exact legacy parser
- * and blacklist predicates; don't invent a second interpretation of category
- * paths, author aliases or preferred-version selection.
- *
- * Parsing each book twice costs I/O/CPU, but prevents the discovery pass from
- * retaining its text. A separate, faster metadata parser would need a strict
- * parity test before replacing this correctness-first implementation.
+ * Discovery holds just metadata: the importer's own header reader (same JSON,
+ * schema, preferred-version and author handling) and blacklist predicates.
+ * The text is walked once, when the book is consumed.
  */
 internal fun scanSefariaBooks(
     reader: SefariaBookPayloadReader,
@@ -61,7 +61,7 @@ internal fun scanSefariaBooks(
     val skippedTitles = LinkedHashSet<String>()
 
     for (path in mergedFiles) {
-        val payload = reader.parseBookFile(path, schemaDir, schemaLookup) ?: continue
+        val payload = reader.readBookHeader(path, schemaDir, schemaLookup) ?: continue
         val filtered = filterBlacklistedPayloads(listOf(payload), blacklists)
         if (filtered.skippedTotal != 0) {
             skippedTotal += filtered.skippedTotal
@@ -77,14 +77,14 @@ internal fun scanSefariaBooks(
             }
         } else {
             books += SefariaBookDescriptor(
-                path, payload.heTitle, payload.enTitle, payload.categoriesHe, estimateDecodedBytes(payload),
+                path, payload.heTitle, payload.enTitle, payload.categoriesHe, estimateDecodedBytes(payload.textElement),
             )
         }
     }
     return SefariaBookScan(
         books,
         BlacklistFilterResult(
-            payloads = emptyList(),
+            payloads = emptyList<SefariaBookIdentity>(),
             skippedTotal = skippedTotal,
             skippedByBook = skippedByBook,
             skippedByAuthor = skippedByAuthor,
@@ -154,7 +154,7 @@ internal object SefariaBoundedInput {
                         Work.ReadOnConsumer(descriptor)
                     } else {
                         val payload = load(descriptor.path)
-                            ?: error("Previously discovered Sefaria book became unreadable: ${descriptor.path}")
+                            ?: error("Sefaria book failed to parse after its header passed discovery: ${descriptor.path}")
                         descriptor.verify(payload)
                         // UTF-16 content and reference records can be far larger
                         // than the source JSON. Do not queue such a book.
@@ -180,7 +180,7 @@ internal object SefariaBoundedInput {
                     is Work.Ready -> item.payload
                     is Work.ReadOnConsumer -> {
                         val parsed = load(item.descriptor.path)
-                            ?: error("Previously discovered Sefaria book became unreadable: ${item.descriptor.path}")
+                            ?: error("Sefaria book failed to parse after its header passed discovery: ${item.descriptor.path}")
                         item.descriptor.verify(parsed)
                         parsed.precomputeLineData()
                     }
@@ -204,3 +204,10 @@ internal object SefariaBoundedInput {
 
 private fun estimateDecodedBytes(payload: BookPayload): Long =
     payload.lines.sumOf { it.length.toLong() * 2L } + payload.refEntries.size.toLong() * 160L
+
+/** The same estimate before the walk: every text string as one line with one ref. */
+internal fun estimateDecodedBytes(text: JsonElement): Long = when (text) {
+    is JsonPrimitive -> if (text.isString) text.content.length.toLong() * 2L + 160L else 0L
+    is JsonArray -> text.sumOf { estimateDecodedBytes(it) }
+    is JsonObject -> text.values.sumOf { estimateDecodedBytes(it) }
+}

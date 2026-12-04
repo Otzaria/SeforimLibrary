@@ -18,8 +18,8 @@ internal data class SefariaBlacklists(
     }
 }
 
-internal data class BlacklistFilterResult(
-    val payloads: List<BookPayload>,
+internal data class BlacklistFilterResult<out T : SefariaBookIdentity>(
+    val payloads: List<T>,
     val skippedTotal: Int,
     val skippedByBook: Int,
     val skippedByAuthor: Int,
@@ -100,10 +100,10 @@ internal fun loadSefariaBlacklists(classLoader: ClassLoader?, logger: Logger): S
     )
 }
 
-internal fun filterBlacklistedPayloads(
-    payloads: List<BookPayload>,
+internal fun <T : SefariaBookIdentity> filterBlacklistedPayloads(
+    payloads: List<T>,
     blacklists: SefariaBlacklists
-): BlacklistFilterResult {
+): BlacklistFilterResult<T> {
     if (payloads.isEmpty() || blacklists.isEmpty()) {
         return BlacklistFilterResult(
             payloads = payloads,
@@ -163,7 +163,7 @@ internal fun filterBlacklistedPayloads(
     )
 }
 
-private fun isBookBlacklisted(payload: BookPayload, blacklists: SefariaBlacklists): Boolean {
+private fun isBookBlacklisted(payload: SefariaBookIdentity, blacklists: SefariaBlacklists): Boolean {
     if (blacklists.bookTitleKeys.isNotEmpty()) {
         normalizeTitleKey(payload.heTitle)?.let { if (it in blacklists.bookTitleKeys) return true }
         normalizeTitleKey(payload.enTitle)?.let { if (it in blacklists.bookTitleKeys) return true }
@@ -175,7 +175,7 @@ private fun isBookBlacklisted(payload: BookPayload, blacklists: SefariaBlacklist
     return false
 }
 
-private fun isAuthorBlacklisted(payload: BookPayload, blacklists: SefariaBlacklists): Boolean {
+private fun isAuthorBlacklisted(payload: SefariaBookIdentity, blacklists: SefariaBlacklists): Boolean {
     if (blacklists.authorKeys.isEmpty()) return false
     // Match on every name form the author is known by, not just the one chosen
     // for display. authors.json can turn a bare schema name into an honorific

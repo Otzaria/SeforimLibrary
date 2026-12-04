@@ -62,12 +62,15 @@ internal class Word(
     val gluedToPrevious: Boolean = false,
 ) {
     /** Consonants and quotes, marks stripped (presentation forms by their base letter). */
-    val skeleton: String = letters.joinToString("") { it.ch.toString() }
+    val skeleton: String = skeletonOf(letters)
 
     /** Contains a presentation-form letter: usable as context, never marked. */
-    val hasPresentation: Boolean get() = letters.any { it.presentation }
-    val hasVowels: Boolean get() = letters.any { l -> l.marks.any(::isVowel) }
+    val hasPresentation: Boolean = letters.any { it.presentation }
+    val hasVowels: Boolean = letters.any { l -> l.marks.any(::isVowel) }
 }
+
+/** The base characters of [letters], one char each. */
+internal fun skeletonOf(letters: List<WordLetter>): String = String(CharArray(letters.size) { letters[it].ch })
 
 /**
  * One line of stored HTML, scanned once: the visible-char coordinate of every raw

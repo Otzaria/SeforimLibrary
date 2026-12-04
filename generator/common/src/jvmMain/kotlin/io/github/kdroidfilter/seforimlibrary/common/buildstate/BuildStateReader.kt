@@ -14,6 +14,17 @@ import java.sql.DriverManager
  */
 class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateReader")) {
 
+    internal companion object {
+        /** The families [readForDelta] can leave on disk, and their tables. */
+        val COMPOSITE_STORAGE: Map<IdTable, String> = mapOf(
+            IdTable.LINE to "id_line",
+            IdTable.TOC_ENTRY to "id_toc_entry",
+            IdTable.ALT_TOC_STRUCTURE to "id_alt_toc_structure",
+            IdTable.ALT_TOC_ENTRY to "id_alt_toc_entry",
+            IdTable.LINK to "id_link",
+        )
+    }
+
     fun read(path: Path): BuildStateSnapshot {
         if (!Files.exists(path)) {
             logger.i { "No previous build_state at $path — starting with empty snapshot." }
@@ -26,7 +37,83 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
         }
     }
 
-    internal fun readFrom(conn: Connection): BuildStateSnapshot {
+    /** A snapshot plus the [BuildStateBase] a delta write may start from (null when it may not). */
+    class Loaded(val snapshot: BuildStateSnapshot, val base: BuildStateBase?)
+
+    /**
+     * [read] inside one read transaction that also digests the file, so the snapshot
+     * and [Loaded.base] describe the same bytes. With [loadComposite] false the
+     * line/toc/alt-toc/link maps stay on disk, and an unfit file yields nothing.
+     */
+    fun readForDelta(path: Path, loadComposite: Boolean = true): Loaded {
+        if (!Files.exists(path)) {
+            logger.i { "No previous build_state at $path — starting with empty snapshot." }
+            return Loaded(BuildStateSnapshot.empty(), null)
+        }
+        Class.forName("org.sqlite.JDBC")
+        DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+            // The SHARED lock of this transaction keeps every SQLite writer out while we digest and read.
+            conn.autoCommit = false
+            try {
+                val unfit = baseUnfitReason(conn)
+                if (unfit != null) {
+                    logger.i { "build_state at $path cannot take a delta ($unfit); it will be rewritten whole" }
+                    if (!loadComposite) return Loaded(BuildStateSnapshot.empty(), null)
+                    return Loaded(readFrom(conn), null)
+                }
+                val size = Files.size(path)
+                val sha256 = BuildStateBase.sha256Of(path)
+                val snapshot = readFrom(conn, loadComposite)
+                val unloadedMaxIds = if (loadComposite) null else COMPOSITE_STORAGE.mapValues { maxId(conn, it.value) }
+                return Loaded(snapshot, BuildStateBase(path.toAbsolutePath(), size, sha256, unloadedMaxIds))
+            } finally {
+                conn.rollback()
+            }
+        }
+    }
+
+    /** Why rewriting [conn]'s rows whole would not give back the same tables, or null if it would. */
+    private fun baseUnfitReason(conn: Connection): String? {
+        val journalMode = conn.createStatement().use { st ->
+            st.executeQuery("PRAGMA journal_mode").use { rs -> rs.next(); rs.getString(1) }
+        }
+        if (journalMode.equals("wal", ignoreCase = true)) return "WAL journal"
+        if (schemaOf(conn) != expectedSchema()) return "schema differs from BuildStateSchema"
+        val kinds = IdTable.values().mapNotNull { it.lookupKind }
+        if (countNotIn(conn, "id_lookup", "kind", kinds) > 0) return "unknown id_lookup kinds"
+        if (countNotIn(conn, "id_counters", "table_name", IdTable.values().map { it.tableName }) > 0) {
+            return "unknown id_counters rows"
+        }
+        return null
+    }
+
+    private fun countNotIn(conn: Connection, table: String, column: String, values: List<String>): Long =
+        conn.prepareStatement(
+            "SELECT COUNT(*) FROM $table WHERE $column NOT IN (${values.joinToString { "?" }})",
+        ).use { ps ->
+            values.forEachIndexed { i, v -> ps.setString(i + 1, v) }
+            ps.executeQuery().use { rs -> rs.next(); rs.getLong(1) }
+        }
+
+    private fun maxId(conn: Connection, table: String): Long =
+        conn.createStatement().use { st ->
+            st.executeQuery("SELECT COALESCE(MAX(id), 0) FROM $table").use { rs -> rs.next(); rs.getLong(1) }
+        }
+
+    private fun schemaOf(conn: Connection): Set<List<String?>> =
+        conn.createStatement().use { st ->
+            st.executeQuery("SELECT type, name, tbl_name, sql FROM sqlite_master").use { rs ->
+                buildSet { while (rs.next()) add(listOf(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4))) }
+            }
+        }
+
+    private fun expectedSchema(): Set<List<String?>> =
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
+            conn.createStatement().use { st -> BuildStateSchema.statements.forEach { st.executeUpdate(it) } }
+            schemaOf(conn)
+        }
+
+    internal fun readFrom(conn: Connection, loadComposite: Boolean = true): BuildStateSnapshot {
         val rawMeta = readMeta(conn)
         val schemaVersion = rawMeta["schema_version"]?.toIntOrNull() ?: BuildStateSchema.CURRENT_VERSION
         val meta = rawMeta - "schema_version"
@@ -37,18 +124,23 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
         val counters = readCounters(conn)
         val lookups = readLookups(conn)
         val books = readBooks(conn)
-        val lines = readLines(conn)
-        val tocEntries = readTocEntries(conn)
-        val altStructures = readAltTocStructures(conn)
-        val altEntries = readAltTocEntries(conn)
-        val links = readLinks(conn)
+        val lines = if (loadComposite) readLines(conn) else emptyMap()
+        val tocEntries = if (loadComposite) readTocEntries(conn) else emptyMap()
+        val altStructures = if (loadComposite) readAltTocStructures(conn) else emptyMap()
+        val altEntries = if (loadComposite) readAltTocEntries(conn) else emptyMap()
+        val links = if (loadComposite) readLinks(conn) else emptyMap()
         val aliases = readBookAliases(conn)
         val sourceHashes = readSourceHashes(conn)
 
         logger.i {
-            "Loaded build_state: ${books.size} books, ${lines.size} lines, " +
-                "${tocEntries.size} tocEntries, ${links.size} links, ${aliases.size} aliases, " +
-                "${sourceHashes.size} sourceHashes"
+            if (loadComposite) {
+                "Loaded build_state: ${books.size} books, ${lines.size} lines, " +
+                    "${tocEntries.size} tocEntries, ${links.size} links, ${aliases.size} aliases, " +
+                    "${sourceHashes.size} sourceHashes"
+            } else {
+                "Loaded build_state without line/toc/alt-toc/link keys: ${books.size} books, " +
+                    "${aliases.size} aliases, ${sourceHashes.size} sourceHashes"
+            }
         }
         return BuildStateSnapshot(
             schemaVersion = schemaVersion,
