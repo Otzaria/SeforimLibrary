@@ -723,7 +723,7 @@ class DatabaseGenerator(
                 } catch (_: Exception) { 0 }
                 logger.i { "Planned to process approximately $totalBooksToProcess books (phase 1)" }
                 startBookImport(totalBooksToProcess)
-                planBookContentOrder(libraryPath)
+                planBookContentOrder(libraryPath) { it in plannedBookKeys }
 
                 runCatching { processPriorityBooks(loadMetadata = { metadata }) }
                     .onFailure { e ->
@@ -871,8 +871,11 @@ class DatabaseGenerator(
             stream.sorted { a, b -> a.fileName.toString().compareTo(b.fileName.toString()) }.toList()
         }
 
-    /** Metadata/order pass: no book text is kept while the traversal is planned. */
-    private fun planBookContentOrder(libraryPath: Path) {
+    /**
+     * Metadata/order pass: no book text is kept while the traversal is planned.
+     * [planned] drops the books the import will skip, so their text is never prepared.
+     */
+    private fun planBookContentOrder(libraryPath: Path, planned: (BookKey) -> Boolean = { true }) {
         val paths = ArrayList<Path>()
         fun visit(directory: Path) {
             for (entry in orderedDirectoryEntries(directory)) {
@@ -880,8 +883,9 @@ class DatabaseGenerator(
                     Files.isDirectory(entry) -> visit(entry)
                     Files.isRegularFile(entry) && entry.extension == "txt" && entry.parent != libraryPath -> {
                         val title = normalizeBookTitle(entry.nameWithoutExtension)
+                        val source = getSourceNameFor(entry)
                         if (entry.fileName.toString() !in fileNameBlacklist && title !in mergedHearotTitles &&
-                            getSourceNameFor(entry) !in sourceBlacklist
+                            source !in sourceBlacklist && planned(BookKey(source, title))
                         ) paths.add(entry)
                     }
                 }

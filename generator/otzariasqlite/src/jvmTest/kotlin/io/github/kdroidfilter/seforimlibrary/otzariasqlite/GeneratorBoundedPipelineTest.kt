@@ -11,6 +11,7 @@ import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
 import java.sql.Connection
 import java.sql.SQLException
 import kotlin.test.Test
@@ -49,6 +50,32 @@ class GeneratorBoundedPipelineTest {
                         listOf((10L + from).toString(), (20_000L + to).toString())
                     }.sortedBy { it[0].toLong() },
                     query(driver.getConnection(), "SELECT sourceLineId, targetLineId FROM link ORDER BY sourceLineId"),
+                )
+                assertSpillsRemoved(root)
+            }
+        }
+    }
+
+    @Test
+    fun aBookSefariaAlreadyHasIsNeverRead() = runBlocking {
+        withFixture { root ->
+            writeFixture(root, withNotes = false)
+            val shadowed = root.resolve("אוצריא/בדיקה/יעד.txt")
+            withRepo { driver, repo ->
+                val sefaria = repo.insertSource("Sefaria")
+                val category = repo.insertCategory(Category(0, null, "ספריא", level = 0, order = 1))
+                repo.insertBook(Book(500, category, sefaria, "יעד", heRef = "יעד"))
+                // Unreadable: preparing the skipped book's text would fail the import.
+                Files.setPosixFilePermissions(shadowed, emptySet())
+                try {
+                    DatabaseGenerator(root, repo, inputBufferBytes = 1024, inputSpillDirectory = root.resolve("spill"))
+                        .generateLinesOnly()
+                } finally {
+                    Files.setPosixFilePermissions(shadowed, setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE))
+                }
+                assertEquals(
+                    listOf(listOf("מקור")),
+                    query(driver.getConnection(), "SELECT title FROM book WHERE id <> 500"),
                 )
                 assertSpillsRemoved(root)
             }
