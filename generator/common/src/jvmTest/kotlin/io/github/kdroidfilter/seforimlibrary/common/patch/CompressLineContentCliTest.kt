@@ -380,6 +380,37 @@ class CompressLineContentCliTest {
     }
 
     @Test
+    fun `a schema six source reuses existing frames and cold encodes new schema seven notes`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("schema6-source.db")
+        connect(source).use { conn ->
+            conn.createStatement().use { it.execute("DROP TABLE line_note") }
+            compressLineContent(conn, threads = 2, attestations = attestations)
+        }
+        val fresh = schemaSixDb("schema7-fresh.db", withNotes = true)
+        connect(fresh).use { compressLineContent(it, threads = 1) }
+        val reusing = schemaSixDb("schema7-reusing.db", withNotes = true)
+
+        val report = connect(reusing).use {
+            compressLineContent(it, chunkRows = 1, threads = 3, reuseDb = source, attestations = attestations)
+        }
+
+        assertEquals(lines.size + 2L, report.framesReused, "the old schema's line and version frames still serve")
+        assertEquals(notes.size.toLong(), report.framesEncoded, "the absent note table supplies no candidates")
+        assertEquals(notes.size.toLong(), report.noteRowsCompressed)
+        assertFrameColumnsEqual(fresh, reusing)
+        connect(reusing).use { conn ->
+            assertEquals(LineContentCompression.codecFingerprint(), attestations.fingerprintOf(frameSetDigest(conn)))
+        }
+        val next = schemaSixDb("schema7-next.db", withNotes = true)
+        val nextReport = connect(next).use {
+            compressLineContent(it, threads = 2, reuseDb = reusing, attestations = attestations)
+        }
+        assertEquals(0L, nextReport.framesEncoded, "the newly encoded note frames are attested for the next run too")
+        assertFrameColumnsEqual(fresh, next)
+    }
+
+    @Test
     fun `a reusing run attests its own result for the next run`() {
         val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
         val first = schemaSixDb("first.db")

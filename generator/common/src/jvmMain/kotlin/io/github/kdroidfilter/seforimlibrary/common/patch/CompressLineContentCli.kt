@@ -290,10 +290,15 @@ internal class FrameAttestations(private val dir: Path, private val keep: Int = 
 
 /** Frames of an attested reuse source, matched to rows by key. */
 internal class FrameSource(private val conn: Connection) : AutoCloseable {
+    // A valid older schema may not hold a column introduced in the target
+    // schema (notably schema 6 -> 7 line_note). Such rows have no reuse
+    // candidates; the normal encoder must still process and attest them.
+    private val tables = frameColumns(conn).mapTo(HashSet()) { it.table }
+
     /** The source frame stored under each of [keys] (ascending, distinct), or null. */
     fun frames(column: FrameColumn, keys: List<LongArray>): Array<ByteArray?> {
         val out = arrayOfNulls<ByteArray>(keys.size)
-        if (keys.isEmpty()) return out
+        if (keys.isEmpty() || column.table !in tables) return out
         conn.prepareStatement(column.selectRange).use { ps ->
             val width = column.keys.size
             keys.first().forEachIndexed { k, v -> ps.setLong(k + 1, v) }
