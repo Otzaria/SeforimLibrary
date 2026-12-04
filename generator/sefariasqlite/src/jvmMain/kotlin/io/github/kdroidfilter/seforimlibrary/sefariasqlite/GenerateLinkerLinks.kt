@@ -409,6 +409,30 @@ fun main(args: Array<String>) = runBlocking {
         var missingSourceHash = 0
         var recordsParsed = 0L
 
+        // Name the records behind targetIdentityMismatch: the count alone fails
+        // -PlinkerStrict without saying which citation or which target line differed.
+        fun identityMismatch(
+            countFailures: Boolean,
+            site: String,
+            rec: ArtifactRecord,
+            entry: RefEntry?,
+            actual: TargetLineMeta?,
+            expectedBookId: Long?,
+        ) {
+            if (!countFailures) return
+            targetIdentityMismatch++
+            if (targetIdentityMismatch <= MISMATCH_SAMPLE_LIMIT) {
+                logger.w {
+                    "LINKER target identity mismatch #$targetIdentityMismatch [$site]: " +
+                        "source=${rec.book_key.source_name}/${rec.book_key.canonical_he_title}:${rec.line_index} " +
+                        "target_ref=${rec.target_ref} direction=${rec.relative_direction} | " +
+                        "sidecar=${entry?.let { "${it.path}#${it.lineIndex - 1} heRef=${it.heRef}" }} " +
+                        "expectedBookId=$expectedBookId | " +
+                        "db=${actual?.let { "book=${it.bookId}#${it.lineIndex} heRef=${it.heRef}" }}"
+                }
+            }
+        }
+
         data class ResolvedArtifactTarget(
             val lineId: Long,
             val meta: TargetLineMeta,
@@ -447,7 +471,7 @@ fun main(args: Array<String>) = runBlocking {
                     else -> false
                 }
                 if (tgtMeta.bookId != srcBookId || !inDirection) {
-                    if (countFailures) targetIdentityMismatch++
+                    identityMismatch(countFailures, "local-start", rec, null, tgtMeta, srcBookId)
                     return null
                 }
             } else {
@@ -455,7 +479,7 @@ fun main(args: Array<String>) = runBlocking {
                 val expectedTargetBookId = expectedTargetKey?.let { bookIdByKey[it] }
                 if (tgtEntry == null ||
                     !targetIdentityMatches(tgtEntry, tgtMeta.bookId, tgtMeta.lineIndex, tgtMeta.heRef, expectedTargetBookId)) {
-                    if (countFailures) targetIdentityMismatch++
+                    identityMismatch(countFailures, "start", rec, tgtEntry, tgtMeta, expectedTargetBookId)
                     return null
                 }
             }
@@ -469,7 +493,7 @@ fun main(args: Array<String>) = runBlocking {
                 else endLineId?.let { lineMeta[it] }
             if (localScope != null && endLineId != null &&
                 (endMeta == null || endMeta.bookId != srcBookId || endMeta.lineIndex < tgtMeta.lineIndex)) {
-                if (countFailures) targetIdentityMismatch++
+                identityMismatch(countFailures, "local-end", rec, null, endMeta, srcBookId)
                 return null
             }
             if (endEntry != null) {
@@ -478,7 +502,7 @@ fun main(args: Array<String>) = runBlocking {
                 if (endLineId == null || endMeta == null ||
                     !targetIdentityMatches(endEntry, endMeta.bookId, endMeta.lineIndex, endMeta.heRef, expectedEndBookId)
                 ) {
-                    if (countFailures) targetIdentityMismatch++
+                    identityMismatch(countFailures, "end", rec, endEntry, endMeta, expectedEndBookId)
                     return null
                 }
             }
@@ -1423,6 +1447,8 @@ private val headingContentRegex = Regex(
 
 internal fun isHeadingContent(content: String): Boolean =
     headingContentRegex.containsMatchIn(content)
+
+private const val MISMATCH_SAMPLE_LIMIT = 50
 
 internal data class TargetLineMeta(val bookId: Long, val lineIndex: Int, val heRef: String?)
 
