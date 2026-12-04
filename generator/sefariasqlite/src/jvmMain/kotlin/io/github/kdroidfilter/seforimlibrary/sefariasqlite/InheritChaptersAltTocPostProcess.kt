@@ -5,6 +5,9 @@ import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
 import io.github.kdroidfilter.seforimlibrary.common.db.LineContentShape
 import io.github.kdroidfilter.seforimlibrary.common.ids.altTocChildPath
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -31,8 +34,10 @@ import kotlin.system.exitProcess
  *    the first pass gave a structure (הגהות הב"ח על הרי"ף ← ר"ן, רבינו יונה).
  *    A native Chapters structure its own links contradict is no base
  *    ([unreliableChaptersBases]: המאור, מלחמת השם). Its chapters are worked out
- *    from its links like a commentary's, never written, and a third pass
- *    credits them to the books still without a base (כתוב שם ← המאור הקטן).
+ *    from its links like a commentary's and replace its native structure (none
+ *    is kept when they cannot be). Further passes recover chains of unreliable
+ *    bases, then credit them to the books still without a base (כתוב שם,
+ *    מלחמת השם ← המאור הקטן).
  * 2. no COMMENTARY links: the single declared Chapters base, else
  * 3. the title "X על <base>" (optionally "על מסכת <base>").
  *
@@ -137,7 +142,7 @@ fun main(args: Array<String>) {
             val snapshots = readInheritChaptersSnapshots(conn, stats)
             logger.i { "Inherited-Chapters candidates: ${stats.summary()}" }
             stats.titleDisagreements.take(20).forEach { logger.i { "  base differs from title: $it" } }
-            val result = synthesizeInheritedChapters(conn, snapshots, AttachedBuildStateIds(conn))
+            val result = synthesizeInheritedChapters(conn, snapshots, AttachedBuildStateIds(conn), stats.unreliableBases)
             logger.i { "Inherited Chapters done: structures=${result.structures} entries=${result.entries}" }
         }
         BuildStateVerifier.verifyFreshSnapshot(buildStatePath, dbPath, emptyMap())
@@ -218,6 +223,8 @@ internal data class InheritChaptersSnapshot(
      * this book is credited; [anchors] may open an out-of-order chapter above.
      */
     val lineAnchors: List<ChapterAnchor> = anchors,
+    /** An unreliable base's worked-out chapters: they replace its native structure. */
+    val replacesNative: Boolean = false,
 )
 
 internal data class InheritChaptersResult(val structures: Int, val entries: Int)
@@ -229,7 +236,7 @@ internal class InheritChaptersStats {
     var recoveredByCredit = 0
     /** Native Chapters structures that are no base ([unreliableChaptersBases]). */
     val unreliableBases = mutableListOf<Long>()
-    /** Unreliable bases whose chapters were worked out to credit the books linking to them. */
+    /** Unreliable bases whose worked-out chapters replace their native ones. */
     var shadowed = 0
     /** Books whose only base is through an unreliable base's worked-out chapters. */
     var recoveredThroughUnreliableBases = 0
@@ -1119,11 +1126,17 @@ private const val MIN_BASE_CHECK_LINKS = 5
  * nine in ten from a line on the same amud): it is unreliable when one of
  * them links at least [MIN_BASE_CHECK_LINKS] of its lines inside chapters of
  * both, and none puts half of those lines in the chapter of the same name.
- * Full base books (the Bavli) are the reference and never checked.
+ * Full base books (the Bavli) are the reference and never checked. [judges]
+ * are the chapters a linking book judges with (by default its native ones).
  */
-internal fun unreliableChaptersBases(conn: Connection, bases: Map<Long, ChaptersBase>): Set<Long> {
+internal fun unreliableChaptersBases(
+    conn: Connection,
+    bases: Map<Long, ChaptersBase>,
+    judges: Map<Long, ChaptersBase> = bases,
+): Set<Long> {
     val unreliable = HashSet<Long>()
     val names = bases.mapValues { (_, base) -> base.chapters.map { closingNameTokens(it.text) } }
+    val judgeNames = judges.mapValues { (_, base) -> base.chapters.map { closingNameTokens(it.text) } }
     conn.prepareStatement(
         """
         SELECT k.sourceBookId, bl.lineIndex, bl.heRef, ml.lineIndex, ml.heRef
@@ -1141,7 +1154,7 @@ internal fun unreliableChaptersBases(conn: Connection, bases: Map<Long, Chapters
             st.setLong(1, base.bookId)
             st.executeQuery().use { rs ->
                 while (rs.next()) {
-                    val source = bases[rs.getLong(1)] ?: continue
+                    val source = judges[rs.getLong(1)] ?: continue
                     val tally = bySource.getOrPut(source.bookId) { Tally() }
                     val sourceAmud = parseHeRefAmud(rs.getString(3))
                     val ownAmud = parseHeRefAmud(rs.getString(5))
@@ -1153,7 +1166,7 @@ internal fun unreliableChaptersBases(conn: Connection, bases: Map<Long, Chapters
                     val ownChapter = chapterOfBaseLine(base.chapters, rs.getLong(4))
                     if (sourceChapter < 0 || ownChapter < 0) continue
                     tally.judged++
-                    if (names.getValue(source.bookId)[sourceChapter] == names.getValue(base.bookId)[ownChapter]) tally.agree++
+                    if (judgeNames.getValue(source.bookId)[sourceChapter] == names.getValue(base.bookId)[ownChapter]) tally.agree++
                 }
             }
             val judges = bySource.values.filter {
@@ -1197,17 +1210,146 @@ private const val OPENING_SCAN_CHARS = 80
  * rejected for their base, crediting links from the first pass's commentaries.
  *
  * An unreliable base ([unreliableChaptersBases]) is no base. Its own chapters
- * are worked out in the first pass like a commentary's, from its links, and a
- * third pass credits them to the books still without a base (כתוב שם ←
- * המאור הקטן); its own structure is left as imported.
+ * are worked out like a commentary's, from its links (in the third pass when
+ * only other unreliable bases give them), and the third pass credits them to
+ * the books still without a base (כתוב שם ← המאור הקטן); they are returned
+ * too, to replace its native structure.
+ * Once a base is unreliable it judges the others with those worked-out
+ * chapters (מלחמת השם ← המאור הקטן), including indirectly recovered chapters,
+ * until no further base is found unreliable. Replacements persist their exact
+ * judging anchors in schema_meta: a rerun keeps the same judges without making
+ * inherited structures ordinary bases. The proof is bound to the written roots.
  */
 internal fun readInheritChaptersSnapshots(
     conn: Connection,
     stats: InheritChaptersStats = InheritChaptersStats(),
 ): List<InheritChaptersSnapshot> {
     val allBases = readChaptersBases(conn)
-    val unreliable = unreliableChaptersBases(conn, allBases)
-    stats.unreliableBases += unreliable.sorted()
+    val previousJudges = readInheritedChaptersJudges(conn)
+    val unreliable = unreliableChaptersBases(conn, allBases, allBases + previousJudges).toSortedSet()
+    while (true) {
+        // Use the same placement for judging and writing: indirect shadows can
+        // depend on first-pass commentaries as well as other unreliable bases.
+        val passStats = InheritChaptersStats()
+        val placed = placeChapters(conn, allBases, unreliable, passStats)
+        val worked = placed.filter { it.replacesNative }.associate { it.bookId to it.asJudge() }
+        val more = if (unreliable.isEmpty()) emptySet() else {
+            unreliableChaptersBases(conn, allBases, allBases - unreliable + previousJudges + worked) - unreliable
+        }
+        if (more.isEmpty()) {
+            stats.unreliableBases += unreliable
+            passStats.byRule.forEach { (rule, count) -> stats.byRule.merge(rule, count, Int::plus) }
+            passStats.skipped.forEach { (reason, count) -> stats.skipped.merge(reason, count, Int::plus) }
+            passStats.skippedBooks.forEach { (reason, books) -> stats.skippedBooks.getOrPut(reason) { mutableListOf() } += books }
+            stats.titleDisagreements += passStats.titleDisagreements
+            stats.recoveredByCredit += passStats.recoveredByCredit
+            stats.shadowed += passStats.shadowed
+            stats.recoveredThroughUnreliableBases += passStats.recoveredThroughUnreliableBases
+            return placed
+        }
+        unreliable += more
+    }
+}
+
+/** Worked-out chapters as a judge of other bases: one chapter per run, in line order. */
+private fun InheritChaptersSnapshot.asJudge() = ChaptersBase(
+    bookId,
+    title,
+    lineAnchors.sortedBy { it.lineIndex }.map { BaseChapter(it.chapter.text, it.lineIndex, null, it.chapter.number) },
+)
+
+private const val INHERITED_CHAPTERS_JUDGE_PREFIX = "inheritChapters.judge.v1."
+
+@Serializable
+private data class StoredJudgeChapter(val text: String, val lineIndex: Long, val number: Int?)
+
+@Serializable
+private data class StoredChaptersJudge(
+    val structureId: Long,
+    val writtenRoots: List<StoredJudgeChapter>,
+    val judgingAnchors: List<StoredJudgeChapter>,
+)
+
+private fun readJudgeRoots(conn: Connection, structureId: Long): List<StoredJudgeChapter> =
+    conn.prepareStatement(
+        """
+        SELECT t.text, l.lineIndex, n.number
+        FROM alt_toc_entry e
+        JOIN tocText t ON t.id = e.textId
+        JOIN line l ON l.id = e.lineId
+        LEFT JOIN alt_toc_entry_number n ON n.altTocEntryId = e.id
+        WHERE e.structureId = ? AND e.parentId IS NULL
+        ORDER BY l.lineIndex, e.id
+        """.trimIndent(),
+    ).use { st ->
+        st.setLong(1, structureId)
+        st.executeQuery().use { rs ->
+            buildList {
+                while (rs.next()) {
+                    val number = rs.getInt(3).takeUnless { rs.wasNull() }
+                    add(StoredJudgeChapter(rs.getString(1), rs.getLong(2), number))
+                }
+            }
+        }
+    }
+
+/** Replacement-only judges, with the original line anchors rather than the drawn TOC layout. */
+internal fun readInheritedChaptersJudges(conn: Connection): Map<Long, ChaptersBase> =
+    conn.prepareStatement(
+        """
+        SELECT s.id, s.bookId, b.title, m.value
+        FROM alt_toc_structure s
+        JOIN book b ON b.id = s.bookId
+        JOIN schema_meta m ON m.key = (? || s.bookId)
+        WHERE s.key = ? AND s.title = ?
+        ORDER BY s.bookId
+        """.trimIndent(),
+    ).use { st ->
+        st.setString(1, INHERITED_CHAPTERS_JUDGE_PREFIX)
+        st.setString(2, CHAPTERS_STRUCTURE_KEY)
+        st.setString(3, INHERITED_CHAPTERS_TITLE_EN)
+        st.executeQuery().use { rs ->
+            buildMap {
+                while (rs.next()) {
+                    val stored = Json.decodeFromString<StoredChaptersJudge>(rs.getString(4))
+                    check(stored.structureId == rs.getLong(1) && stored.writtenRoots == readJudgeRoots(conn, stored.structureId)) {
+                        "Inherited Chapters judge does not match the written structure for book ${rs.getLong(2)}"
+                    }
+                    put(rs.getLong(2), ChaptersBase(rs.getLong(2), rs.getString(3), stored.judgingAnchors.map {
+                        BaseChapter(it.text, it.lineIndex, null, it.number)
+                    }))
+                }
+            }
+        }
+    }
+
+private fun writeInheritedChaptersJudge(conn: Connection, snapshot: InheritChaptersSnapshot, structureId: Long) {
+    val key = INHERITED_CHAPTERS_JUDGE_PREFIX + snapshot.bookId
+    if (!snapshot.replacesNative) {
+        conn.prepareStatement("DELETE FROM schema_meta WHERE key = ?").use { st ->
+            st.setString(1, key)
+            st.executeUpdate()
+        }
+        return
+    }
+    val stored = StoredChaptersJudge(
+        structureId,
+        readJudgeRoots(conn, structureId),
+        snapshot.lineAnchors.sortedBy { it.lineIndex }.map { StoredJudgeChapter(it.chapter.text, it.lineIndex, it.chapter.number) },
+    )
+    conn.prepareStatement("INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)").use { st ->
+        st.setString(1, key)
+        st.setString(2, Json.encodeToString(stored))
+        st.executeUpdate()
+    }
+}
+
+private fun placeChapters(
+    conn: Connection,
+    allBases: Map<Long, ChaptersBase>,
+    unreliable: Set<Long>,
+    stats: InheritChaptersStats,
+): List<InheritChaptersSnapshot> {
     val bases = allBases - unreliable
     if (bases.isEmpty()) return emptyList()
     val contentSplit = LineContentShape.isSplit(conn)
@@ -1228,7 +1370,7 @@ internal fun readInheritChaptersSnapshots(
         val titleBaseId: Long?,
         val declared: List<Long>,
         val links: Map<Long, Int>,
-        /** An unreliable base: its chapters only credit the books linking to it. */
+        /** An unreliable base whose worked-out chapters replace its native ones. */
         val shadow: Boolean = false,
     )
 
@@ -1267,105 +1409,109 @@ internal fun readInheritChaptersSnapshots(
 
     val snapshots = HashMap<Long, InheritChaptersSnapshot>()
     val shadows = HashMap<Long, InheritChaptersSnapshot>()
-    val rejectedForBase = mutableListOf<Candidate>()
-    val rejectedAgain = mutableListOf<Candidate>()
-    for (pass in 1..3) {
-        val todo = when (pass) {
-            1 -> withLinks
-            2 -> rejectedForBase.toList()
-            else -> rejectedAgain.toList()
-        }
-        // Only first-pass books are credited, so later results never feed each other.
-        // An unreliable base's chapters only serve a book nothing else gives a base.
-        val credited = when (pass) {
-            1 -> emptyList()
-            2 -> snapshots.values.toList()
-            else -> shadows.values.toList()
-        }
-        for (snapshot in credited) {
+    fun credit(placed: Collection<InheritChaptersSnapshot>) {
+        for (snapshot in placed) {
             groupOfSource[snapshot.bookId] = bases.getValue(snapshot.baseId).groupKey
             baseOfSource[snapshot.bookId] = snapshot.baseId
             anchorsOfSource[snapshot.bookId] = snapshot.lineAnchors
         }
-        for (candidate in todo) {
-            fun skip(reason: String) = stats.skip(if (candidate.shadow) "unreliable-base:$reason" else reason, candidate.bookId)
-            val choice = chooseChaptersBase(
-                candidate.titleBaseId, candidate.declared, candidate.links, groupOfSource, baseOfSource, bases.keys,
-            )
-            if (choice == null) {
-                when {
-                    candidate.shadow -> skip("no-consistent-base")
-                    pass == 1 -> rejectedForBase += candidate
-                    pass == 2 -> rejectedAgain += candidate
-                    else -> stats.skip("no-consistent-base", candidate.bookId)
-                }
-                continue
-            }
-            val base = bases.getValue(choice.baseId)
-            if (candidate.titleBaseId != null && candidate.titleBaseId != choice.baseId) {
-                stats.titleDisagreements += "${candidate.bookId} '${candidate.title}' → ${base.title} (${choice.rule})"
-            }
-
-            val headings = readChaptersHeadings(conn, candidate.bookId)
-            if (hasOwnChapterHeadings(headings, base.chapters)) {
-                skip("own-chapter-headings")
-                continue
-            }
-            val chapterByLine = if (choice.sourceIds.isEmpty()) {
-                emptyMap()
-            } else {
-                readChapterByLine(conn, candidate.bookId, choice.sourceIds) { source, lineIndex ->
-                    bases[source]?.let { chapterOfBaseLine(it.chapters, lineIndex) }
-                        ?: chapterOfAnchoredLine(anchorsOfSource.getValue(source), lineIndex)
-                }
-            }
-            val dafBase = chooseDafBoundaryBase(candidate.titleBaseId, candidate.declared, base, bases)
-            val linkPagination = base.chapters.takeIf { chapters ->
-                choice.rule == ChaptersBaseRule.LINKS && chapters.all { it.amud != null } &&
-                    linksProvePagination(headings, readBaseAmudByLine(conn, candidate.bookId, choice.baseId))
-            }
-            val marks = readChapterMarks(conn, candidate.bookId, base.chapters, contentSplit)
-            val anchors = computeChapterAnchors(
-                chapters = base.chapters,
-                lineIndices = readBookLineIndex(conn, candidate.bookId).map { it.second },
-                headings = headings,
-                chapterByLine = chapterByLine,
-                dafChapters = dafBase?.chapters,
-                linkPagination = linkPagination,
-                marks = marks,
-            )
-            if (anchors.isEmpty()) {
-                skip("no-anchor")
-                continue
-            }
-            if (!perekHeadingsAgree(anchors, headings)) {
-                skip("perek-mismatch")
-                continue
-            }
-            val pagination = chapterPagination(base.chapters, headings, chapterByLine, dafBase?.chapters, linkPagination)
-            val layout = layoutChapters(base.chapters, anchors, headings, pagination, marks)
-            if (layout == null) {
-                skip("unplaced-leading-dafs")
-                continue
-            }
-            if (candidate.shadow) stats.shadowed++ else stats.take(choice.rule)
-            if (pass == 2) stats.recoveredByCredit++
-            if (pass == 3) stats.recoveredThroughUnreliableBases++
-            (if (candidate.shadow) shadows else snapshots)[candidate.bookId] = InheritChaptersSnapshot(
-                bookId = candidate.bookId,
-                title = candidate.title,
-                baseId = choice.baseId,
-                rule = choice.rule,
-                anchors = layout.anchors,
-                chapterCount = base.chapters.size,
-                dafs = layout.dafs,
-                credited = pass == 2,
-                dafBaseId = dafBase?.bookId,
-                lineAnchors = anchors,
-            )
-        }
     }
-    return snapshots.values.sortedBy { it.bookId }
+
+    // false means there is no base yet; malformed layouts are final rejections.
+    fun place(candidate: Candidate, pass: Int): Boolean {
+        fun skip(reason: String) = stats.skip(if (candidate.shadow) "unreliable-base:$reason" else reason, candidate.bookId)
+        val choice = chooseChaptersBase(
+            candidate.titleBaseId, candidate.declared, candidate.links, groupOfSource, baseOfSource, bases.keys,
+        ) ?: return false
+        val base = bases.getValue(choice.baseId)
+        if (candidate.titleBaseId != null && candidate.titleBaseId != choice.baseId) {
+            stats.titleDisagreements += "${candidate.bookId} '${candidate.title}' → ${base.title} (${choice.rule})"
+        }
+
+        val headings = readChaptersHeadings(conn, candidate.bookId)
+        if (hasOwnChapterHeadings(headings, base.chapters)) {
+            skip("own-chapter-headings")
+            return true
+        }
+        val chapterByLine = if (choice.sourceIds.isEmpty()) {
+            emptyMap()
+        } else {
+            readChapterByLine(conn, candidate.bookId, choice.sourceIds) { source, lineIndex ->
+                bases[source]?.let { chapterOfBaseLine(it.chapters, lineIndex) }
+                    ?: chapterOfAnchoredLine(anchorsOfSource.getValue(source), lineIndex)
+            }
+        }
+        val dafBase = chooseDafBoundaryBase(candidate.titleBaseId, candidate.declared, base, bases)
+        val linkPagination = base.chapters.takeIf { chapters ->
+            choice.rule == ChaptersBaseRule.LINKS && chapters.all { it.amud != null } &&
+                linksProvePagination(headings, readBaseAmudByLine(conn, candidate.bookId, choice.baseId))
+        }
+        val marks = readChapterMarks(conn, candidate.bookId, base.chapters, contentSplit)
+        val anchors = computeChapterAnchors(
+            chapters = base.chapters,
+            lineIndices = readBookLineIndex(conn, candidate.bookId).map { it.second },
+            headings = headings,
+            chapterByLine = chapterByLine,
+            dafChapters = dafBase?.chapters,
+            linkPagination = linkPagination,
+            marks = marks,
+        )
+        if (anchors.isEmpty()) {
+            skip("no-anchor")
+            return true
+        }
+        if (!perekHeadingsAgree(anchors, headings)) {
+            skip("perek-mismatch")
+            return true
+        }
+        val pagination = chapterPagination(base.chapters, headings, chapterByLine, dafBase?.chapters, linkPagination)
+        val layout = layoutChapters(base.chapters, anchors, headings, pagination, marks)
+        if (layout == null) {
+            skip("unplaced-leading-dafs")
+            return true
+        }
+        if (candidate.shadow) stats.shadowed++ else stats.take(choice.rule)
+        if (pass == 2) stats.recoveredByCredit++
+        if (pass == 3) stats.recoveredThroughUnreliableBases++
+        (if (candidate.shadow) shadows else snapshots)[candidate.bookId] = InheritChaptersSnapshot(
+            bookId = candidate.bookId,
+            title = candidate.title,
+            baseId = choice.baseId,
+            rule = choice.rule,
+            anchors = layout.anchors,
+            chapterCount = base.chapters.size,
+            dafs = layout.dafs,
+            credited = pass == 2,
+            dafBaseId = dafBase?.bookId,
+            lineAnchors = anchors,
+            replacesNative = candidate.shadow,
+        )
+        return true
+    }
+
+    val rejected = withLinks.filterNot { place(it, 1) }
+    // Keep the existing limit on ordinary commentary credit: only first-pass
+    // commentaries donate, never a chain of title-derived second-pass results.
+    credit(snapshots.values)
+    val ordinary = rejected.filterNot { it.shadow }.filterNot { place(it, 2) }
+
+    // Resolve unreliable chains in waves. Every wave sees all earlier shadows,
+    // independent of book-id order; cycles without a resolved donor terminate.
+    var pending = rejected.filter { it.shadow }
+    while (true) {
+        credit(shadows.values)
+        val before = shadows.size
+        pending = pending.filterNot { place(it, 3) }
+        if (shadows.size == before) break
+    }
+    for (candidate in pending) stats.skip("unreliable-base:no-consistent-base", candidate.bookId)
+    // Ordinary dependents choose once, against the complete set of recovered
+    // shadows, so an early partial majority cannot select a different base.
+    credit(shadows.values)
+    for (candidate in ordinary) {
+        if (!place(candidate, 3)) stats.skip("no-consistent-base", candidate.bookId)
+    }
+    return (snapshots.values + shadows.values).sortedBy { it.bookId }
 }
 
 // INDEXED BY as in the Seifim synthesizer: without ANALYZE stats the planner
@@ -1476,15 +1622,21 @@ private fun readBookLineIndex(conn: Connection, bookId: Long): List<Pair<Long, L
     return lines
 }
 
-/** Atomically writes every snapshot's structure; see [synthesizeSeifimAltTocs]. */
+/**
+ * Atomically writes every snapshot's structure; see [synthesizeSeifimAltTocs].
+ * The native Chapters of [unreliableBases] and of every replacing snapshot are
+ * dropped first: their chapter names do not fit their own pages.
+ */
 internal fun synthesizeInheritedChapters(
     conn: Connection,
     snapshots: List<InheritChaptersSnapshot>,
     stableIds: AttachedBuildStateIds? = null,
+    unreliableBases: Collection<Long> = emptyList(),
 ): InheritChaptersResult {
     check(conn.autoCommit) { "synthesizeInheritedChapters requires an unowned JDBC connection" }
     conn.autoCommit = false
     return try {
+        dropNativeChapters(conn, (unreliableBases + snapshots.filter { it.replacesNative }.map { it.bookId }).toSortedSet())
         var entries = 0
         for (snapshot in snapshots) entries += writeInheritedChapters(conn, snapshot, stableIds)
         conn.prepareStatement(
@@ -1509,6 +1661,43 @@ internal fun synthesizeInheritedChapters(
         throw failure
     } finally {
         conn.autoCommit = true
+    }
+}
+
+private fun dropNativeChapters(conn: Connection, bookIds: Collection<Long>) {
+    if (bookIds.isEmpty()) return
+    conn.prepareStatement("DELETE FROM schema_meta WHERE key = ?").use { st ->
+        for (bookId in bookIds) {
+            st.setString(1, INHERITED_CHAPTERS_JUDGE_PREFIX + bookId)
+            st.addBatch()
+        }
+        st.executeBatch()
+    }
+    val structures = "SELECT id FROM alt_toc_structure WHERE bookId = ? AND key = ? AND (title IS NULL OR title <> ?)"
+    for (sql in listOf(
+        "DELETE FROM alt_toc_entry_number WHERE altTocEntryId IN (SELECT id FROM alt_toc_entry WHERE structureId IN ($structures))",
+        "DELETE FROM line_alt_toc WHERE structureId IN ($structures)",
+        "DELETE FROM alt_toc_entry WHERE structureId IN ($structures)",
+        "DELETE FROM alt_toc_structure WHERE id IN ($structures)",
+    )) {
+        conn.prepareStatement(sql).use { st ->
+            for (bookId in bookIds) {
+                st.setLong(1, bookId)
+                st.setString(2, CHAPTERS_STRUCTURE_KEY)
+                st.setString(3, INHERITED_CHAPTERS_TITLE_EN)
+                st.addBatch()
+            }
+            st.executeBatch()
+        }
+    }
+    conn.prepareStatement(
+        "UPDATE book SET hasAltStructures = 0 WHERE id = ? AND NOT EXISTS (SELECT 1 FROM alt_toc_structure s WHERE s.bookId = book.id)",
+    ).use { st ->
+        for (bookId in bookIds) {
+            st.setLong(1, bookId)
+            st.addBatch()
+        }
+        st.executeBatch()
     }
 }
 
@@ -1650,6 +1839,7 @@ private fun writeInheritedChapters(
         }
         st.executeBatch()
     }
+    writeInheritedChaptersJudge(conn, snapshot, structureId)
     return pending.size
 }
 
