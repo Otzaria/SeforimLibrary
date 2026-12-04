@@ -72,6 +72,28 @@ fun main() {
 
 internal const val COMPRESS_CHUNK_ROWS: Int = 20_000
 
+/** Text bytes a chunk stops at even below [COMPRESS_CHUNK_ROWS]; two chunks are in flight. */
+internal const val COMPRESS_CHUNK_BYTES: Long = 32L shl 20
+
+/** Text bytes per encode task, so long and short rows spread evenly over the workers. */
+private const val ENCODE_TASK_BYTES: Long = 1L shl 20
+
+/** Row index ranges of [rows] holding about [ENCODE_TASK_BYTES] of text each. */
+private fun encodeTasks(rows: List<Pair<LongArray, ByteArray>>): List<IntRange> {
+    val tasks = ArrayList<IntRange>()
+    var start = 0
+    var bytes = 0L
+    for (i in rows.indices) {
+        bytes += rows[i].second.size
+        if (bytes >= ENCODE_TASK_BYTES || i == rows.lastIndex) {
+            tasks += start..i
+            start = i + 1
+            bytes = 0L
+        }
+    }
+    return tasks
+}
+
 internal data class CompressLineContentReport(
     val lineRowsCompressed: Long,
     val versionRowsCompressed: Long,
@@ -129,8 +151,7 @@ internal fun compressLineContent(
     val pool = Executors.newFixedThreadPool(threads)
     try {
         val encode = { rows: List<Pair<LongArray, ByteArray>>, candidates: Array<ByteArray?>? ->
-            val slice = (rows.size + threads - 1) / threads
-            rows.indices.chunked(maxOf(slice, 1)).map { part ->
+            encodeTasks(rows).map { part ->
                 pool.submit<List<ByteArray>> {
                     val (compressor, decompressor) = local.get()
                     part.map { i ->
@@ -147,7 +168,7 @@ internal fun compressLineContent(
                         }
                     }
                 }
-            }.flatMap { it.get() }
+            }
         }
         val results = frameColumns(conn).map { column ->
             compressColumn(conn, column, chunkRows, encode, source).also {
@@ -385,22 +406,45 @@ private fun keyAfter(key: LongArray): LongArray? {
     return null
 }
 
-/** Rows of [selectSql]: its key columns, then the value; [from] binds the inclusive lower key bound. */
-private fun readChunk(conn: Connection, selectSql: String, from: LongArray): List<Pair<LongArray, ByteArray?>> =
+/**
+ * Rows of [selectSql]: its key columns, then the value; [from] binds the inclusive lower key
+ * bound. Stops after the row that brings the values to [maxBytes].
+ */
+private fun readChunk(
+    conn: Connection,
+    selectSql: String,
+    from: LongArray,
+    maxBytes: Long = Long.MAX_VALUE,
+): List<Pair<LongArray, ByteArray?>> =
     conn.prepareStatement(selectSql).use { ps ->
         from.forEachIndexed { i, k -> ps.setLong(i + 1, k) }
         ps.executeQuery().use { rs ->
             buildList {
-                while (rs.next()) add(LongArray(from.size) { rs.getLong(it + 1) } to rs.getBytes(from.size + 1))
+                var bytes = 0L
+                while (bytes < maxBytes && rs.next()) {
+                    val value = rs.getBytes(from.size + 1)
+                    add(LongArray(from.size) { rs.getLong(it + 1) } to value)
+                    bytes += value?.size ?: 0
+                }
             }
         }
     }
 
+private class EncodingChunk(
+    val rows: List<Pair<LongArray, ByteArray>>,
+    val candidates: Array<ByteArray?>?,
+    val tasks: List<Future<List<ByteArray>>>,
+)
+
+/**
+ * Reads chunk k+1 and queues it for the workers before writing chunk k, so this thread's reads
+ * and writes overlap the encoding. Each chunk is still one transaction, in key order.
+ */
 private fun compressColumn(
     conn: Connection,
     column: FrameColumn,
     chunkRows: Int,
-    encode: (List<Pair<LongArray, ByteArray>>, Array<ByteArray?>?) -> List<ByteArray>,
+    encode: (List<Pair<LongArray, ByteArray>>, Array<ByteArray?>?) -> List<Future<List<ByteArray>>>,
     source: FrameSource?,
 ): ColumnResult {
     // An inclusive bound covers the full signed range; stop before incrementing past the last key.
@@ -410,37 +454,57 @@ private fun compressColumn(
     var frameBytes = 0L
     var reused = 0L
     val selectSql = column.selectText(chunkRows)
-    while (nextKey != null) {
-        val chunk = readChunk(conn, selectSql, nextKey).map { (key, text) ->
-            key to checkNotNull(text) { "row ${keyText(key)} is NULL" }
-        }
-        if (chunk.isEmpty()) break
-        val candidates = source?.frames(column, chunk.map { it.first })
-        val frames = encode(chunk, candidates)
-        conn.autoCommit = false
-        try {
-            conn.prepareStatement(column.update).use { ps ->
-                chunk.forEachIndexed { i, (key, _) ->
-                    ps.setBytes(1, frames[i])
-                    key.forEachIndexed { k, v -> ps.setLong(k + 2, v) }
-                    ps.addBatch()
+    var pending: EncodingChunk? = null
+    try {
+        while (true) {
+            val chunk = nextKey?.let { from ->
+                readChunk(conn, selectSql, from, COMPRESS_CHUNK_BYTES).map { (key, text) ->
+                    key to checkNotNull(text) { "row ${keyText(key)} is NULL" }
                 }
-                ps.executeBatch()
+            }.orEmpty()
+            val next = chunk.takeIf { it.isNotEmpty() }?.let {
+                val candidates = source?.frames(column, it.map { row -> row.first })
+                EncodingChunk(it, candidates, encode(it, candidates))
             }
-            conn.commit()
-        } catch (failure: Throwable) {
-            runCatching { conn.rollback() }.exceptionOrNull()?.let(failure::addSuppressed)
-            throw failure
-        } finally {
-            conn.autoCommit = true
+            val done = pending
+            pending = next
+            if (done != null) {
+                val frames = done.tasks.flatMap { task -> task.get() }
+                writeFrames(conn, column, done.rows, frames)
+                rows += done.rows.size
+                textBytes += done.rows.sumOf { row -> row.second.size.toLong() }
+                frameBytes += frames.sumOf { frame -> frame.size.toLong() }
+                if (done.candidates != null) reused += frames.indices.count { i -> frames[i] === done.candidates[i] }
+            }
+            if (next == null) break
+            nextKey = keyAfter(chunk.last().first)
         }
-        rows += chunk.size
-        textBytes += chunk.sumOf { it.second.size.toLong() }
-        frameBytes += frames.sumOf { it.size.toLong() }
-        if (candidates != null) reused += frames.indices.count { frames[it] === candidates[it] }
-        nextKey = keyAfter(chunk.last().first)
+    } catch (failure: Throwable) {
+        pending?.tasks?.forEach { it.cancel(true) }
+        throw failure
     }
     return ColumnResult(rows, textBytes, frameBytes, reused)
+}
+
+/** Stores [frames] of [rows] in one transaction. */
+private fun writeFrames(conn: Connection, column: FrameColumn, rows: List<Pair<LongArray, ByteArray>>, frames: List<ByteArray>) {
+    conn.autoCommit = false
+    try {
+        conn.prepareStatement(column.update).use { ps ->
+            rows.forEachIndexed { i, (key, _) ->
+                ps.setBytes(1, frames[i])
+                key.forEachIndexed { k, v -> ps.setLong(k + 2, v) }
+                ps.addBatch()
+            }
+            ps.executeBatch()
+        }
+        conn.commit()
+    } catch (failure: Throwable) {
+        runCatching { conn.rollback() }.exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
+    } finally {
+        conn.autoCommit = true
+    }
 }
 
 internal const val VALIDATE_CHUNK_ROWS: Int = 20_000

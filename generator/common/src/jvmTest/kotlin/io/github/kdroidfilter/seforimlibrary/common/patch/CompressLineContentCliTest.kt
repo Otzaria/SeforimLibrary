@@ -19,6 +19,7 @@ import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
 import java.util.Base64
+import java.util.concurrent.ExecutionException
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -465,6 +466,36 @@ class CompressLineContentCliTest {
 
         val digest = connect(db).use { frameSetDigest(it) }
         assertNull(FrameAttestations(dir).fingerprintOf(digest))
+    }
+
+    @Test
+    fun `a failure mid-column keeps the committed chunks and a rerun ends byte-identical`() {
+        val attestations = FrameAttestations(tmp.root.toPath().resolve("attest"))
+        val source = schemaSixDb("source.db")
+        connect(source).use { compressLineContent(it, attestations = attestations) }
+        val reference = tmp.root.toPath().resolve("reference.db").also { Files.copy(source, it) }
+        // An attested source whose frame for line 4 does not decode: the worker fails mid-column.
+        connect(source).use { conn ->
+            conn.createStatement().use { it.execute("UPDATE line_content SET content = X'28B52FFD00' WHERE id = 4") }
+            attestations.attest(frameSetDigest(conn), LineContentCompression.codecFingerprint())
+        }
+        val target = schemaSixDb("target.db")
+
+        val failure = assertFailsWith<ExecutionException> {
+            connect(target).use { compressLineContent(it, chunkRows = 1, threads = 2, reuseDb = source, attestations = attestations) }
+        }
+
+        assertTrue(failure.cause is IllegalStateException, "${failure.cause}")
+        connect(target).use { conn ->
+            val types = conn.createStatement().use { st ->
+                st.executeQuery("SELECT id, typeof(content) FROM line_content ORDER BY id").use { rs ->
+                    buildMap { while (rs.next()) put(rs.getLong(1), rs.getString(2)) }
+                }
+            }
+            assertEquals(mapOf(1L to "blob", 2L to "blob", 3L to "blob", 4L to "text", 5L to "text"), types)
+            compressLineContent(conn, threads = 2)
+        }
+        assertFrameColumnsEqual(reference, target)
     }
 
     @Test
