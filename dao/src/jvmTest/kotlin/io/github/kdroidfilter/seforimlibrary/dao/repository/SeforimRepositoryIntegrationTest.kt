@@ -995,4 +995,23 @@ class SeforimRepositoryIntegrationTest {
             fkDriver.close()
         }
     }
+
+    // ==================== line_alt_toc batch Tests ====================
+
+    @Test
+    fun `upsertLineAltTocBatch writes exactly what the single upserts write, in order`() = runBlocking {
+        val mappings = listOf(10L to 100L, 11L to 100L, 10L to 101L, 12L to 102L)
+        repository.upsertLineAltTocBatch(7L, mappings)
+        val single = JdbcSqliteDriver(JdbcSqliteDriver.IN_MEMORY)
+        try {
+            val other = SeforimRepository(":memory:", single)
+            for ((lineId, entryId) in mappings) other.upsertLineAltToc(lineId, 7L, entryId)
+            for (lineId in listOf(10L, 11L, 12L, 13L)) {
+                assertEquals(other.getAltTocEntryIdForLine(lineId, 7L), repository.getAltTocEntryIdForLine(lineId, 7L))
+            }
+            assertEquals(101L, repository.getAltTocEntryIdForLine(10L, 7L))
+        } finally {
+            single.close()
+        }
+    }
 }

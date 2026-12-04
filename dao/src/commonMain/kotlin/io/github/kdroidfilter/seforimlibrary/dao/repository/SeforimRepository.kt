@@ -1602,6 +1602,16 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         database.lineAltTocQueriesQueries.upsert(lineId, structureId, altTocEntryId)
     }
 
+    /** [upsertLineAltToc] for (lineId, altTocEntryId) pairs of one structure, in order, in one transaction. */
+    suspend fun upsertLineAltTocBatch(structureId: Long, mappings: List<Pair<Long, Long>>) = withContext(Dispatchers.IO) {
+        if (mappings.isEmpty()) return@withContext
+        database.transaction {
+            for ((lineId, altTocEntryId) in mappings) {
+                database.lineAltTocQueriesQueries.upsert(lineId, structureId, altTocEntryId)
+            }
+        }
+    }
+
     suspend fun getAltTocEntryIdForLine(lineId: Long, structureId: Long): Long? = withContext(Dispatchers.IO) {
         database.lineAltTocQueriesQueries.selectAltTocEntryIdByLineAndStructure(lineId, structureId).executeAsOneOrNull()
     }
