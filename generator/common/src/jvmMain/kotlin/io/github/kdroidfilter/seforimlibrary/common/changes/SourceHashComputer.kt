@@ -2,8 +2,15 @@ package io.github.kdroidfilter.seforimlibrary.common.changes
 
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BookKey
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BookSourceHash
+import com.fasterxml.jackson.core.JsonFactory
+import com.fasterxml.jackson.core.JsonParser
+import com.fasterxml.jackson.core.JsonProcessingException
+import com.fasterxml.jackson.core.JsonToken
+import com.fasterxml.jackson.core.StreamReadFeature
+import java.io.InputStreamReader
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.DigestInputStream
 import java.security.MessageDigest
 
 /**
@@ -29,57 +36,105 @@ interface SourceHashComputer {
 }
 
 /**
- * Sefaria implementation: walks `json/<...>/<book>/merged.json` and hashes
- * `merged.json` bytes plus the matching `schemas/<title>.json` if present
- * (the schema influences the rendered output and so contributes to the
- * "did the source change?" signal).
+ * Sefaria implementation: hashes each `json/<...>/<book>/merged.json` plus the
+ * matching `schemas/<title>.json` if present (the schema influences the rendered
+ * output and so contributes to the "did the source change?" signal).
  *
- * The book natural key is `(sourceName="Sefaria", canonicalHeTitle=<title from merged.json>)`
+ * The book natural key is `(sourceName="Sefaria", canonicalHeTitle=<top-level heTitle of merged.json>)`
  * to match `SefariaDirectImporter.canonicalHeTitle`.
  */
 class SefariaSourceHashComputer(
     private val sourceName: String = "Sefaria",
-    private val titleExtractor: (Path) -> String? = ::defaultExtractHeTitle,
 ) : SourceHashComputer {
 
     override fun compute(root: Path, version: Int): Map<BookKey, BookSourceHash> {
         val jsonDir = root.resolve("json")
-        val schemaDir = root.resolve("schemas")
         require(Files.isDirectory(jsonDir)) { "Missing json/ under $root" }
+        return compute(SefariaJsonInventory.scan(jsonDir).mergedFiles, root.resolve("schemas"), version)
+    }
 
+    /** Hashes an already listed inventory; each file is read once through a fixed buffer. */
+    fun compute(mergedFiles: List<Path>, schemaDir: Path, version: Int): Map<BookKey, BookSourceHash> {
         val out = HashMap<BookKey, BookSourceHash>()
-        Files.walk(jsonDir).use { stream ->
-            stream
-                .filter { Files.isRegularFile(it) && it.fileName.toString().equals("merged.json", ignoreCase = true) }
-                .forEach { mergedPath ->
-                    val heTitle = titleExtractor(mergedPath) ?: return@forEach
-                    val md = MessageDigest.getInstance("SHA-256")
-                    md.update(Files.readAllBytes(mergedPath))
-                    val schemaPath = schemaDir.resolve(sanitizeSchemaFilename(heTitle) + ".json")
-                    if (Files.exists(schemaPath)) md.update(Files.readAllBytes(schemaPath))
-                    out[BookKey(sourceName, heTitle)] = BookSourceHash(md.digest(), version)
-                }
+        val chars = CharArray(BUFFER_SIZE)
+        val bytes = ByteArray(BUFFER_SIZE)
+        for (mergedPath in mergedFiles) {
+            val md = MessageDigest.getInstance("SHA-256")
+            val heTitle = digestMergedJson(mergedPath, md, chars) ?: continue
+            val schemaPath = schemaDir.resolve(sanitizeSchemaFilename(heTitle) + ".json")
+            if (Files.exists(schemaPath)) digestFile(schemaPath, md, bytes)
+            out[BookKey(sourceName, heTitle)] = BookSourceHash(md.digest(), version)
         }
         return out
     }
 
     companion object {
+        private const val BUFFER_SIZE = 64 * 1024
+        private val JSON_FACTORY: JsonFactory = JsonFactory.builder()
+            .disable(StreamReadFeature.AUTO_CLOSE_SOURCE)
+            .build()
+
         /**
-         * Pulls `heTitle` directly from the merged.json header. We avoid a
-         * full JSON parse to keep this fast; merged.json always starts with a
-         * top-level object whose key order is stable in the upstream export.
+         * Feeds every byte of [mergedJson] to [md] and returns its top-level string
+         * `heTitle`, or null unless the file is exactly one JSON object holding one.
+         * Decoding is strict UTF-8, so invalid bytes fail as Files.readString did.
          */
-        fun defaultExtractHeTitle(mergedJson: Path): String? {
-            val text = Files.readString(mergedJson)
-            val heTitleMatch = Regex(""""heTitle"\s*:\s*"((?:\\.|[^"\\])*)"""").find(text)
-                ?: return null
-            return heTitleMatch.groupValues[1]
-                // Unescape minimal JSON escapes that show up in Hebrew titles
-                .replace("\\\"", "\"").replace("\\\\", "\\")
+        fun digestMergedJson(mergedJson: Path, md: MessageDigest, chars: CharArray = CharArray(BUFFER_SIZE)): String? =
+            DigestInputStream(Files.newInputStream(mergedJson), md).use { input ->
+                val reader = InputStreamReader(input, Charsets.UTF_8.newDecoder())
+                val heTitle = try {
+                    JSON_FACTORY.createParser(reader).use(::readTopLevelHeTitle)
+                } catch (_: JsonProcessingException) {
+                    null
+                }
+                while (reader.read(chars) >= 0) Unit
+                heTitle
+            }
+
+        private fun readTopLevelHeTitle(parser: JsonParser): String? {
+            if (parser.nextToken() != JsonToken.START_OBJECT) return null
+            var heTitle: String? = null
+            while (parser.nextToken() == JsonToken.FIELD_NAME) {
+                val name = parser.currentName()
+                val token = parser.nextToken()
+                if (heTitle == null && name == "heTitle" && token == JsonToken.VALUE_STRING) {
+                    heTitle = parser.text
+                } else {
+                    parser.skipChildren()
+                }
+            }
+            return if (parser.nextToken() == null) heTitle else null
+        }
+
+        private fun digestFile(path: Path, md: MessageDigest, buffer: ByteArray) {
+            Files.newInputStream(path).use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    md.update(buffer, 0, read)
+                }
+            }
         }
 
         private fun sanitizeSchemaFilename(title: String): String =
             title.replace(' ', '_').replace("/", "_")
+    }
+}
+
+/** One walk of an export's `json/` tree: every `.json` file and its merged.json subset, in walk order. */
+class SefariaJsonInventory(val jsonFiles: List<Path>, val mergedFiles: List<Path>) {
+    companion object {
+        fun scan(jsonDir: Path): SefariaJsonInventory {
+            val jsonFiles = Files.walk(jsonDir).use { stream ->
+                stream.filter {
+                    Files.isRegularFile(it) && it.fileName.toString().endsWith(".json", ignoreCase = true)
+                }.toList()
+            }
+            return SefariaJsonInventory(
+                jsonFiles,
+                jsonFiles.filter { it.fileName.toString().equals("merged.json", ignoreCase = true) },
+            )
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaJsonInventory
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import com.fasterxml.jackson.core.JsonFactory
 import com.fasterxml.jackson.core.JsonToken
@@ -74,10 +75,7 @@ internal class SefariaBookPayloadReader(
      * Full cross-filesystem reproducibility still needs a pinned source tree
      * and matching enumeration order.
      */
-    internal fun mergedFiles(jsonDir: Path): List<Path> = Files.walk(jsonDir).use { stream ->
-        stream.filter { Files.isRegularFile(it) && it.fileName.name.equals("merged.json", ignoreCase = true) }
-            .toList()
-    }
+    internal fun mergedFiles(jsonDir: Path): List<Path> = SefariaJsonInventory.scan(jsonDir).mergedFiles
 
     /** One-time preparation of the handful of base texts needed for letter matching. */
     internal fun prepareBaseTexts(

@@ -30,6 +30,7 @@ kotlin {
             implementation(libs.jsoup)
             implementation(libs.zstd)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.jackson.core)
         }
 
         jvmTest.dependencies {

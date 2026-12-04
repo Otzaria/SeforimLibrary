@@ -3,6 +3,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 import co.touchlab.kermit.Logger
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BookKey
 import io.github.kdroidfilter.seforimlibrary.common.changes.BookIdContinuity
+import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaJsonInventory
 import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaSourceHashComputer
 import io.github.kdroidfilter.seforimlibrary.common.changes.TouchedBookDetector
 import io.github.kdroidfilter.seforimlibrary.common.changes.previousOtzariaImportKeys
@@ -72,7 +73,10 @@ class SefariaDirectImporter(
         // observability; the fast-path that skips unchanged books is Phase 2.5.
         // Source hashes are recorded on the allocator at the END of import() so
         // the snapshot persists them for the next build.
-        val currentSourceHashes = SefariaSourceHashComputer(sourceName).compute(dbRoot, buildVersion)
+        require(jsonDir.isDirectory()) { "Missing json/ under $dbRoot" }
+        // One walk feeds the source hashes, the image prefetch and book discovery.
+        val inventory = SefariaJsonInventory.scan(jsonDir)
+        val currentSourceHashes = SefariaSourceHashComputer(sourceName).compute(inventory.mergedFiles, schemaDir, buildVersion)
         run {
             val previousHashes = currentSourceHashes.keys
                 .mapNotNull { key -> allocator.previousSourceHash(key)?.let { key to it } }
@@ -96,21 +100,15 @@ class SefariaDirectImporter(
         // Resolve images for merged and per-version text before inlining them.
         // The export supplies the images when present, with cache and HTTP
         // fallback for old exports and missing entries.
-        val bookJsonFiles = java.nio.file.Files.walk(jsonDir).use { stream ->
-            stream.filter {
-                java.nio.file.Files.isRegularFile(it) &&
-                    it.fileName.toString().endsWith(".json", ignoreCase = true)
-            }.toList()
-        }
         SefariaImageEmbedder.prefetch(
-            bookJsonFiles,
+            inventory.jsonFiles,
             bundledDir = dbRoot.resolve("textimages").takeIf { it.isDirectory() },
             logger = logger,
         )
 
         // A stable, metadata-only discovery pass replaces awaitAll over every
         // merged.json. The full payloads are parsed only when consumed below.
-        val mergedFiles = bookPayloadReader.mergedFiles(jsonDir)
+        val mergedFiles = inventory.mergedFiles
         logger.i { "Scanning ${mergedFiles.size} Sefaria merged.json files in legacy discovery order" }
         bookPayloadReader.prepareBaseTexts(mergedFiles, schemaDir, schemaLookup)
 
