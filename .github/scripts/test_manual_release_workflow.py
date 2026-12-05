@@ -3721,6 +3721,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_step_metrics",
             "test_input_cache",
             "test_release_checkpoint",
+            "test_gh_retry_shim",
         ]
         positions = [step.index(suite) for suite in suites]
         self.assertEqual(positions, sorted(positions))

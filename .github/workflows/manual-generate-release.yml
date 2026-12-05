@@ -154,6 +154,18 @@ jobs:
           # shipped with this workflow run, not the older payload commit.
           ref: ${{ github.sha }}
           persist-credentials: false
+      # A single transport error in `gh release download` (TLS handshake
+      # timeout, run 47563770338) used to throw away an 80-minute build. Put a
+      # gh shim first on PATH that retries idempotent reads (release download,
+      # GET api) on transport/5xx errors only; see gh_retry_shim.sh.
+      - name: Retry transient gh reads
+        run: |
+          set -euo pipefail
+          shim_dir="$RUNNER_TEMP/gh-retry-shim"
+          mkdir -p "$shim_dir"
+          install -m 0755 .github/scripts/gh_retry_shim.sh "$shim_dir/gh"
+          PATH="$shim_dir:$PATH" gh --version | sed -n 1p
+          echo "$shim_dir" >> "$GITHUB_PATH"
       # unittest writes its "Ran N tests" / "OK" summary to stderr and the step
       # then reports a bare green check: run 34024655297 carries no test count
       # anywhere in 28,118 lines. Each suite now ends in one explicit line, and
@@ -199,7 +211,8 @@ jobs:
             test_release_asset_ownership \
             test_step_metrics \
             test_input_cache \
-            test_release_checkpoint; do
+            test_release_checkpoint \
+            test_gh_retry_shim; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
               cat "$log"
@@ -625,6 +638,19 @@ jobs:
             scripts/qa/check2_book_base_text.py
             scripts/qa/check6_metadata_rowbyrow.py
           persist-credentials: false
+
+      # A single transport error in `gh release download` (TLS handshake
+      # timeout, run 47563770338) used to throw away an 80-minute build. Put a
+      # gh shim first on PATH that retries idempotent reads (release download,
+      # GET api) on transport/5xx errors only; see gh_retry_shim.sh.
+      - name: Retry transient gh reads
+        run: |
+          set -euo pipefail
+          shim_dir="$RUNNER_TEMP/gh-retry-shim"
+          mkdir -p "$shim_dir"
+          install -m 0755 .pipeline-control/.github/scripts/gh_retry_shim.sh "$shim_dir/gh"
+          PATH="$shim_dir:$PATH" gh --version | sed -n 1p
+          echo "$shim_dir" >> "$GITHUB_PATH"
 
       - name: Preflight reviewed LINKER correction support
         if: inputs.relink_recovery_run_id == ''
