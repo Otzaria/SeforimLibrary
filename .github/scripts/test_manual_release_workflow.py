@@ -286,7 +286,14 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/"
             "seforimlibrary/sefariasqlite/SefariaPeriMegadimSplit.kt"
         )
-        for source in (disk_allocator, input_view, importer, range_refs, target_refs, tur_seif_links, peri_megadim_split):
+        split_aware_qa = (
+            "scripts/qa/common.py",
+            "scripts/qa/check1_dependence_count.py",
+            "scripts/qa/check2_book_base_text.py",
+            "scripts/qa/check6_metadata_rowbyrow.py",
+        )
+        for source in (disk_allocator, input_view, importer, range_refs, target_refs, tur_seif_links,
+                       peri_megadim_split, *split_aware_qa):
             self.assertIn(source, checkout)
             self.assertIn(f"            {source}\n", overlay)
         self.assertIn("if: inputs.relink_recovery_run_id != ''", overlay)

@@ -8,7 +8,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (load_schema_books, open_db, require_columns,
                     resolve_schemas_dir, sefaria_source_id, die,
-                    gate_snapshot_drift)
+                    gate_snapshot_drift, load_book_splits)
 
 # ספר schema שנעדר כולו מה-DB יורד גם מאגף הצפי בבדיקות 1/2; כאן הוא מוריד את
 # matched, ולכן גם המדד הזה נושא baseline ועובר בשער הסחיפה. ‏5,821 = ספרי
@@ -45,13 +45,20 @@ def main():
     if collisions:
         print(f"אזהרה: {collisions} כותרות heTitle כפולות ב-schemas (נלקח האחרון)")
 
+    # ספר שפוצל: חלק נגזר מושווה ל-schema של ספר המקור (common.load_book_splits).
+    split_source_he = {}
+    for split in load_book_splits(conn, src_id):
+        for derived in split.derived_book_ids:
+            split_source_he[derived] = split.source_he_ref
+
     mismatches = []
     matched = 0
     unmatched_with_meta = []
     for r in conn.execute(
-            "SELECT heRef, dependenceType, collectiveTitleHe, collectiveTitleEn "
+            "SELECT id, heRef, dependenceType, collectiveTitleHe, collectiveTitleEn "
             "FROM book WHERE sourceId = ?", (src_id,)):
-        b = by_he.get(r["heRef"]) if r["heRef"] is not None else None
+        he_ref = split_source_he.get(r["id"], r["heRef"])
+        b = by_he.get(he_ref) if he_ref is not None else None
         if b is None:
             # ספר עם מטא-דאטת Sefaria (dependenceType/collectiveTitle*) חייב schema תואם.
             if (r["dependenceType"] or r["collectiveTitleHe"] or r["collectiveTitleEn"]):

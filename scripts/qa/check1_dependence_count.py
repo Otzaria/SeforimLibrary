@@ -7,7 +7,7 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import (load_schema_books, normalize_title_key, open_db,
                     require_columns, resolve_schemas_dir, sefaria_source_id, die,
-                    gate_snapshot_drift)
+                    gate_snapshot_drift, load_book_splits)
 
 SNAPSHOT_TOTAL = 4941
 SNAPSHOT_BREAKDOWN = {"commentary": 4889, "targum": 45, "midrash": 5, "guides": 2}
@@ -50,6 +50,13 @@ def main():
             continue
         if normalize_title_key(b.he_title) in db_norm_herefs:
             exp_breakdown[b.raw_dependence] = exp_breakdown.get(b.raw_dependence, 0) + 1
+    # ספר שפוצל: כל חלק נגזר יורש את ה-dependence של schema המקור (common.load_book_splits).
+    dependence_by_he = {normalize_title_key(b.he_title): b.raw_dependence for b in books}
+    for split in load_book_splits(conn, src_id):
+        dependence = dependence_by_he.get(normalize_title_key(split.source_he_ref))
+        if dependence is not None:
+            exp_breakdown[dependence] = exp_breakdown.get(dependence, 0) + len(split.derived_book_ids)
+            print(f"פיצול {split.key}: {len(split.derived_book_ids)} חלקים נגזרים יורשים dependence={dependence}")
     exp_total = sum(exp_breakdown.values())
 
     print(f"DB dependenceType total = {db_total}; פילוח = {dict(sorted(db_breakdown.items()))}")

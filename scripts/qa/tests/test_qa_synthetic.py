@@ -819,10 +819,76 @@ def test_check9_acronyms():
         _check("check9 כללים ב-DB בלי AliasRules במקור → FAIL", rc != 0, out)
 
 
+# --- ספר שפוצל (schema_meta otzaria.book_split.*): חלק נגזר יורש את schema המקור ---
+def test_book_split_inherits_source_schema():
+    print("checks 1/2/6: חלק נגזר של ספר שפוצל יורש את schema ספר המקור")
+    with tempfile.TemporaryDirectory() as tmp:
+        schemas = os.path.join(tmp, "schemas")
+        os.makedirs(schemas)
+        _write_schema(schemas, "pm.json", "Peri Megadim", "פרי מגדים על אורח חיים", base_he="בסיס",
+                      dependence="commentary", coll_he="פרי מגדים", coll_en="Peri Megadim")
+        _write_schema(schemas, "base.json", "Base", "בסיס")
+        books = [(10, "פרי מגדים על אורח חיים", "commentary", "פרי מגדים", "Peri Megadim", 0, 1, SRC_SEFARIA),
+                 (11, "פרי מגדים על אורח חיים, אשל אברהם", "commentary", "פרי מגדים", "Peri Megadim",
+                  0, 2, SRC_SEFARIA),
+                 (20, "בסיס", None, None, None, 1, 0, SRC_SEFARIA)]
+        record = {"version": 1, "source": "Sefaria", "sourceBookId": 10,
+                  "sourceTitle": "פרי מגדים על אורח חיים", "sourceLineCount": 9, "sourceLineIdsSha256": "x",
+                  "parts": [{"bookId": 10, "title": "משבצות זהב", "sourceStart": 0, "lineCount": 4},
+                            {"bookId": 11, "title": "אשל אברהם", "sourceStart": 4, "lineCount": 5}]}
+
+        def make(name, meta):
+            path = os.path.join(tmp, name)
+            _make_db(path, books=books, bbt=[(10, 20), (11, 20)],
+                     schema_meta=[("otzaria.book_split.peri_megadim_oc.v1", json.dumps(meta, ensure_ascii=False))]
+                     if meta is not None else [])
+            conn = sqlite3.connect(path)
+            conn.executemany("UPDATE book SET title=? WHERE id=?",
+                             [("משבצות זהב", 10), ("אשל אברהם", 11), ("בסיס", 20)])
+            conn.commit()
+            conn.close()
+            return path
+
+        scripts = ("check1_dependence_count.py", "check2_book_base_text.py", "check6_metadata_rowbyrow.py")
+        ok = make("split.db", record)
+        for script in scripts:
+            rc, out = _run(script, "--db", ok, "--sefaria-dir", schemas)
+            _check(f"{script}: חלק נגזר עם רשומת פיצול → PASS", rc == 0, out.strip().splitlines()[-3:])
+        # בלי הרשומה החלק הנגזר הוא ספר יתום (build 47544226660): שלוש הבדיקות נכשלות.
+        bare = make("bare.db", None)
+        for script in scripts:
+            rc, out = _run(script, "--db", bare, "--sefaria-dir", schemas)
+            _check(f"{script}: חלק נגזר בלי רשומת פיצול → FAIL", rc != 0, out.strip().splitlines()[-1:])
+        # רשומה שאינה תואמת את ה-DB במדויק נכשלת, ולא מתקבלת כהיסק מכותרת.
+        wrong_title = json.loads(json.dumps(record))
+        wrong_title["parts"][1]["title"] = "ספר אחר"
+        wrong_source = json.loads(json.dumps(record))
+        wrong_source["sourceTitle"] = "ספר אחר"
+        only_source = json.loads(json.dumps(record))
+        only_source["parts"] = only_source["parts"][:1]
+        for index, (label, meta) in enumerate((
+                ("כותרת חלק שגויה", wrong_title), ("heRef מקור שגוי", wrong_source),
+                ("בלי חלק נגזר", only_source), ("גרסה לא מוכרת", dict(record, version=2)))):
+            bad = make(f"bad-{index}.db", meta)
+            for script in scripts:
+                rc, out = _run(script, "--db", bad, "--sefaria-dir", schemas)
+                _check(f"{script}: רשומת פיצול עם {label} → FAIL", rc != 0 and "schema_meta" in out,
+                       out.strip().splitlines()[-1:])
+        # זוג עודף שאינו בירושה עדיין נתפס.
+        extra = make("extra.db", record)
+        conn = sqlite3.connect(extra)
+        conn.execute("INSERT INTO book_base_text VALUES(11, 10)")
+        conn.commit()
+        conn.close()
+        rc, out = _run("check2_book_base_text.py", "--db", extra, "--sefaria-dir", schemas)
+        _check("check2: זוג עודף לחלק נגזר מעבר לירושה → FAIL", rc != 0, out.strip().splitlines()[-1:])
+
+
 def main():
     for t in (test_primary_beats_earlier_alias, test_resolve_order,
               test_check8_schema6_line_content,
               test_check2, test_check6, test_check6_missing_book_gate,
+              test_book_split_inherits_source_schema,
               test_check7, test_check9_acronyms, test_check10_chapter_numbers,
               test_source_filter_regression, test_check5,
               test_snapshot_drift_gate, test_unreadable_schema_policy,
