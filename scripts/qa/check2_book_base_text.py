@@ -9,7 +9,7 @@ from common import (load_schema_books, normalize_title_key, open_db,
                     require_columns, resolve_schemas_dir, sefaria_source_id, die,
                     default_priority_list_path, load_priority_list,
                     order_books_by_priority, build_normalized_title_to_bookid,
-                    gate_snapshot_drift)
+                    gate_snapshot_drift, load_book_splits)
 
 # ‏5,426 הוא ה-baseline הנכון (אחרי תיקון היבואן ב-8358a16). ‏5,437 שנצפה קודם היה תוצר
 # באג ביבואן — alias של ספר מוקדם (מ"מעילה") האפיל על פרימרי של ספר מאוחר, וכפל 11 זוגות.
@@ -61,6 +61,19 @@ def main():
             base_id = norm_to_id.get(key)
             if base_id is not None:
                 expected_pairs.add((dbid, base_id))
+
+    # ספר שפוצל: היבואן מעתיק לכל חלק נגזר את שורות book_base_text של ספר המקור בשני
+    # הכיוונים (bookId וגם baseBookId), ולכן כך גם הצפי (common.load_book_splits).
+    for split in load_book_splits(conn, src_id):
+        inherited = set()
+        for book_id, base_id in expected_pairs:
+            for derived in split.derived_book_ids:
+                if book_id == split.source_book_id:
+                    inherited.add((derived, base_id))
+                if base_id == split.source_book_id:
+                    inherited.add((book_id, derived))
+        print(f"פיצול {split.key}: {len(inherited)} זוגות book_base_text בירושה")
+        expected_pairs |= inherited
 
     # book_base_text נקרא במלואו (ללא סינון source): שורה של ספר לא-Sefaria תופיע כ"עודף" ותיכשל בקול.
     db_pairs = {(r["bookId"], r["baseBookId"])

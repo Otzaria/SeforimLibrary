@@ -324,6 +324,62 @@ def sefaria_source_id(conn):
     return row["id"]
 
 
+# ─── ספרים שפוצלו מ-schema אחד (schema_meta "otzaria.book_split.*") ─────────
+# היבואן מפצל ספר של ספריא לכמה ספרים ב-DB, למשל "פרי מגדים על אורח חיים" למשבצות
+# זהב ולאשל אברהם (SefariaPeriMegadimSplit.kt). הוא רושם את הפיצול ב-schema_meta.
+# החלק שנוצר אינו heTitle של schema, ולכן בלי הרשומה בדיקות 1/2/6 רואות בו ספר
+# יתום: dependenceType עודף, זוגות book_base_text עודפים ומטא-דאטה ללא schema
+# (build 47544226660). כל חלק יורש את ה-schema של ספר המקור: אותו dependenceType,
+# אותה collective_title ואותם זוגות בסיס, וכך בדיוק היבואן מעתיק את שורותיו.
+# אין היסק מכותרת. רשומה שאינה תואמת את ה-DB במדויק מפילה את הבדיקה.
+BOOK_SPLIT_KEY_PREFIX = "otzaria.book_split."
+
+
+class BookSplit:
+    __slots__ = ("key", "source_book_id", "source_he_ref", "derived_book_ids")
+
+    def __init__(self, key, source_book_id, source_he_ref, derived_book_ids):
+        self.key = key
+        self.source_book_id = source_book_id
+        self.source_he_ref = source_he_ref
+        self.derived_book_ids = derived_book_ids
+
+
+def load_book_splits(conn, src_id):
+    """רשומות הפיצול המאומתות ב-DB. רשימה ריקה כשאין טבלת schema_meta או אין פיצול."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone():
+        return []
+    splits = []
+    rows = conn.execute("SELECT key, value FROM schema_meta WHERE substr(key, 1, ?) = ? ORDER BY key",
+                        (len(BOOK_SPLIT_KEY_PREFIX), BOOK_SPLIT_KEY_PREFIX)).fetchall()
+    for row in rows:
+        key = row["key"]
+        try:
+            meta = json.loads(row["value"])
+        except (TypeError, ValueError) as error:
+            die(f"schema_meta[{key}] אינו JSON תקין ({error})")
+        if not isinstance(meta, dict) or meta.get("version") != 1 or meta.get("source") != "Sefaria":
+            die(f"schema_meta[{key}]: רק version=1 ו-source='Sefaria' מוכרים, נמצא {meta!r}")
+        source_id, source_title, parts = meta.get("sourceBookId"), meta.get("sourceTitle"), meta.get("parts")
+        if type(source_id) is not int or not isinstance(source_title, str) or not isinstance(parts, list):
+            die(f"schema_meta[{key}]: sourceBookId/sourceTitle/parts חסרים או בצורה שגויה")
+        part_ids = []
+        for part in parts:
+            if not isinstance(part, dict) or type(part.get("bookId")) is not int or not isinstance(part.get("title"), str):
+                die(f"schema_meta[{key}]: חלק בצורה שגויה: {part!r}")
+            book = conn.execute("SELECT title, heRef, sourceId FROM book WHERE id = ?", (part["bookId"],)).fetchone()
+            if book is None or book["sourceId"] != src_id or book["title"] != part["title"]:
+                die(f"schema_meta[{key}]: חלק {part['bookId']} ({part['title']!r}) אינו ספר Sefaria בשם הזה ב-DB")
+            if part["bookId"] == source_id and book["heRef"] != source_title:
+                die(f"schema_meta[{key}]: heRef של ספר המקור {source_id} הוא {book['heRef']!r}, לא {source_title!r}")
+            part_ids.append(part["bookId"])
+        derived = [book_id for book_id in part_ids if book_id != source_id]
+        if part_ids.count(source_id) != 1 or not derived or len(set(part_ids)) != len(part_ids):
+            die(f"schema_meta[{key}]: צריך חלק אחד בדיוק בספר המקור ולפחות חלק נגזר אחד, בלי כפילויות")
+        splits.append(BookSplit(key, source_id, source_title, derived))
+    return splits
+
+
 def require_columns(conn, table, cols):
     have = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
     if not have:

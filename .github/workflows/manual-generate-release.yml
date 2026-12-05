@@ -620,6 +620,10 @@ jobs:
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaPeriMegadimSplit.kt
+            scripts/qa/common.py
+            scripts/qa/check1_dependence_count.py
+            scripts/qa/check2_book_base_text.py
+            scripts/qa/check6_metadata_rowbyrow.py
           persist-credentials: false
 
       - name: Preflight reviewed LINKER correction support
@@ -1826,7 +1830,14 @@ jobs:
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaPeriMegadimSplit.kt
+            scripts/qa/common.py
+            scripts/qa/check1_dependence_count.py
+            scripts/qa/check2_book_base_text.py
+            scripts/qa/check6_metadata_rowbyrow.py
           )
+          # scripts/qa: the §10 checks that know a verified book split (schema_meta
+          # otzaria.book_split.*) run on the DB this recovery rebuilds; the pinned
+          # checks predate the Peri Megadim split and failed build 47544226660.
           # The pinned Phase-2 writes LINKER anchors on the full line (note bodies in place).
           # A payload whose buildLineNoteIndex still remaps link_anchor to the stored line
           # (a52cd6f1 up to the full-line anchor fix) would mix both coordinate systems.
