@@ -1835,9 +1835,8 @@ jobs:
             scripts/qa/check2_book_base_text.py
             scripts/qa/check6_metadata_rowbyrow.py
           )
-          # scripts/qa: the §10 checks that know a verified book split (schema_meta
-          # otzaria.book_split.*) run on the DB this recovery rebuilds; the pinned
-          # checks predate the Peri Megadim split and failed build 47544226660.
+          # QA must verify the rebuilt DB's split with the same control revision as Phase-2,
+          # even when source_commit predates split-aware QA.
           # The pinned Phase-2 writes LINKER anchors on the full line (note bodies in place).
           # A payload whose buildLineNoteIndex still remaps link_anchor to the stored line
           # (a52cd6f1 up to the full-line anchor fix) would mix both coordinate systems.

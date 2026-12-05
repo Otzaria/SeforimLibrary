@@ -62,17 +62,19 @@ def main():
             if base_id is not None:
                 expected_pairs.add((dbid, base_id))
 
-    # ספר שפוצל: היבואן מעתיק לכל חלק נגזר את שורות book_base_text של ספר המקור בשני
-    # הכיוונים (bookId וגם baseBookId), ולכן כך גם הצפי (common.load_book_splits).
+    # הירושה משכפלת את שני קצות הזוג, כולל זוג עצמי של המקור אם ישנו.
+    schema_titles = {b.he_title for b in books}
     for split in load_book_splits(conn, src_id):
+        if split.source_he_ref not in schema_titles:
+            die(f"schema מקור חסר לפיצול {split.key}: {split.source_he_ref!r}")
+        parts = [split.source_book_id, *split.derived_book_ids]
         inherited = set()
         for book_id, base_id in expected_pairs:
-            for derived in split.derived_book_ids:
-                if book_id == split.source_book_id:
-                    inherited.add((derived, base_id))
-                if base_id == split.source_book_id:
-                    inherited.add((book_id, derived))
-        print(f"פיצול {split.key}: {len(inherited)} זוגות book_base_text בירושה")
+            if split.source_book_id not in (book_id, base_id):
+                continue
+            sources = parts if book_id == split.source_book_id else [book_id]
+            bases = parts if base_id == split.source_book_id else [base_id]
+            inherited.update((source, base) for source in sources for base in bases)
         expected_pairs |= inherited
 
     # book_base_text נקרא במלואו (ללא סינון source): שורה של ספר לא-Sefaria תופיע כ"עודף" ותיכשל בקול.

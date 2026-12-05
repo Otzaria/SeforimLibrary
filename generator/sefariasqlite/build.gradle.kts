@@ -48,9 +48,9 @@ kotlin {
     }
 }
 
-// The inherited-chapter regression runs the release QA against its generated DB.
+// Generated-DB regressions run the release QA; script changes must invalidate their results.
 tasks.named("jvmTest") {
-    inputs.files(rootProject.file("scripts/qa/check10_alt_toc_numbers.py"), rootProject.file("scripts/qa/common.py"))
+    inputs.files(rootProject.fileTree("scripts/qa") { include("*.py") })
 }
 
 tasks.register<JavaExec>("refreshManualLinks") {

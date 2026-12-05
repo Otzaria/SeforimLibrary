@@ -48,6 +48,8 @@ def main():
     # ספר שפוצל: חלק נגזר מושווה ל-schema של ספר המקור (common.load_book_splits).
     split_source_he = {}
     for split in load_book_splits(conn, src_id):
+        if split.source_he_ref not in by_he:
+            die(f"schema מקור חסר לפיצול {split.key}: {split.source_he_ref!r}")
         for derived in split.derived_book_ids:
             split_source_he[derived] = split.source_he_ref
 
