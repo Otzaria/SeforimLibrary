@@ -68,6 +68,18 @@ internal data class PeriMegadimSplitResult(
     }.toString()
 }
 
+// Phase-1 writes the sidecar before the split; keep its refs/IDs but use final book coordinates.
+internal fun PeriMegadimSplitResult.relocateLinkerSidecar(row: LinkerSidecarEntry): LinkerSidecarEntry {
+    if (row.sourceName != "Sefaria" || row.canonicalHeTitle != PERI_MEGADIM_SOURCE_TITLE) return row
+    check(row.lineIndex in 1..originalLineCount) { "Peri Megadim sidecar index is outside the verified source" }
+    if (row.lineIndex <= eshelStart) return row
+    return row.copy(
+        path = "${row.path}/אשל אברהם",
+        lineIndex = row.lineIndex - eshelStart,
+        canonicalHeTitle = "$PERI_MEGADIM_SOURCE_TITLE, אשל אברהם",
+    )
+}
+
 /**
  * Splits the final Eshel Avraham node after the normal Sefaria import has assigned
  * every line/link/TOC id and joined the edition text. Allocation keeps using the

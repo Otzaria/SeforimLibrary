@@ -35,6 +35,141 @@ import kotlin.test.assertTrue
 /** Real schema walking, ID allocation, links, editions and SQLite transactions. */
 class SefariaPeriMegadimSplitTest {
     @Test
+    fun strictLinkerImportRelocatesSegmentsAndCompleteScopesWithoutChangingIds() = runBlocking {
+        for (splitContent in listOf(false, true)) {
+            withImported(linkerSidecar = true) { fixture ->
+                val conn = fixture.connection
+                val sidecar = fixture.root.resolve("sidecar.tsv")
+                val originalSidecar = Files.readString(sidecar)
+                val records = listOf(
+                    fixture.artifact("base-1", "$SOURCE_EN, Eshel Avraham 1:1:1"),
+                    fixture.artifact("base-2", "$SOURCE_EN, Eshel Avraham 1:1"),
+                    fixture.artifact("base-3", "$SOURCE_EN, Eshel Avraham 1:1:1-1:2:1"),
+                    fixture.artifact("base-4", "$SOURCE_EN, Mishbezot Zahav 1:1:1"),
+                    fixture.artifact("base-5", "$SOURCE_EN, Author's Introduction 1"),
+                    fixture.artifact("base-6", "$BASE_EN 1"),
+                )
+                val before = fixture.runLinker("before", records, splitContent)
+                assertNull(before.failure)
+                val split = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
+                val after = fixture.runLinker("after", records, splitContent)
+                assertNull(after.failure)
+                val expected = listOf(
+                    Triple("base-1", "eshel-a", null),
+                    Triple("base-2", "eshel-a", "eshel-b"),
+                    Triple("base-3", "eshel-a", "eshel-c"),
+                    Triple("base-4", "mish-a", null),
+                    Triple("base-5", "opening-0", null),
+                    Triple("base-6", "base-1", null),
+                ).map { (source, target, end) ->
+                    val targetId = fixture.lineId(target)
+                    val meta = conn.rows("SELECT bookId,lineIndex FROM line WHERE id=?", targetId).single()
+                    val endId = end?.let { fixture.lineId(it) }
+                    listOf(fixture.lineId(source).toString(), targetId.toString()) + meta + listOf(
+                        endId?.toString(), endId?.let { conn.number("SELECT lineIndex FROM line WHERE id=?", it).toString() },
+                        "0", "4",
+                    )
+                }
+                assertEquals(expected, after.links.map { it.drop(1) })
+                assertEquals(before.links.map { it[0] }, after.links.map { it[0] }, "stable link IDs across the split")
+                assertEquals(after.links, fixture.runLinker("after", records, splitContent).also { assertNull(it.failure) }.links)
+                assertEquals(originalSidecar, Files.readString(sidecar), "recovery keeps its pinned sidecar bytes")
+                assertEquals(split.eshelBookId.toString(), after.links.first()[3])
+            }
+        }
+    }
+
+    @Test
+    fun splitSourceBookCanCiteBothRetainedAndMovedTargets() = runBlocking {
+        withImported(linkerSidecar = true) { fixture ->
+            val split = assertNotNull(splitPeriMegadimOrachChayim(fixture.connection, fixture.allocator))
+            val run = fixture.runLinker("split-sources", listOf(
+                fixture.artifact("eshel-a", "$SOURCE_EN, Mishbezot Zahav 1:1:1"),
+                fixture.artifact("mish-a", "$SOURCE_EN, Eshel Avraham 1:1:1"),
+            ))
+            assertNull(run.failure)
+            assertEquals(setOf(split.sourceBookId.toString(), split.eshelBookId.toString()), run.links.map { it[3] }.toSet())
+            assertEquals(setOf(fixture.lineId("eshel-a").toString(), fixture.lineId("mish-a").toString()), run.links.map { it[1] }.toSet())
+        }
+    }
+
+    @Test
+    fun relocationPreservesRefsAndOnlyChangesTheVerifiedSourceSuffix() = runBlocking {
+        withImported(linkerSidecar = true) { fixture ->
+            val split = assertNotNull(splitPeriMegadimOrachChayim(fixture.connection, fixture.allocator))
+            val rows = readLinkerSidecar(fixture.root.resolve("sidecar.tsv").toString())
+            for (row in rows) {
+                val moved = row.canonicalHeTitle == PERI_MEGADIM_SOURCE_TITLE && row.lineIndex > split.eshelStart
+                val relocated = split.relocateLinkerSidecar(row)
+                assertEquals(row.ref, relocated.ref)
+                assertEquals(row.heRef, relocated.heRef)
+                assertEquals(row.lineId, relocated.lineId)
+                assertEquals(relocated, split.relocateLinkerSidecar(relocated), "must not subtract the offset twice")
+                val meta = fixture.connection.rows(
+                    "SELECT l.bookId,l.lineIndex,l.heRef,b.heRef FROM line l JOIN book b ON b.id=l.bookId WHERE l.id=?", row.lineId,
+                ).single()
+                assertTrue(targetIdentityMatches(RefEntry(relocated.ref, relocated.heRef, relocated.path, relocated.lineIndex),
+                    meta[0]!!.toLong(), meta[1]!!.toInt(), meta[2],
+                    fixture.connection.number("SELECT id FROM book WHERE heRef=?", relocated.canonicalHeTitle)))
+                if (moved) assertEquals(row.lineIndex - split.eshelStart, relocated.lineIndex)
+                else assertTrue(row === relocated, "unrelated/retained rows must pass through unchanged")
+            }
+            val old = rows.first { it.canonicalHeTitle == PERI_MEGADIM_SOURCE_TITLE }
+            assertEquals(old.copy(lineIndex = split.eshelStart), split.relocateLinkerSidecar(old.copy(lineIndex = split.eshelStart)))
+            assertEquals(1, split.relocateLinkerSidecar(old.copy(lineIndex = split.eshelStart + 1)).lineIndex)
+            for (index in listOf(0, split.originalLineCount + 1)) {
+                assertFailsWith<IllegalStateException> { split.relocateLinkerSidecar(old.copy(lineIndex = index)) }
+            }
+        }
+    }
+
+    @Test
+    fun relocationDoesNotAcceptWrongSidecarIdentityOrMissingSplitProof() = runBlocking {
+        withImported(linkerSidecar = true) { fixture ->
+            val split = assertNotNull(splitPeriMegadimOrachChayim(fixture.connection, fixture.allocator))
+            val sidecar = fixture.root.resolve("sidecar.tsv")
+            val original = Files.readString(sidecar)
+            val targetId = fixture.lineId("eshel-a")
+            val target = listOf(fixture.artifact("base-1", "$SOURCE_EN, Eshel Avraham 1:1:1"))
+            val mutations: List<(MutableList<String>) -> Unit> = listOf(
+                { it[4] = fixture.lineId("eshel-b").toString() },
+                { it[3] = (it[3].toInt() + 1).toString() },
+                { it[1] = "unverified reference" },
+                { it[5] = "OtherSource" },
+                { it[6] = "OtherBook" },
+            )
+            for ((index, mutate) in mutations.withIndex()) {
+                Files.writeString(sidecar, original.lineSequence().joinToString("\n") { line ->
+                    val fields = line.split('\t').toMutableList()
+                    if (fields.size == 7 && fields[4] == targetId.toString()) mutate(fields)
+                    fields.joinToString("\t")
+                })
+                val failed = assertNotNull(fixture.runLinker("bad-sidecar-$index", target).failure)
+                val expected = when (index) {
+                    1 -> "Conflicting line IDs in linker sidecar"
+                    3, 4 -> "Conflicting stable book identities in linker sidecar"
+                    else -> "target identity mismatch=1"
+                }
+                assertTrue(failed.message.orEmpty().contains(expected), failed.toString())
+            }
+            Files.writeString(sidecar, original)
+            val missing = fixture.runLinker("missing-proof", target, prepareDb = {
+                it.execute("DELETE FROM schema_meta WHERE key=?", PERI_MEGADIM_SPLIT_KEY)
+            })
+            assertTrue(assertNotNull(missing.failure).message.orEmpty().contains("target identity mismatch=1"))
+            val corrupt = fixture.runLinker("corrupt-proof", target, prepareDb = {
+                it.execute("UPDATE schema_meta SET value=replace(value,?,?) WHERE key=?",
+                    split.sourceLineIdsSha256, "0".repeat(64), PERI_MEGADIM_SPLIT_KEY)
+            })
+            assertTrue(assertNotNull(corrupt.failure).message.orEmpty().contains("original ordered lines"))
+            val changed = fixture.runLinker("changed-heRef", target, prepareDb = {
+                it.execute("UPDATE line SET heRef='changed reference' WHERE id=?", targetId)
+            })
+            assertTrue(assertNotNull(changed.failure).message.orEmpty().contains("target identity mismatch=1"))
+        }
+    }
+
+    @Test
     fun pipelineKeepsLineLinkAndTocIdsWhileBothBooksHaveDenseIndices() = runBlocking {
         withImported { fixture ->
             val conn = fixture.connection
@@ -450,6 +585,61 @@ class SefariaPeriMegadimSplitTest {
         }
     }
 
+    private data class LinkerRun(val failure: Throwable?, val links: List<List<String?>>)
+
+    private fun Fixture.artifact(sourceToken: String, target: String): ArtifactRecord {
+        val source = connection.rows(
+            "SELECT l.lineIndex,l.content,b.heRef FROM line l JOIN book b ON b.id=l.bookId WHERE l.id=?", lineId(sourceToken),
+        ).single()
+        return ArtifactRecord(ArtifactBookKey("Sefaria", source[2]!!), source[0]!!.toInt(), 0, 4,
+            target, source_hash = linkerContentHash(source[1]!!))
+    }
+
+    private fun Fixture.runLinker(
+        label: String,
+        records: List<ArtifactRecord>,
+        splitContent: Boolean = false,
+        prepareDb: (Connection) -> Unit = {},
+    ): LinkerRun {
+        val db = root.resolve("$label.db")
+        val state = root.resolve("$label.buildstate")
+        if (!Files.exists(db)) {
+            connection.execute("VACUUM INTO ?", db.toString())
+            allocator.snapshotTo(state)
+            java.sql.DriverManager.getConnection("jdbc:sqlite:$db").use { copy ->
+                prepareDb(copy)
+                if (splitContent) {
+                    copy.execute("CREATE TABLE line_content (id INTEGER PRIMARY KEY NOT NULL, content TEXT NOT NULL)")
+                    copy.execute("INSERT INTO line_content SELECT id,content FROM line")
+                    copy.execute("ALTER TABLE line DROP COLUMN content")
+                }
+            }
+        }
+        val artifacts = Files.createDirectories(root.resolve("$label-artifacts"))
+        Files.writeString(artifacts.resolve("a.jsonl"), records.joinToString("\n") { Json.encodeToString(it) })
+        val properties = mapOf("seforimDb" to db.toString(), "linkerArtifacts" to artifacts.toString(),
+            "linkerSidecar" to root.resolve("sidecar.tsv").toString(), "linkerStrict" to "true", "buildStatePath" to state.toString())
+        val saved = properties.keys.associateWith { System.getProperty(it) }
+        val severity = Logger.config.minSeverity
+        try {
+            properties.forEach { (key, value) -> System.setProperty(key, value) }
+            val main = Class.forName("io.github.kdroidfilter.seforimlibrary.sefariasqlite.GenerateLinkerLinksKt")
+                .getMethod("main", Array<String>::class.java)
+            val failure = runCatching { main.invoke(null, arrayOf<String>() as Any) }.exceptionOrNull()
+                ?.let { (it as? java.lang.reflect.InvocationTargetException)?.cause ?: it }
+            val links = java.sql.DriverManager.getConnection("jdbc:sqlite:$db").use { copy -> copy.rows(
+                "SELECT k.id,k.sourceLineId,k.targetLineId,k.targetBookId,k.targetLineIndex,r.endLineId,r.endLineIndex,a.charStart,a.charEnd " +
+                    "FROM link k JOIN connection_type c ON c.id=k.connectionTypeId " +
+                    "LEFT JOIN link_range r ON r.linkId=k.id AND r.side=1 " +
+                    "JOIN link_anchor a ON a.linkId=k.id AND a.side=0 WHERE c.name='LINKER' ORDER BY k.sourceLineId,k.id",
+            ) }
+            return LinkerRun(failure, links)
+        } finally {
+            for ((key, value) in saved) if (value == null) System.clearProperty(key) else System.setProperty(key, value)
+            Logger.setMinSeverity(severity)
+        }
+    }
+
     private data class Fixture(
         val root: Path,
         val connection: Connection,
@@ -464,6 +654,7 @@ class SefariaPeriMegadimSplitTest {
 
     private suspend fun withImported(
         versions: Boolean = false,
+        linkerSidecar: Boolean = false,
         allocator: InMemoryIdAllocator = InMemoryIdAllocator.load(path = null),
         body: suspend (Fixture) -> Unit,
     ) {
@@ -478,7 +669,14 @@ class SefariaPeriMegadimSplitTest {
             repository = activeRepository
             writeBooks(root, versions)
             writeLinks(root)
-            SefariaDirectImporter(root, activeRepository, allocator).import()
+            val savedSidecar = System.getProperty("linkerSidecarPath")
+            try {
+                if (linkerSidecar) System.setProperty("linkerSidecarPath", root.resolve("sidecar.tsv").toString())
+                SefariaDirectImporter(root, activeRepository, allocator).import()
+            } finally {
+                if (savedSidecar == null) System.clearProperty("linkerSidecarPath")
+                else System.setProperty("linkerSidecarPath", savedSidecar)
+            }
             val conn = activeDriver.getConnection()
             body(Fixture(root, conn, allocator,
                 conn.number("SELECT id FROM book WHERE title=?", PERI_MEGADIM_SOURCE_TITLE),
