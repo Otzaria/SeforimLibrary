@@ -1,4 +1,5 @@
 """עזרי-QA משותפים: נירמול כותרות, קריאת schemas, פתיחת DB. stdlib בלבד."""
+import hashlib
 import json
 import os
 import re
@@ -324,15 +325,10 @@ def sefaria_source_id(conn):
     return row["id"]
 
 
-# ─── ספרים שפוצלו מ-schema אחד (schema_meta "otzaria.book_split.*") ─────────
-# היבואן מפצל ספר של ספריא לכמה ספרים ב-DB, למשל "פרי מגדים על אורח חיים" למשבצות
-# זהב ולאשל אברהם (SefariaPeriMegadimSplit.kt). הוא רושם את הפיצול ב-schema_meta.
-# החלק שנוצר אינו heTitle של schema, ולכן בלי הרשומה בדיקות 1/2/6 רואות בו ספר
-# יתום: dependenceType עודף, זוגות book_base_text עודפים ומטא-דאטה ללא schema
-# (build 47544226660). כל חלק יורש את ה-schema של ספר המקור: אותו dependenceType,
-# אותה collective_title ואותם זוגות בסיס, וכך בדיוק היבואן מעתיק את שורותיו.
-# אין היסק מכותרת. רשומה שאינה תואמת את ה-DB במדויק מפילה את הבדיקה.
+# ירושת schema מותרת רק לפיצול המוכר, אחרי אימות אותן זהויות שורות כמו ב-Kotlin.
 BOOK_SPLIT_KEY_PREFIX = "otzaria.book_split."
+PERI_MEGADIM_SPLIT_KEY = BOOK_SPLIT_KEY_PREFIX + "peri_megadim_oc.v1"
+PERI_MEGADIM_SOURCE_TITLE = "פרי מגדים על אורח חיים"
 
 
 class BookSplit:
@@ -345,8 +341,17 @@ class BookSplit:
         self.derived_book_ids = derived_book_ids
 
 
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"מפתח JSON כפול: {key}")
+        result[key] = value
+    return result
+
+
 def load_book_splits(conn, src_id):
-    """רשומות הפיצול המאומתות ב-DB. רשימה ריקה כשאין טבלת schema_meta או אין פיצול."""
+    """קוראת רק פיצולים מוכרים שמוכיחים את זהויות הספרים וכל השורות המסודרות."""
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone():
         return []
     splits = []
@@ -354,29 +359,63 @@ def load_book_splits(conn, src_id):
                         (len(BOOK_SPLIT_KEY_PREFIX), BOOK_SPLIT_KEY_PREFIX)).fetchall()
     for row in rows:
         key = row["key"]
+
+        def fail(message):
+            die(f"schema_meta[{key}]: {message}")
+
+        if key != PERI_MEGADIM_SPLIT_KEY:
+            fail("סוג פיצול לא מוכר; אין הרשאה להוריש schema")
         try:
-            meta = json.loads(row["value"])
+            meta = json.loads(row["value"], object_pairs_hook=_unique_json_object)
         except (TypeError, ValueError) as error:
-            die(f"schema_meta[{key}] אינו JSON תקין ({error})")
-        if not isinstance(meta, dict) or meta.get("version") != 1 or meta.get("source") != "Sefaria":
-            die(f"schema_meta[{key}]: רק version=1 ו-source='Sefaria' מוכרים, נמצא {meta!r}")
-        source_id, source_title, parts = meta.get("sourceBookId"), meta.get("sourceTitle"), meta.get("parts")
-        if type(source_id) is not int or not isinstance(source_title, str) or not isinstance(parts, list):
-            die(f"schema_meta[{key}]: sourceBookId/sourceTitle/parts חסרים או בצורה שגויה")
-        part_ids = []
-        for part in parts:
-            if not isinstance(part, dict) or type(part.get("bookId")) is not int or not isinstance(part.get("title"), str):
-                die(f"schema_meta[{key}]: חלק בצורה שגויה: {part!r}")
-            book = conn.execute("SELECT title, heRef, sourceId FROM book WHERE id = ?", (part["bookId"],)).fetchone()
-            if book is None or book["sourceId"] != src_id or book["title"] != part["title"]:
-                die(f"schema_meta[{key}]: חלק {part['bookId']} ({part['title']!r}) אינו ספר Sefaria בשם הזה ב-DB")
-            if part["bookId"] == source_id and book["heRef"] != source_title:
-                die(f"schema_meta[{key}]: heRef של ספר המקור {source_id} הוא {book['heRef']!r}, לא {source_title!r}")
-            part_ids.append(part["bookId"])
-        derived = [book_id for book_id in part_ids if book_id != source_id]
-        if part_ids.count(source_id) != 1 or not derived or len(set(part_ids)) != len(part_ids):
-            die(f"schema_meta[{key}]: צריך חלק אחד בדיוק בספר המקור ולפחות חלק נגזר אחד, בלי כפילויות")
-        splits.append(BookSplit(key, source_id, source_title, derived))
+            fail(f"JSON לא תקין ({error})")
+        fields = {"version", "source", "sourceBookId", "sourceTitle", "sourceLineCount", "sourceLineIdsSha256", "parts"}
+        if not isinstance(meta, dict) or set(meta) != fields:
+            fail("שדות רשומת הפיצול אינם תואמים לחוזה המוכר")
+        if type(meta["version"]) is not int or meta["version"] != 1 or meta["source"] != "Sefaria":
+            fail("נדרשים version=1 ו-source='Sefaria'")
+        source_id, source_title, parts = meta["sourceBookId"], meta["sourceTitle"], meta["parts"]
+        if (type(source_id) is not int or not 0 < source_id < 2 ** 63 or source_title != PERI_MEGADIM_SOURCE_TITLE
+                or not isinstance(parts, list) or len(parts) != 2):
+            fail("זהות ספר המקור או שני חלקי פרי מגדים אינם תקינים")
+        if type(meta["sourceLineCount"]) is not int or not 1 < meta["sourceLineCount"] < 2 ** 31:
+            fail("מספר שורות המקור אינו תקין")
+        require_columns(conn, "book", ["id", "title", "heRef", "sourceId", "totalLines"])
+        require_columns(conn, "line", ["id", "bookId", "lineIndex"])
+        part_fields = {"bookId", "title", "sourceStart", "lineCount", "lineIdsSha256"}
+        titles = ("פרי מגדים משבצות זהב על אורח חיים", "פרי מגדים אשל אברהם על אורח חיים")
+        herefs = (source_title, source_title + ", אשל אברהם")
+        source_hash = hashlib.sha256()
+        offset = 0
+        for index, part in enumerate(parts):
+            if not isinstance(part, dict) or set(part) != part_fields:
+                fail("שדות החלק אינם תואמים לחוזה המוכר")
+            book_id, count = part["bookId"], part["lineCount"]
+            if (type(book_id) is not int or not 0 < book_id < 2 ** 63 or type(count) is not int or not 0 < count < 2 ** 31
+                    or type(part["sourceStart"]) is not int or part["sourceStart"] != offset
+                    or part["title"] != titles[index]):
+                fail("זהות חלק, גבול הפיצול או מספר שורות אינם תקינים")
+            if (index == 0 and book_id != source_id) or (index == 1 and book_id == source_id):
+                fail("החלק הראשון חייב להישאר בספר המקור והשני בספר נפרד")
+            book = conn.execute("SELECT title, heRef, sourceId, totalLines FROM book WHERE id=?", (book_id,)).fetchone()
+            if (book is None or book["sourceId"] != src_id or book["title"] != titles[index]
+                    or book["heRef"] != herefs[index] or book["totalLines"] != count):
+                fail(f"זהות ספר {book_id} אינה תואמת לפיצול")
+            part_hash = hashlib.sha256()
+            actual_count = 0
+            for line in conn.execute("SELECT id, lineIndex FROM line WHERE bookId=? ORDER BY lineIndex", (book_id,)):
+                if line["lineIndex"] != actual_count or type(line["id"]) is not int or line["id"] <= 0:
+                    fail(f"שורות ספר {book_id} אינן רציפות ובעלות מזהים תקינים")
+                encoded = f"{line['id']}\n".encode("ascii")
+                part_hash.update(encoded)
+                source_hash.update(encoded)
+                actual_count += 1
+            if actual_count != count or part_hash.hexdigest() != part["lineIdsSha256"]:
+                fail(f"מזהי השורות המסודרים של ספר {book_id} אינם תואמים להוכחה")
+            offset += count
+        if offset != meta["sourceLineCount"] or source_hash.hexdigest() != meta["sourceLineIdsSha256"]:
+            fail("שני החלקים אינם מוכיחים את כל שורות המקור בסדר המקורי")
+        splits.append(BookSplit(key, source_id, source_title, [parts[1]["bookId"]]))
     return splits
 
 

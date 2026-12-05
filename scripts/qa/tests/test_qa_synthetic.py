@@ -5,6 +5,8 @@
 כל בדיקה בונה schemas/DB מינימליים ומריצה את הסקריפט האמיתי כתת-תהליך.
 """
 import contextlib
+import copy
+import hashlib
 import io
 import json
 import os
@@ -821,67 +823,120 @@ def test_check9_acronyms():
 
 # --- ספר שפוצל (schema_meta otzaria.book_split.*): חלק נגזר יורש את schema המקור ---
 def test_book_split_inherits_source_schema():
-    print("checks 1/2/6: חלק נגזר של ספר שפוצל יורש את schema ספר המקור")
+    print("checks 1/2/6: ירושת schema רק מפיצול מוכר עם הוכחת שורות מלאה")
+    source_title = "פרי מגדים על אורח חיים"
+    retained_title = "פרי מגדים משבצות זהב על אורח חיים"
+    derived_title = "פרי מגדים אשל אברהם על אורח חיים"
+    key = "otzaria.book_split.peri_megadim_oc.v1"
+    scripts = ("check1_dependence_count.py", "check2_book_base_text.py", "check6_metadata_rowbyrow.py")
+
+    def digest(ids):
+        return hashlib.sha256("".join(f"{i}\n" for i in ids).encode("ascii")).hexdigest()
+
     with tempfile.TemporaryDirectory() as tmp:
         schemas = os.path.join(tmp, "schemas")
         os.makedirs(schemas)
-        _write_schema(schemas, "pm.json", "Peri Megadim", "פרי מגדים על אורח חיים", base_he="בסיס",
+        _write_schema(schemas, "pm.json", "Peri Megadim", source_title,
                       dependence="commentary", coll_he="פרי מגדים", coll_en="Peri Megadim")
-        _write_schema(schemas, "base.json", "Base", "בסיס")
-        books = [(10, "פרי מגדים על אורח חיים", "commentary", "פרי מגדים", "Peri Megadim", 0, 1, SRC_SEFARIA),
-                 (11, "פרי מגדים על אורח חיים, אשל אברהם", "commentary", "פרי מגדים", "Peri Megadim",
-                  0, 2, SRC_SEFARIA),
-                 (20, "בסיס", None, None, None, 1, 0, SRC_SEFARIA)]
-        record = {"version": 1, "source": "Sefaria", "sourceBookId": 10,
-                  "sourceTitle": "פרי מגדים על אורח חיים", "sourceLineCount": 9, "sourceLineIdsSha256": "x",
-                  "parts": [{"bookId": 10, "title": "משבצות זהב", "sourceStart": 0, "lineCount": 4},
-                            {"bookId": 11, "title": "אשל אברהם", "sourceStart": 4, "lineCount": 5}]}
+        pm_path = os.path.join(schemas, "pm.json")
+        with open(pm_path, encoding="utf-8") as fh:
+            schema = json.load(fh)
+        schema["base_text_titles"] = ["Base", "Base2", "Base3"]
+        with open(pm_path, "w", encoding="utf-8") as fh:
+            json.dump(schema, fh)
+        for en, he in (("Base", "בסיס"), ("Base2", "בסיס שני"), ("Base3", "בסיס שלישי")):
+            _write_schema(schemas, en + ".json", en, he)
+        books = [(3875, source_title, "commentary", "פרי מגדים", "Peri Megadim", 0, 1, SRC_SEFARIA),
+                 (8576, source_title + ", אשל אברהם", "commentary", "פרי מגדים", "Peri Megadim", 0, 2, SRC_SEFARIA),
+                 (382, "בסיס", None, None, None, 1, 0, SRC_SEFARIA),
+                 (3839, "בסיס שני", None, None, None, 1, 0, SRC_SEFARIA),
+                 (3843, "בסיס שלישי", None, None, None, 1, 0, SRC_SEFARIA)]
+        record = {"version": 1, "source": "Sefaria", "sourceBookId": 3875,
+                  "sourceTitle": source_title, "sourceLineCount": 9, "sourceLineIdsSha256": digest(range(101, 110)),
+                  "parts": [{"bookId": 3875, "title": retained_title, "sourceStart": 0,
+                             "lineCount": 4, "lineIdsSha256": digest(range(101, 105))},
+                            {"bookId": 8576, "title": derived_title, "sourceStart": 4,
+                             "lineCount": 5, "lineIdsSha256": digest(range(105, 110))}]}
 
-        def make(name, meta):
-            path = os.path.join(tmp, name)
-            _make_db(path, books=books, bbt=[(10, 20), (11, 20)],
-                     schema_meta=[("otzaria.book_split.peri_megadim_oc.v1", json.dumps(meta, ensure_ascii=False))]
-                     if meta is not None else [])
-            conn = sqlite3.connect(path)
-            conn.executemany("UPDATE book SET title=? WHERE id=?",
-                             [("משבצות זהב", 10), ("אשל אברהם", 11), ("בסיס", 20)])
-            conn.commit()
-            conn.close()
+        def make(name, meta=record, mutate=None, split_key=key):
+            path = os.path.join(tmp, name + ".db")
+            _make_db(path, books=books, bbt=[(part, base) for part in (3875, 8576) for base in (382, 3839, 3843)],
+                     schema_meta=[(split_key, json.dumps(meta, ensure_ascii=False))] if meta is not None else [])
+            with sqlite3.connect(path) as conn:
+                conn.execute("ALTER TABLE book ADD COLUMN totalLines INTEGER")
+                conn.executemany("UPDATE book SET title=?,totalLines=? WHERE id=?",
+                                 [(retained_title, 4, 3875), (derived_title, 5, 8576)])
+                conn.execute("ALTER TABLE line ADD COLUMN bookId INTEGER")
+                conn.executemany("INSERT INTO line(id,lineIndex,bookId) VALUES(?,?,?)",
+                                 [(101 + i, i, 3875) for i in range(4)] + [(105 + i, i, 8576) for i in range(5)])
+                if mutate:
+                    mutate(conn)
             return path
 
-        scripts = ("check1_dependence_count.py", "check2_book_base_text.py", "check6_metadata_rowbyrow.py")
-        ok = make("split.db", record)
-        for script in scripts:
-            rc, out = _run(script, "--db", ok, "--sefaria-dir", schemas)
-            _check(f"{script}: חלק נגזר עם רשומת פיצול → PASS", rc == 0, out.strip().splitlines()[-3:])
-        # בלי הרשומה החלק הנגזר הוא ספר יתום (build 47544226660): שלוש הבדיקות נכשלות.
-        bare = make("bare.db", None)
-        for script in scripts:
-            rc, out = _run(script, "--db", bare, "--sefaria-dir", schemas)
-            _check(f"{script}: חלק נגזר בלי רשומת פיצול → FAIL", rc != 0, out.strip().splitlines()[-1:])
-        # רשומה שאינה תואמת את ה-DB במדויק נכשלת, ולא מתקבלת כהיסק מכותרת.
-        wrong_title = json.loads(json.dumps(record))
-        wrong_title["parts"][1]["title"] = "ספר אחר"
-        wrong_source = json.loads(json.dumps(record))
-        wrong_source["sourceTitle"] = "ספר אחר"
-        only_source = json.loads(json.dumps(record))
-        only_source["parts"] = only_source["parts"][:1]
-        for index, (label, meta) in enumerate((
-                ("כותרת חלק שגויה", wrong_title), ("heRef מקור שגוי", wrong_source),
-                ("בלי חלק נגזר", only_source), ("גרסה לא מוכרת", dict(record, version=2)))):
-            bad = make(f"bad-{index}.db", meta)
+        def check_scripts(label, path, passes, diagnostic=None):
             for script in scripts:
-                rc, out = _run(script, "--db", bad, "--sefaria-dir", schemas)
-                _check(f"{script}: רשומת פיצול עם {label} → FAIL", rc != 0 and "schema_meta" in out,
-                       out.strip().splitlines()[-1:])
-        # זוג עודף שאינו בירושה עדיין נתפס.
-        extra = make("extra.db", record)
-        conn = sqlite3.connect(extra)
-        conn.execute("INSERT INTO book_base_text VALUES(11, 10)")
-        conn.commit()
-        conn.close()
+                rc, out = _run(script, "--db", path, "--sefaria-dir", schemas)
+                valid = (rc == 0) if passes else (rc != 0 and "Traceback" not in out)
+                if diagnostic:
+                    valid = valid and diagnostic in out
+                _check(f"{script}: {label}", valid, out.strip().splitlines()[-3:])
+
+        check_scripts("פיצול מאומת ושלושה בסיסים → PASS", make("split"), True)
+        bare = make("bare", meta=None)
+        for script, diagnostic in (("check1_dependence_count.py", "'commentary': (2, 1)"),
+                                   ("check2_book_base_text.py", "[(8576, 382), (8576, 3839), (8576, 3843)]"),
+                                   ("check6_metadata_rowbyrow.py", "מטא-דאטה ללא schema")):
+            rc, out = _run(script, "--db", bare, "--sefaria-dir", schemas)
+            _check(f"{script}: משחזר את הכשל מהבנייה → FAIL", rc != 0 and diagnostic in out, out)
+        invalid = []
+        for field, value in (("sourceLineIdsSha256", "0" * 64), ("sourceLineCount", 10),
+                             ("sourceTitle", "ספר אחר"), ("version", True), ("version", 2),
+                             ("sourceBookId", 2 ** 63), ("sourceLineCount", 2 ** 31)):
+            meta = copy.deepcopy(record)
+            meta[field] = value
+            invalid.append((field + "=" + str(value), meta))
+        for field, value in (("title", "ספר אחר"), ("sourceStart", 3), ("lineCount", 4),
+                             ("lineIdsSha256", "0" * 64), ("bookId", 3875), ("bookId", 2 ** 63)):
+            meta = copy.deepcopy(record)
+            meta["parts"][1][field] = value
+            invalid.append(("part." + field, meta))
+        missing_hash = copy.deepcopy(record)
+        del missing_hash["parts"][1]["lineIdsSha256"]
+        invalid += [("hash חסר", missing_hash), ("בלי חלק נגזר", dict(record, parts=record["parts"][:1])),
+                    ("שדה לא מוכר", dict(record, extra="unreviewed"))]
+        for index, (label, meta) in enumerate(invalid):
+            check_scripts(label + " → FAIL", make(f"bad-meta-{index}", meta), False, "schema_meta")
+        for index, (label, sql) in enumerate((
+                ("heRef נגזר", "UPDATE book SET heRef='ספר אחר' WHERE id=8576"),
+                ("מספר שורות ספר", "UPDATE book SET totalLines=6 WHERE id=8576"),
+                ("מקור נגזר", "UPDATE book SET sourceId=2 WHERE id=8576"),
+                ("מזהה שורה", "UPDATE line SET id=999 WHERE id=109"),
+                ("סדר שורות", "UPDATE line SET lineIndex=9 WHERE id=109"),
+                ("שורה חסרה", "DELETE FROM line WHERE id=109"))):
+            check_scripts(label + " → FAIL", make(f"bad-db-{index}", mutate=lambda c, q=sql: c.execute(q)),
+                          False, "schema_meta")
+        check_scripts("סוג פיצול לא מוכר → FAIL", make("unknown", split_key="otzaria.book_split.unknown.v1"),
+                      False, "schema_meta")
+        extra = make("extra", mutate=lambda c: c.execute("INSERT INTO book_base_text VALUES(8576, 3875)"))
         rc, out = _run("check2_book_base_text.py", "--db", extra, "--sefaria-dir", schemas)
-        _check("check2: זוג עודף לחלק נגזר מעבר לירושה → FAIL", rc != 0, out.strip().splitlines()[-1:])
+        _check("check2: זוג עודף מעבר לירושה → FAIL", rc != 0, out)
+        missing = make("missing", mutate=lambda c: c.execute("DELETE FROM book_base_text WHERE bookId=8576 AND baseBookId=3839"))
+        rc, out = _run("check2_book_base_text.py", "--db", missing, "--sefaria-dir", schemas)
+        _check("check2: זוג חסר בירושה → FAIL", rc != 0, out)
+        duplicate = make("duplicate-json")
+        with sqlite3.connect(duplicate) as conn:
+            value = json.dumps(record, ensure_ascii=False)[:-1] + ', "version": 1}'
+            conn.execute("UPDATE schema_meta SET value=? WHERE key=?", (value, key))
+        check_scripts("מפתח JSON כפול → FAIL", duplicate, False, "schema_meta")
+        for field in ("dependenceType", "collectiveTitleHe", "collectiveTitleEn"):
+            damaged = make("wrong-" + field, mutate=lambda c, f=field: c.execute(
+                f"UPDATE book SET {f}='wrong metadata' WHERE id=8576"))
+            rc, out = _run("check6_metadata_rowbyrow.py", "--db", damaged, "--sefaria-dir", schemas)
+            _check(f"check6: מטא-דאטה נגזר שגוי ({field}) → FAIL", rc != 0 and field in out, out)
+        pm_hidden = os.path.join(tmp, "hidden-schema.json")
+        os.rename(pm_path, pm_hidden)
+        check_scripts("schema מקור חסר → FAIL", make("no-source-schema"), False)
+        os.rename(pm_hidden, pm_path)
 
 
 def main():

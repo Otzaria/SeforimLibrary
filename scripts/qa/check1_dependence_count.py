@@ -51,9 +51,11 @@ def main():
         if normalize_title_key(b.he_title) in db_norm_herefs:
             exp_breakdown[b.raw_dependence] = exp_breakdown.get(b.raw_dependence, 0) + 1
     # ספר שפוצל: כל חלק נגזר יורש את ה-dependence של schema המקור (common.load_book_splits).
-    dependence_by_he = {normalize_title_key(b.he_title): b.raw_dependence for b in books}
+    dependence_by_he = {b.he_title: b.raw_dependence for b in books}
     for split in load_book_splits(conn, src_id):
-        dependence = dependence_by_he.get(normalize_title_key(split.source_he_ref))
+        if split.source_he_ref not in dependence_by_he:
+            die(f"schema מקור חסר לפיצול {split.key}: {split.source_he_ref!r}")
+        dependence = dependence_by_he[split.source_he_ref]
         if dependence is not None:
             exp_breakdown[dependence] = exp_breakdown.get(dependence, 0) + len(split.derived_book_ids)
             print(f"פיצול {split.key}: {len(split.derived_book_ids)} חלקים נגזרים יורשים dependence={dependence}")

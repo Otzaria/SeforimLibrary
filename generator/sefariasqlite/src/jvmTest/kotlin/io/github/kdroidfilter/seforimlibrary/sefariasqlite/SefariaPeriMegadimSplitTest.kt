@@ -170,6 +170,55 @@ class SefariaPeriMegadimSplitTest {
     }
 
     @Test
+    fun releaseQaChecksTheRealImportedSplitAndRejectsCorruptLineage() = runBlocking {
+        withImported(versions = true) { fixture ->
+            val conn = fixture.connection
+            val scripts = listOf("check1_dependence_count.py", "check2_book_base_text.py", "check6_metadata_rowbyrow.py")
+            val before = fixture.root.resolve("qa-before.db")
+            conn.execute("VACUUM INTO ?", before.toString())
+            for (script in scripts) {
+                val result = fixture.runQa(script, before)
+                assertEquals(0, result.first, result.second)
+            }
+            for ((en, bases) in listOf(SOURCE_EN to listOf(BASE_EN, SOURCE_EN), BASE_EN to listOf(SOURCE_EN))) {
+                val path = fixture.root.resolve("schemas/${en.replace(' ', '_')}.json")
+                val schema = Json.parseToJsonElement(Files.readString(path)).jsonObject.toMutableMap()
+                schema["base_text_titles"] = JsonArray(bases.map(::JsonPrimitive))
+                Files.writeString(path, JsonObject(schema).toString())
+            }
+            conn.execute("INSERT INTO book_base_text(bookId,baseBookId) VALUES (?,?),(?,?)",
+                fixture.bookId, fixture.bookId, fixture.baseId, fixture.bookId)
+            val split = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
+            assertEquals(split.copy(alreadyApplied = true), splitPeriMegadimOrachChayim(conn, fixture.allocator))
+            val after = fixture.root.resolve("qa-after.db")
+            conn.execute("VACUUM INTO ?", after.toString())
+            java.sql.DriverManager.getConnection("jdbc:sqlite:$after").use { copy ->
+                copy.execute("CREATE TABLE line_content (id INTEGER PRIMARY KEY NOT NULL, content BLOB NOT NULL)")
+                copy.execute("INSERT INTO line_content SELECT id,CAST(content AS BLOB) FROM line")
+                copy.execute("ALTER TABLE line DROP COLUMN content")
+            }
+            for (script in scripts) {
+                val result = fixture.runQa(script, after)
+                assertEquals(0, result.first, result.second)
+            }
+            java.sql.DriverManager.getConnection("jdbc:sqlite:$after").use { copy ->
+                copy.execute("DELETE FROM book_base_text WHERE bookId=? AND baseBookId=?", split.eshelBookId, split.eshelBookId)
+            }
+            val missingPair = fixture.runQa("check2_book_base_text.py", after)
+            assertTrue(missingPair.first != 0 && missingPair.second.contains("חסרים"), missingPair.second)
+            java.sql.DriverManager.getConnection("jdbc:sqlite:$after").use { copy ->
+                copy.execute("INSERT INTO book_base_text(bookId,baseBookId) VALUES (?,?)", split.eshelBookId, split.eshelBookId)
+                copy.execute("UPDATE schema_meta SET value=replace(value,?,?) WHERE key=?",
+                    split.sourceLineIdsSha256, "0".repeat(64), PERI_MEGADIM_SPLIT_KEY)
+            }
+            for (script in scripts) {
+                val result = fixture.runQa(script, after)
+                assertTrue(result.first != 0 && result.second.contains("schema_meta"), result.second)
+            }
+        }
+    }
+
+    @Test
     fun pipelineKeepsLineLinkAndTocIdsWhileBothBooksHaveDenseIndices() = runBlocking {
         withImported { fixture ->
             val conn = fixture.connection
@@ -583,6 +632,21 @@ class SefariaPeriMegadimSplitTest {
             }
             assertEquals(before, conn.snapshot())
         }
+    }
+
+    private fun Fixture.runQa(script: String, db: Path): Pair<Int, String> {
+        val qaScript = generateSequence(Path.of("").toAbsolutePath()) { it.parent }
+            .map { it.resolve("scripts/qa/$script") }.first { Files.isRegularFile(it) }
+        val log = root.resolve("$script.log")
+        val builder = ProcessBuilder("python3", qaScript.toString(), "--db", db.toString(), "--sefaria-dir", root.toString())
+            .redirectErrorStream(true).redirectOutput(log.toFile())
+        builder.environment().remove("QA_DRIFT_MAX_SHRINK_PCT")
+        val process = builder.start()
+        if (!process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            process.destroyForcibly().waitFor()
+            error("QA timed out: $script: ${Files.readString(log)}")
+        }
+        return process.exitValue() to Files.readString(log)
     }
 
     private data class LinkerRun(val failure: Throwable?, val links: List<List<String?>>)
