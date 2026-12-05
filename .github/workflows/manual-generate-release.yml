@@ -619,6 +619,7 @@ jobs:
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaRangeRefs.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaPeriMegadimSplit.kt
           persist-credentials: false
 
       - name: Preflight reviewed LINKER correction support
@@ -1824,6 +1825,7 @@ jobs:
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaRangeRefs.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/LinkerTargetResolution.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaTurSeifLinks.kt
+            generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/SefariaPeriMegadimSplit.kt
           )
           # The pinned Phase-2 writes LINKER anchors on the full line (note bodies in place).
           # A payload whose buildLineNoteIndex still remaps link_anchor to the stored line

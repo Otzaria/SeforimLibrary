@@ -109,13 +109,11 @@ fun main(args: Array<String>) = runBlocking {
     val artifactFiles = artifactsRoot.walkTopDown().filter { it.isFile && it.extension == "jsonl" }.toList()
     check(artifactFiles.isNotEmpty()) { "linkerArtifacts contains no .jsonl artifact files: $artifactsDir" }
 
-    // Probe the payload before opening the repository or changing the persisted id allocator.
-    // Historical recovery builds can have an empty pre-extraction line_note table whose
-    // schema predates charPos/hasMarker. Ignore only an empty table; populated legacy notes
-    // cannot be placed safely without coordinates and must fail before LINKER is replaced.
-    val hasLineNotes = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { connection ->
+    // Validate note coordinates and split lineage before opening the repository or changing IDs.
+    // Populated legacy notes without positions cannot reconstruct safe anchors.
+    val (hasLineNotes, periMegadimSplit) = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { connection ->
         connection.createStatement().use { it.execute("PRAGMA query_only = ON") }
-        linkerHasPositionedNotes(connection)
+        linkerHasPositionedNotes(connection) to loadVerifiedPeriMegadimSplit(connection)
     }
 
     val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
@@ -167,7 +165,8 @@ fun main(args: Array<String>) = runBlocking {
         // thousands of paths.
         val stableBookKeyByPath = HashMap<String, Pair<String, String>>()
         val pathPool = HashMap<String, String>()
-        for (row in readLinkerSidecar(sidecarPath)) {
+        for (entry in readLinkerSidecar(sidecarPath)) {
+            val row = periMegadimSplit?.relocateLinkerSidecar(entry) ?: entry
             // One String per path, not per row.
             val path = pathPool.getOrPut(row.path) { row.path }
             var ids = lineIdsByPath[path] ?: LongArray(0)
