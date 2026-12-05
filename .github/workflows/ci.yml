@@ -69,6 +69,7 @@ jobs:
             test_prefetch_patch_anchors \
             test_split_full_db \
             test_merge_private_books \
+            test_align_generation_ids \
             test_validate_linker_corrections_report \
             test_release_asset_ownership \
             test_step_metrics \
