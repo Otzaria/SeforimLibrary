@@ -46,6 +46,12 @@ def object_pairs(pairs):
     return result
 
 
+# The slowest transfer rate a release upload or download is given time for. A flat bound
+# cut a 1.9 GB base off after 1,800 s at about 1 MB/s from the build machine (run
+# 47689988227: "failed upload left a mismatched asset").
+MIN_TRANSFER_BYTES_PER_S = 256 * 1024
+
+
 class GitHub:
     def __init__(self, repo, executable="gh", attempts=4, timeout=1800):
         self.repo, self.executable = repo, executable
@@ -54,12 +60,16 @@ class GitHub:
         # do not. Missing legacy metadata disables reuse of a downloaded digest.
         self._digest_cache = {}
 
-    def call(self, args, retry=True):
+    def transfer_timeout(self, size):
+        """At least the flat bound, and long enough to move size bytes at the slowest rate."""
+        return max(self.timeout, math.ceil(size / MIN_TRANSFER_BYTES_PER_S))
+
+    def call(self, args, retry=True, timeout=None):
         attempts = self.attempts if retry else 1
         for attempt in range(attempts):
             try:
                 done = subprocess.run([self.executable, *args], capture_output=True,
-                                      text=True, timeout=self.timeout)
+                                      text=True, timeout=timeout or self.timeout)
                 if done.returncode == 0:
                     return done.stdout
                 message = done.stderr.strip()
@@ -153,7 +163,8 @@ class GitHub:
                 temporary = Path(work) / "download"
                 try:
                     self.call(["release", "download", tag, "--repo", self.repo,
-                               "--pattern", asset["name"], "--output", str(temporary)], retry=False)
+                               "--pattern", asset["name"], "--output", str(temporary)], retry=False,
+                              timeout=self.transfer_timeout(asset["size"]))
                     if temporary.stat().st_size != asset["size"]:
                         raise ValueError("downloaded asset size differs from GitHub metadata")
                     declared = asset.get("digest") or ""
@@ -279,7 +290,8 @@ def upload_files(client, tag, info, paths, expected, allow_append, metrics):
             elif latest.get("draft"):
                 raise ValueError("shared backup release became a draft during upload")
             try:
-                client.call(["release", "upload", tag, str(path), "--repo", client.repo], retry=False)
+                client.call(["release", "upload", tag, str(path), "--repo", client.repo], retry=False,
+                            timeout=client.transfer_timeout(wanted["size"]))
                 break
             except RuntimeError as error:
                 current = client.release(tag)
