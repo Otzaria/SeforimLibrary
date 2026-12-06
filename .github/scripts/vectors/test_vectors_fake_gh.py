@@ -68,10 +68,19 @@ def main(args):
             return 0
         if "/releases/tags/" in endpoint:
             value = info(endpoint.split("/releases/tags/", 1)[1])
-            if value is None:
+            # As GitHub: a draft has no tag until it is published, so it is not found by tag.
+            if value is None or value["draft"]:
                 print("HTTP 404: release not found", file=sys.stderr)
                 return 1
             print(json.dumps(value))
+            return 0
+        if "/releases?" in endpoint and "--jq" not in args:
+            # One page of the release list, drafts included, as GitHub shows it to a pusher.
+            page = int(endpoint.split("&page=", 1)[1]) if "&page=" in endpoint else 1
+            known = set(os.environ.get("PUBLISHED_TAGS", "").split())
+            known.update(p.parent.name for p in remote.glob("*/.release.json"))
+            rows = [row for row in (info(tag) for tag in sorted(known)) if row is not None]
+            print(json.dumps(rows if page == 1 else []))
             return 0
         if "/releases?" in endpoint:
             tags = set(os.environ.get("PUBLISHED_TAGS", "").split())
