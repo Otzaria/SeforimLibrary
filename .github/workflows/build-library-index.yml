@@ -416,6 +416,9 @@ jobs:
       # GitHub refuses an asset of 2 GiB or more; same part size as the
       # application's own split assets.
       PART_SIZE: '1992294400'
+      # The application commit whose ONNX Runtime bundling reads the NuGet package
+      # (onnxruntime_from_nuget.py): an older revision's GitHub release assets answer 404.
+      ORT_NUGET_SHA: 26c50bf19ce0f39338c54d103ef120671e9156b7
       # One image per recipe, so a run of the other recipe does not rebuild this one.
       BUILDER_IMAGE: otzaria-index-builder:bookworm-3-${{ needs.gate.outputs.recipe }}
       # The runner's trust store; on the database runner it carries NetFree's root.
@@ -700,6 +703,18 @@ jobs:
             echo "::error::could not check out $OTZARIA_REPO at $OTZARIA_SHA"
             exit 1
           }
+          # ONNX Runtime's bundling as of $ORT_NUGET_SHA, for a revision that still downloads it
+          # from microsoft/onnxruntime's GitHub releases (gone: run 47660103792). The overlay
+          # inside the build changes nothing unless the revision pins that same version.
+          mkdir -p "$WORK/ort-nuget"
+          for file in onnxruntime.cmake onnxruntime_release.txt; do
+            curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
+              -o "$WORK/ort-nuget/$file" \
+              "https://raw.githubusercontent.com/$OTZARIA_REPO/$ORT_NUGET_SHA/tool/onnxruntime/$file" || {
+              echo "::error::could not read tool/onnxruntime/$file of $OTZARIA_REPO@$ORT_NUGET_SHA"
+              exit 1
+            }
+          done
 
           case "$APP_ARCH" in
             x86_64) FLUTTER_ARCH=x64; JDK_ARCH=amd64 ;;
@@ -733,6 +748,7 @@ jobs:
             }
             # RECIPE and PREPARE_SQLITE, of the recipe this very workflow names.
             . /work/app-steps/recipe.env
+            python3 /scripts/onnxruntime_from_nuget.py . /work/ort-nuget
             if [ "$PREPARE_SQLITE" = true ]; then
               # The last step of the setup-flutter action (pinned by the extractor): warm and
               # verify the sqlite3 hook cache before pub get, as the application build does.

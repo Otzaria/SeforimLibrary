@@ -49,6 +49,7 @@ EXTRACT = SCRIPTS / "extract_app_build_steps.py"
 NOTE_ENGINE = SCRIPTS / "check_note_body_engine.py"
 SLOTS = SCRIPTS / "library_index_slots.py"
 APP_IDENTITY = SCRIPTS / "app_index_identity.py"
+ORT_NUGET = SCRIPTS / "onnxruntime_from_nuget.py"
 
 # manual-generate-release.yml composes the tag as v<dbVersion>-<utcTimestamp>
 # ("Compute release tag"); the snapshot and hand-off releases it also publishes
@@ -1546,6 +1547,86 @@ pub(crate) const LINE_TEXT_VERSION: u32 = 4;
             rc, _, err = self.identity(app)
             self.assertEqual(rc, 1)
             self.assertIn("INDEX_SCHEMA_VERSION", err)
+
+
+
+class OnnxRuntimeFromNugetTest(unittest.TestCase):
+    """onnxruntime_from_nuget.py: the released 0.9.98.3+809 pins ONNX Runtime by GitHub
+    release assets, which answer 404 since microsoft/onnxruntime left GitHub (run 47660103792)."""
+
+    SHA = "a" * 64
+    RELEASE_ASSETS = (
+        "# Source: https://github.com/microsoft/onnxruntime/releases/tag/v1.28.0\n"
+        "version 1.28.0\n"
+        f"windows-x64 onnxruntime-win-x64-1.28.0.zip {SHA}\n"
+        f"linux-x64 onnxruntime-linux-x64-1.28.0.tgz {SHA}\n"
+        f"linux-arm64 onnxruntime-linux-aarch64-1.28.0.tgz {SHA}\n")
+    NUGET = (
+        "# Source: https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.28.0\n"
+        "version 1.28.0\n"
+        f"package microsoft.ml.onnxruntime.1.28.0.nupkg {SHA}\n"
+        "windows-x64 runtimes/win-x64/native/onnxruntime.dll\n"
+        "linux-x64 runtimes/linux-x64/native/libonnxruntime.so\n"
+        "linux-arm64 runtimes/linux-arm64/native/libonnxruntime.so\n")
+
+    def run_it(self, own, nuget=NUGET):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            tool, files = tmp / "app/tool/onnxruntime", tmp / "nuget"
+            tool.mkdir(parents=True)
+            files.mkdir()
+            if own is not None:
+                (tool / "onnxruntime_release.txt").write_text(own)
+                (tool / "onnxruntime.cmake").write_text("# own\n")
+            (files / "onnxruntime_release.txt").write_text(nuget)
+            (files / "onnxruntime.cmake").write_text("# nuget\n")
+            done = subprocess.run([sys.executable, "-I", str(ORT_NUGET), str(tmp / "app"), str(files)],
+                                  capture_output=True, text=True)
+            after = {p.name: p.read_text() for p in tool.iterdir()}
+            return done.returncode, after, done.stdout + done.stderr
+
+    def test_release_assets_of_the_same_version_are_taken_from_nuget(self):
+        rc, after, log = self.run_it(self.RELEASE_ASSETS)
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(after, {"onnxruntime_release.txt": self.NUGET, "onnxruntime.cmake": "# nuget\n"})
+        self.assertIn("::notice::", log)
+
+    def test_a_revision_that_reads_nuget_or_bundles_nothing_is_untouched(self):
+        for own in (self.NUGET.replace("1.28.0", "1.29.0"), None):
+            with self.subTest(own=own and own.splitlines()[1]):
+                rc, after, log = self.run_it(own)
+                self.assertEqual(rc, 0, log)
+                if own is not None:
+                    self.assertEqual(after["onnxruntime.cmake"], "# own\n")
+                    self.assertEqual(after["onnxruntime_release.txt"], own)
+
+    def test_another_version_is_never_bundled_in_its_place(self):
+        own = self.RELEASE_ASSETS.replace("1.28.0", "1.27.0")
+        rc, after, log = self.run_it(own)
+        self.assertEqual(rc, 1)
+        self.assertIn("1.27.0", log)
+        self.assertEqual(after["onnxruntime_release.txt"], own)
+
+    def test_a_platform_the_package_does_not_name_fails(self):
+        own = self.RELEASE_ASSETS + f"darwin-arm64 onnxruntime-osx-arm64-1.28.0.tgz {self.SHA}\n"
+        rc, after, log = self.run_it(own)
+        self.assertEqual(rc, 1)
+        self.assertIn("darwin-arm64", log)
+        self.assertEqual(after["onnxruntime.cmake"], "# own\n")
+
+    @unittest.skipIf(yaml is None, "PyYAML unavailable on this runner")
+    def test_the_build_overlays_it_before_anything_configures(self):
+        doc = yaml.safe_load(INDEX.read_text(encoding="utf-8"))
+        index = doc["jobs"]["index"]
+        self.assertRegex(index["env"]["ORT_NUGET_SHA"], r"^[0-9a-f]{40}$")
+        step = [s for s in steps_of(index) if s.get("name") == "Build the application from that revision"][0]
+        run = step["run"]
+        self.assertIn("https://raw.githubusercontent.com/$OTZARIA_REPO/$ORT_NUGET_SHA/tool/onnxruntime/$file", run)
+        self.assertIn("--speed-limit", run.split("raw.githubusercontent.com", 1)[0].rsplit("curl", 1)[1])
+        overlay = run.index("python3 /scripts/onnxruntime_from_nuget.py . /work/ort-nuget")
+        self.assertLess(run.index("rev-parse HEAD)"), overlay)
+        self.assertLess(overlay, run.index("replay wpe-script"))
+        self.assertLess(overlay, run.index("flutter build linux"))
 
 
 if __name__ == "__main__":
