@@ -2834,7 +2834,10 @@ else:
         self.reset_execution(ledger=True)
         p,calls=self.run_driver(mode="base",TO_EMBED=0)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertFalse([c for c in calls if "-delta-" in c or "releases?" in c or "--previous" in c])
+        # No previous release is looked for: no tag listing (release_transport tags). A paged
+        # releases?…&page= read is the draft lookup of a release this run publishes.
+        self.assertFalse([c for c in calls if "-delta-" in c or "--previous" in c
+                          or ("releases?" in c and "&page=" not in c)])
 
     def test_a_mode_that_is_not_known_is_refused_before_anything_runs(self):
         p, calls = self.run_driver(mode="delta")
