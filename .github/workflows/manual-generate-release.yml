@@ -204,6 +204,7 @@ jobs:
             test_prefetch_patch_anchors \
             test_split_full_db \
             test_merge_private_books \
+            test_align_generation_ids \
             test_validate_linker_corrections_report \
             test_release_asset_ownership \
             test_step_metrics \
@@ -2144,6 +2145,24 @@ jobs:
             ${CODEC_ARGS[@]+"${CODEC_ARGS[@]}"} \
             --no-daemon --stacktrace
           rm -rf "$REUSE_DIR"
+
+      # The allocator seed fixes the lineage; prefetch availability cannot choose it.
+      # Retired generation ids live in schema_meta and travel through normal patches.
+      - name: Align generation ids with the previous release
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          HAS_PREV: ${{ steps.discover.outputs.has_prev }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_PREV" = true ]; then
+            : "${ALLOCATOR_SEED_TAG:?verified allocator seed tag is required}"
+          elif [ "$HAS_PREV" != false ]; then
+            echo "::error::missing prior-release discovery result"; exit 1
+          fi
+          python3 .pipeline-control/.github/scripts/align_generation_ids.py \
+            --db build/seforim.db --seed-tag "${ALLOCATOR_SEED_TAG:-}" \
+            --repo "$GITHUB_REPOSITORY" --anchors "$RUNNER_TEMP/patch-fan-anchors.tsv" \
+            --prefetch-dir prefetch --work-dir "$RUNNER_TEMP"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist

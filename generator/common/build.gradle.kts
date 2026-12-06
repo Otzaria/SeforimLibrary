@@ -42,6 +42,11 @@ kotlin {
     }
 }
 
+// Patch regressions exercise the release's generation-lineage normalization.
+tasks.named("jvmTest") {
+    inputs.file(rootProject.file(".github/scripts/align_generation_ids.py"))
+}
+
 // ─── One definition of how the patch pipeline is launched ──────────────────
 // `producePatchAndVerify` below is the Gradle entry point. The release
 // workflow's patch fan runs the SAME CLI directly with `java`, because it
