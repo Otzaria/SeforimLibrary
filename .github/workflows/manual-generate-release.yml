@@ -154,10 +154,7 @@ jobs:
           # shipped with this workflow run, not the older payload commit.
           ref: ${{ github.sha }}
           persist-credentials: false
-      # A single transport error in `gh release download` (TLS handshake
-      # timeout, run 47563770338) used to throw away an 80-minute build. Put a
-      # gh shim first on PATH that retries idempotent reads (release download,
-      # GET api) on transport/5xx errors only; see gh_retry_shim.sh.
+      # PATH also applies read retries to downloads inside helper scripts.
       - name: Retry transient gh reads
         run: |
           set -euo pipefail
@@ -639,10 +636,7 @@ jobs:
             scripts/qa/check6_metadata_rowbyrow.py
           persist-credentials: false
 
-      # A single transport error in `gh release download` (TLS handshake
-      # timeout, run 47563770338) used to throw away an 80-minute build. Put a
-      # gh shim first on PATH that retries idempotent reads (release download,
-      # GET api) on transport/5xx errors only; see gh_retry_shim.sh.
+      # PATH also applies read retries to downloads inside helper scripts.
       - name: Retry transient gh reads
         run: |
           set -euo pipefail

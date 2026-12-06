@@ -1,23 +1,6 @@
 #!/usr/bin/env bash
-# `gh` shim that manual-generate-release puts first on PATH (step "Retry transient
-# gh reads" in each job).
-#
-# Run 47563770338 lost an 80-minute build at Phase-2 because a single
-# `gh release download` of linker_links.zst hit "net/http: TLS handshake
-# timeout". The step text calls gh directly in 14 places (and in the helper
-# scripts), and the contract tests pin that text, so the retry lives here and
-# leaves every call site unchanged.
-#
-# Only idempotent reads are retried, and only on a transport or server error:
-#   * `gh release download …` — on retry `--clobber` is added, because the
-#     failed attempt may have left a partial file of its own (an "already
-#     exists" refusal is not transient, so it is never retried and never
-#     clobbered);
-#   * `gh api …` with no method other than GET and no request body — its
-#     stdout is buffered, so a failed attempt's error body never reaches a
-#     caller that parses the output.
-# Everything else is exec'd unchanged. A permanent error (404, auth, no
-# matching asset) still fails on the first attempt with gh's own exit code.
+# Retry only idempotent reads: a write may have succeeded before a transport error.
+# Buffer stdout on disk so failed attempts cannot corrupt JSON or binary consumers.
 set -uo pipefail
 
 self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -37,6 +20,10 @@ fi
 mode=""
 if [ "${1:-}" = release ] && [ "${2:-}" = download ]; then
   mode=download
+  # A retry with --skip-existing could accept the first attempt's partial file.
+  for a in "${@:3}"; do
+    [ "$a" != --skip-existing ] || exec "$real_gh" "$@"
+  done
 elif [ "${1:-}" = api ]; then
   mode=api
   prev=""
@@ -57,18 +44,22 @@ fi
 max="${GH_RETRY_ATTEMPTS:-5}"
 unit="${GH_RETRY_SLEEP_UNIT:-15}"
 transient='TLS handshake timeout|i/o timeout|Client\.Timeout|context deadline exceeded|timed out|connection reset|connection refused|broken pipe|unexpected EOF|no such host|temporary failure in name resolution|server misbehaving|stream error|http2: |HTTP 5[0-9][0-9]|HTTP 429|secondary rate limit'
-err="$(mktemp)"; out="$(mktemp)"
-trap 'rm -f "$err" "$out"' EXIT
+if ! [[ "$max" =~ ^[1-9][0-9]?$ && "$unit" =~ ^(0|[1-9][0-9]{0,2})$ ]]; then
+  echo "gh retry shim: attempts must be 1..99 and sleep unit 0..999 seconds" >&2
+  exit 2
+fi
+work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/gh-retry.XXXXXX")" || exit 1
+err="$work/stderr"; out="$work/stdout"
+trap 'rm -rf "$work"' EXIT
 args=("$@")
 
 for ((n = 1; ; n++)); do
-  if [ "$mode" = api ]; then
-    "$real_gh" "${args[@]}" >"$out" 2>"$err"; rc=$?
-  else
-    "$real_gh" "${args[@]}" 2>"$err"; rc=$?
-  fi
+  "$real_gh" "${args[@]}" >"$out" 2>"$err"; rc=$?
   if [ "$rc" -eq 0 ] || [ "$n" -ge "$max" ] || ! grep -qE "$transient" "$err"; then
-    [ "$mode" = api ] && cat "$out"
+    if [ "$rc" -eq 0 ] || [ "$mode" = api ]; then
+      cat "$out"; output_rc=$?
+      [ "$rc" -ne 0 ] || rc="$output_rc"
+    fi
     cat "$err" >&2
     exit "$rc"
   fi
@@ -76,9 +67,10 @@ for ((n = 1; ; n++)); do
   echo "::warning::gh $1 $2: transient failure (attempt $n/$max, exit $rc); retrying" >&2
   sleep $((n * unit))
   if [ "$mode" = download ]; then
-    case " ${args[*]} " in
-      *" --clobber "*|*" --skip-existing "*) ;;
-      *) args+=(--clobber) ;;
-    esac
+    clobber_present=false
+    for a in "${args[@]}"; do
+      [ "$a" != --clobber ] || clobber_present=true
+    done
+    [ "$clobber_present" = true ] || args+=(--clobber)
   fi
 done

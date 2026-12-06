@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -39,6 +40,8 @@ class GhRetryShimTest(unittest.TestCase):
         self.shim_dir = root / "shim"
         self.real_dir.mkdir()
         self.shim_dir.mkdir()
+        self.scratch = root / "scratch"
+        self.scratch.mkdir()
         fake = self.real_dir / "gh"
         fake.write_text(FAKE_GH)
         fake.chmod(0o755)
@@ -50,17 +53,21 @@ class GhRetryShimTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def run_gh(self, outcomes: list[str], *args: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    def run_gh(self, outcomes: list[str], *args: str, binary: bool = False, **overrides) -> tuple[subprocess.CompletedProcess, list[str]]:
         (self.root / "script").write_text("".join(o + "\n" for o in outcomes))
         env = dict(os.environ)
         env.update(
-            PATH=f"{self.shim_dir}:{self.real_dir}:/usr/bin:/bin",
+            PATH=f"{self.shim_dir}:{self.real_dir}:{os.environ['PATH']}",
             FAKE_DIR=str(self.root),
+            RUNNER_TEMP=str(self.scratch),
+            GH_RETRY_ATTEMPTS="5",
             GH_RETRY_SLEEP_UNIT="0",
         )
-        proc = subprocess.run(["gh", *args], env=env, capture_output=True, text=True)
+        env.update(overrides)
+        proc = subprocess.run(["gh", *args], env=env, capture_output=True, text=not binary, timeout=10)
         calls_file = self.root / "calls"
         calls = calls_file.read_text().splitlines() if calls_file.exists() else []
+        self.assertEqual(list(self.scratch.iterdir()), [], "retry files leaked")
         return proc, calls
 
     def test_download_retries_tls_timeout_then_clobbers(self) -> None:
@@ -78,6 +85,118 @@ class GhRetryShimTest(unittest.TestCase):
         proc, calls = self.run_gh(["1|read: connection reset by peer|"] * 9, "release", "download", "T")
         self.assertEqual(proc.returncode, 1)
         self.assertEqual(len(calls), 5)
+
+    def test_stdout_download_discards_the_failed_prefix(self) -> None:
+        proc, calls = self.run_gh(
+            ['1|i/o timeout|{"size":', '0||{"size":123,"sha256":"abc"}'],
+            "release", "download", "T", "-p", "db.manifest.json", "-O", "-",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(proc.stdout, '{"size":123,"sha256":"abc"}\n')
+
+    def test_stdout_download_exhaustion_emits_no_partial_content(self) -> None:
+        proc, calls = self.run_gh(
+            ['1|i/o timeout|partial'] * 5, "release", "download", "T", "--output=-"
+        )
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(proc.stdout, "")
+
+    def test_skip_existing_does_not_retry_a_partial_download(self) -> None:
+        fake = self.real_dir / "gh"
+        fake.write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_DIR/calls"
+if [ -f "$FAKE_DIR/partial" ]; then exit 0; fi
+printf partial > "$FAKE_DIR/partial"
+echo 'i/o timeout' >&2
+exit 1
+''')
+        proc, calls = self.run_gh([], "release", "download", "T", "--skip-existing")
+        self.assertEqual(proc.returncode, 1, "retry must not report a partial file as successfully skipped")
+        self.assertEqual(len(calls), 1)
+
+    def test_binary_stdout_is_emitted_once_without_transformation(self) -> None:
+        (self.real_dir / "gh").write_text(r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_DIR/calls"
+if [ ! -f "$FAKE_DIR/attempted" ]; then
+  touch "$FAKE_DIR/attempted"
+  printf '\000\377partial'
+  echo 'unexpected EOF' >&2
+  exit 1
+fi
+printf '\000\377\001\200complete'
+''')
+        proc, calls = self.run_gh([], "release", "download", "T", "-O", "-", binary=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, b"\x00\xff\x01\x80complete")
+        self.assertEqual(len(calls), 2)
+
+    @unittest.skipUnless(shutil.which("jq"), "jq unavailable")
+    def test_real_split_metadata_consumer_gets_only_the_successful_json(self) -> None:
+        (self.root / "script").write_text('1|i/o timeout|{"size":\n0||{"size":123,"sha256":"abc"}\n')
+        env = dict(os.environ, PATH=f"{self.shim_dir}:{self.real_dir}:{os.environ['PATH']}",
+                   FAKE_DIR=str(self.root), RUNNER_TEMP=str(self.scratch), GH_RETRY_SLEEP_UNIT="0")
+        result = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; source "$1"; split_full_db_meta T db.zst Other/repo',
+             "split-metadata", str(SCRIPTS_DIR / "db_asset_names.sh")],
+            env=env, text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "123\tsha256:abc\n")
+        self.assertIn("-R Other/repo", (self.root / "calls").read_text())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_directory_retry_overwrites_only_the_failed_attempts_partial_file(self) -> None:
+        (self.real_dir / "gh").write_text('''#!/usr/bin/env bash
+printf '%s\\n' "$*" >> "$FAKE_DIR/calls"
+if [ -f "$FAKE_DIR/partial" ]; then
+  case " $* " in *" --clobber "*) printf complete > "$FAKE_DIR/partial"; exit 0 ;; esac
+  echo 'already exists' >&2; exit 1
+fi
+printf partial > "$FAKE_DIR/partial"
+echo 'i/o timeout' >&2
+exit 1
+''')
+        proc, calls = self.run_gh([], "release", "download", "T", "-R", "Other/repo", "--dir", "build")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual((self.root / "partial").read_text(), "complete")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("-R Other/repo", calls[1])
+
+    def test_existing_clobber_flag_is_not_duplicated(self) -> None:
+        proc, calls = self.run_gh(["1|i/o timeout|", "ok"], "release", "download", "T", "--clobber")
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(calls[1].count("--clobber"), 1)
+
+    def test_final_download_failure_keeps_exit_and_stderr_without_emitting_partial_stdout(self) -> None:
+        proc, calls = self.run_gh(["17|HTTP 404: not found|partial"], "release", "download", "T", "-O", "-")
+        self.assertEqual(proc.returncode, 17)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr, "HTTP 404: not found\n")
+
+    def test_stdout_delivery_failure_is_not_reported_as_success_or_retried(self) -> None:
+        cat = self.real_dir / "cat"
+        cat.write_text("#!/usr/bin/env bash\nexit 23\n")
+        cat.chmod(0o755)
+        proc, calls = self.run_gh(["ok"], "release", "download", "T", "-O", "-")
+        self.assertEqual(proc.returncode, 23)
+        self.assertEqual(len(calls), 1)
+
+    def test_invalid_retry_settings_fail_without_running_gh(self) -> None:
+        for overrides in ({"GH_RETRY_ATTEMPTS": "0"}, {"GH_RETRY_ATTEMPTS": "bad"},
+                          {"GH_RETRY_ATTEMPTS": "9999999999999999999999999"},
+                          {"GH_RETRY_SLEEP_UNIT": "-1"}, {"GH_RETRY_SLEEP_UNIT": "08"}):
+            with self.subTest(overrides=overrides):
+                proc, calls = self.run_gh(["ok"], "release", "download", "T", **overrides)
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(calls, [])
+
+    def test_temp_directory_failure_does_not_run_the_download(self) -> None:
+        proc, calls = self.run_gh(["ok"], "release", "download", "T", RUNNER_TEMP=str(self.root / "absent"))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(calls, [])
 
     def test_download_permanent_errors_are_not_retried(self) -> None:
         for err in (
@@ -97,8 +216,9 @@ class GhRetryShimTest(unittest.TestCase):
         proc, calls = self.run_gh(
             ["1|i/o timeout|", "ok"], "release", "download", "T", "--skip-existing"
         )
-        self.assertEqual(proc.returncode, 0)
-        self.assertNotIn("--clobber", calls[1])
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("--clobber", calls[0])
 
     def test_api_get_retries_and_hides_failed_body(self) -> None:
         proc, calls = self.run_gh(
