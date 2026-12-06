@@ -163,6 +163,55 @@ class Workflow(unittest.TestCase):
             self.assertIn("proceed=false", output)
         self.assertEqual(self.gate["steps"][0]["env"]["RUN_URL"], "${{ github.event.workflow_run.html_url }}")
 
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_only_an_index_run_for_the_released_application_is_embedded(self):
+        def gate(record, title=f"library-index {TAG}"):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                gh = root / "gh"
+                payload = "" if record is None else json.dumps(record)
+                gh.write_text(textwrap.dedent(f"""\
+                    #!/usr/bin/env bash
+                    if [ "$1" = run ] && [ "$2" = download ]; then
+                      [ -n {shlex.quote(payload)} ] || exit 1
+                      while [ $# -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done
+                      mkdir -p "$dir"; printf '%s' {shlex.quote(payload)} > "$dir/library-index-target.json"; exit 0
+                    fi
+                    exit 1
+                    """))
+                gh.chmod(0o755)
+                out = root / "out"
+                env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out),
+                       "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "0" * 40, "EVENT": "workflow_run",
+                       "RUNNER_TEMP": str(root), "RUN_ID": "77", "RUN_URL": "https://example/run/77",
+                       "RUN_CONCLUSION": "success", "RUN_TITLE": title, "PUBLISH": ""}
+                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=env, capture_output=True, text=True)
+                return p.returncode, p.stdout, out.read_text() if out.exists() else ""
+
+        released = {"schemaVersion": 1, "libraryReleaseTag": TAG, "channel": "released", "action": "build",
+                    "otzaria": {"sha": "4" * 40, "releaseTag": "0.9.98.3+809"}}
+        code, log, output = gate(released)
+        self.assertEqual(code, 0, log)
+        self.assertIn("proceed=true", output)
+        self.assertIn(f"release_tag={TAG}", output)
+        # A candidate index (another revision, in its schema's slot) leaves the released one in place.
+        code, log, output = gate(dict(released, channel="candidate"))
+        self.assertEqual(code, 0, log)
+        self.assertIn("proceed=false", output)
+        self.assertIn("nothing to embed", log)
+        # An index run of an empty release_tag names its release only in the record.
+        code, _, output = gate(released, title="library-index ")
+        self.assertIn(f"release_tag={TAG}", output)
+        code, log, _ = gate(None, title="library-index ")
+        self.assertEqual(code, 1)
+        self.assertIn("left no record", log)
+        # An older run without a record is read from its title, as before.
+        code, _, output = gate(None)
+        self.assertEqual(code, 0)
+        self.assertIn(f"release_tag={TAG}", output)
+        self.assertEqual(self.gate["permissions"], {"contents": "read", "actions": "read"})
+        self.assertEqual(self.gate["steps"][0]["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
+
     def test_publishing_is_opt_in(self):
         gate = run_text(self.gate)
         self.assertIn("MODE=dry-run", gate)
@@ -1918,6 +1967,22 @@ else:
         self.assertFalse([p for p in (self.state / "work" / TAG / "dl").iterdir()
                           if p.name.startswith("seforim-schema6.db.zst") and not p.name.endswith(".manifest.json")])
 
+    @unittest.skipUnless(linux_tools(), "needs the build machine's GNU tools")
+    def test_vectors_are_built_only_from_the_released_index_for_the_released_models(self):
+        # A provenance that names a channel or the models is held to them before any plan.
+        self.write_provenance(channel="candidate")
+        p, calls = self.run_driver()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("candidate index, not the released application's", p.stdout)
+        self.assertFalse(any("cli warehouse-add" in c or "export --index" in c for c in calls))
+        self.reset_execution()
+        models = {name: {"familyId": "otzaria/Other", "chunkingIdentity": "1"} for name in (LEGACY, WINDOWS)}
+        self.write_provenance(channel="released", semanticModels=models, lineTextVersion=4)
+        p, calls = self.run_driver()
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("would not install in the released application", p.stdout)
+        self.assertFalse(any("export --index" in c for c in calls))
+
     def test_an_index_whose_provenance_is_this_releases_is_built_with_the_database_held_to_that_digest(self):
         p, calls = self.run_driver(TO_EMBED=0)   # a dry run keeps its work directory
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2861,6 +2926,74 @@ if [ "${1:-}" = - ]; then cat > /dev/null; echo "venv: stub"; fi
 
 
 @unittest.skipUnless(linux_tools(), "needs bash, flock and install")
+class ReleasedAppIdentity(unittest.TestCase):
+    """released_app_identity.py: a family's identity against the released application's models."""
+
+    HELPER = HERE / "released_app_identity.py"
+    MODELS = {"meivin-qa491-windows-onnx": {"familyId": "otzaria/Meivin-Embed-QA491-native256",
+                                            "chunkingIdentity": "320260894818558297"}}
+
+    def run_helper(self, provenance, identity, family="meivin-qa491-windows-onnx", required=True):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "p.json").write_text(json.dumps(provenance))
+            # The identity as export_semantic_plan prints it, its 64-bit integers exact.
+            (Path(d) / "i.json").write_text(identity)
+            args = [sys.executable, "-I", str(self.HELPER), "--provenance", str(Path(d) / "p.json"),
+                    "--identity-file", str(Path(d) / "i.json"), "--family", family]
+            p = subprocess.run(args + (["--required"] if required else []), capture_output=True, text=True)
+            return p.returncode, p.stdout
+
+    IDENTITY = ('{"identity":{"model":{"family_id":"otzaria/Meivin-Embed-QA491-native256",'
+                '"chunking_identity":320260894818558297},"text":{"line_text_version":4,"key_version":1}},'
+                '"identityDigest":"' + "a" * 64 + '"}')
+
+    def provenance(self, **changes):
+        prov = {"schemaVersion": 1, "channel": "released", "lineTextVersion": 4, "semanticModels": self.MODELS,
+                "otzaria": {"sha": "4" * 40, "releaseTag": "0.9.98.3+809"}}
+        prov.update(changes)
+        return {k: v for k, v in prov.items() if v is not None}
+
+    def test_vectors_the_released_application_installs_pass(self):
+        self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY)[0], 0)
+
+    def test_vectors_it_would_refuse_are_neither_built_nor_skipped(self):
+        cases = {
+            "another chunking": self.IDENTITY.replace("320260894818558297", "320260894818558298"),
+            "another model": self.IDENTITY.replace("native256", "native384"),
+            "another line text": self.IDENTITY.replace('"line_text_version":4', '"line_text_version":5'),
+        }
+        for label, identity in cases.items():
+            code, log = self.run_helper(self.provenance(), identity)
+            self.assertEqual(code, 1, label)
+            self.assertIn("would not install in the released application 0.9.98.3+809", log)
+
+    def test_only_the_released_index_feeds_vectors(self):
+        code, log = self.run_helper(self.provenance(channel="candidate"), self.IDENTITY)
+        self.assertEqual(code, 1)
+        self.assertIn("candidate index", log)
+
+    def test_an_index_from_before_the_record_is_not_held(self):
+        code, log = self.run_helper(self.provenance(channel=None, semanticModels=None), self.IDENTITY)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::", log)
+
+    def test_a_family_the_application_lacks(self):
+        self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY, family="meivin-qa491-onnx")[0], 1)
+        code, log = self.run_helper(self.provenance(), self.IDENTITY, family="pardesqa491-windows-onnx",
+                                    required=False)
+        self.assertEqual(code, 0)
+        self.assertIn("built on request", log)
+
+    def test_the_driver_holds_skip_and_build_to_it(self):
+        driver = DRIVER.read_text()
+        skip = driver[driver.index('SKIP_FAMILIES=" "'):driver.index("# A successful older invocation")]
+        self.assertIn("--pattern otzaria-library-index.provenance.json", skip)
+        self.assertLess(skip.index('released_identity "$name" "$identity_file"'), skip.index("release_transport.py\" inspect"))
+        stage1 = driver[driver.index("# ─── 1 index"):]
+        self.assertIn('released_identity "$name" "$WORK/released-identity-$name.json" "$provenance"', stage1)
+        self.assertLess(stage1.index("this index was built from another database"), stage1.index("released_identity"))
+
+
 class Bootstrap(unittest.TestCase):
     """bootstrap_runner.sh against stub git, cargo and venv: what it builds, records and hands pip."""
 

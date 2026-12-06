@@ -291,8 +291,25 @@ done
 # Keep the old context for diagnosis. A changed implementation invalidates the
 # receipts; it never grants permission to overwrite a committed shard/release.
 mv "$RUN_CONTEXT.next" "$RUN_CONTEXT"
+# The released application's semantic identity, as the index build recorded it in the stored
+# index's provenance: a family's vectors are built, or skipped as published, only when they are
+# what that application installs (released_app_identity.py). Families of FAMILY_CONFIGS must be
+# bundled by it; an opt-in family is built on request.
+released_identity() {  # <family> <identity file> <provenance>
+  local required=--required
+  [[ " ${OPT_IN_FAMILY_CONFIGS:-} " != *"/$1:"* ]] || required=""
+  jq -e 'has("semanticModels") or has("channel")' "$3" >/dev/null || return 0
+  "$CONTROL_PYTHON" "$HERE/released_app_identity.py" --provenance "$3" --identity-file "$2" \
+    --family "$1" ${required:+"$required"} || die "the vectors of $1 are not the released application's (above)"
+}
 SKIP_FAMILIES=" "
 if [ "$MODE" != dry-run ]; then
+  # The skip below is keyed on the released application's identity too, so its provenance
+  # is read first (again, held to this release's assets, in stage 1).
+  mkdir -p "$WORK/dl"
+  "$GH" release download "$TAG" --repo "$REPO" --dir "$WORK/dl" \
+    --pattern otzaria-library-index.provenance.json --clobber \
+    || die "$TAG holds no stored index provenance: no vectors without the released index"
   # Authoritative recheck under STATE/.lock. Published bases are immutable; a
   # missing later family still proceeds. Retained unfinished local work repairs
   # its ledger/backup/delta even if its base is already visible.
@@ -302,6 +319,7 @@ if [ "$MODE" != dry-run ]; then
     identity_file=$WORK/identity-$name.json
     "$EXPORT" --identity-only --model "$STATE/bin/families/$name/model.json" \
       --passage-quantization "$PASSAGE_QUANTIZATION" --codec "${codec:-$DEFAULT_CODEC}" > "$identity_file"
+    released_identity "$name" "$identity_file" "$WORK/dl/otzaria-library-index.provenance.json"
     inspect_floors=()
     for entry in ${G6_FLOORS:-}; do
       [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; inspect_floors=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
@@ -393,6 +411,16 @@ fi
 echo "$db_sha" | grep -Eqx '[0-9a-f]{64}' || die "$TAG publishes no sha256 of $db_name, so the index provenance's database cannot be checked"
 [ "$(prov .seforimDbZstSha256)" = "$db_sha" ] \
   || die "the index provenance names database sha256 '$(prov .seforimDbZstSha256)', not $db_name's $db_sha: this index was built from another database"
+# The released index only (build-library-index.yml), and families the released application installs.
+for i in "${!NAMES[@]}"; do
+  jq -e 'has("semanticModels") or has("channel")' "$provenance" >/dev/null || break
+  name=${NAMES[$i]}; codec=${CODECS[$i]}
+  select_model_profile "$name"
+  "$EXPORT" --identity-only --model "$STATE/bin/families/$name/model.json" \
+    --passage-quantization "$PASSAGE_QUANTIZATION" --codec "${codec:-$DEFAULT_CODEC}" > "$WORK/released-identity-$name.json"
+  released_identity "$name" "$WORK/released-identity-$name.json" "$provenance"
+done
+select_model_profile ""
 "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$WORK/input-identity.json" \
   --value "tag=$TAG" --value "index=$archive_sha" --value "database=$db_sha" --value "created=$CREATED" --file "$provenance"
 INDEX=$WORK/index/index; DB=$WORK/seforim.db

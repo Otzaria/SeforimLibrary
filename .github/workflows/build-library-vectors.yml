@@ -15,6 +15,11 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # index (G3 coverage, G4 resolution, G6 retrieval with the int8 query model). Both reports,
 # gates.json and validation.json, are published with the release.
 #
+# Only the released index is embedded: the one build-library-index.yml stores under the names
+# every application release reads, built for the application users get. An index run that built
+# a candidate (another revision, in its schema's -s<N> slot) is a no-op here, and the driver checks
+# that the models the released application bundles are the ones these vectors are built for.
+#
 # Publishing is opt-in: a run the index workflow triggers is a dry run unless the repository
 # variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`. What it
 # publishes is a prerelease unless the repository variable LIBRARY_VECTORS_PRERELEASE is
@@ -68,6 +73,10 @@ jobs:
     # This step uses shell/gh only; it does not check out or run repository code.
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.resume && fromJSON('["self-hosted","otzaria-db","amd-gpu"]') || 'ubuntu-latest' }}
     timeout-minutes: 5
+    # actions: the index run's record of what it was for (library-index-target).
+    permissions:
+      contents: read
+      actions: read
     outputs:
       proceed: ${{ steps.classify.outputs.proceed }}
       release_tag: ${{ steps.classify.outputs.release_tag }}
@@ -80,6 +89,7 @@ jobs:
           RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_MODE: ${{ inputs.mode }}
           PUBLISH: ${{ vars.LIBRARY_VECTORS_PUBLISH }}
@@ -103,6 +113,26 @@ jobs:
               echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
             fi
             TAG=${RUN_TITLE#library-index }
+            # What the index run was for, as its gate recorded it: the database release (its
+            # title has none when the release was resolved from releases/latest), and whether
+            # it built for the released application. Only that index is embedded: a candidate
+            # (another revision, in its schema's -s<N> slot) leaves the released one in place.
+            RECORD="${RUNNER_TEMP:-/tmp}/library-index-target-${RUN_ID:-0}"
+            rm -rf "$RECORD"
+            if [ -n "${RUN_ID:-}" ] && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+                --name library-index-target --dir "$RECORD" >/dev/null 2>&1 \
+                && [ -f "$RECORD/library-index-target.json" ]; then
+              TAG=$(jq -r '.libraryReleaseTag // empty' "$RECORD/library-index-target.json")
+              CHANNEL=$(jq -r '.channel // empty' "$RECORD/library-index-target.json")
+              if [ "$CHANNEL" != released ]; then
+                echo "::notice::The index run $RUN_URL built a ${CHANNEL:-unknown} index of $TAG for $(jq -r '.otzaria.sha // "?"' "$RECORD/library-index-target.json"), not the released application's — nothing to embed."
+                echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+              fi
+              echo "The index run built for the released application $(jq -r '.otzaria.releaseTag // "?"' "$RECORD/library-index-target.json") ($(jq -r '.action // "?"' "$RECORD/library-index-target.json"))."
+            elif [ "$RUN_TITLE" = "library-index" ] || [ "$RUN_TITLE" = "library-index " ]; then
+              echo "::error::The index run $RUN_URL names no database release and left no record of the one it resolved — the vectors cannot follow it. Dispatch this workflow with its release_tag."
+              exit 1
+            fi
             if ! echo "$TAG" | grep -Eq '^v[0-9]+-[0-9]{14}$'; then
               echo "The index run '$RUN_TITLE' names no database release — nothing to embed."
               echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
