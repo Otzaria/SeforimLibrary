@@ -41,6 +41,21 @@ run-name: library-index ${{ github.event.release.tag_name || inputs.release_tag 
 # their text is already in the database and indexing the scan on top of it only
 # duplicated every hit. They are present because catalogueOrder is a position
 # in the whole tree — see the step that lays them down.
+#
+# FOR WHICH APPLICATION
+# ---------------------
+# By default, the application release users get: Otzaria/otzaria releases/latest
+# (its target_commitish, or the commit its tag names; both count as released).
+# Never dev HEAD unless asked for. The index the released application reads is
+# stored under the names every application release hard-codes
+# (otzaria-library-index.*, the released slot); an index of any other revision
+# (dev, a release run not yet published) goes to its engine schema's own
+# candidate slot, otzaria-library-index-s<N>.*, and never touches the released
+# one. The channel is decided here from the revision built, not by the caller.
+# A released run whose index is already stored ends green without building; one
+# whose index a candidate slot already holds renames it into the released slot
+# (library_index_slots.py). The builder image follows the revision too: its
+# workflow names the Flutter recipe (extract_app_build_steps.py RECIPES).
 
 on:
   release:
@@ -48,16 +63,17 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Library release tag to index (v<dbVersion>-<utcTimestamp>)'
+        description: 'Library release tag to index (v<dbVersion>-<utcTimestamp>). Empty = the latest database release.'
         type: string
-        required: true
+        required: false
+        default: ''
       otzaria_run_id:
         description: 'Otzaria/otzaria build run whose exact commit (head_sha) to build. With otzaria_ref, the run must be of that branch or commit.'
         type: string
         required: false
         default: ''
       otzaria_ref:
-        description: 'Branch of Otzaria/otzaria, or a full commit SHA, to build. Empty = the current dev HEAD, which is what every release-triggered run builds.'
+        description: 'Branch of Otzaria/otzaria, a full commit SHA, or an application release tag (0.9.98.3+809), to build. Empty = the released application (releases/latest), which is what every release-triggered run builds.'
         type: string
         required: false
         default: ''
@@ -89,27 +105,61 @@ jobs:
   # lines-snapshot-sha256-* releases (published WHILE the database build is
   # still running) and the pipeline-result-* ones included. Only a database
   # release, whose tag manual-generate-release.yml composes as
-  # `v<dbVersion>-<utcTimestamp>`, may start an index build.
+  # `v<dbVersion>-<utcTimestamp>`, may start an index build. The gate also
+  # resolves the application revision, its channel and its build recipe, and
+  # whether the index is stored already, so a run with nothing to build never
+  # waits for the database runner.
   gate:
-    name: Accept only a database release
+    name: Accept only a database release, and resolve what to build for it
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      # Both repositories are public; this only reads them.
+      GH_TOKEN: ${{ github.token }}
+      OTZARIA_REPO: Otzaria/otzaria
     outputs:
       proceed: ${{ steps.classify.outputs.proceed }}
       release_tag: ${{ steps.classify.outputs.release_tag }}
       runner_labels: ${{ steps.classify.outputs.runner_labels }}
+      otzaria_sha: ${{ steps.otzaria.outputs.sha }}
+      otzaria_ref: ${{ steps.otzaria.outputs.ref }}
+      channel: ${{ steps.otzaria.outputs.channel }}
+      otzaria_release_tag: ${{ steps.otzaria.outputs.release_tag }}
+      released_shas: ${{ steps.otzaria.outputs.released_shas }}
+      recipe: ${{ steps.recipe.outputs.RECIPE }}
+      flutter_version: ${{ steps.recipe.outputs.FLUTTER_VERSION }}
+      flutter_commit: ${{ steps.recipe.outputs.FLUTTER_COMMIT }}
+      flutter_sha256_x86_64: ${{ steps.recipe.outputs.FLUTTER_SHA256_X86_64 }}
+      flutter_repository: ${{ steps.recipe.outputs.FLUTTER_REPOSITORY }}
+      flutter_base_commit: ${{ steps.recipe.outputs.FLUTTER_BASE_COMMIT }}
+      wpe_version: ${{ steps.recipe.outputs.WPE_VERSION }}
+      wpe_tag: ${{ steps.recipe.outputs.WPE_TAG }}
+      wpe_sha256_x86_64: ${{ steps.recipe.outputs.WPE_SHA256_X86_64 }}
+      wpe_sha256_aarch64: ${{ steps.recipe.outputs.WPE_SHA256_AARCH64 }}
+      db_sha: ${{ steps.stored.outputs.db_sha }}
+      action: ${{ steps.stored.outputs.action }}
+      slot: ${{ steps.stored.outputs.slot }}
     steps:
       - name: Classify the triggering tag and pick the runner
         id: classify
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT: ${{ github.event_name }}
           RUNNER_SELECTION: ${{ inputs.runner_selection }}
         run: |
           set -euo pipefail
           TAG="${RELEASE_TAG:-${INPUT_TAG:-}}"
+          if [ -z "$TAG" ] && [ "$EVENT" = workflow_dispatch ]; then
+            # The database release users get now.
+            TAG=$(timeout --kill-after=30 5m gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || {
+              echo "::error::cannot read the latest release of $GITHUB_REPOSITORY"; exit 1; }
+            printf '%s' "$TAG" | grep -Eq '^v[0-9]+-[0-9]{14}$' || {
+              echo "::error::the latest release of $GITHUB_REPOSITORY is '$TAG', not a database release"; exit 1; }
+            INPUT_TAG=$TAG
+          fi
           if [ -z "$TAG" ]; then
             echo "::error::No release tag on the event and none supplied as input"
             exit 1
@@ -136,10 +186,210 @@ jobs:
           esac
           echo "runner_labels=$LABELS" >> "$GITHUB_OUTPUT"
 
+      - name: Checkout SeforimLibrary
+        if: steps.classify.outputs.proceed == 'true'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Resolve the application revision to build
+        if: steps.classify.outputs.proceed == 'true'
+        id: otzaria
+        env:
+          # Both empty on a release-triggered run, which therefore builds the released application.
+          OTZARIA_REF_INPUT: ${{ inputs.otzaria_ref }}
+          OTZARIA_RUN_ID: ${{ inputs.otzaria_run_id }}
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP"
+          is_sha() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; }
+          uri() { jq -rn --arg s "$1" '$s | @uri'; }
+          # The application release users get, and the revisions that count as it: the
+          # commit it was built from (target_commitish) and the commit its tag names, which
+          # may be a later one (0.9.98.3+809: a changelog fix after the build).
+          timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/releases/latest" > "$WORK/otzaria-release.json" || {
+            echo "::error::cannot read the latest release of $OTZARIA_REPO: which revision is released is unknown"; exit 1; }
+          RELEASE=$(jq -r '.tag_name // ""' "$WORK/otzaria-release.json")
+          TARGET=$(jq -r '.target_commitish // ""' "$WORK/otzaria-release.json")
+          [ -n "$RELEASE" ] || { echo "::error::the latest release of $OTZARIA_REPO has no tag"; exit 1; }
+          TAG_SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$(uri "$RELEASE")" --jq '.sha') || {
+            echo "::error::$OTZARIA_REPO has no commit for its release tag $RELEASE"; exit 1; }
+          is_sha "$TAG_SHA" || { echo "::error::release tag $RELEASE resolved to '$TAG_SHA'"; exit 1; }
+          RELEASED="$TAG_SHA"
+          if is_sha "$TARGET" && [ "$TARGET" != "$TAG_SHA" ]; then RELEASED="$TARGET $TAG_SHA"; fi
+          REF="$OTZARIA_REF_INPUT"
+          if [ -n "$OTZARIA_RUN_ID" ]; then
+            # Exactly the commit that run built; a given otzaria_ref must agree with it.
+            printf '%s' "$OTZARIA_RUN_ID" | grep -Eq '^[0-9]+$' || {
+              echo "::error::otzaria_run_id '$OTZARIA_RUN_ID' is not a run id"; exit 1; }
+            timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/actions/runs/$OTZARIA_RUN_ID" \
+              > "$WORK/otzaria-run.json" || {
+              echo "::error::cannot read run $OTZARIA_RUN_ID of $OTZARIA_REPO"; exit 1; }
+            SHA=$(jq -r '.head_sha // ""' "$WORK/otzaria-run.json")
+            RUN_BRANCH=$(jq -r '.head_branch // ""' "$WORK/otzaria-run.json")
+            RUN_REPO=$(jq -r '.head_repository.full_name // ""' "$WORK/otzaria-run.json")
+            [ "$RUN_REPO" = "$OTZARIA_REPO" ] || {
+              echo "::error::run $OTZARIA_RUN_ID built '$RUN_REPO', not $OTZARIA_REPO"; exit 1; }
+            if [ -z "$REF" ]; then
+              REF="$RUN_BRANCH"
+            elif is_sha "$REF"; then
+              [ "$SHA" = "$REF" ] || {
+                echo "::error::run $OTZARIA_RUN_ID built $SHA, not otzaria_ref $REF"; exit 1; }
+            else
+              [ "$RUN_BRANCH" = "$REF" ] || {
+                echo "::error::run $OTZARIA_RUN_ID built branch '$RUN_BRANCH', not otzaria_ref '$REF'"; exit 1; }
+            fi
+            [ -n "$REF" ] || {
+              echo "::error::run $OTZARIA_RUN_ID has no head branch; pass otzaria_ref explicitly"; exit 1; }
+          elif [ -z "$REF" ]; then
+            # The released application, as its build commit when the release names one.
+            REF="$RELEASE"
+            SHA="${RELEASED%% *}"
+          elif is_sha "$REF"; then
+            SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$REF" --jq '.sha') || {
+              echo "::error::$OTZARIA_REPO has no commit $REF"; exit 1; }
+            [ "$SHA" = "$REF" ] || {
+              echo "::error::$OTZARIA_REPO resolved commit $REF to $SHA"; exit 1; }
+          elif printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/+-]+$'; then
+            # A branch, or else a tag: an application release tag (0.9.98.3+809) carries a
+            # `+`, which only the commits endpoint resolves, URL-encoded.
+            SHA=""
+            if printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+              SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/branches/$REF" --jq '.commit.sha' 2>/dev/null) || SHA=""
+            fi
+            if [ -z "$SHA" ]; then
+              SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$(uri "$REF")" --jq '.sha') || {
+                echo "::error::$OTZARIA_REPO has no branch or tag '$REF'"; exit 1; }
+            fi
+          else
+            echo "::error::otzaria_ref '$REF' is neither a full commit SHA, a branch nor a tag name"
+            exit 1
+          fi
+          is_sha "$SHA" || {
+            echo "::error::$OTZARIA_REPO returned '$SHA' for $REF, not a commit SHA"; exit 1; }
+          CHANNEL=candidate; RELEASE_OUT=""
+          for released in $RELEASED; do
+            [ "$SHA" != "$released" ] || { CHANNEL=released; RELEASE_OUT="$RELEASE"; }
+          done
+          {
+            echo "sha=$SHA"
+            echo "ref=$REF"
+            echo "channel=$CHANNEL"
+            echo "release_tag=$RELEASE_OUT"
+            echo "released_shas=$RELEASED"
+          } >> "$GITHUB_OUTPUT"
+          echo "Building $OTZARIA_REPO $REF @ $SHA${OTZARIA_RUN_ID:+ (run $OTZARIA_RUN_ID)}: channel $CHANNEL (released: $RELEASE @ $RELEASED)"
+
+      - name: Choose the build recipe of that revision
+        if: steps.classify.outputs.proceed == 'true'
+        id: recipe
+        env:
+          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # The pins of the recipe the revision's own build_linux names, as this step's outputs:
+          # the builder image is built from them, and the extraction inside it checks both.
+          app="$RUNNER_TEMP/app"
+          mkdir -p "$app/.github/workflows"
+          timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/contents/.github/workflows/build-and-announce.yml?ref=$OTZARIA_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$app/.github/workflows/build-and-announce.yml" || {
+            echo "::error::cannot read build-and-announce.yml of $OTZARIA_REPO@$OTZARIA_SHA"; exit 1; }
+          python3 .github/scripts/extract_app_build_steps.py --recipe "$app/.github/workflows/build-and-announce.yml" \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Decide whether the index is stored already
+        if: steps.classify.outputs.proceed == 'true'
+        id: stored
+        env:
+          RELEASE_TAG: ${{ steps.classify.outputs.release_tag }}
+          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
+          CHANNEL: ${{ steps.otzaria.outputs.channel }}
+          RELEASED_SHAS: ${{ steps.otzaria.outputs.released_shas }}
+        run: |
+          set -euo pipefail
+          # The database the index would be built from, by its published digest.
+          timeout --kill-after=30 5m gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$RUNNER_TEMP/release.json"
+          # shellcheck source=/dev/null
+          . .github/scripts/db_asset_names.sh
+          DB_ASSET=$(jq -r "$FULL_DB_ASSET_JQ | .name // empty" "$RUNNER_TEMP/release.json")
+          [ -n "$DB_ASSET" ] || {
+            echo "::error::release $RELEASE_TAG carries no seforim.db.zst or seforim-schema<N>.db.zst asset"; exit 1; }
+          EXPECTED=$(jq -r "$FULL_DB_ASSET_JQ | .digest // empty" "$RUNNER_TEMP/release.json")
+          if [ -n "$(jq -r "$FULL_DB_ASSET_JQ | .manifest // empty" "$RUNNER_TEMP/release.json")" ]; then
+            EXPECTED=$(split_full_db_meta "$RELEASE_TAG" "$DB_ASSET" "$GITHUB_REPOSITORY" | cut -f2)
+          fi
+          EXPECTED="${EXPECTED#sha256:}"
+          printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$' || {
+            echo "::error::release $RELEASE_TAG publishes no sha256 digest for $DB_ASSET"; exit 1; }
+          echo "db_sha=$EXPECTED" >> "$GITHUB_OUTPUT"
+          python3 .github/scripts/library_index_slots.py decide --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
+            --db-sha "$EXPECTED" --channel "$CHANNEL" --target-sha "$OTZARIA_SHA" --released-shas "$RELEASED_SHAS" \
+            | tee -a "$GITHUB_OUTPUT"
+
+      # What this run is for, for build-library-vectors.yml: it embeds only a released
+      # index, and its run title cannot name a database release resolved here.
+      - name: Record the release, revision and channel of this run
+        if: steps.classify.outputs.proceed == 'true'
+        env:
+          RELEASE_TAG: ${{ steps.classify.outputs.release_tag }}
+          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
+          CHANNEL: ${{ steps.otzaria.outputs.channel }}
+          OTZARIA_RELEASE_TAG: ${{ steps.otzaria.outputs.release_tag }}
+          ACTION: ${{ steps.stored.outputs.action }}
+          SLOT: ${{ steps.stored.outputs.slot }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/target"
+          jq -n --arg tag "$RELEASE_TAG" --arg sha "$OTZARIA_SHA" --arg channel "$CHANNEL" \
+            --arg release "$OTZARIA_RELEASE_TAG" --arg action "$ACTION" --arg slot "$SLOT" \
+            '{schemaVersion: 1, libraryReleaseTag: $tag, channel: $channel, action: $action, slot: $slot,
+              otzaria: {sha: $sha, releaseTag: (if $release == "" then null else $release end)}}' \
+            | tee "$RUNNER_TEMP/target/library-index-target.json"
+
+      - name: Upload the record of this run
+        if: steps.classify.outputs.proceed == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: library-index-target
+          path: ${{ runner.temp }}/target/library-index-target.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # A candidate already built for the released revision becomes the released index by
+  # renaming its assets: no rebuild, and no wait for the database runner.
+  promote:
+    name: Promote the stored candidate index to the released slot
+    needs: gate
+    if: needs.gate.outputs.action == 'promote'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+      RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
+      SLOT: ${{ needs.gate.outputs.slot }}
+      DB_SHA: ${{ needs.gate.outputs.db_sha }}
+      RELEASED_SHAS: ${{ needs.gate.outputs.released_shas }}
+      OTZARIA_RELEASE_TAG: ${{ needs.gate.outputs.otzaria_release_tag }}
+    steps:
+      - name: Checkout SeforimLibrary
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Rename the candidate into the released slot
+        run: |
+          set -euo pipefail
+          timeout --kill-after=60 25m python3 .github/scripts/library_index_slots.py promote \
+            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --db-sha "$DB_SHA" \
+            --released-shas "$RELEASED_SHAS" --slot "$SLOT" --release-tag "$OTZARIA_RELEASE_TAG" \
+            --run-id "$GITHUB_RUN_ID"
+
   index:
     name: Build the index and attach it to the release
     needs: gate
-    if: needs.gate.outputs.proceed == 'true'
+    if: needs.gate.outputs.action == 'build'
     runs-on: ${{ fromJSON(needs.gate.outputs.runner_labels) }}
     # Measured, not estimated: in run 34779834547 the indexing itself took
     # 4m35s for 7,405 books — the 104 minutes of that job's "Create Linux FULL
@@ -152,39 +402,43 @@ jobs:
     # the NEXT weekly release, not this one.
     timeout-minutes: 180
     env:
-      # Resolves the Otzaria/otzaria ref and writes this repository's release.
+      # Writes this repository's release.
       GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
       OTZARIA_REPO: Otzaria/otzaria
-      # Both empty on a release-triggered run, which therefore builds the current dev HEAD.
-      OTZARIA_REF_INPUT: ${{ inputs.otzaria_ref }}
       OTZARIA_RUN_ID: ${{ inputs.otzaria_run_id }}
-      # The index archive, cut into parts only above PART_SIZE; the name every consumer resolves
-      # through https://github.com/Otzaria/SeforimLibrary/releases/latest/download/.
-      INDEX_ARCHIVE: otzaria-library-index.tar.zst
-      PROVENANCE_ASSET: otzaria-library-index.provenance.json
+      # What the gate resolved: the revision, and whether it is the released application
+      # (the released slot) or another revision (its schema's candidate slot).
+      OTZARIA_SHA: ${{ needs.gate.outputs.otzaria_sha }}
+      OTZARIA_REF: ${{ needs.gate.outputs.otzaria_ref }}
+      CHANNEL: ${{ needs.gate.outputs.channel }}
+      OTZARIA_RELEASE_TAG: ${{ needs.gate.outputs.otzaria_release_tag }}
       # GitHub refuses an asset of 2 GiB or more; same part size as the
       # application's own split assets.
       PART_SIZE: '1992294400'
-      BUILDER_IMAGE: otzaria-index-builder:bookworm-2
+      # One image per recipe, so a run of the other recipe does not rebuild this one.
+      BUILDER_IMAGE: otzaria-index-builder:bookworm-3-${{ needs.gate.outputs.recipe }}
       # The runner's trust store; on the database runner it carries NetFree's root.
       HOST_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
-      # The builder image's toolchain. Flutter and WPE are checked against the
-      # application's own build_linux; Rust is what its `stable` resolved in run 35842760972.
-      # Flutter is the application's fork as its .github/otzaria-sdk.json pins it: the
-      # revision, on top of the upstream release tag FLUTTER_VERSION at FLUTTER_BASE_COMMIT.
-      FLUTTER_VERSION: '3.50.1'
-      FLUTTER_REPOSITORY: https://github.com/palmoni5/flutter.git
-      FLUTTER_COMMIT: 2289e3eb80a5dfcbaa0ee47b55e5d7cb22053626
-      FLUTTER_BASE_COMMIT: ae9b586f34a8443573f82ef57c3bf914a908cbf7
+      # The builder image's toolchain. Flutter and WPE are the pins of the recipe the
+      # revision's own build_linux names (the gate's outputs; extract_app_build_steps.py
+      # RECIPES), and the extraction inside the image checks the application against them.
+      # A pin the recipe does not use is empty. Rust is what the application's `stable`
+      # resolved in run 35842760972.
+      RECIPE: ${{ needs.gate.outputs.recipe }}
+      FLUTTER_VERSION: ${{ needs.gate.outputs.flutter_version }}
+      FLUTTER_COMMIT: ${{ needs.gate.outputs.flutter_commit }}
+      FLUTTER_SHA256_X86_64: ${{ needs.gate.outputs.flutter_sha256_x86_64 }}
+      FLUTTER_REPOSITORY: ${{ needs.gate.outputs.flutter_repository }}
+      FLUTTER_BASE_COMMIT: ${{ needs.gate.outputs.flutter_base_commit }}
       RUST_VERSION: '1.98.1'
       RUSTUP_VERSION: '1.29.1'
       RUSTUP_SHA256_X86_64: dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
       RUSTUP_SHA256_AARCH64: 15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433
-      WPE_VERSION: '2.48.7'
-      WPE_TAG: wpe-2.48.7-print-to-pdf
-      WPE_SHA256_X86_64: ca7e706c0ec2f66623fede2c369e3e13339448843e125f2ccd1553f4a3c4bcaf
-      WPE_SHA256_AARCH64: d59f7c7a00d2d15370afc805dfa3a2e017c04833320805f5299989865913dc3d
+      WPE_VERSION: ${{ needs.gate.outputs.wpe_version }}
+      WPE_TAG: ${{ needs.gate.outputs.wpe_tag }}
+      WPE_SHA256_X86_64: ${{ needs.gate.outputs.wpe_sha256_x86_64 }}
+      WPE_SHA256_AARCH64: ${{ needs.gate.outputs.wpe_sha256_aarch64 }}
 
     steps:
       - name: Checkout SeforimLibrary
@@ -247,61 +501,13 @@ jobs:
           mkdir -p "$WORK/books" "$WORK/data" "$WORK/app" "$WORK/parts"
           echo "WORK=$WORK" >> "$GITHUB_ENV"
 
-      - name: Resolve the application revision to build
-        id: otzaria
-        run: |
-          set -euo pipefail
-          is_sha() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; }
-          REF="$OTZARIA_REF_INPUT"
-          if [ -n "$OTZARIA_RUN_ID" ]; then
-            # Exactly the commit that run built; a given otzaria_ref must agree with it.
-            printf '%s' "$OTZARIA_RUN_ID" | grep -Eq '^[0-9]+$' || {
-              echo "::error::otzaria_run_id '$OTZARIA_RUN_ID' is not a run id"; exit 1; }
-            timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/actions/runs/$OTZARIA_RUN_ID" \
-              > "$WORK/otzaria-run.json" || {
-              echo "::error::cannot read run $OTZARIA_RUN_ID of $OTZARIA_REPO"; exit 1; }
-            SHA=$(jq -r '.head_sha // ""' "$WORK/otzaria-run.json")
-            RUN_BRANCH=$(jq -r '.head_branch // ""' "$WORK/otzaria-run.json")
-            RUN_REPO=$(jq -r '.head_repository.full_name // ""' "$WORK/otzaria-run.json")
-            [ "$RUN_REPO" = "$OTZARIA_REPO" ] || {
-              echo "::error::run $OTZARIA_RUN_ID built '$RUN_REPO', not $OTZARIA_REPO"; exit 1; }
-            if [ -z "$REF" ]; then
-              REF="$RUN_BRANCH"
-            elif is_sha "$REF"; then
-              [ "$SHA" = "$REF" ] || {
-                echo "::error::run $OTZARIA_RUN_ID built $SHA, not otzaria_ref $REF"; exit 1; }
-            else
-              [ "$RUN_BRANCH" = "$REF" ] || {
-                echo "::error::run $OTZARIA_RUN_ID built branch '$RUN_BRANCH', not otzaria_ref '$REF'"; exit 1; }
-            fi
-            [ -n "$REF" ] || {
-              echo "::error::run $OTZARIA_RUN_ID has no head branch; pass otzaria_ref explicitly"; exit 1; }
-          else
-            REF="${REF:-dev}"
-            if is_sha "$REF"; then
-              SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$REF" --jq '.sha') || {
-                echo "::error::$OTZARIA_REPO has no commit $REF"; exit 1; }
-              [ "$SHA" = "$REF" ] || {
-                echo "::error::$OTZARIA_REPO resolved commit $REF to $SHA"; exit 1; }
-            elif printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
-              SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/branches/$REF" --jq '.commit.sha') || {
-                echo "::error::$OTZARIA_REPO has no branch '$REF'"; exit 1; }
-            else
-              echo "::error::otzaria_ref '$REF' is neither a full commit SHA nor a branch name"
-              exit 1
-            fi
-          fi
-          is_sha "$SHA" || {
-            echo "::error::$OTZARIA_REPO returned '$SHA' for $REF, not a commit SHA"; exit 1; }
-          {
-            echo "sha=$SHA"
-            echo "ref=$REF"
-          } >> "$GITHUB_OUTPUT"
-          echo "Building $OTZARIA_REPO $REF @ $SHA${OTZARIA_RUN_ID:+ (run $OTZARIA_RUN_ID)}"
-
       - name: Build the builder image
         run: |
           set -euo pipefail
+          case "$RECIPE" in
+            legacy|fork) echo "Flutter recipe $RECIPE: Flutter $FLUTTER_VERSION" ;;
+            *) echo "::error::the gate named no known Flutter recipe ('$RECIPE')"; exit 1 ;;
+          esac
           # Native to the runner: an x86_64 build on the ARM host would not even start.
           case "$(uname -m)" in
             x86_64)
@@ -377,21 +583,39 @@ jobs:
               PIP_CERT=/etc/ssl/certs/ca-certificates.crt
 
           ARG APP_ARCH
+          ARG FLUTTER_RECIPE
           ARG FLUTTER_VERSION
-          ARG FLUTTER_REPOSITORY
           ARG FLUTTER_COMMIT
+          ARG FLUTTER_SHA256_X86_64
+          ARG FLUTTER_REPOSITORY
           ARG FLUTTER_BASE_COMMIT
-          # On both arches, what the application's setup-flutter action does on Linux
-          # (tool/ci/setup_flutter_sdk.py): the fork's revision, the upstream release tag it
-          # is verified against (and that names its version), and nothing else.
-          RUN git init -q /opt/flutter \
-           && git -C /opt/flutter remote add origin "$FLUTTER_REPOSITORY" \
-           && git -C /opt/flutter fetch -q --no-tags --depth=64 origin "$FLUTTER_COMMIT" \
-           && git -C /opt/flutter fetch -q --no-tags --depth=1 https://github.com/flutter/flutter.git \
-                "+refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION" \
-           && [ "$(git -C /opt/flutter rev-parse "refs/tags/$FLUTTER_VERSION^{commit}")" = "$FLUTTER_BASE_COMMIT" ] \
-           && git -C /opt/flutter merge-base --is-ancestor "$FLUTTER_BASE_COMMIT" "$FLUTTER_COMMIT" \
-           && git -C /opt/flutter checkout -q --detach "$FLUTTER_COMMIT" \
+          # The Flutter of the revision's recipe, nothing else:
+          #  legacy  stock Flutter, as subosito/flutter-action installs it on x86_64 (the
+          #          release archive) and the application clones it on aarch64 (the tag);
+          #  fork    on both arches, what the application's setup-flutter action does on Linux
+          #          (tool/ci/setup_flutter_sdk.py): the fork's revision, and the upstream release
+          #          tag it is verified against (and that names its version).
+          RUN case "$FLUTTER_RECIPE:$APP_ARCH" in \
+                legacy:x86_64) \
+                  curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+                    -o /tmp/flutter.tar.xz \
+                    "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" \
+                  && echo "$FLUTTER_SHA256_X86_64  /tmp/flutter.tar.xz" | sha256sum -c - \
+                  && tar -C /opt -xJf /tmp/flutter.tar.xz \
+                  && rm /tmp/flutter.tar.xz ;; \
+                legacy:aarch64) \
+                  git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git /opt/flutter ;; \
+                fork:*) \
+                  git init -q /opt/flutter \
+                  && git -C /opt/flutter remote add origin "$FLUTTER_REPOSITORY" \
+                  && git -C /opt/flutter fetch -q --no-tags --depth=64 origin "$FLUTTER_COMMIT" \
+                  && git -C /opt/flutter fetch -q --no-tags --depth=1 https://github.com/flutter/flutter.git \
+                       "+refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION" \
+                  && [ "$(git -C /opt/flutter rev-parse "refs/tags/$FLUTTER_VERSION^{commit}")" = "$FLUTTER_BASE_COMMIT" ] \
+                  && git -C /opt/flutter merge-base --is-ancestor "$FLUTTER_BASE_COMMIT" "$FLUTTER_COMMIT" \
+                  && git -C /opt/flutter checkout -q --detach "$FLUTTER_COMMIT" ;; \
+                *) echo "unsupported Flutter recipe '$FLUTTER_RECIPE' on $APP_ARCH"; exit 1 ;; \
+              esac \
            && [ "$(git -C /opt/flutter rev-parse HEAD)" = "$FLUTTER_COMMIT" ] \
            && /opt/flutter/bin/flutter --version \
            && /opt/flutter/bin/flutter precache --linux --no-android --no-ios --no-web
@@ -438,9 +662,9 @@ jobs:
           # index step exists to make impossible.
           timeout --kill-after=60 60m \
             docker build --pull \
-              --build-arg APP_ARCH="$APP_ARCH" \
-              --build-arg FLUTTER_VERSION --build-arg FLUTTER_REPOSITORY \
-              --build-arg FLUTTER_COMMIT --build-arg FLUTTER_BASE_COMMIT \
+              --build-arg APP_ARCH="$APP_ARCH" --build-arg FLUTTER_RECIPE="$RECIPE" \
+              --build-arg FLUTTER_VERSION --build-arg FLUTTER_COMMIT --build-arg FLUTTER_SHA256_X86_64 \
+              --build-arg FLUTTER_REPOSITORY --build-arg FLUTTER_BASE_COMMIT \
               --build-arg RUSTUP_VERSION --build-arg RUST_VERSION \
               --build-arg RUSTUP_SHA256="$RUSTUP_SHA256" \
               --build-arg WPE_VERSION --build-arg WPE_TAG \
@@ -448,16 +672,16 @@ jobs:
               -t "$BUILDER_IMAGE" "$CONTEXT"
 
           # Cleanup only: a failure here warns and never fails the job.
-          if docker image inspect otzaria-index-builder:bookworm-1 > /dev/null 2>&1; then
-            timeout --kill-after=30 5m docker rmi otzaria-index-builder:bookworm-1 > /dev/null \
-              || echo "::warning::could not remove the superseded otzaria-index-builder:bookworm-1"
-          fi
+          for superseded in otzaria-index-builder:bookworm-1 otzaria-index-builder:bookworm-2; do
+            if docker image inspect "$superseded" > /dev/null 2>&1; then
+              timeout --kill-after=30 5m docker rmi "$superseded" > /dev/null \
+                || echo "::warning::could not remove the superseded $superseded"
+            fi
+          done
           timeout --kill-after=30 5m docker image prune -f --filter label=org.otzaria.image=index-builder > /dev/null \
             || echo "::warning::could not prune the superseded builder images"
 
       - name: Build the application from that revision
-        env:
-          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
         run: |
           set -euo pipefail
           # shellcheck source=.github/scripts/bounded_docker_run.sh
@@ -486,8 +710,9 @@ jobs:
           # replayed from the checked-out workflow, and its flutter build without retries.
           # Measured at 9 minutes on a hosted runner (run 35842760972); the bound only catches a hang.
           bounded_run 120m app --rm \
-            -e APP_ARCH -e WPE_VERSION -e WPE_SHA256 \
-            -e FLUTTER_VERSION -e FLUTTER_REPOSITORY -e FLUTTER_COMMIT -e FLUTTER_BASE_COMMIT \
+            -e APP_ARCH -e WPE_VERSION -e WPE_TAG -e WPE_SHA256 -e WPE_SHA256_X86_64 -e WPE_SHA256_AARCH64 \
+            -e FLUTTER_VERSION -e FLUTTER_COMMIT -e FLUTTER_SHA256_X86_64 \
+            -e FLUTTER_REPOSITORY -e FLUTTER_BASE_COMMIT \
             -e GITHUB_WORKSPACE=/work/otzaria-src \
             -e FLUTTER_BUILD_DIR="build/linux/$FLUTTER_ARCH/release" \
             -e PKG_CONFIG_PATH=/opt/wpe-sdk/lib/pkgconfig \
@@ -506,13 +731,20 @@ jobs:
               bash --noprofile --norc -eo pipefail "/work/app-steps/$1.sh"
               echo "::endgroup::"
             }
-            # The last step of the setup-flutter action (pinned by the extractor): warm and
-            # verify the sqlite3 hook cache before pub get, as the application build does.
-            echo "::group::Prepare verified SQLite native asset (setup-flutter)"
-            python3 tool/ci/prepare_sqlite.py
-            echo "::endgroup::"
+            # RECIPE and PREPARE_SQLITE, of the recipe this very workflow names.
+            . /work/app-steps/recipe.env
+            if [ "$PREPARE_SQLITE" = true ]; then
+              # The last step of the setup-flutter action (pinned by the extractor): warm and
+              # verify the sqlite3 hook cache before pub get, as the application build does.
+              echo "::group::Prepare verified SQLite native asset (setup-flutter)"
+              python3 tool/ci/prepare_sqlite.py
+              echo "::endgroup::"
+            fi
             replay wpe-script
             replay pub-deps
+            # The engine this pub get resolved, read here where its source is: what index it
+            # writes, and what the application makes of the semantic vectors.
+            python3 /scripts/app_index_identity.py . > /work/app-identity.json
             replay cargokit-options
             replay patch-inappwebview
             echo "::group::flutter build linux"
@@ -542,7 +774,8 @@ jobs:
         id: engine
         run: |
           set -euo pipefail
-          # The application commits no lockfile: this is what the build's own pub get resolved.
+          # The application commits its pubspec.lock and its build runs `flutter pub get
+          # --enforce-lockfile`, so this is the lock of the revision as committed.
           LOCK="$WORK/otzaria-src/pubspec.lock"
           [ -f "$LOCK" ] || { echo "::error::the application build resolved no pubspec.lock"; exit 1; }
           VERSION=$(awk '
@@ -555,6 +788,27 @@ jobs:
           }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "otzaria_search_engine $VERSION"
+          # The index the engine writes, from its own source (app_index_identity.py): the
+          # package version alone does not say it (a git pin of 7.5.3 writes schema 12).
+          IDENTITY="$WORK/app-identity.json"
+          FORMAT=$(jq -r '.indexFormat // empty' "$IDENTITY")
+          SCHEMA=$(jq -r '.indexSchemaVersion // empty' "$IDENTITY")
+          printf '%s' "$SCHEMA" | grep -Eq '^[1-9][0-9]*$' && [ -n "$FORMAT" ] || {
+            echo "::error::the application's search engine states no index format and schema"; exit 1; }
+          echo "index $FORMAT $SCHEMA, application $(jq -r .appVersion "$IDENTITY")"
+          # The slot: the names every application release reads for the released application,
+          # otherwise this schema's candidate names, which never replace the released ones.
+          case "$CHANNEL" in
+            released) STEM=otzaria-library-index ;;
+            candidate) STEM="otzaria-library-index-s$SCHEMA" ;;
+            *) echo "::error::the gate named no channel ('$CHANNEL')"; exit 1 ;;
+          esac
+          {
+            echo "INDEX_ARCHIVE=$STEM.tar.zst"
+            echo "PROVENANCE_ASSET=$STEM.provenance.json"
+            echo "INDEX_SCHEMA=$SCHEMA"
+          } >> "$GITHUB_ENV"
+          echo "Stored as $STEM.* ($CHANNEL)"
 
       - name: Download the released database
         id: database
@@ -912,7 +1166,9 @@ jobs:
           echo "INDEX_BYTES=$(du -sb "$WORK/index" | cut -f1)" >> "$GITHUB_ENV"
           echo "Catalogue of ${CATALOGUE:-an unreported number of} books indexed into $(du -sh "$WORK/index" | cut -f1)"
 
+      # The vectors embed only the released index; a candidate gets no source catalog.
       - name: Prepare an authenticated vector source catalog when available
+        if: env.CHANNEL == 'released'
         run: bash .github/scripts/vectors/index_handoff.sh catalog "$WORK" "$RELEASE_TAG"
 
       - name: Pack, describe and split the index
@@ -925,10 +1181,10 @@ jobs:
           TALMUD_VOLUMES_DIGEST: ${{ steps.talmud.outputs.talmud_volumes_digest }}
           TALMUD_VOLUMES: ${{ steps.talmud.outputs.talmud_volumes }}
           SEARCH_ENGINE_VERSION: ${{ steps.engine.outputs.version }}
-          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
-          OTZARIA_REF: ${{ steps.otzaria.outputs.ref }}
         run: |
           set -euo pipefail
+          # A candidate has no vector source catalog.
+          [ -f "$WORK/vector-catalog-metadata.json" ] || echo '{}' > "$WORK/vector-catalog-metadata.json"
           # shellcheck source=/dev/null
           . .github/scripts/zstd_workers.sh
           export WORKERS
@@ -941,7 +1197,9 @@ jobs:
 
           # The contract the application build verifies before it packages this
           # index: the exact database it was built from, and the exact search
-          # engine that built it.
+          # engine that built it. schemaVersion stays 1: fields are only ever added
+          # (the index format and schema, the channel, the application's version and
+          # release, and what it makes of the semantic vectors, for the vector build).
           jq -n \
             --arg libraryReleaseTag "$RELEASE_TAG" \
             --arg seforimDbZstSha256 "$SEFORIM_DB_ZST_SHA256" \
@@ -960,6 +1218,9 @@ jobs:
             --arg otzariaRef "$OTZARIA_REF" \
             --arg otzariaSha "$OTZARIA_SHA" \
             --arg otzariaRunId "$OTZARIA_RUN_ID" \
+            --arg otzariaReleaseTag "$OTZARIA_RELEASE_TAG" \
+            --arg channel "$CHANNEL" \
+            --slurpfile app "$WORK/app-identity.json" \
             --arg builderRunId "$GITHUB_RUN_ID" \
             --arg builtAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{
@@ -977,11 +1238,19 @@ jobs:
               talmudVolumes: $talmudVolumes,
               includesPdfBooks: false,
               searchEngineVersion: $searchEngineVersion,
+              indexFormat: $app[0].indexFormat,
+              indexSchemaVersion: $app[0].indexSchemaVersion,
+              minReadableSchemaVersion: $app[0].minReadableSchemaVersion,
+              lineTextVersion: $app[0].lineTextVersion,
+              semanticModels: $app[0].semanticModels,
+              channel: $channel,
               otzaria: {
                 repository: $otzariaRepository,
                 ref: $otzariaRef,
                 sha: $otzariaSha,
-                runId: (if $otzariaRunId == "" then null else $otzariaRunId end)
+                runId: (if $otzariaRunId == "" then null else $otzariaRunId end),
+                appVersion: $app[0].appVersion,
+                releaseTag: (if $channel == "released" and $otzariaReleaseTag != "" then $otzariaReleaseTag else null end)
               },
               builtBy: {repository: "Otzaria/SeforimLibrary", runId: $builderRunId},
               builtAt: $builtAt
@@ -1018,6 +1287,7 @@ jobs:
             --json assets --jq '.assets[] | select(.name | startswith("otzaria-library-index")) | "\(.name)\t\(.size)"'
 
       - name: Retain verified local inputs for the vector build
+        if: env.CHANNEL == 'released'
         run: bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"
 
       - name: Release the work directory

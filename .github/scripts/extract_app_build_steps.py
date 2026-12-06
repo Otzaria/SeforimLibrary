@@ -4,7 +4,13 @@ Every step of a raw build must be one this script knows as replayed, mirrored or
 <workflow> is .github/workflows/build-and-announce.yml inside a tree of the application: the
 files it reads besides the workflow (`--inputs`) are found relative to that tree.
 
+The toolchain follows the revision being built. Its workflow names one of RECIPES (how it sets
+Flutter up), and the builder image is built from that recipe's pins: `--recipe` prints them, as
+the step outputs the index build and the drift check build the image from. Inside the image the
+extraction then holds the application to the recipe and the image (its environment) to the pins.
+
     extract_app_build_steps.py <workflow> <out-dir> <arch>
+    extract_app_build_steps.py --recipe <workflow>
     extract_app_build_steps.py --fingerprints <workflow>
     extract_app_build_steps.py --inputs
 """
@@ -32,57 +38,120 @@ REPLAYED = {
 
 FLUTTER_BUILD = "Build Flutter Linux app (with retry)"
 WPE_DOWNLOAD = "Download prebuilt WPE runtime SDK"
+SETUP_FLUTTER_STEPS = ("Set up Flutter", "Set up Flutter (aarch64, from git)")
 
 # Reproduced by build-library-index.yml itself; pinned by fingerprint of the comment-free run.
 # WPE_DOWNLOAD is not: the builder image fetches the SDK itself, so only its version and digests matter.
+# The Flutter steps are the recipe's (RECIPES).
 MIRRORED_RUN = {
     "Prepare container base tools": "b996259b07b684be56e7cc529cfb4f1712c3381f19e732bc41e383b2ab63b67b",
     "Add cargo to PATH and verify toolchain": "ccd2ca002cdeb025b85eace91b76b9c430c8459f11d07fc991221d30f6a4f879",
     "Install Linux build dependencies": "afad8660067a7909e955667c2cabd3782c2a5f889664f1bdc1604fa5daaa11cc",
     "Find and prepare Linux packages": "21a48f84f5ae62a1db74bf93c6d9f81ab22f3cbcb80a5fd993ba76586c50c7b1",
 }
-# Both arches set Flutter up through the application's own composite action, which installs
-# the Flutter fork pinned in SDK_MANIFEST (x86_64 caches it, aarch64 does not).
-SETUP_FLUTTER = "./.github/actions/setup-flutter"
-SETUP_FLUTTER_STEPS = ("Set up Flutter", "Set up Flutter (aarch64, from git)")
-FLUTTER_VERSION = "3.50.1"
 # The index build runs no checkout action, so its release (`@ref`) is free to move; Rust's
-# `@stable` names the toolchain itself and stays pinned. A local action has no `@ref`: its
-# content is pinned in MIRRORED_FILES instead.
+# `@stable` names the toolchain itself and stays pinned.
 MIRRORED_USES = {
     "Clone repository": {
         "uses": "actions/checkout",
         "with": {"ref": "${{ needs.bump_version.outputs.sha }}"},
     },
-    "Set up Flutter": {
-        "if": "matrix.arch != 'aarch64'",
-        "uses": SETUP_FLUTTER,
-        "with": {"flutter-version": FLUTTER_VERSION},
-    },
-    "Set up Flutter (aarch64, from git)": {
-        "if": "matrix.arch == 'aarch64'",
-        "uses": SETUP_FLUTTER,
-        "with": {"flutter-version": FLUTTER_VERSION},
-    },
     "Install Rust (stable) with rustup": {"uses": "dtolnay/rust-toolchain@stable"},
 }
 UNPINNED_ACTION_REF = {"Clone repository"}
-# Where the SDK and pub caches live; the builder image keeps neither.
-FLUTTER_CACHE_INPUTS = {"cache", "cache-suffix"}
 
-# Application files the builder image and the index build reproduce instead of running;
-# pinned by fingerprint of their comment-free text. The composite action installs the SDK
-# (mirrored by the builder image) and warms the SQLite hook cache with
-# tool/ci/prepare_sqlite.py (run by the index build itself, so not pinned here).
-MIRRORED_FILES = {
-    ".github/actions/setup-flutter/action.yml":
-        "d920d53604dfaf93bb91a8fa345e5a2de5b19023da095d31ebd13486b41613f8",
-    "tool/ci/setup_flutter_sdk.py":
-        "a8c0d87e932f11947cba2685fac5f3ce32b5b52aabfc68cca0558baeef01d911",
-}
-# Which fork, at which revision, on which upstream release; checked against the builder image's pins.
+SETUP_FLUTTER = "./.github/actions/setup-flutter"
+# Which fork, at which revision, on which upstream release; checked against the fork recipe's pins.
 SDK_MANIFEST = ".github/otzaria-sdk.json"
 WORKFLOW = ".github/workflows/build-and-announce.yml"
+
+# The WPE runtime SDK both recipes bundle; the application pins it in WPE_DOWNLOAD.
+WPE_PINS = {
+    "WPE_VERSION": "2.48.7",
+    "WPE_TAG": "wpe-2.48.7-print-to-pdf",
+    "WPE_SHA256_X86_64": "ca7e706c0ec2f66623fede2c369e3e13339448843e125f2ccd1553f4a3c4bcaf",
+    "WPE_SHA256_AARCH64": "d59f7c7a00d2d15370afc805dfa3a2e017c04833320805f5299989865913dc3d",
+}
+
+# How a revision of the application sets Flutter up, keyed by the action its "Set up Flutter"
+# step uses; each with the pins the builder image installs it from.
+#   uses        the Flutter steps as the workflow must carry them (cache inputs aside)
+#   cache       the inputs that only say where the SDK and pub caches live; the image keeps neither
+#   run         Flutter steps that run a script, pinned by fingerprint like MIRRORED_RUN
+#   files       application files the image reproduces, pinned by fingerprint of their comment-free text
+#   sdk_manifest whether SDK_MANIFEST must name exactly these pins
+#   prepare_sqlite whether the setup warms the SQLite hook cache (tool/ci/prepare_sqlite.py),
+#               which the index build then runs itself before pub get
+RECIPES = {
+    # Stock Flutter: subosito/flutter-action's release archive on x86_64, a clone of the tag on
+    # aarch64. Every release up to and including 0.9.98.3+809 (otzaria 463030539).
+    "legacy": {
+        "action": "subosito/flutter-action",
+        "pins": {
+            "FLUTTER_VERSION": "3.47.7",
+            "FLUTTER_COMMIT": "abaf9c523780a608bd46686fd5e53740a07077f8",
+            "FLUTTER_SHA256_X86_64": "af7455f540df951184c7953fbe3cf884766e7541dacf8571f9f582db03dd6230",
+            **WPE_PINS,
+        },
+        "uses": {
+            "Set up Flutter": {
+                "if": "matrix.arch != 'aarch64'",
+                "uses": "subosito/flutter-action",
+                "with": {"channel": "stable", "flutter-version": "3.47.7"},
+            },
+        },
+        "unpinned_ref": {"Set up Flutter"},
+        "cache": {"cache", "cache-key", "cache-path", "pub-cache-key", "pub-cache-path"},
+        "run": {
+            "Set up Flutter (aarch64, from git)":
+                "8518cce0a699547dc0517e1081e9709dad4bcff38defde7a22e4d02fb71225ce",
+        },
+        "files": {},
+        "sdk_manifest": False,
+        "prepare_sqlite": False,
+    },
+    # The application's Flutter fork, through its own composite action on both arches, as its
+    # SDK_MANIFEST pins it (otzaria e6a1b9048 on): the revision, on top of the upstream release
+    # tag FLUTTER_VERSION at FLUTTER_BASE_COMMIT.
+    "fork": {
+        "action": SETUP_FLUTTER,
+        "pins": {
+            "FLUTTER_VERSION": "3.50.1",
+            "FLUTTER_REPOSITORY": "https://github.com/palmoni5/flutter.git",
+            "FLUTTER_COMMIT": "2289e3eb80a5dfcbaa0ee47b55e5d7cb22053626",
+            "FLUTTER_BASE_COMMIT": "ae9b586f34a8443573f82ef57c3bf914a908cbf7",
+            **WPE_PINS,
+        },
+        # A local action has no `@ref`: its content is pinned in `files` instead.
+        "uses": {
+            "Set up Flutter": {
+                "if": "matrix.arch != 'aarch64'",
+                "uses": SETUP_FLUTTER,
+                "with": {"flutter-version": "3.50.1"},
+            },
+            "Set up Flutter (aarch64, from git)": {
+                "if": "matrix.arch == 'aarch64'",
+                "uses": SETUP_FLUTTER,
+                "with": {"flutter-version": "3.50.1"},
+            },
+        },
+        "unpinned_ref": set(),
+        "cache": {"cache", "cache-suffix"},
+        "run": {},
+        # The composite action installs the SDK (mirrored by the builder image) and warms the
+        # SQLite hook cache with tool/ci/prepare_sqlite.py (run by the index build itself).
+        "files": {
+            ".github/actions/setup-flutter/action.yml":
+                "d920d53604dfaf93bb91a8fa345e5a2de5b19023da095d31ebd13486b41613f8",
+            "tool/ci/setup_flutter_sdk.py":
+                "a8c0d87e932f11947cba2685fac5f3ce32b5b52aabfc68cca0558baeef01d911",
+        },
+        "sdk_manifest": True,
+        "prepare_sqlite": True,
+    },
+}
+# Every pin a builder image is built from; a recipe leaves the others empty.
+PIN_KEYS = tuple(dict.fromkeys(k for r in RECIPES.values() for k in r["pins"]))
 
 # The comment-free run of FLUTTER_BUILD; the index build runs it once.
 FLUTTER_BUILD_RUN = """set -eo pipefail
@@ -118,7 +187,10 @@ JOB_ENV = {
     "LD_LIBRARY_PATH": "/opt/wpe-sdk/lib",
     "LIBRARY_PATH": "/opt/wpe-sdk/lib",
     "JAVA_HOME": "/usr/lib/jvm/java-17-openjdk-${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}",
-    # Read only by the rpm signing step; the index build signs nothing.
+}
+# Job environment a revision may carry or not, but only with exactly this value: SIGN_LINUX
+# (dev, not 0.9.98.3+809) is read only by the rpm signing step; the index build signs nothing.
+OPTIONAL_JOB_ENV = {
     "SIGN_LINUX": "${{ github.event_name == 'workflow_dispatch' && secrets.LINUX_RPM_SIGNING_KEY != '' }}",
 }
 CONTAINER = {"image": "debian:bookworm-slim"}
@@ -283,6 +355,30 @@ def build_linux(workflow):
     return job
 
 
+def recipe_of(job):
+    """The name of the RECIPES entry whose action the "Set up Flutter" step uses."""
+    step = next((s for s in job["steps"] if s.get("name") == SETUP_FLUTTER_STEPS[0]), None)
+    if step is None:
+        fail(f"build_linux has no step named '{SETUP_FLUTTER_STEPS[0]}'")
+    uses = str(step.get("uses", ""))
+    action = uses if uses.startswith("./") else uses.split("@", 1)[0]
+    for name, recipe in RECIPES.items():
+        if action == recipe["action"]:
+            return name
+    fail(f"Flutter is set up by '{uses or step.get('run', '')[:60]}', which no recipe of the index "
+         f"build knows ({', '.join(r['action'] for r in RECIPES.values())}); add one to RECIPES")
+
+
+def check_image_pins(recipe):
+    """The builder image the extraction runs in was built from this recipe's pins (its env)."""
+    pins = RECIPES[recipe]["pins"]
+    for key in PIN_KEYS:
+        found = os.environ.get(key, "")
+        if found != pins.get(key, ""):
+            fail(f"the application builds with the {recipe} recipe, whose {key} is "
+                 f"'{pins.get(key, '')}'; the builder image was built with '{found}'")
+
+
 def check_structure(job):
     names = raw_steps(job)
     expected = [name for name, _ in STEPS]
@@ -294,7 +390,11 @@ def check_structure(job):
     matrix = (job.get("strategy") or {}).get("matrix") or {}
     if "raw" not in (matrix.get("target") or []) or not set(ARCHES) <= set(matrix.get("arch") or []):
         fail(f"build_linux no longer builds raw for {ARCHES}: {matrix}")
-    if job.get("env") != JOB_ENV:
+    env = dict(job.get("env") or {})
+    for key, value in OPTIONAL_JOB_ENV.items():
+        if key in env and env[key] == value:
+            env.pop(key)
+    if env != JOB_ENV:
         fail(f"build_linux job environment changed: {job.get('env')}")
     if job.get("container") != CONTAINER:
         fail(f"build_linux container changed: {job.get('container')}")
@@ -315,7 +415,7 @@ def read_app_file(root, relative):
     return path.read_text(encoding="utf-8")
 
 
-def check_sdk_manifest(root):
+def check_sdk_manifest(root, pins):
     """The Flutter the setup action installs is the one the builder image pins."""
     try:
         manifest = json.loads(read_app_file(root, SDK_MANIFEST))
@@ -324,27 +424,29 @@ def check_sdk_manifest(root):
     if manifest.get("schemaVersion") != 1 or manifest.get("status") != "verified":
         fail(f"{SDK_MANIFEST} is not a verified schema-1 pin: "
              f"schemaVersion {manifest.get('schemaVersion')}, status {manifest.get('status')}")
-    for key, env_name in (("repository", "FLUTTER_REPOSITORY"), ("baseVersion", "FLUTTER_VERSION"),
+    for key, pin_name in (("repository", "FLUTTER_REPOSITORY"), ("baseVersion", "FLUTTER_VERSION"),
                           ("revision", "FLUTTER_COMMIT"), ("baseRevision", "FLUTTER_BASE_COMMIT")):
-        if str(manifest.get(key)) != pin(env_name):
+        if str(manifest.get(key)) != pins[pin_name]:
             fail(f"the application builds with Flutter {key} {manifest.get(key)}; "
-                 f"the builder image pins {env_name}={pin(env_name)}")
+                 f"the fork recipe pins {pin_name}={pins[pin_name]}")
 
 
-def check_mirrored(steps, arch, root):
-    for name, expected in MIRRORED_USES.items():
+def check_mirrored(steps, arch, root, recipe):
+    spec = RECIPES[recipe]
+    pins = spec["pins"]
+    for name, expected in {**MIRRORED_USES, **spec["uses"]}.items():
         found = {k: v for k, v in steps[name].items() if k != "name"}
-        if name in UNPINNED_ACTION_REF:
+        if name in UNPINNED_ACTION_REF | spec["unpinned_ref"]:
             found["uses"] = str(found.get("uses", "")).split("@", 1)[0]
         if name in SETUP_FLUTTER_STEPS:
             found["with"] = {k: v for k, v in (found.get("with") or {}).items()
-                             if k not in FLUTTER_CACHE_INPUTS}
+                             if k not in spec["cache"]}
         if found != expected:
             fail(f"step '{name}' changed: {found}")
-    for name, expected in MIRRORED_RUN.items():
+    for name, expected in {**MIRRORED_RUN, **spec["run"]}.items():
         if fingerprint(steps[name].get("run")) != expected:
             fail(f"step '{name}' changed (fingerprint {fingerprint(steps[name].get('run'))})")
-    for relative, expected in MIRRORED_FILES.items():
+    for relative, expected in spec["files"].items():
         found = fingerprint(read_app_file(root, relative))
         if found != expected:
             fail(f"{relative} changed (fingerprint {found}); the index build no longer mirrors it")
@@ -355,23 +457,31 @@ def check_mirrored(steps, arch, root):
     if set(build) != {"name", "shell", "env", "run"} or build.get("shell") != "bash":
         fail(f"step '{FLUTTER_BUILD}' changed shape: {sorted(build)}")
 
-    if FLUTTER_VERSION != pin("FLUTTER_VERSION"):
-        fail(f"the application builds with Flutter {FLUTTER_VERSION}; "
-             f"the builder image pins {pin('FLUTTER_VERSION')}")
-    check_sdk_manifest(root)
+    flutter = pins["FLUTTER_VERSION"]
+    for name, step in spec["uses"].items():
+        if str(step["with"]["flutter-version"]) != flutter:
+            fail(f"the {recipe} recipe sets Flutter {step['with']['flutter-version']} up in '{name}' "
+                 f"but pins FLUTTER_VERSION={flutter}")
+    if recipe == "legacy" and f"--branch {flutter} " not in steps[SETUP_FLUTTER_STEPS[1]].get("run", ""):
+        fail(f"the application no longer clones Flutter {flutter} for aarch64")
+    if spec["sdk_manifest"]:
+        check_sdk_manifest(root, pins)
 
     wpe_env = steps[WPE_DOWNLOAD].get("env") or {}
     if not {"WPE_RUNTIME_VERSION", "WPE_RUNTIME_SHA256"} <= set(wpe_env):
         fail(f"step '{WPE_DOWNLOAD}' no longer pins WPE_RUNTIME_VERSION and WPE_RUNTIME_SHA256: {sorted(wpe_env)}")
-    if str(wpe_env["WPE_RUNTIME_VERSION"]) != pin("WPE_VERSION"):
+    if str(wpe_env["WPE_RUNTIME_VERSION"]) != pins["WPE_VERSION"]:
         fail(f"the application builds with WPE {wpe_env['WPE_RUNTIME_VERSION']}; "
-             f"the builder image pins {pin('WPE_VERSION')}")
+             f"the {recipe} recipe pins {pins['WPE_VERSION']}")
     digests = WPE_SHA_EXPR.match(str(wpe_env["WPE_RUNTIME_SHA256"]))
     if not digests:
         fail(f"WPE_RUNTIME_SHA256 is no longer a per-arch pair: {wpe_env['WPE_RUNTIME_SHA256']}")
     app_digest = digests.group(1) if arch == "aarch64" else digests.group(2)
-    if app_digest != pin("WPE_SHA256"):
-        fail(f"the application pins WPE runtime {app_digest} for {arch}; the builder image pins {pin('WPE_SHA256')}")
+    recipe_digest = pins["WPE_SHA256_AARCH64" if arch == "aarch64" else "WPE_SHA256_X86_64"]
+    if app_digest != recipe_digest:
+        fail(f"the application pins WPE runtime {app_digest} for {arch}; the {recipe} recipe pins {recipe_digest}")
+    if pin("WPE_SHA256") != recipe_digest:
+        fail(f"the builder image holds WPE runtime {pin('WPE_SHA256')} for {arch}, not {recipe_digest}")
 
 
 def extract(steps, out_dir):
@@ -391,18 +501,40 @@ def extract(steps, out_dir):
         print(f"extracted '{name}' -> {stem}.sh")
 
 
+def write_recipe(recipe, out_dir):
+    """What the index build runs around the replayed steps, for the recipe of this revision."""
+    with open(os.path.join(out_dir, "recipe.env"), "w", encoding="utf-8") as handle:
+        handle.write(f"RECIPE={recipe}\n")
+        handle.write(f"PREPARE_SQLITE={'true' if RECIPES[recipe]['prepare_sqlite'] else 'false'}\n")
+
+
+def inputs():
+    """Every application file any recipe reads, relative to its tree."""
+    files = [f for r in RECIPES.values() for f in r["files"]]
+    return list(dict.fromkeys([WORKFLOW, *files, SDK_MANIFEST]))
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--inputs":
-        # The application files this script reads, relative to its tree.
-        for relative in (WORKFLOW, *MIRRORED_FILES, SDK_MANIFEST):
+        # A file a revision's recipe does not read may be missing from its tree.
+        for relative in inputs():
             print(relative)
         return
+    if len(sys.argv) == 3 and sys.argv[1] == "--recipe":
+        # KEY=VALUE lines: GITHUB_OUTPUT as it is, and an env file.
+        recipe = recipe_of(build_linux(sys.argv[2]))
+        print(f"RECIPE={recipe}")
+        for key in PIN_KEYS:
+            print(f"{key}={RECIPES[recipe]['pins'].get(key, '')}")
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--fingerprints":
-        steps = {s.get("name"): s for s in build_linux(sys.argv[2])["steps"]}
-        for name in MIRRORED_RUN:
+        job = build_linux(sys.argv[2])
+        recipe = recipe_of(job)
+        steps = {s.get("name"): s for s in job["steps"]}
+        for name in {**MIRRORED_RUN, **RECIPES[recipe]["run"]}:
             print(f"{fingerprint(steps[name].get('run'))}  {name}")
         root = app_root(sys.argv[2])
-        for relative in MIRRORED_FILES:
+        for relative in RECIPES[recipe]["files"]:
             print(f"{fingerprint(read_app_file(root, relative))}  {relative}")
         return
     if len(sys.argv) != 4:
@@ -412,10 +544,14 @@ def main():
         fail(f"unsupported arch '{arch}'")
     root = app_root(workflow)
     job = build_linux(workflow)
+    recipe = recipe_of(job)
+    check_image_pins(recipe)
     check_structure(job)
     steps = {step["name"]: step for step in job["steps"]}
-    check_mirrored(steps, arch, root)
+    check_mirrored(steps, arch, root, recipe)
     extract(steps, out_dir)
+    write_recipe(recipe, out_dir)
+    print(f"recipe {recipe}: Flutter {RECIPES[recipe]['pins']['FLUTTER_VERSION']}")
 
 
 if __name__ == "__main__":
