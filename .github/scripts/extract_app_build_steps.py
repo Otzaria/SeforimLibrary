@@ -1,15 +1,20 @@
 """Write out, verbatim, the build_linux steps of Otzaria/otzaria that the index build replays.
 
 Every step of a raw build must be one this script knows as replayed, mirrored or skipped; any drift fails.
+<workflow> is .github/workflows/build-and-announce.yml inside a tree of the application: the
+files it reads besides the workflow (`--inputs`) are found relative to that tree.
 
     extract_app_build_steps.py <workflow> <out-dir> <arch>
     extract_app_build_steps.py --fingerprints <workflow>
+    extract_app_build_steps.py --inputs
 """
 
 import hashlib
+import json
 import os
 import re
 import sys
+from pathlib import Path
 
 import yaml
 
@@ -32,13 +37,18 @@ WPE_DOWNLOAD = "Download prebuilt WPE runtime SDK"
 # WPE_DOWNLOAD is not: the builder image fetches the SDK itself, so only its version and digests matter.
 MIRRORED_RUN = {
     "Prepare container base tools": "b996259b07b684be56e7cc529cfb4f1712c3381f19e732bc41e383b2ab63b67b",
-    "Set up Flutter (aarch64, from git)": "8518cce0a699547dc0517e1081e9709dad4bcff38defde7a22e4d02fb71225ce",
     "Add cargo to PATH and verify toolchain": "ccd2ca002cdeb025b85eace91b76b9c430c8459f11d07fc991221d30f6a4f879",
     "Install Linux build dependencies": "afad8660067a7909e955667c2cabd3782c2a5f889664f1bdc1604fa5daaa11cc",
     "Find and prepare Linux packages": "21a48f84f5ae62a1db74bf93c6d9f81ab22f3cbcb80a5fd993ba76586c50c7b1",
 }
-# The index build runs neither checkout nor flutter-action, so their releases (`@ref`) and the
-# Flutter cache are free to move; Rust's `@stable` names the toolchain itself and stays pinned.
+# Both arches set Flutter up through the application's own composite action, which installs
+# the Flutter fork pinned in SDK_MANIFEST (x86_64 caches it, aarch64 does not).
+SETUP_FLUTTER = "./.github/actions/setup-flutter"
+SETUP_FLUTTER_STEPS = ("Set up Flutter", "Set up Flutter (aarch64, from git)")
+FLUTTER_VERSION = "3.50.1"
+# The index build runs no checkout action, so its release (`@ref`) is free to move; Rust's
+# `@stable` names the toolchain itself and stays pinned. A local action has no `@ref`: its
+# content is pinned in MIRRORED_FILES instead.
 MIRRORED_USES = {
     "Clone repository": {
         "uses": "actions/checkout",
@@ -46,13 +56,33 @@ MIRRORED_USES = {
     },
     "Set up Flutter": {
         "if": "matrix.arch != 'aarch64'",
-        "uses": "subosito/flutter-action",
-        "with": {"channel": "stable", "flutter-version": "3.47.7"},
+        "uses": SETUP_FLUTTER,
+        "with": {"flutter-version": FLUTTER_VERSION},
+    },
+    "Set up Flutter (aarch64, from git)": {
+        "if": "matrix.arch == 'aarch64'",
+        "uses": SETUP_FLUTTER,
+        "with": {"flutter-version": FLUTTER_VERSION},
     },
     "Install Rust (stable) with rustup": {"uses": "dtolnay/rust-toolchain@stable"},
 }
-UNPINNED_ACTION_REF = {"Clone repository", "Set up Flutter"}
-FLUTTER_CACHE_INPUTS = {"cache", "cache-key", "cache-path", "pub-cache-key", "pub-cache-path"}
+UNPINNED_ACTION_REF = {"Clone repository"}
+# Where the SDK and pub caches live; the builder image keeps neither.
+FLUTTER_CACHE_INPUTS = {"cache", "cache-suffix"}
+
+# Application files the builder image and the index build reproduce instead of running;
+# pinned by fingerprint of their comment-free text. The composite action installs the SDK
+# (mirrored by the builder image) and warms the SQLite hook cache with
+# tool/ci/prepare_sqlite.py (run by the index build itself, so not pinned here).
+MIRRORED_FILES = {
+    ".github/actions/setup-flutter/action.yml":
+        "d920d53604dfaf93bb91a8fa345e5a2de5b19023da095d31ebd13486b41613f8",
+    "tool/ci/setup_flutter_sdk.py":
+        "a8c0d87e932f11947cba2685fac5f3ce32b5b52aabfc68cca0558baeef01d911",
+}
+# Which fork, at which revision, on which upstream release; checked against the builder image's pins.
+SDK_MANIFEST = ".github/otzaria-sdk.json"
+WORKFLOW = ".github/workflows/build-and-announce.yml"
 
 # The comment-free run of FLUTTER_BUILD; the index build runs it once.
 FLUTTER_BUILD_RUN = """set -eo pipefail
@@ -88,6 +118,8 @@ JOB_ENV = {
     "LD_LIBRARY_PATH": "/opt/wpe-sdk/lib",
     "LIBRARY_PATH": "/opt/wpe-sdk/lib",
     "JAVA_HOME": "/usr/lib/jvm/java-17-openjdk-${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}",
+    # Read only by the rpm signing step; the index build signs nothing.
+    "SIGN_LINUX": "${{ github.event_name == 'workflow_dispatch' && secrets.LINUX_RPM_SIGNING_KEY != '' }}",
 }
 CONTAINER = {"image": "debian:bookworm-slim"}
 
@@ -123,13 +155,25 @@ STEPS = [
 
 ARCHES = ("x86_64", "aarch64")
 _TOKEN = re.compile(r"\s*(?:(\|\||&&|==|!=|!|\(|\))|'([^']*)'|(matrix\.target|matrix\.arch)"
-                    r"|(success|failure|always|cancelled)\(\))")
+                    r"|(success|failure|always|cancelled)\(\)|(env\.[A-Za-z_][A-Za-z0-9_]*)\b)")
 # A successful run: the only one that leaves a raw bundle behind.
 _STATUS = {"success": True, "failure": False, "always": True, "cancelled": False}
 
 
+class _Unknown:
+    """An `env.` value: known only at run time (secrets, events), so it may decide nothing."""
+
+
+UNKNOWN = _Unknown()
+
+
 def runs_for_raw(condition, arch):
-    """Evaluate a step `if:` for target raw on `arch` in a successful run; refuse anything else."""
+    """Evaluate a step `if:` for target raw on `arch` in a successful run; refuse anything else.
+
+    An `env.` operand is unknown: a condition stands only where the matrix decides it whatever
+    that value is (`matrix.target == 'rpm' && env.X == 'true'` is false for raw); one whose
+    outcome depends on it is refused like any other unclassifiable condition.
+    """
     if condition is None:
         return True
     if isinstance(condition, bool):
@@ -142,13 +186,15 @@ def runs_for_raw(condition, arch):
         match = _TOKEN.match(text, pos)
         if not match or match.end() == pos:
             fail(f"cannot classify the step condition '{condition}' for the raw build")
-        op, literal, variable, status = match.groups()
+        op, literal, variable, status, env = match.groups()
         if op:
             tokens.append(("op", op))
         elif literal is not None:
             tokens.append(("val", literal))
         elif variable:
             tokens.append(("val", "raw" if variable == "matrix.target" else arch))
+        elif env:
+            tokens.append(("val", UNKNOWN))
         else:
             tokens.append(("val", _STATUS[status]))
         pos = match.end()
@@ -159,7 +205,7 @@ def runs_for_raw(condition, arch):
             kind, value = tokens[i] if i < len(tokens) else (None, None)
             if (kind, value) == ("op", "!"):
                 operand, i = parse(i + 1, 3)
-                return not operand, i
+                return (UNKNOWN if operand is UNKNOWN else not operand), i
             if (kind, value) == ("op", "("):
                 inner, i = parse(i + 1, 0)
                 if i >= len(tokens) or tokens[i] != ("op", ")"):
@@ -173,10 +219,14 @@ def runs_for_raw(condition, arch):
         while i < len(tokens) and tokens[i][0] == "op" and tokens[i][1] in ops:
             op = tokens[i][1]
             right, i = parse(i + 1, level + 1)
+            known = [bool(v) for v in (left, right) if v is not UNKNOWN]
             if op == "||":
-                left = bool(left) or bool(right)
+                left = True if any(known) else UNKNOWN if len(known) < 2 else False
             elif op == "&&":
-                left = bool(left) and bool(right)
+                left = False if not all(known) else UNKNOWN if len(known) < 2 else True
+            elif UNKNOWN in (left, right) and all(isinstance(v, str) or v is UNKNOWN
+                                                   for v in (left, right)):
+                left = UNKNOWN
             elif not (isinstance(left, str) and isinstance(right, str)):
                 fail(f"cannot classify the step condition '{condition}' for the raw build")
             else:
@@ -250,12 +300,43 @@ def check_structure(job):
         fail(f"build_linux container changed: {job.get('container')}")
 
 
-def check_mirrored(steps, arch):
+def app_root(workflow):
+    """The application tree <workflow> sits in, as .github/workflows/<file>."""
+    path = Path(workflow).resolve()
+    if path.parent.name != "workflows" or path.parent.parent.name != ".github":
+        fail(f"{workflow} is not a workflow inside an application tree (.github/workflows/)")
+    return path.parent.parent.parent
+
+
+def read_app_file(root, relative):
+    path = Path(root) / relative
+    if not path.is_file():
+        fail(f"the application has no {relative}, which the index build mirrors")
+    return path.read_text(encoding="utf-8")
+
+
+def check_sdk_manifest(root):
+    """The Flutter the setup action installs is the one the builder image pins."""
+    try:
+        manifest = json.loads(read_app_file(root, SDK_MANIFEST))
+    except ValueError as error:
+        fail(f"{SDK_MANIFEST} is not JSON: {error}")
+    if manifest.get("schemaVersion") != 1 or manifest.get("status") != "verified":
+        fail(f"{SDK_MANIFEST} is not a verified schema-1 pin: "
+             f"schemaVersion {manifest.get('schemaVersion')}, status {manifest.get('status')}")
+    for key, env_name in (("repository", "FLUTTER_REPOSITORY"), ("baseVersion", "FLUTTER_VERSION"),
+                          ("revision", "FLUTTER_COMMIT"), ("baseRevision", "FLUTTER_BASE_COMMIT")):
+        if str(manifest.get(key)) != pin(env_name):
+            fail(f"the application builds with Flutter {key} {manifest.get(key)}; "
+                 f"the builder image pins {env_name}={pin(env_name)}")
+
+
+def check_mirrored(steps, arch, root):
     for name, expected in MIRRORED_USES.items():
         found = {k: v for k, v in steps[name].items() if k != "name"}
         if name in UNPINNED_ACTION_REF:
             found["uses"] = str(found.get("uses", "")).split("@", 1)[0]
-        if name == "Set up Flutter":
+        if name in SETUP_FLUTTER_STEPS:
             found["with"] = {k: v for k, v in (found.get("with") or {}).items()
                              if k not in FLUTTER_CACHE_INPUTS}
         if found != expected:
@@ -263,6 +344,10 @@ def check_mirrored(steps, arch):
     for name, expected in MIRRORED_RUN.items():
         if fingerprint(steps[name].get("run")) != expected:
             fail(f"step '{name}' changed (fingerprint {fingerprint(steps[name].get('run'))})")
+    for relative, expected in MIRRORED_FILES.items():
+        found = fingerprint(read_app_file(root, relative))
+        if found != expected:
+            fail(f"{relative} changed (fingerprint {found}); the index build no longer mirrors it")
 
     build = steps[FLUTTER_BUILD]
     if normalized(build.get("run")) != FLUTTER_BUILD_RUN or build.get("env") != FLUTTER_BUILD_ENV:
@@ -270,12 +355,10 @@ def check_mirrored(steps, arch):
     if set(build) != {"name", "shell", "env", "run"} or build.get("shell") != "bash":
         fail(f"step '{FLUTTER_BUILD}' changed shape: {sorted(build)}")
 
-    flutter = pin("FLUTTER_VERSION")
-    if str(MIRRORED_USES["Set up Flutter"]["with"]["flutter-version"]) != flutter:
-        fail(f"the application builds with Flutter "
-             f"{MIRRORED_USES['Set up Flutter']['with']['flutter-version']}; the builder image pins {flutter}")
-    if f"--branch {flutter} " not in steps["Set up Flutter (aarch64, from git)"].get("run", ""):
-        fail(f"the application no longer clones Flutter {flutter} for aarch64")
+    if FLUTTER_VERSION != pin("FLUTTER_VERSION"):
+        fail(f"the application builds with Flutter {FLUTTER_VERSION}; "
+             f"the builder image pins {pin('FLUTTER_VERSION')}")
+    check_sdk_manifest(root)
 
     wpe_env = steps[WPE_DOWNLOAD].get("env") or {}
     if not {"WPE_RUNTIME_VERSION", "WPE_RUNTIME_SHA256"} <= set(wpe_env):
@@ -309,20 +392,29 @@ def extract(steps, out_dir):
 
 
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--inputs":
+        # The application files this script reads, relative to its tree.
+        for relative in (WORKFLOW, *MIRRORED_FILES, SDK_MANIFEST):
+            print(relative)
+        return
     if len(sys.argv) == 3 and sys.argv[1] == "--fingerprints":
         steps = {s.get("name"): s for s in build_linux(sys.argv[2])["steps"]}
         for name in MIRRORED_RUN:
             print(f"{fingerprint(steps[name].get('run'))}  {name}")
+        root = app_root(sys.argv[2])
+        for relative in MIRRORED_FILES:
+            print(f"{fingerprint(read_app_file(root, relative))}  {relative}")
         return
     if len(sys.argv) != 4:
         fail("usage: extract_app_build_steps.py <workflow> <out-dir> <arch>")
     workflow, out_dir, arch = sys.argv[1:]
     if arch not in ("x86_64", "aarch64"):
         fail(f"unsupported arch '{arch}'")
+    root = app_root(workflow)
     job = build_linux(workflow)
     check_structure(job)
     steps = {step["name"]: step for step in job["steps"]}
-    check_mirrored(steps, arch)
+    check_mirrored(steps, arch, root)
     extract(steps, out_dir)
 
 

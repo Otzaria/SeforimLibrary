@@ -171,9 +171,12 @@ jobs:
       HOST_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
       # The builder image's toolchain. Flutter and WPE are checked against the
       # application's own build_linux; Rust is what its `stable` resolved in run 35842760972.
-      FLUTTER_VERSION: '3.47.7'
-      FLUTTER_COMMIT: abaf9c523780a608bd46686fd5e53740a07077f8
-      FLUTTER_SHA256_X86_64: af7455f540df951184c7953fbe3cf884766e7541dacf8571f9f582db03dd6230
+      # Flutter is the application's fork as its .github/otzaria-sdk.json pins it: the
+      # revision, on top of the upstream release tag FLUTTER_VERSION at FLUTTER_BASE_COMMIT.
+      FLUTTER_VERSION: '3.50.1'
+      FLUTTER_REPOSITORY: https://github.com/palmoni5/flutter.git
+      FLUTTER_COMMIT: 2289e3eb80a5dfcbaa0ee47b55e5d7cb22053626
+      FLUTTER_BASE_COMMIT: ae9b586f34a8443573f82ef57c3bf914a908cbf7
       RUST_VERSION: '1.98.1'
       RUSTUP_VERSION: '1.29.1'
       RUSTUP_SHA256_X86_64: dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
@@ -302,10 +305,10 @@ jobs:
           # Native to the runner: an x86_64 build on the ARM host would not even start.
           case "$(uname -m)" in
             x86_64)
-              APP_ARCH=x86_64; FLUTTER_SHA256="$FLUTTER_SHA256_X86_64"
+              APP_ARCH=x86_64
               RUSTUP_SHA256="$RUSTUP_SHA256_X86_64"; WPE_SHA256="$WPE_SHA256_X86_64" ;;
             aarch64)
-              APP_ARCH=aarch64; FLUTTER_SHA256=''
+              APP_ARCH=aarch64
               RUSTUP_SHA256="$RUSTUP_SHA256_AARCH64"; WPE_SHA256="$WPE_SHA256_AARCH64" ;;
             *) echo "::error::no Linux application build for runner architecture $(uname -m)"; exit 1 ;;
           esac
@@ -375,21 +378,20 @@ jobs:
 
           ARG APP_ARCH
           ARG FLUTTER_VERSION
+          ARG FLUTTER_REPOSITORY
           ARG FLUTTER_COMMIT
-          ARG FLUTTER_SHA256
-          # x86_64 takes the release archive (as flutter-action does), aarch64 a clone of the tag.
-          RUN case "$APP_ARCH" in \
-                x86_64) \
-                  curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-                    -o /tmp/flutter.tar.xz \
-                    "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" \
-                  && echo "$FLUTTER_SHA256  /tmp/flutter.tar.xz" | sha256sum -c - \
-                  && tar -C /opt -xJf /tmp/flutter.tar.xz \
-                  && rm /tmp/flutter.tar.xz ;; \
-                aarch64) \
-                  git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git /opt/flutter ;; \
-                *) echo "unsupported APP_ARCH '$APP_ARCH'"; exit 1 ;; \
-              esac \
+          ARG FLUTTER_BASE_COMMIT
+          # On both arches, what the application's setup-flutter action does on Linux
+          # (tool/ci/setup_flutter_sdk.py): the fork's revision, the upstream release tag it
+          # is verified against (and that names its version), and nothing else.
+          RUN git init -q /opt/flutter \
+           && git -C /opt/flutter remote add origin "$FLUTTER_REPOSITORY" \
+           && git -C /opt/flutter fetch -q --no-tags --depth=64 origin "$FLUTTER_COMMIT" \
+           && git -C /opt/flutter fetch -q --no-tags --depth=1 https://github.com/flutter/flutter.git \
+                "+refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION" \
+           && [ "$(git -C /opt/flutter rev-parse "refs/tags/$FLUTTER_VERSION^{commit}")" = "$FLUTTER_BASE_COMMIT" ] \
+           && git -C /opt/flutter merge-base --is-ancestor "$FLUTTER_BASE_COMMIT" "$FLUTTER_COMMIT" \
+           && git -C /opt/flutter checkout -q --detach "$FLUTTER_COMMIT" \
            && [ "$(git -C /opt/flutter rev-parse HEAD)" = "$FLUTTER_COMMIT" ] \
            && /opt/flutter/bin/flutter --version \
            && /opt/flutter/bin/flutter precache --linux --no-android --no-ios --no-web
@@ -437,8 +439,8 @@ jobs:
           timeout --kill-after=60 60m \
             docker build --pull \
               --build-arg APP_ARCH="$APP_ARCH" \
-              --build-arg FLUTTER_VERSION --build-arg FLUTTER_COMMIT \
-              --build-arg FLUTTER_SHA256="$FLUTTER_SHA256" \
+              --build-arg FLUTTER_VERSION --build-arg FLUTTER_REPOSITORY \
+              --build-arg FLUTTER_COMMIT --build-arg FLUTTER_BASE_COMMIT \
               --build-arg RUSTUP_VERSION --build-arg RUST_VERSION \
               --build-arg RUSTUP_SHA256="$RUSTUP_SHA256" \
               --build-arg WPE_VERSION --build-arg WPE_TAG \
@@ -484,7 +486,8 @@ jobs:
           # replayed from the checked-out workflow, and its flutter build without retries.
           # Measured at 9 minutes on a hosted runner (run 35842760972); the bound only catches a hang.
           bounded_run 120m app --rm \
-            -e APP_ARCH -e FLUTTER_VERSION -e WPE_VERSION -e WPE_SHA256 \
+            -e APP_ARCH -e WPE_VERSION -e WPE_SHA256 \
+            -e FLUTTER_VERSION -e FLUTTER_REPOSITORY -e FLUTTER_COMMIT -e FLUTTER_BASE_COMMIT \
             -e GITHUB_WORKSPACE=/work/otzaria-src \
             -e FLUTTER_BUILD_DIR="build/linux/$FLUTTER_ARCH/release" \
             -e PKG_CONFIG_PATH=/opt/wpe-sdk/lib/pkgconfig \
@@ -503,6 +506,11 @@ jobs:
               bash --noprofile --norc -eo pipefail "/work/app-steps/$1.sh"
               echo "::endgroup::"
             }
+            # The last step of the setup-flutter action (pinned by the extractor): warm and
+            # verify the sqlite3 hook cache before pub get, as the application build does.
+            echo "::group::Prepare verified SQLite native asset (setup-flutter)"
+            python3 tool/ci/prepare_sqlite.py
+            echo "::endgroup::"
             replay wpe-script
             replay pub-deps
             replay cargokit-options

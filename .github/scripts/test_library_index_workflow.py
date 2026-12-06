@@ -447,9 +447,10 @@ sys.exit(1)
 
     def test_the_builder_image_pins_its_toolchain(self):
         env = self.index["env"]
-        self.assertRegex(env["FLUTTER_COMMIT"], r"^[0-9a-f]{40}$")
+        for key in ("FLUTTER_COMMIT", "FLUTTER_BASE_COMMIT"):
+            self.assertRegex(env[key], r"^[0-9a-f]{40}$", key)
+        self.assertRegex(env["FLUTTER_REPOSITORY"], r"^https://github\.com/[^/]+/flutter\.git$")
         for key in (
-            "FLUTTER_SHA256_X86_64",
             "RUSTUP_SHA256_X86_64",
             "RUSTUP_SHA256_AARCH64",
             "WPE_SHA256_X86_64",
@@ -462,7 +463,56 @@ sys.exit(1)
         # cargokit runs `rustup run stable`; anything but the pinned toolchain
         # under that name would make it download whatever stable is today.
         self.assertIn('"$RUSTUP_HOME/toolchains/stable-$APP_ARCH-unknown-linux-gnu"', run)
-        self.assertEqual(run.count("sha256sum -c -"), 3)
+        self.assertEqual(run.count("sha256sum -c -"), 2)
+
+    def test_the_builder_image_installs_the_flutter_the_application_pins(self):
+        # The application's setup-flutter action installs a fork at the revision its
+        # .github/otzaria-sdk.json pins, verified against the upstream release tag; the
+        # extractor checks that manifest against these very pins, and the image must
+        # install exactly what they name, the same way on both arches.
+        x = self.extractor()
+        env = self.index["env"]
+        self.assertEqual(env["FLUTTER_VERSION"], x.FLUTTER_VERSION)
+        run = executed(self.index)
+        dockerfile = run.split("<<'DOCKERFILE'\n", 1)[1].split("\nDOCKERFILE", 1)[0]
+        for fragment in (
+            'git -C /opt/flutter remote add origin "$FLUTTER_REPOSITORY"',
+            'fetch -q --no-tags --depth=64 origin "$FLUTTER_COMMIT"',
+            '"+refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"',
+            '[ "$(git -C /opt/flutter rev-parse "refs/tags/$FLUTTER_VERSION^{commit}")" = "$FLUTTER_BASE_COMMIT" ]',
+            'merge-base --is-ancestor "$FLUTTER_BASE_COMMIT" "$FLUTTER_COMMIT"',
+            '[ "$(git -C /opt/flutter rev-parse HEAD)" = "$FLUTTER_COMMIT" ]',
+        ):
+            self.assertIn(fragment, dockerfile)
+        self.assertNotIn('case "$APP_ARCH"', dockerfile.split("ARG RUSTUP_VERSION")[0])
+        self.assertNotIn("flutter_infra_release/releases", dockerfile)
+        for key in ("FLUTTER_VERSION", "FLUTTER_REPOSITORY", "FLUTTER_COMMIT", "FLUTTER_BASE_COMMIT"):
+            self.assertIn(f"--build-arg {key}", run)
+            self.assertIn(f"-e {key}", run)
+            self.assertIn(f"ARG {key}", dockerfile)
+
+    def test_the_sqlite_hook_cache_is_warmed_as_the_setup_action_does(self):
+        # The last step of setup-flutter (pinned by fingerprint in MIRRORED_FILES), before pub get.
+        run = executed(self.index)
+        build = run[run.index("/scripts/extract_app_build_steps.py"):]
+        self.assertIn("python3 tool/ci/prepare_sqlite.py", build)
+        self.assertLess(build.index("python3 tool/ci/prepare_sqlite.py"), build.index("replay pub-deps"))
+
+    def test_the_drift_check_reads_what_the_extractor_reads(self):
+        drift = yaml.safe_load((WORKFLOWS / "index-app-build-drift.yml").read_text(encoding="utf-8"))
+        run = body(drift["jobs"]["check"])
+        self.assertIn("extract_app_build_steps.py --inputs", run)
+        self.assertIn('"$app/.github/workflows/build-and-announce.yml"', run)
+        x = self.extractor()
+        self.assertEqual(x.WORKFLOW, ".github/workflows/build-and-announce.yml")
+        # Every pin the extractor checks is exported from the index build's own env.
+        for key in ("FLUTTER_VERSION", "FLUTTER_REPOSITORY", "FLUTTER_COMMIT", "FLUTTER_BASE_COMMIT",
+                    "WPE_VERSION", "WPE_SHA256_X86_64", "WPE_SHA256_AARCH64"):
+            self.assertIn(f'"{key}"', run)
+            self.assertIn(key, self.index["env"])
+        inputs = subprocess.run([sys.executable, str(EXTRACT), "--inputs"],
+                                capture_output=True, text=True, check=True).stdout.split()
+        self.assertEqual(inputs, [x.WORKFLOW, *x.MIRRORED_FILES, x.SDK_MANIFEST])
 
     def extractor(self):
         spec = importlib.util.spec_from_file_location("extract_app_build_steps", EXTRACT)
@@ -470,16 +520,37 @@ sys.exit(1)
         spec.loader.exec_module(module)
         return module
 
+    SDK_PINS = {"FLUTTER_REPOSITORY": "https://example.com/flutter.git",
+                "FLUTTER_COMMIT": "d" * 40, "FLUTTER_BASE_COMMIT": "e" * 40}
+
+    @staticmethod
+    def app_file(relative):
+        return f"# {relative}\ncontent of {relative}\n"
+
+    def synthetic_tree(self, x, root):
+        """The application files the extractor reads, as it expects them."""
+        for relative in x.MIRRORED_FILES:
+            (root / relative).parent.mkdir(parents=True, exist_ok=True)
+            (root / relative).write_text(self.app_file(relative), encoding="utf-8")
+        (root / x.SDK_MANIFEST).parent.mkdir(parents=True, exist_ok=True)
+        (root / x.SDK_MANIFEST).write_text(json.dumps({
+            "schemaVersion": 1, "status": "verified",
+            "repository": self.SDK_PINS["FLUTTER_REPOSITORY"], "baseVersion": x.FLUTTER_VERSION,
+            "baseRevision": self.SDK_PINS["FLUTTER_BASE_COMMIT"],
+            "revision": self.SDK_PINS["FLUTTER_COMMIT"], "engineRevision": "f" * 40,
+        }), encoding="utf-8")
+
     def synthetic_job(self, x):
         """A build_linux job exactly as the extractor expects it, from its own tables."""
+        x.MIRRORED_FILES = {r: x.fingerprint(self.app_file(r)) for r in x.MIRRORED_FILES}
         steps = []
         for name, role in x.STEPS:
             if name in x.MIRRORED_USES:
                 step = json.loads(json.dumps(x.MIRRORED_USES[name]))
                 if name in x.UNPINNED_ACTION_REF:
                     step["uses"] += "@v2"
-                if name == "Set up Flutter":
-                    step["with"]["cache"] = True
+                if name in x.SETUP_FLUTTER_STEPS:
+                    step["with"]["cache"] = name == "Set up Flutter"
                 steps.append(dict(step, name=name))
             elif name == x.FLUTTER_BUILD:
                 steps.append({"name": name, "shell": "bash", "env": dict(x.FLUTTER_BUILD_ENV),
@@ -489,9 +560,6 @@ sys.exit(1)
                     "WPE_RUNTIME_VERSION": "9.9.9",
                     "WPE_RUNTIME_SHA256":
                         "${{ matrix.arch == 'aarch64' && '" + "1" * 64 + "' || '" + "2" * 64 + "' }}"}})
-            elif name == "Set up Flutter (aarch64, from git)":
-                steps.append({"name": name, "shell": "bash",
-                              "run": "git clone --depth 1 --branch 3.47.7 x\n"})
             else:
                 steps.append({"name": name, "shell": "bash", "run": f"echo {role}\n"})
         x.MIRRORED_RUN = {n: x.fingerprint(next(s for s in steps if s["name"] == n)["run"])
@@ -503,17 +571,21 @@ sys.exit(1)
         return {"env": dict(x.JOB_ENV), "container": dict(x.CONTAINER), "steps": steps,
                 "strategy": {"matrix": {"target": ["deb", "raw"], "arch": ["x86_64", "aarch64"]}}}
 
-    def check(self, x, job, arch="x86_64"):
-        env = dict(os.environ, FLUTTER_VERSION="3.47.7", WPE_VERSION="9.9.9",
-                   WPE_SHA256=("1" if arch == "aarch64" else "2") * 64)
+    def check(self, x, job, arch="x86_64", tree=None):
+        env = dict(os.environ, FLUTTER_VERSION=x.FLUTTER_VERSION, WPE_VERSION="9.9.9",
+                   WPE_SHA256=("1" if arch == "aarch64" else "2") * 64, **self.SDK_PINS)
         saved = dict(os.environ)
         os.environ.update(env)
         try:
             with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
                     contextlib.redirect_stderr(io.StringIO()):
+                root = Path(tmp) / "app"
+                self.synthetic_tree(x, root)
+                if tree:
+                    tree(root)
                 x.check_structure(job)
                 steps = {step["name"]: step for step in job["steps"]}
-                x.check_mirrored(steps, arch)
+                x.check_mirrored(steps, arch, root)
                 x.extract(steps, str(Path(tmp) / "out"))
             return 0
         except SystemExit as exit_:
@@ -572,6 +644,15 @@ sys.exit(1)
             "a new build env var": lambda c: step(c, x.FLUTTER_BUILD)["env"].update(RUSTFLAGS="-x"),
             "another Flutter": lambda c: step(c, "Set up Flutter")["with"].update(
                 {"flutter-version": "3.48.0"}),
+            "another Flutter on aarch64": lambda c: step(
+                c, "Set up Flutter (aarch64, from git)")["with"].update({"flutter-version": "3.48.0"}),
+            "a Flutter setup for every arch": lambda c: step(c, "Set up Flutter").pop("if"),
+            "a new SDK input": lambda c: step(c, "Set up Flutter")["with"].update(
+                {"engine": "patched"}),
+            "a signing step for raw": lambda c: step(c, "FULL only").update(
+                {"if": "matrix.target == 'raw' && env.SIGN_LINUX == 'true'"}),
+            "a step only an env flag skips": lambda c: step(c, "FULL only").update(
+                {"if": "env.SKIP != 'true'"}),
             "a swapped WPE digest": lambda c: step(c, x.WPE_DOWNLOAD)["env"].update(
                 WPE_RUNTIME_SHA256="${{ matrix.arch == 'aarch64' && '" + "2" * 64
                                    + "' || '" + "1" * 64 + "' }}"),
@@ -584,7 +665,9 @@ sys.exit(1)
             "a Flutter from another source": lambda c: step(c, "Set up Flutter")["with"].update(
                 {"git-source": "https://example.com/flutter.git"}),
             "another action for Flutter": lambda c: step(c, "Set up Flutter").update(
-                uses="someone/flutter-action@v2"),
+                uses="subosito/flutter-action@v2"),
+            "a released setup-flutter": lambda c: step(c, "Set up Flutter").update(
+                uses=x.SETUP_FLUTTER + "@v1"),
             "a checkout with submodules": lambda c: step(c, "Clone repository")["with"].update(
                 submodules=True),
             "another Rust toolchain": lambda c: step(c, "Install Rust (stable) with rustup").update(
@@ -605,9 +688,14 @@ sys.exit(1)
                 run="bash tool/ci/download.sh\n"),
             "a new WPE download env var": lambda c: step(c, x.WPE_DOWNLOAD)["env"].update(
                 GITHUB_TOKEN="${{ github.token }}"),
-            "a new flutter-action release": lambda c: step(c, "Set up Flutter").update(
-                uses="subosito/flutter-action@v3.1.0"),
             "the Flutter cache off": lambda c: step(c, "Set up Flutter")["with"].update(cache=False),
+            "the aarch64 Flutter cache on": lambda c: step(
+                c, "Set up Flutter (aarch64, from git)")["with"].update(cache=True),
+            "another SDK cache": lambda c: step(c, "Set up Flutter")["with"].update(
+                {"cache-suffix": "patched-engine"}),
+            "an rpm step behind an env flag": lambda c: c["steps"].insert(
+                3, {"name": "Sign", "if": "matrix.target == 'rpm' && env.SIGN_LINUX == 'true'",
+                    "run": "x"}),
             "a new checkout release": lambda c: step(c, "Clone repository").update(
                 uses="actions/checkout@v8"),
             "anything after the raw bundle": lambda c: c["steps"].extend(
@@ -616,6 +704,43 @@ sys.exit(1)
         }
         for label, mutate in free.items():
             self.assertEqual(drifted(mutate), 0, label)
+
+    def test_the_replay_refuses_a_flutter_setup_that_drifted(self):
+        # The setup action, its SDK helper and the SDK manifest live outside the workflow.
+        x = self.extractor()
+        job = self.synthetic_job(x)
+
+        def manifest(**changes):
+            def mutate(root):
+                path = root / x.SDK_MANIFEST
+                path.write_text(json.dumps(dict(json.loads(path.read_text()), **changes)))
+            return mutate
+
+        action, helper = x.MIRRORED_FILES
+        cases = {
+            "a changed setup action": lambda r: (r / action).write_text(
+                self.app_file(action) + "extra step\n"),
+            "a changed SDK helper": lambda r: (r / helper).write_text("patch the engine\n"),
+            "a removed setup action": lambda r: (r / action).unlink(),
+            "a removed SDK manifest": lambda r: (r / x.SDK_MANIFEST).unlink(),
+            "an SDK manifest that is no JSON": lambda r: (r / x.SDK_MANIFEST).write_text("{"),
+            "another SDK revision": manifest(revision="a" * 40),
+            "another SDK base revision": manifest(baseRevision="a" * 40),
+            "another SDK base version": manifest(baseVersion="9.9.9"),
+            "another SDK repository": manifest(repository="https://example.com/other.git"),
+            "a provisional SDK pin": manifest(status="provisional"),
+            "another SDK manifest schema": manifest(schemaVersion=2),
+        }
+        for label, mutate in cases.items():
+            self.assertEqual(self.check(x, job, tree=mutate), 1, label)
+        free = {
+            "a comment in the setup action": lambda r: (r / action).write_text(
+                "# why\n" + self.app_file(action)),
+            "another engine revision": manifest(engineRevision="a" * 40),
+            "a new SDK manifest field": manifest(dartSdkVersion="3.14.0"),
+        }
+        for label, mutate in free.items():
+            self.assertEqual(self.check(x, job, tree=mutate), 0, label)
 
     def test_step_conditions_are_evaluated_exactly(self):
         x = self.extractor()
@@ -629,11 +754,20 @@ sys.exit(1)
             "${{ !(matrix.target == 'full') }}": [True, True],
             "failure()": [False, False],
             "always()": [True, True],
+            # env. values are known only at run time; they may only be outvoted by the matrix.
+            "matrix.target == 'rpm' && env.SIGN_LINUX == 'true'": [False, False],
+            "env.SIGN_LINUX == 'true' && matrix.target == 'rpm'": [False, False],
+            "matrix.target == 'raw' || env.SIGN_LINUX == 'true'": [True, True],
+            "!(matrix.target == 'raw' || env.X != '')": [False, False],
         }
         for condition, expected in table.items():
             self.assertEqual([x.runs_for_raw(condition, a) for a in x.ARCHES], expected, condition)
         for condition in ("github.event_name != 'pull_request'", "steps.a.outputs.b == 'x'",
-                          "contains(matrix.target, 'raw')", "matrix.target ==", "matrix.target"):
+                          "contains(matrix.target, 'raw')", "matrix.target ==", "matrix.target",
+                          "env.SIGN_LINUX == 'true'", "!env.X", "env.X",
+                          "matrix.target == 'raw' && env.X == 'true'",
+                          "matrix.target == 'deb' || env.X == 'true'",
+                          "env.X == true", "myenv.X == 'a'", "secrets.X == 'a'"):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 x.runs_for_raw(condition, "x86_64")
 
