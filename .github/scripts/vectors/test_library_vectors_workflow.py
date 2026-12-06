@@ -99,6 +99,15 @@ CHUNKING_IDENTITY["pardesqa491-windows-onnx"] = 13334152532150206612
 CHUNKING_IDENTITY["meivin-qa491-complete-notes-onnx"] = 12470596585207933847
 
 
+# The one download a published family's skip check makes: the stored index's ~1 KB provenance,
+# whose record of the released application's models is part of the skip key.
+PROVENANCE_PEEK = "--pattern otzaria-library-index.provenance.json --clobber"
+
+
+def input_download(call):
+    return "release download" in call and not call.rstrip().endswith(PROVENANCE_PEEK)
+
+
 def run_text(job):
     return "\n".join(step["run"] for step in job.get("steps") or [] if "run" in step)
 
@@ -1137,7 +1146,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertIn("--shard-jobs ", workers[0])
         jobs=json.loads((work/"pardesqa491-windows-onnx/shard-jobs.json").read_text())["jobs"]
         self.assertEqual([(j["skip"],j["take"]) for j in jobs],[(2,2)])
-        self.assertFalse(any((c.startswith("export ") and " --out " in c) or "release download" in c for c in calls))
+        self.assertFalse(any((c.startswith("export ") and " --out " in c) or input_download(c) for c in calls))
         self.assertEqual({str(f): (f.read_bytes(), f.stat().st_mtime_ns) for d in completed for f in d.iterdir()}, before)
         self.assertEqual(next((work / "recovery-partials").rglob("vectors.f32.partial")).read_bytes(), b"preserve partial")
         self.assertTrue(any("gh release edit vectors-pardesqa491-windows-" in c for c in calls))
@@ -1356,7 +1365,10 @@ else:
         self.assertIn("all requested families already verified and published",p.stdout)
         self.assertFalse(any("cli " in c or "model_package.py" in c or "embed_worker.py" in c or
                              c.startswith("validate-session ") or (c.startswith("export ") and " --out " in c)
-                             or f"gh release download {TAG} " in c or "gh release upload" in c for c in calls))
+                             or (f"gh release download {TAG} " in c and input_download(c)) or "gh release upload" in c for c in calls))
+        # The skip key read the released application's identity, and nothing else.
+        self.assertEqual([c for c in calls if f"gh release download {TAG} " in c],
+                         [c for c in calls if c.endswith(PROVENANCE_PEEK)])
 
     def test_upload_overlaps_next_family_compute_but_publication_order_remains_serial(self):
         next_plan=self.state/"work"/TAG/WINDOWS/"plan/plan-manifest.json"
@@ -1896,7 +1908,7 @@ else:
                 p, calls = self.run_driver(mode="base", EXISTING=existing)
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn("published base lacks its required manifest or gate reports", p.stdout+p.stderr)
-                self.assertFalse([c for c in calls if "release download" in c])
+                self.assertFalse([c for c in calls if input_download(c)])
 
     def test_a_damaged_index_part_is_refused(self):
         part = self.root / "assets" / TAG / "otzaria-library-index.tar.zst.part-001"
