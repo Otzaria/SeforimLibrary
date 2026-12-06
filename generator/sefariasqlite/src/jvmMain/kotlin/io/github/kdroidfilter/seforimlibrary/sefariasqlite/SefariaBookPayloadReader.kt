@@ -1200,8 +1200,11 @@ internal class SefariaBookPayloadReader(
                     }
                     // Only the main text: editions are joined to it by ref and keep their own wording.
                     val stored = if (lineKeyHashOverrides != null) {
-                        SefariaTurSeifMarkers.apply(
-                            bookHeTitle, trimTrailingSeparators(heRefPrefix), unmarked, recordStats = !labels.repeatedWalk,
+                        SefariaStrayPercentMarkers.apply(
+                            bookEnTitle,
+                            SefariaTurSeifMarkers.apply(
+                                bookHeTitle, trimTrailingSeparators(heRefPrefix), unmarked, recordStats = !labels.repeatedWalk,
+                            ),
                         )
                     } else {
                         unmarked
