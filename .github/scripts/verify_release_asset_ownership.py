@@ -4,8 +4,10 @@
 The DB build owns the assets its build_provenance.json declares plus that file.
 Two workflows attach to the same release afterwards, each under its own contract:
 library-update-announce.yml (library-changes.md) and build-library-index.yml
-(otzaria-library-index.*, described by its own provenance). Anything else, a
-missing/changed DB asset, or an index that does not describe this exact DB fails.
+(otzaria-library-index.*, the released slot, and otzaria-library-index-s<N>.*, one
+candidate slot per engine index schema; each described by its own provenance).
+Anything else, a missing/changed DB asset, or an index that does not describe this
+exact DB fails.
 """
 
 from __future__ import annotations
@@ -23,10 +25,13 @@ from validate_build_provenance import full_db_asset_forms, full_db_asset_name, L
 
 SHA64 = re.compile(r"[0-9a-f]{64}")
 ANNOUNCE_ASSET = "library-changes.md"
-# Mirrors build-library-index.yml INDEX_ARCHIVE / PROVENANCE_ASSET and index_handoff.sh's catalog.
-INDEX_ARCHIVE = "otzaria-library-index.tar.zst"
-INDEX_PROVENANCE = "otzaria-library-index.provenance.json"
-INDEX_SOURCE_CATALOG = "otzaria-library-index.source-catalog.json"
+# Mirrors build-library-index.yml INDEX_ARCHIVE / PROVENANCE_ASSET and index_handoff.sh's catalog
+# (library_index_slots.py names the slots the same way).
+INDEX_STEM = "otzaria-library-index"
+INDEX_ARCHIVE = f"{INDEX_STEM}.tar.zst"
+INDEX_PROVENANCE = f"{INDEX_STEM}.provenance.json"
+INDEX_SOURCE_CATALOG = f"{INDEX_STEM}.source-catalog.json"
+INDEX_SLOT_PROVENANCE = re.compile(rf"{re.escape(INDEX_STEM)}(-s[1-9][0-9]*)?\.provenance\.json")
 INDEX_PROVENANCE_KEYS = {
     "schemaVersion", "libraryReleaseTag", "seforimDbZstSha256", "indexArchive",
     "indexArchiveSha256", "indexUncompressedBytes", "catalogueBooks", "indexSegments",
@@ -34,6 +39,10 @@ INDEX_PROVENANCE_KEYS = {
     "searchEngineVersion", "otzaria", "builtBy", "builtAt",
 }
 INDEX_CATALOG_KEYS = {"sourceCatalogAsset", "sourceCatalogSha256", "sourceCatalogPatchset"}
+# Added since (schemaVersion stays 1): the engine's index, the channel, the application's
+# semantic models, and the run that promoted a candidate.
+INDEX_ADDED_KEYS = {"indexFormat", "indexSchemaVersion", "minReadableSchemaVersion", "lineTextVersion",
+                    "semanticModels", "channel", "promotedBy"}
 
 
 class OwnershipError(Exception):
@@ -98,49 +107,58 @@ def full_db_sha256(repo: str, provenance: dict, remote: dict, work: Path) -> str
 
 
 def index_assets(repo: str, tag: str, remote: dict, db_sha256: str, work: Path) -> set:
-    """Names owned by build-library-index.yml, each verified by that workflow's provenance."""
-    if INDEX_PROVENANCE not in remote:
-        return set()
-    provenance = json_object(fetch_asset(repo, remote[INDEX_PROVENANCE], work), INDEX_PROVENANCE)
+    """Names owned by build-library-index.yml, each verified by its slot's provenance."""
+    owned = set()
+    for name in sorted(remote):
+        match = INDEX_SLOT_PROVENANCE.fullmatch(name)
+        if match:
+            owned |= index_slot_assets(repo, tag, remote, db_sha256, work, INDEX_STEM + (match.group(1) or ""))
+    return owned
+
+
+def index_slot_assets(repo: str, tag: str, remote: dict, db_sha256: str, work: Path, stem: str) -> set:
+    archive, provenance_name, catalog = f"{stem}.tar.zst", f"{stem}.provenance.json", f"{stem}.source-catalog.json"
+    provenance = json_object(fetch_asset(repo, remote[provenance_name], work), provenance_name)
     keys = set(provenance)
-    if keys != INDEX_PROVENANCE_KEYS and keys != INDEX_PROVENANCE_KEYS | INDEX_CATALOG_KEYS:
-        raise OwnershipError(f"{INDEX_PROVENANCE} has an unknown key set")
+    if not INDEX_PROVENANCE_KEYS <= keys or not keys <= INDEX_PROVENANCE_KEYS | INDEX_CATALOG_KEYS | INDEX_ADDED_KEYS \
+            or len(keys & INDEX_CATALOG_KEYS) not in (0, len(INDEX_CATALOG_KEYS)):
+        raise OwnershipError(f"{provenance_name} has an unknown key set")
     for field, expected in (("schemaVersion", 1), ("libraryReleaseTag", tag),
-                            ("indexArchive", INDEX_ARCHIVE), ("seforimDbZstSha256", db_sha256)):
+                            ("indexArchive", archive), ("seforimDbZstSha256", db_sha256)):
         if provenance[field] != expected:
-            raise OwnershipError(f"{INDEX_PROVENANCE} field {field} is {provenance[field]!r}, expected {expected!r}")
+            raise OwnershipError(f"{provenance_name} field {field} is {provenance[field]!r}, expected {expected!r}")
     archive_sha = provenance["indexArchiveSha256"]
     if not isinstance(archive_sha, str) or not SHA64.fullmatch(archive_sha):
-        raise OwnershipError(f"{INDEX_PROVENANCE} indexArchiveSha256 is not a sha256")
-    owned = {INDEX_PROVENANCE}
-    manifest_name = INDEX_ARCHIVE + ".manifest.json"
-    whole, split = INDEX_ARCHIVE in remote, manifest_name in remote
+        raise OwnershipError(f"{provenance_name} indexArchiveSha256 is not a sha256")
+    owned = {provenance_name}
+    manifest_name = archive + ".manifest.json"
+    whole, split = archive in remote, manifest_name in remote
     if whole == split:
-        raise OwnershipError(f"the index archive must ship exactly one way: whole={whole}, split={split}")
+        raise OwnershipError(f"the index archive must ship exactly one way ({archive}): whole={whole}, split={split}")
     if whole:
-        expect_remote(remote, INDEX_ARCHIVE, None, archive_sha, "index")
-        owned.add(INDEX_ARCHIVE)
+        expect_remote(remote, archive, None, archive_sha, "index")
+        owned.add(archive)
     else:
         manifest = json_object(fetch_asset(repo, remote[manifest_name], work), manifest_name)
-        if manifest.get("archive") != INDEX_ARCHIVE or manifest.get("sha256") != archive_sha:
-            raise OwnershipError(f"{manifest_name} does not describe the archive {INDEX_PROVENANCE} names")
+        if manifest.get("archive") != archive or manifest.get("sha256") != archive_sha:
+            raise OwnershipError(f"{manifest_name} does not describe the archive {provenance_name} names")
         parts = manifest.get("parts")
         if not isinstance(parts, list) or not parts:
             raise OwnershipError(f"{manifest_name} lists no parts")
         owned.add(manifest_name)
         for part in parts:
             name = part.get("name") if isinstance(part, dict) else None
-            if not isinstance(name, str) or not re.fullmatch(re.escape(INDEX_ARCHIVE) + r"\.part-[0-9]{3,}", name) or name in owned:
+            if not isinstance(name, str) or not re.fullmatch(re.escape(archive) + r"\.part-[0-9]{3,}", name) or name in owned:
                 raise OwnershipError(f"{manifest_name} lists an invalid or repeated part {name!r}")
             if type(part.get("size")) is not int or not SHA64.fullmatch(str(part.get("sha256"))):
                 raise OwnershipError(f"{manifest_name} part {name} has no size/sha256")
             expect_remote(remote, name, part["size"], part["sha256"], "index")
             owned.add(name)
     if "sourceCatalogAsset" in provenance:
-        if provenance["sourceCatalogAsset"] != INDEX_SOURCE_CATALOG or not SHA64.fullmatch(str(provenance["sourceCatalogSha256"])):
-            raise OwnershipError(f"{INDEX_PROVENANCE} names an unexpected source catalog")
-        expect_remote(remote, INDEX_SOURCE_CATALOG, None, provenance["sourceCatalogSha256"], "index")
-        owned.add(INDEX_SOURCE_CATALOG)
+        if provenance["sourceCatalogAsset"] != catalog or not SHA64.fullmatch(str(provenance["sourceCatalogSha256"])):
+            raise OwnershipError(f"{provenance_name} names an unexpected source catalog")
+        expect_remote(remote, catalog, None, provenance["sourceCatalogSha256"], "index")
+        owned.add(catalog)
     return owned
 
 
