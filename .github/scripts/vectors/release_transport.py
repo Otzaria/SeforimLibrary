@@ -76,10 +76,13 @@ class GitHub:
         try:
             raw = self.call(["api", f"repos/{self.repo}/releases/tags/{quote(tag, safe='')}"])
         except RuntimeError as error:
-            if "404" in str(error) or "release not found" in str(error).lower():
+            if "404" not in str(error) and "release not found" not in str(error).lower():
+                raise
+            value = self.draft(tag)
+            if value is None:
                 return None
-            raise
-        value = json.loads(raw)
+        else:
+            value = json.loads(raw)
         if "id" in value:
             if type(value["id"]) is not int or value["id"] <= 0:
                 raise ValueError("release has an invalid id")
@@ -96,6 +99,26 @@ class GitHub:
             value["assets"] = assets
             value["_assets_complete"] = True
         return value
+
+    def draft(self, tag):
+        """The draft release that carries tag, or None.
+
+        releases/tags/<tag> answers 404 for a draft: its tag does not exist until it is
+        published. publish() creates the draft and then reads it back, so it is looked up in
+        the release list, which shows drafts to a token that can push (as gh itself does).
+        """
+        found, page = [], 1
+        while True:
+            part = json.loads(self.call(["api", f"repos/{self.repo}/releases?per_page=100&page={page}"]))
+            if not isinstance(part, list):
+                raise ValueError("invalid paginated release response")
+            found += [item for item in part if item.get("draft") is True and item.get("tag_name") == tag]
+            if len(part) < 100:
+                break
+            page += 1
+        if len(found) > 1:
+            raise ValueError(f"{len(found)} draft releases carry the tag {tag}; preserve them for review")
+        return found[0] if found else None
 
     def digest(self, tag, asset):
         digest = asset.get("digest") or ""

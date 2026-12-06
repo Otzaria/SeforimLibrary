@@ -4,6 +4,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ledger_backup as lb
 import release_transport as rt
+from urllib.parse import unquote
 
 
 class FakeGitHub(rt.GitHub):
@@ -73,6 +75,37 @@ class FakeGitHub(rt.GitHub):
         if failure in ("timeout_after", "mismatch_after", "partial_timeout"):
             raise RuntimeError("transfer timed out")
         return ""
+
+
+class ApiGitHub(FakeGitHub):
+    """FakeGitHub read through the real GitHub.release, over a REST API that hides drafts
+    from releases/tags/<tag> as GitHub does."""
+
+    release = rt.GitHub.release
+    draft = rt.GitHub.draft
+
+    def call(self, args, retry=True):
+        if args[0] != "api":
+            return super().call(args, retry)
+        self.actions.append(list(args))
+        path = args[1].split("?")[0]
+        prefix = f"repos/{self.repo}/releases"
+        if path.startswith(prefix + "/tags/"):
+            info = self.releases.get(unquote(path[len(prefix + "/tags/"):]))
+            if info is None or info["draft"]:
+                raise RuntimeError("HTTP 404: Not Found")
+            return json.dumps({k: v for k, v in info.items() if k != "_assets_complete"})
+        if path == prefix:
+            page = int(re.search(r"[?&]page=(\d+)", args[1]).group(1))
+            listed = [{"tag_name": tag, **{k: v for k, v in info.items() if k != "_assets_complete"}}
+                      for tag, info in self.releases.items()] + self.extra
+            return json.dumps(listed[(page - 1) * 100:page * 100])
+        if path.startswith(prefix + "/") and path.endswith("/assets"):
+            number = int(path.split("/")[-2])
+            info = next(i for i in self.releases.values() if i["id"] == number)
+            page = int(re.search(r"[?&]page=(\d+)", args[1]).group(1))
+            return json.dumps(info["assets"][(page - 1) * 100:page * 100])
+        raise AssertionError(args)
 
 
 class TransportFixture(unittest.TestCase):
@@ -439,6 +472,45 @@ class GitHubContracts(unittest.TestCase):
         self.assertTrue(result["_assets_complete"])
         self.assertIn("family%2Fv41", call.call_args_list[0].args[0][1])
         self.assertIn("page=2", call.call_args_list[-1].args[0][1])
+
+
+class DraftLookup(TransportFixture):
+    def setUp(self):
+        super().setUp()
+        self.client = ApiGitHub()
+        self.client.extra = []
+
+    def test_publish_reads_back_the_draft_it_created(self):
+        # Run 47682720321: the draft was created and releases/tags/<tag> answered 404.
+        result = self.publish()
+        self.assertTrue(result["published"])
+        self.assertFalse(self.client.releases["vectors-v41"]["draft"])
+        self.assertEqual(len(self.client.releases["vectors-v41"]["assets"]), 3)
+        self.assertEqual([a[1] for a in self.mutations()], ["create", "upload", "upload", "upload", "edit"])
+
+    def test_a_staged_draft_is_found_and_resumed_without_a_second_create(self):
+        self.publish(stage_only=True)
+        self.publish()
+        self.assertEqual([a[1] for a in self.mutations()].count("create"), 1)
+        self.assertFalse(self.client.releases["vectors-v41"]["draft"])
+
+    def test_draft_lookup_pages_and_ignores_published_and_other_tags(self):
+        self.client.extra = [{"tag_name": f"other-{i}", "id": 1000 + i, "draft": True} for i in range(150)]
+        self.client.extra.append({"tag_name": "vectors-v41", "id": 5000, "draft": False})
+        self.client.seed("vectors-v41", draft=True)
+        info = self.client.release("vectors-v41")
+        self.assertTrue(info["draft"])
+        self.assertTrue(info["_assets_complete"])
+        self.assertTrue(any("page=2" in a[1] for a in self.client.actions if a[1].startswith("repos/")))
+
+    def test_two_drafts_with_one_tag_are_refused(self):
+        self.client.seed("vectors-v41", draft=True)
+        self.client.extra = [{"tag_name": "vectors-v41", "id": 99, "draft": True}]
+        with self.assertRaisesRegex(ValueError, "2 draft releases carry the tag"):
+            self.client.release("vectors-v41")
+
+    def test_missing_release_is_none(self):
+        self.assertIsNone(self.client.release("vectors-v41"))
 
 
 if __name__ == "__main__":
