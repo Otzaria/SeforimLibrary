@@ -27,6 +27,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=pins.env
 . "$HERE/pins.env"
+FAMILY_CONFIGS=${OTZARIA_RELEASED_FAMILY_CONFIGS:-$FAMILY_CONFIGS}
 STATE=/home/runner/otzaria-vectors
 SEED=""
 while [ $# -gt 0 ]; do
@@ -105,10 +106,12 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
   for binary in "${binaries[@]}"; do mv "$STATE/bin/$binary.next" "$STATE/bin/$binary"; done
   if [ "$name" = otzaria-semantic-search ]; then
     rm -rf "$STATE/bin/families" "$STATE/bin/family-model.json" "$STATE/bin/chunking.json"
-    for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-}; do
+    for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
       config=${family%%:*}
       mkdir -p "$STATE/bin/families/${config##*/}"
-      cp "$STATE/build/sidecar/$config/model.json" "$STATE/build/sidecar/$config/chunking.json" "$STATE/bin/families/${config##*/}/"
+      local source="$STATE/build/sidecar/$config"
+      [ ! -d "$HERE/$config" ] || source="$HERE/$config"
+      cp "$source/model.json" "$source/chunking.json" "$STATE/bin/families/${config##*/}/"
     done
   fi
   for binary in "${binaries[@]}"; do
@@ -137,7 +140,7 @@ cache_limit=${VECTORS_COMPILER_CACHE_GIB:-8}
 if [ "$(du -sk "$STATE/compiler-cache" | cut -f1)" -gt "$((cache_limit * 1024 * 1024))" ]; then
   rm -rf "$STATE/compiler-cache"
 fi
-for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-}; do
+for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
   config=${family%%:*}
   [ -f "$STATE/bin/families/${config##*/}/chunking.json" ] \
     || { echo "bin/families/${config##*/}/chunking.json missing: rebuild the sidecar CLI (remove bin/otzaria-semantic-search.rev)" >&2; exit 1; }

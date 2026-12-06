@@ -1,9 +1,16 @@
 name: Index build drift check
 
-# Weekly: the index build replays build_linux of Otzaria/otzaria dev and refuses
-# any drift it cannot vouch for (extract_app_build_steps.py). Running that same
-# check days before Thursday's release finds the drift while there is time to fix it.
-# A failure opens (or comments on) an issue; the next clean run closes it.
+# Weekly: the index build replays build_linux of the Otzaria/otzaria revision it builds and
+# refuses any drift it cannot vouch for (extract_app_build_steps.py), with the Flutter recipe
+# that revision's workflow names. Running that same check days before Thursday's release finds
+# the drift while there is time to fix it.
+#
+#   released  the application release users get (releases/latest), which every library release
+#             is indexed for: drift here fails the next library index build. Blocking.
+#   dev       what the next application release is built from, and what its release run will
+#             ask the index build for: an early warning, which never fails this workflow.
+#
+# Each opens (or comments on) its own issue on failure; the next clean run closes it.
 
 on:
   schedule:
@@ -21,11 +28,24 @@ concurrency:
 
 jobs:
   check:
+    name: build_linux of the ${{ matrix.target }} application
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: released
+            blocking: true
+            issue: 'Index build: the application build_linux drifted'
+          - target: dev
+            blocking: false
+            issue: 'Index build (early warning): dev build_linux drifted'
+    continue-on-error: ${{ !matrix.blocking }}
     env:
       GH_TOKEN: ${{ github.token }}
-      ISSUE_TITLE: 'Index build: the application build_linux drifted'
+      TARGET: ${{ matrix.target }}
+      ISSUE_TITLE: ${{ matrix.issue }}
 
     steps:
       - name: Checkout SeforimLibrary
@@ -33,32 +53,54 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check build_linux of Otzaria/otzaria dev
+      - name: Check build_linux of the application revision
         id: check
         run: |
           set -euo pipefail
-          sha="$(gh api repos/Otzaria/otzaria/commits/dev --jq .sha)"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          gh api "repos/Otzaria/otzaria/contents/.github/workflows/build-and-announce.yml?ref=$sha" \
-            -H 'Accept: application/vnd.github.raw' > "$RUNNER_TEMP/build-and-announce.yml"
-
-          # The pins the index build checks the application against, from its own env.
-          python3 - > "$RUNNER_TEMP/pins.env" <<'PY'
-          import yaml
-          env = yaml.safe_load(open(".github/workflows/build-library-index.yml"))["jobs"]["index"]["env"]
-          for key in ("FLUTTER_VERSION", "WPE_VERSION", "WPE_SHA256_X86_64", "WPE_SHA256_AARCH64"):
-              print(f"{key}={env[key]}")
-          PY
-          set -a; . "$RUNNER_TEMP/pins.env"; set +a
+          if [ "$TARGET" = released ]; then
+            # As build-library-index.yml resolves it: the release's build commit
+            # (target_commitish) when it names one, else the commit its tag names.
+            gh api repos/Otzaria/otzaria/releases/latest > "$RUNNER_TEMP/release.json"
+            tag="$(jq -r .tag_name "$RUNNER_TEMP/release.json")"
+            sha="$(jq -r .target_commitish "$RUNNER_TEMP/release.json")"
+            if ! printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$'; then
+              sha="$(gh api "repos/Otzaria/otzaria/commits/$(jq -rn --arg s "$tag" '$s | @uri')" --jq .sha)"
+            fi
+            label="the released application $tag"
+          else
+            sha="$(gh api repos/Otzaria/otzaria/commits/dev --jq .sha)"
+            label="dev"
+          fi
+          {
+            echo "sha=$sha"
+            echo "label=$label"
+          } >> "$GITHUB_OUTPUT"
+          # Every application file any recipe reads, at its path in the application tree;
+          # a file that is gone is left out, and the extractor reports it if the recipe needs it.
+          app="$RUNNER_TEMP/app"
+          python3 .github/scripts/extract_app_build_steps.py --inputs | while IFS= read -r path; do
+            mkdir -p "$app/$(dirname "$path")"
+            gh api "repos/Otzaria/otzaria/contents/$path?ref=$sha" \
+              -H 'Accept: application/vnd.github.raw' > "$app/$path" || rm -f "$app/$path"
+          done
 
           : > "$RUNNER_TEMP/errors.txt"
+          # The pins of the recipe the revision names, as the index build builds its image from them.
+          if ! python3 .github/scripts/extract_app_build_steps.py --recipe \
+              "$app/.github/workflows/build-and-announce.yml" > "$RUNNER_TEMP/pins.env" 2>> "$RUNNER_TEMP/errors.txt"; then
+            cat "$RUNNER_TEMP/errors.txt"
+            exit 1
+          fi
+          set -a; . "$RUNNER_TEMP/pins.env"; set +a
+          echo "$label @ ${sha:0:12}: recipe $RECIPE, Flutter $FLUTTER_VERSION"
+
           for arch in x86_64 aarch64; do
             case "$arch" in
               x86_64) WPE_SHA256="$WPE_SHA256_X86_64" ;;
               aarch64) WPE_SHA256="$WPE_SHA256_AARCH64" ;;
             esac
             if ! WPE_SHA256="$WPE_SHA256" python3 .github/scripts/extract_app_build_steps.py \
-                "$RUNNER_TEMP/build-and-announce.yml" "$RUNNER_TEMP/steps-$arch" "$arch" \
+                "$app/.github/workflows/build-and-announce.yml" "$RUNNER_TEMP/steps-$arch" "$arch" \
                 2>> "$RUNNER_TEMP/errors.txt"; then
               echo "$arch: drifted"
             fi
@@ -67,23 +109,28 @@ jobs:
             cat "$RUNNER_TEMP/errors.txt"
             exit 1
           fi
-          echo "build_linux of Otzaria/otzaria@$sha is still what the index build replays."
+          echo "build_linux of Otzaria/otzaria@$sha ($label) is still what the index build replays."
 
       - name: Open or update the drift issue
         if: failure() && steps.check.outputs.sha != ''
         env:
           SHA: ${{ steps.check.outputs.sha }}
+          LABEL: ${{ steps.check.outputs.label }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
           {
-            echo "The next library index build will fail: build_linux of Otzaria/otzaria@\`${SHA:0:12}\` no longer passes \`.github/scripts/extract_app_build_steps.py\`."
+            if [ "$TARGET" = released ]; then
+              echo "The next library index build will fail: build_linux of $LABEL (Otzaria/otzaria@\`${SHA:0:12}\`) no longer passes \`.github/scripts/extract_app_build_steps.py\`."
+            else
+              echo "Early warning: build_linux of $LABEL (Otzaria/otzaria@\`${SHA:0:12}\`) no longer passes \`.github/scripts/extract_app_build_steps.py\`. The released application still builds; the next application release, built from dev, will not get its index until this is fixed."
+            fi
             echo
             echo '```'
             sed 's/^::error:://' "$RUNNER_TEMP/errors.txt"
             echo '```'
             echo
-            echo "Fix the extractor's pins (\`--fingerprints\` prints the new run fingerprints) before Thursday's release. Run: $RUN_URL"
+            echo "Fix the extractor's pins or its \`RECIPES\` (\`--fingerprints\` prints the new run fingerprints) before Thursday's release. Run: $RUN_URL"
           } > "$RUNNER_TEMP/body.md"
           number="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" \
             --json number,title --jq "map(select(.title == \"$ISSUE_TITLE\"))[0].number // empty")"
@@ -97,11 +144,12 @@ jobs:
         if: success()
         env:
           SHA: ${{ steps.check.outputs.sha }}
+          LABEL: ${{ steps.check.outputs.label }}
         run: |
           set -euo pipefail
           number="$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "\"$ISSUE_TITLE\" in:title" \
             --json number,title --jq "map(select(.title == \"$ISSUE_TITLE\"))[0].number // empty")"
           if [ -n "$number" ]; then
             gh issue close "$number" -R "$GITHUB_REPOSITORY" \
-              --comment "build_linux of Otzaria/otzaria@\`${SHA:0:12}\` passes again."
+              --comment "build_linux of $LABEL (Otzaria/otzaria@\`${SHA:0:12}\`) passes again."
           fi

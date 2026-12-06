@@ -164,7 +164,11 @@ def fetch_package(cache: Path, checksum: str, graph: str, repo: str = DEFAULT_RE
         token = os.environ.get(token_env) or None
         for f in files:
             remote = remote_graph if f == graph and remote_graph else f
-            url = f"{hub.rstrip('/')}/{repo}/resolve/{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(remote)}"
+            if repo.startswith("github:"):
+                url = f"https://github.com/{repo[7:]}/releases/download/{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(remote)}"
+                token = None
+            else:
+                url = f"{hub.rstrip('/')}/{repo}/resolve/{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(remote)}"
             if log:
                 log(f"fetching {url}" + (" (authenticated)" if token else " (anonymous)"))
             _download(url, root / f, token)

@@ -3413,3 +3413,22 @@ jobs:
           else
             echo "manifest: unchanged at $(git rev-parse --short HEAD) — nothing to commit"
           fi
+
+  dispatch-library-index:
+    name: Dispatch the released library index and vectors
+    needs: [build-and-release, reuse-result, refresh-release-manifest]
+    if: >-
+      !cancelled() &&
+      (needs.build-and-release.result == 'success' || needs.reuse-result.result == 'success') &&
+      needs.refresh-release-manifest.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Dispatch independently of the release event
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          timeout 120 gh workflow run build-library-index.yml --repo "$GITHUB_REPOSITORY" --ref otzaria

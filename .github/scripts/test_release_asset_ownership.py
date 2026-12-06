@@ -70,8 +70,9 @@ class Release:
     def get(self, name):
         return next(item for item in self.assets if item["name"] == name)
 
-    def attach_index(self, split=True, catalog=False, tag=TAG, db_sha=None, archive_sha=None):
-        archive = b"index-archive" * 80
+    def attach_index(self, split=True, catalog=False, tag=TAG, db_sha=None, archive_sha=None,
+                     stem="otzaria-library-index", extra=None):
+        archive = b"index-archive" * 80 + stem.encode()
         archive_sha = archive_sha or sha(archive)
         provenance = {
             "schemaVersion": 1, "libraryReleaseTag": tag,
@@ -84,23 +85,25 @@ class Release:
             "builtBy": {"repository": "Otzaria/SeforimLibrary", "runId": "1"},
             "builtAt": "2026-11-26T20:13:22Z",
         }
+        provenance.update(extra or {})
+        provenance["indexArchive"] = f"{stem}.tar.zst"
         if catalog:
             catalog_bytes = b'{"catalog":1}'
-            provenance.update(sourceCatalogAsset="otzaria-library-index.source-catalog.json",
+            provenance.update(sourceCatalogAsset=f"{stem}.source-catalog.json",
                               sourceCatalogSha256=sha(catalog_bytes), sourceCatalogPatchset="p")
-            self.add("otzaria-library-index.source-catalog.json", catalog_bytes)
-        self.add("otzaria-library-index.provenance.json", json.dumps(provenance, indent=2).encode())
+            self.add(f"{stem}.source-catalog.json", catalog_bytes)
+        self.add(f"{stem}.provenance.json", json.dumps(provenance, indent=2).encode())
         if split:
             parts = [archive[:600], archive[600:]]
-            manifest = {"schemaVersion": 1, "archive": "otzaria-library-index.tar.zst",
+            manifest = {"schemaVersion": 1, "archive": f"{stem}.tar.zst",
                         "size": len(archive), "sha256": archive_sha, "parts": []}
             for index, part in enumerate(parts):
-                name = f"otzaria-library-index.tar.zst.part-{index:03d}"
+                name = f"{stem}.tar.zst.part-{index:03d}"
                 manifest["parts"].append({"name": name, "size": len(part), "sha256": sha(part)})
                 self.add(name, part)
-            self.add("otzaria-library-index.tar.zst.manifest.json", json.dumps(manifest).encode())
+            self.add(f"{stem}.tar.zst.manifest.json", json.dumps(manifest).encode())
         else:
-            self.add("otzaria-library-index.tar.zst", archive)
+            self.add(f"{stem}.tar.zst", archive)
 
 
 class AssetOwnershipTest(unittest.TestCase):
@@ -237,15 +240,47 @@ class AssetOwnershipTest(unittest.TestCase):
         release.add("otzaria-library-index.source-catalog.json", b"{}")
         self.assert_refused(release, "assets no contract owns: otzaria-library-index.source-catalog.json")
 
+    ADDED = {"indexFormat": "otzaria-search-index", "indexSchemaVersion": 12, "minReadableSchemaVersion": 10,
+             "lineTextVersion": 4, "semanticModels": {}, "channel": "candidate"}
+
+    def test_a_candidate_slot_is_owned_by_its_own_provenance(self):
+        release = Release()
+        release.attach_index(extra=dict(self.ADDED, channel="released", promotedBy={"runId": "1"}), catalog=True)
+        release.attach_index(stem="otzaria-library-index-s12", extra=self.ADDED, catalog=True)
+        release.attach_index(stem="otzaria-library-index-s13", extra=self.ADDED, split=False)
+        result = self.run_verifier(release)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_candidate_slot_is_held_to_its_own_names(self):
+        release = Release()
+        release.attach_index(stem="otzaria-library-index-s12", extra=self.ADDED)
+        prov = release.get("otzaria-library-index-s12.provenance.json")
+        data = json.loads(release.blobs[prov["id"]])
+        data["indexArchive"] = "otzaria-library-index.tar.zst"
+        release.blobs[prov["id"]] = json.dumps(data).encode()
+        prov["digest"] = "sha256:" + sha(release.blobs[prov["id"]])
+        prov["size"] = len(release.blobs[prov["id"]])
+        self.assert_refused(release, "field indexArchive")
+        release = Release()
+        release.attach_index(stem="otzaria-library-index-s12", extra=dict(self.ADDED, unknownField=1))
+        self.assert_refused(release, "has an unknown key set")
+        release = Release()
+        release.attach_index()
+        release.add("otzaria-library-index-s12.tar.zst", b"stray")
+        self.assert_refused(release, "assets no contract owns: otzaria-library-index-s12.tar.zst")
+
     def test_the_contract_mirrors_the_index_workflow_names(self):
         index = INDEX_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("INDEX_ARCHIVE: otzaria-library-index.tar.zst\n", index)
-        self.assertIn("PROVENANCE_ASSET: otzaria-library-index.provenance.json\n", index)
+        self.assertIn("released) STEM=otzaria-library-index ;;", index)
+        self.assertIn('candidate) STEM="otzaria-library-index-s$SCHEMA" ;;', index)
+        self.assertIn('echo "INDEX_ARCHIVE=$STEM.tar.zst"', index)
+        self.assertIn('echo "PROVENANCE_ASSET=$STEM.provenance.json"', index)
         verifier = SCRIPT.read_text(encoding="utf-8")
         for key in ("libraryReleaseTag", "seforimDbZstSha256", "indexArchive", "indexArchiveSha256",
                     "indexUncompressedBytes", "catalogueBooks", "indexSegments", "talmudBavliSha256",
                     "talmudVolumesDigest", "talmudVolumes", "includesPdfBooks", "searchEngineVersion",
-                    "otzaria", "builtBy", "builtAt"):
+                    "otzaria", "builtBy", "builtAt", "indexFormat", "indexSchemaVersion",
+                    "minReadableSchemaVersion", "lineTextVersion", "semanticModels", "channel"):
             self.assertIn(f"--arg {key} " if f"--arg {key} " in index else f"{key}:", index)
             self.assertIn(f'"{key}"', verifier)
         workflow = WORKFLOW.read_text(encoding="utf-8")

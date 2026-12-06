@@ -1,12 +1,12 @@
 diff --git a/rust/Cargo.lock b/rust/Cargo.lock
-index 38ef6ff..fbbe190 100644
+index ea0c123..c727cc6 100644
 --- a/rust/Cargo.lock
 +++ b/rust/Cargo.lock
 @@ -1433,7 +1433,6 @@ dependencies = [
  [[package]]
  name = "otzaria-semantic-search"
  version = "0.1.0"
--source = "git+https://github.com/Otzaria/otzaria-semantic-search?rev=3af594287f0dba1e858ac40937ea10615f923bba#3af594287f0dba1e858ac40937ea10615f923bba"
+-source = "git+https://github.com/Otzaria/otzaria-semantic-search?rev=343bdde659bec902bc81b11c4fa1647c2c1e401d#343bdde659bec902bc81b11c4fa1647c2c1e401d"
  dependencies = [
   "crc32fast",
   "libloading",
@@ -818,10 +818,10 @@ index c1098e4..d1248db 100644
 +    }
  }
 diff --git a/rust/src/lib.rs b/rust/src/lib.rs
-index a2dbac6..389d023 100644
+index f9d7250..f49b8a2 100644
 --- a/rust/src/lib.rs
 +++ b/rust/src/lib.rs
-@@ -90,6 +90,8 @@ pub mod semantic_corpus;
+@@ -96,6 +96,8 @@ pub mod semantic_corpus;
  // crate root for the reason `semantic_corpus` is.
  #[cfg(feature = "semantic-integration")]
  pub mod semantic_plan;
@@ -2625,7 +2625,7 @@ index 0000000..4c911f5
 +    }
 +}
 diff --git a/rust/tests/export_semantic_plan.rs b/rust/tests/export_semantic_plan.rs
-index eb376b6..bb74b75 100644
+index ac8a7ce..17099d3 100644
 --- a/rust/tests/export_semantic_plan.rs
 +++ b/rust/tests/export_semantic_plan.rs
 @@ -84,6 +84,14 @@ fn model() -> ModelIdentity {
@@ -2643,7 +2643,7 @@ index eb376b6..bb74b75 100644
      let index = dir.join("index");
      std::fs::create_dir_all(&index).unwrap();
      if without_column {
-@@ -110,7 +118,7 @@ fn library(dir: &Path, without_column: bool) -> PathBuf {
+@@ -114,7 +122,7 @@ fn library(dir: &Path, without_column: bool) -> PathBuf {
      }
      let mut engine = SearchEngine::new(index.to_str().unwrap());
      let mut places = Vec::new();
@@ -2652,7 +2652,7 @@ index eb376b6..bb74b75 100644
          places.push(BookOrderEntry {
              file_path: path.to_string(),
              catalogue_order: order,
-@@ -170,6 +178,374 @@ fn bytes(dir: &Path, name: &str) -> Vec<u8> {
+@@ -174,6 +182,374 @@ fn bytes(dir: &Path, name: &str) -> Vec<u8> {
      std::fs::read(dir.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"))
  }
  
@@ -3028,7 +3028,7 @@ index eb376b6..bb74b75 100644
  /// index; an index without the column plans to the same files, keyed from its text.
  #[test]
 diff --git a/rust/tests/validate_semantic_vectors.rs b/rust/tests/validate_semantic_vectors.rs
-index d58b291..7b1d2e3 100644
+index fe02ffc..e1db78d 100644
 --- a/rust/tests/validate_semantic_vectors.rs
 +++ b/rust/tests/validate_semantic_vectors.rs
 @@ -422,6 +422,186 @@ fn gate<'r>(report: &'r Value, gate: &str) -> (&'r str, &'r Value) {
