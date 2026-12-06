@@ -2146,42 +2146,23 @@ jobs:
             --no-daemon --stacktrace
           rm -rf "$REUSE_DIR"
 
-      # ─── Align generation ids with the previous release ───────────────────
-      # `generation` ids are rowids in first-appearance order of
-      # ForDB/book_info.csv, not build_state allocations, so a new generation
-      # renumbers the ones after it and every patch-fan anchor then fails on a
-      # secondary UNIQUE collision (run 47563770338: "גאונים" took id 5 from
-      # "תורה שבכתב"). Rewrite them against the newest prefetched anchor
-      # before the DB is compacted, checked and published. Control plane on
-      # purpose: the generator is pinned to source_commit for the whole saga.
+      # The allocator seed fixes the lineage; prefetch availability cannot choose it.
+      # Retired generation ids live in schema_meta and travel through normal patches.
       - name: Align generation ids with the previous release
         if: steps.resume.outputs.resume != 'true'
+        env:
+          HAS_PREV: ${{ steps.discover.outputs.has_prev }}
         run: |
           set -euo pipefail
-          ANCHORS="$RUNNER_TEMP/patch-fan-anchors.tsv"
-          if [ ! -s "$ANCHORS" ]; then
-            echo "no patch-fan anchors — no previous release to align against"
-            exit 0
+          if [ "$HAS_PREV" = true ]; then
+            : "${ALLOCATOR_SEED_TAG:?verified allocator seed tag is required}"
+          elif [ "$HAS_PREV" != false ]; then
+            echo "::error::missing prior-release discovery result"; exit 1
           fi
-          ANCHOR_DIR="$RUNNER_TEMP/generation-anchor"
-          rm -rf "$ANCHOR_DIR"
-          mkdir -p "$ANCHOR_DIR"
-          trap 'rm -rf "$ANCHOR_DIR"' EXIT
-          # The prefetch started before "Generate Seforim Database"; a slow one
-          # still gets 20 minutes to land.
-          deadline=$((SECONDS + 1200))
-          for TAG in $(awk -F'\t' '$1 == "ANCHOR" { print $4 }' "$ANCHORS"); do
-            while [ ! -f "prefetch/$TAG/.done" ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 15; done
-            verdict=$(head -n1 "prefetch/$TAG/.done" 2>/dev/null || echo missing)
-            if [ "$verdict" = ok ] && [ -s "prefetch/$TAG/seforim.db.zst" ]; then
-              unzstd -q -c "prefetch/$TAG/seforim.db.zst" > "$ANCHOR_DIR/seforim.db"
-              python3 .pipeline-control/.github/scripts/align_generation_ids.py \
-                --db build/seforim.db --anchor "$ANCHOR_DIR/seforim.db" --anchor-label "$TAG"
-              exit 0
-            fi
-            echo "anchor $TAG: prefetch verdict '$verdict' — trying the next anchor"
-          done
-          echo "::warning::no prefetched anchor DB — generation ids stay as generated; an anchor with other ids will fail the patch fan"
+          python3 .pipeline-control/.github/scripts/align_generation_ids.py \
+            --db build/seforim.db --seed-tag "${ALLOCATOR_SEED_TAG:-}" \
+            --repo "$GITHUB_REPOSITORY" --anchors "$RUNNER_TEMP/patch-fan-anchors.tsv" \
+            --prefetch-dir prefetch --work-dir "$RUNNER_TEMP"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist
