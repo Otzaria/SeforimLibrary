@@ -134,7 +134,11 @@ class Workflow(unittest.TestCase):
         self.assertEqual(on["workflow_run"]["workflows"], [self.index["name"]])
         self.assertEqual(on["workflow_run"]["types"], ["completed"])
         inputs = on["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume"})
+        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "retrieval_pilot"})
+        self.assertEqual(inputs["retrieval_pilot"]["options"], ["auto", "false"])
+        self.assertEqual(inputs["retrieval_pilot"]["default"], "auto")
+        # A run after the index workflow has no inputs: the pilot stays automatic.
+        self.assertEqual(self.job["env"]["VECTORS_RETRIEVAL_PILOT"], "${{ inputs.retrieval_pilot || 'auto' }}")
         self.assertTrue(inputs["release_tag"]["required"])
         self.assertEqual(inputs["mode"]["options"], ["dry-run", "auto", "base"])
         self.assertEqual(inputs["mode"]["default"], "dry-run")

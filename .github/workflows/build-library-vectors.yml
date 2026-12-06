@@ -60,6 +60,14 @@ on:
         type: boolean
         required: false
         default: false
+      retrieval_pilot:
+        description: 'auto: the bounded G6 pilot before embedding an unqualified profile; false: skip it (full G3/G4/G6 still decide), when the first committed shard cannot form a pilot sample'
+        type: choice
+        required: false
+        default: auto
+        options:
+          - auto
+          - 'false'
 
 permissions:
   contents: write
@@ -206,6 +214,8 @@ jobs:
       MODE: ${{ needs.gate.outputs.mode }}
       FAMILY: ${{ inputs.family }}
       RESUME: ${{ inputs.resume }}
+      # PERFORMANCE.md: false is the explicit operational opt-out; the full gates still run.
+      VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
