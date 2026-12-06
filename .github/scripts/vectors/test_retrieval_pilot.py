@@ -35,6 +35,12 @@ if args[0]=='warehouse-add':
     assert Path(os.environ['TMPDIR'])==Path(flag('--warehouse')).parent
     shard=Path(flag('--shards')); manifest=read(shard/'shard-manifest.json')
     assert manifest['records']<=1024
+    if '--plan' in args:
+        # As the sidecar does: given a plan, the shards must cover all of its embed.jsonl.
+        held=read(Path(flag('--plan'))/'embed-manifest.json')['records']
+        if manifest['skip']!=0 or manifest['records']!=held:
+            print(f"The shards were refused: the shards cover {manifest['records']} record(s) and the plan holds {held}")
+            raise SystemExit(1)
     assert (shard/'keys.bin').stat().st_size==manifest['records']*32
     assert (shard/'vectors.f32').stat().st_size==manifest['records']*manifest['dim']*4
     write(Path(flag('--warehouse'))/'warehouse.json',{'records':manifest['records']})
@@ -177,6 +183,18 @@ class PilotContracts(unittest.TestCase):
         self.assertEqual((attempt / "sample-shard/vectors.f32").read_bytes(), before["vectors.f32"][0][:50 * 256 * 4])
         self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.shard.iterdir()})
         self.assertEqual([c[0] for c in self.calls()], ["warehouse-add", "assemble", "--index"])
+
+    def test_first_committed_shard_of_a_larger_plan_is_imported(self):
+        # Production: the pilot runs on the first committed shard, a prefix of a far larger
+        # embed.jsonl (run 47672654692: 1,024 of 133,864). Given that plan, warehouse-add refuses it.
+        import shutil
+        shutil.rmtree(self.shard)
+        self.write_shard(take=48)
+        result = self.run_pilot()
+        self.assertEqual(result["counts"]["keys"], 48)
+        add = self.calls()[0]
+        self.assertEqual(add[0], "warehouse-add")
+        self.assertNotIn("--plan", add)
 
     def test_matching_content_receipt_reuses_without_tool_calls(self):
         first = self.run_pilot()

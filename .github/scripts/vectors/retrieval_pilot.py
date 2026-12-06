@@ -383,8 +383,11 @@ def run(config_path: Path, committed_shard_path: Path):
     counts = subset_plan(paths["plan"], limited_plan, manifest, books, embed, digests)
     warehouse, release = attempt / "warehouse", attempt / "release"
     cli, timeout = paths["sidecar"], config["timeout_seconds"]
+    # An import, without --plan: given a plan, warehouse-add refuses shards that do not cover all of
+    # its embed.jsonl, and the sample covers its first max_keys records only. Each sampled key was
+    # checked against its plan position above, by verify_shard.
     command([cli, "warehouse-add", "--create", "--warehouse", warehouse, "--model", paths["model_identity"],
-             "--passage-quantization", embed["passage_package"]["quantization"], "--plan", paths["plan"],
+             "--passage-quantization", embed["passage_package"]["quantization"],
              "--shards", sampled], attempt / "warehouse.log", timeout)
     rotation = paths.get("rotation")
     if config["codec"] == "rot192-i8i4" and rotation is None:
