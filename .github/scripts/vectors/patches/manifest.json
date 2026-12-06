@@ -3,14 +3,14 @@
     "plugin": {
       "patch": "plugin.patch",
       "repository": "Otzaria/otzaria_search_engine",
-      "revision": "ca822eb93da4e989d702079bcde0a3d3bc41390f",
-      "sha256": "d19b520c83b647e618dfa660307a70e68b546f64b04e631d7f6047e7485f1e7d"
+      "revision": "ee0555d14522fdf836cfd0aed52368aea6f6955c",
+      "sha256": "b426d57e05ca3d2cdc183163129b0ea384012feb2bb5e6cb8f3a887ab848fe9f"
     },
     "sidecar": {
       "patch": "sidecar.patch",
       "repository": "Otzaria/otzaria-semantic-search",
-      "revision": "3af594287f0dba1e858ac40937ea10615f923bba",
-      "sha256": "b0498daf549d0660de2bd3cbdea926365640f3c8ca66788b3195d0b2ef2b5991"
+      "revision": "e8b1af65b1d688a3a98787e3634e21f3807c0b9d",
+      "sha256": "783911715e1a41e1daec431eef0f143d1d2162762ada95499d55ea0737c14e29"
     }
   },
   "format": "otzaria-vector-dependencies-v1"

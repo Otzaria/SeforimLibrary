@@ -6,12 +6,12 @@ The upstream pins remain in [pins.env](../pins.env). [manifest.json](manifest.js
 
 | Dependency | Exact upstream base | Patch |
 | --- | --- | --- |
-| [Otzaria/otzaria-semantic-search](https://github.com/Otzaria/otzaria-semantic-search) | `3af594287f0dba1e858ac40937ea10615f923bba` | [sidecar.patch](sidecar.patch) |
-| [Otzaria/otzaria_search_engine](https://github.com/Otzaria/otzaria_search_engine) | `ca822eb93da4e989d702079bcde0a3d3bc41390f` | [plugin.patch](plugin.patch) |
+| [Otzaria/otzaria-semantic-search](https://github.com/Otzaria/otzaria-semantic-search) | `e8b1af65b1d688a3a98787e3634e21f3807c0b9d` | [sidecar.patch](sidecar.patch) |
+| [Otzaria/otzaria_search_engine](https://github.com/Otzaria/otzaria_search_engine) | `ee0555d14522fdf836cfd0aed52368aea6f6955c` | [plugin.patch](plugin.patch) |
 
 ## Scope and attribution
 
-The sidecar patch incorporates the source and benchmark implementation from upstream [PR #36, `scan_many`](https://github.com/Otzaria/otzaria-semantic-search/pull/36), merged as [`fff4b0ae7cf3e044a5d26312e89f36e09ed93cc0`](https://github.com/Otzaria/otzaria-semantic-search/commit/fff4b0ae7cf3e044a5d26312e89f36e09ed93cc0), with PR head `16789bdd7c045ef8cf9d3527aa25c7d39ebaab09`. That work is upstream attribution, not a claim that this PR invented batched runtime scanning. The audit pin predates it, so adopting it here also requires the matching validator integration. Preserve upstream license/copyright notices when updating or upstreaming the patches.
+The pinned sidecar already includes upstream [PR #36, `scan_many`](https://github.com/Otzaria/otzaria-semantic-search/pull/36), merged as [`fff4b0ae7cf3e044a5d26312e89f36e09ed93cc0`](https://github.com/Otzaria/otzaria-semantic-search/commit/fff4b0ae7cf3e044a5d26312e89f36e09ed93cc0). The patch retains the coordinated planner/validator optimizations without duplicating that implementation. Preserve upstream license/copyright notices when updating or upstreaming the patches. The plugin reads index schemas 10–12, and both dependencies include the frozen Daas normalization contract.
 
 Additional sidecar changes are:
 

@@ -78,8 +78,20 @@ def identity(app):
             fail(f"{model.relative_to(app)} has no family_id or chunking_identity")
         models[model.parent.name] = {"familyId": str(data["family_id"]),
                                      "chunkingIdentity": str(data["chunking_identity"])}
+    required = [name for name in ("meivin-qa491-onnx", "meivin-qa491-windows-onnx") if name in models]
+    catalog_path = app / "assets" / "semantic" / "catalog.json"
+    if catalog_path.exists():
+        catalog = json.loads(catalog_path.read_text(encoding="utf-8"))
+        for profile in catalog["profiles"]:
+            data = json.loads(profile["identityJson"])
+            name = profile["id"]
+            models[name] = {"familyId": str(data["family_id"]),
+                            "chunkingIdentity": str(data["chunking_identity"]),
+                            "releasePrefix": profile["vectorReleasePrefix"]}
+            required.append(name)
     return {"indexFormat": index_format, "indexSchemaVersion": int(schema), **optional,
-            "appVersion": version.group(1), "semanticModels": models}
+            "appVersion": version.group(1), "semanticModels": models,
+            "requiredSemanticModels": required}
 
 
 def main():

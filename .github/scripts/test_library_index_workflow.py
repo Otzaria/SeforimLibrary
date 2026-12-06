@@ -1519,8 +1519,24 @@ pub(crate) const LINE_TEXT_VERSION: u32 = 4;
                 self.assertEqual(json.loads(out), {
                     "indexFormat": "otzaria-search-index", "indexSchemaVersion": 10,
                     "minReadableSchemaVersion": 10, "lineTextVersion": 4, "appVersion": "0.9.98+99803",
+                    "requiredSemanticModels": ["meivin-qa491-windows-onnx"],
                     "semanticModels": {"meivin-qa491-windows-onnx": {
                         "familyId": "otzaria/Meivin", "chunkingIdentity": "13334152532150206612"}}})
+
+    def test_the_catalogue_profiles_are_required_even_without_a_bundled_model_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self.tree(Path(tmp), lambda p: p.as_uri())
+            catalog = {"profiles": [{"id": "daas-p256-e4l8-v2",
+                "identityJson": json.dumps({"family_id": "otzaria/Daas-P256-v1", "chunking_identity": 5649720201833056504}),
+                "vectorReleasePrefix": "vectors-daas-p256-windows-"}]}
+            (app / "assets/semantic/catalog.json").write_text(json.dumps(catalog))
+            rc, out, err = self.identity(app)
+            self.assertEqual(rc, 0, err)
+            actual = json.loads(out)
+            self.assertIn("daas-p256-e4l8-v2", actual["requiredSemanticModels"])
+            self.assertEqual(actual["semanticModels"]["daas-p256-e4l8-v2"], {
+                "familyId": "otzaria/Daas-P256-v1", "chunkingIdentity": "5649720201833056504",
+                "releasePrefix": "vectors-daas-p256-windows-"})
 
     def test_an_engine_without_its_schema_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:

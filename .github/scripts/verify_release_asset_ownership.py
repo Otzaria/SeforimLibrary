@@ -42,7 +42,7 @@ INDEX_CATALOG_KEYS = {"sourceCatalogAsset", "sourceCatalogSha256", "sourceCatalo
 # Added since (schemaVersion stays 1): the engine's index, the channel, the application's
 # semantic models, and the run that promoted a candidate.
 INDEX_ADDED_KEYS = {"indexFormat", "indexSchemaVersion", "minReadableSchemaVersion", "lineTextVersion",
-                    "semanticModels", "channel", "promotedBy"}
+                    "semanticModels", "requiredSemanticModels", "channel", "promotedBy"}
 
 
 class OwnershipError(Exception):

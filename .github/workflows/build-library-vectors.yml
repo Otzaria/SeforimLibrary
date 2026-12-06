@@ -54,6 +54,7 @@ on:
           - meivin-qa491-onnx
           - meivin-qa491-windows-onnx
           - pardesqa491-windows-onnx
+          - daas-p256-e4l8-v2
       resume:
         description: 'Verify and resume retained checkpoints (all families and stages)'
         type: boolean
@@ -197,7 +198,7 @@ jobs:
     # they are few (CPU_EMBED_MAX in pins.env). The windows family's first build embeds ~3.2M
     # texts (about an hour more); if it ever outlasts this bound, a dry run of it alone fills the warehouse.
     # Publishing each family runs ~1.5 h even with nothing to embed; v40 hit the old 6 h bound.
-    timeout-minutes: ${{ inputs.family == 'pardesqa491-windows-onnx' && 4320 || 720 }}
+    timeout-minutes: ${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'daas-p256-e4l8-v2' || inputs.family == '' || inputs.family == 'all') && 4320 || 720 }}
     env:
       GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       OTZARIA_HF_TOKEN: ${{ secrets.OTZARIA_HF_TOKEN }}
@@ -211,6 +212,17 @@ jobs:
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).
       - name: Checkout SeforimLibrary
         uses: actions/checkout@v4
+
+      - name: Select the families the released application requires
+        run: |
+          set -euo pipefail
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern otzaria-library-index.provenance.json --output "$RUNNER_TEMP/released-index.json"
+          . .github/scripts/vectors/pins.env
+          python3 .github/scripts/vectors/released_families.py "$RUNNER_TEMP/released-index.json" \
+            "$FAMILY_CONFIGS $CATALOG_FAMILY_CONFIGS" > "$RUNNER_TEMP/released-families.env"
+          . "$RUNNER_TEMP/released-families.env"
+          echo "OTZARIA_RELEASED_FAMILY_CONFIGS=$OTZARIA_RELEASED_FAMILY_CONFIGS" >> "$GITHUB_ENV"
 
       # Brings the machine to pins.env: rebuilds only what a changed pin left stale, else a no-op.
       # The runner service does not source ~/.cargo/env, so cargo is put on PATH here.
@@ -271,3 +283,17 @@ jobs:
           path: ${{ runner.temp }}/vector-diagnostics
           retention-days: 14
           if-no-files-found: warn
+
+  refresh_assistant:
+    name: Notify the application that released vectors are ready
+    needs: [gate, vectors]
+    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Reconcile the released application manifest
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: timeout 120 gh workflow run library-release-sync.yml --repo Otzaria/otzaria --ref dev

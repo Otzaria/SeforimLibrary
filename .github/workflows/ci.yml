@@ -166,7 +166,7 @@ jobs:
       - name: Validate the library-vectors build
         run: |
           set -euo pipefail
-          for suite in test_library_vectors_workflow test_vectors_worker test_token_audit test_resume_complete_notes; do
+          for suite in test_released_families test_library_vectors_workflow test_vectors_worker test_token_audit test_resume_complete_notes; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python ".github/scripts/vectors/$suite.py" -v 2>&1 | tee "$log"; then
               echo "::error::$suite failed — see its output above"

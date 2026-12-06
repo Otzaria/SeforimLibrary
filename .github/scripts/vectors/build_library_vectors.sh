@@ -37,6 +37,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=pins.env
 . "$HERE/pins.env"
+FAMILY_CONFIGS=${OTZARIA_RELEASED_FAMILY_CONFIGS:-$FAMILY_CONFIGS}
 # shellcheck source=model_profiles.sh
 . "$HERE/model_profiles.sh"
 # shellcheck source=../db_asset_names.sh
@@ -296,9 +297,12 @@ mv "$RUN_CONTEXT.next" "$RUN_CONTEXT"
 # what that application installs (released_app_identity.py). Families of FAMILY_CONFIGS must be
 # bundled by it; an opt-in family is built on request.
 released_identity() {  # <family> <identity file> <provenance>
-  local required=--required
+  local required=--required recorded
   [[ " ${OPT_IN_FAMILY_CONFIGS:-} " != *"/$1:"* ]] || required=""
-  jq -e 'has("semanticModels") or has("channel")' "$3" >/dev/null || return 0
+  recorded=$(jq -r 'if type == "object" then has("semanticModels") or has("channel") else error("not an object") end' "$3") \
+    || die "the index provenance is not a JSON object"
+  [ -n "$recorded" ] || die "the index provenance is empty"
+  [ "$recorded" = true ] || return 0
   "$CONTROL_PYTHON" "$HERE/released_app_identity.py" --provenance "$3" --identity-file "$2" \
     --family "$1" ${required:+"$required"} || die "the vectors of $1 are not the released application's (above)"
 }
@@ -848,6 +852,8 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     measure backend-policy "$PY" "$HERE/worker_policy.py" --plan "$PLAN" --model-kind "${MODEL_WORKER_KIND:-meivin}" \
       --profile "$STATE/benchmarks/worker-${MODEL_WORKER_KIND:-meivin}.json" --cpu-limit "$CPU_EMBED_MAX" > "$FW/backend-policy.json"
     backend=$(jq -r .backend "$FW/backend-policy.json")
+    # A model without a certified GPU implementation uses the exact ONNX reference.
+    [ "${MODEL_DEVICE:-cuda}" != cpu ] || backend=cpu
     EMBED_REUSED=""
     if stage_hit embed --input "$PLAN/embed-manifest.json" && [ -z "$PILOT_CONFIG" ]; then
       EMBEDDED_BY="retained digest-verified shards"

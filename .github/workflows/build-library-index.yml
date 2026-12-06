@@ -1243,6 +1243,7 @@ jobs:
               minReadableSchemaVersion: $app[0].minReadableSchemaVersion,
               lineTextVersion: $app[0].lineTextVersion,
               semanticModels: $app[0].semanticModels,
+              requiredSemanticModels: $app[0].requiredSemanticModels,
               channel: $channel,
               otzaria: {
                 repository: $otzariaRepository,

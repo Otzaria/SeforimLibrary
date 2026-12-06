@@ -88,6 +88,7 @@ LEGACY_PIN = {
     "MODEL_REVISION": "99b8a61", "MODEL_GRAPH": "seforim-embed-round2-fp32.onnx",
 }
 OPT_IN_FAMILIES = [(c.split(":")[0].rsplit("/", 1)[-1], c.split(":")[1]) for c in PIN.get("OPT_IN_FAMILY_CONFIGS", "").strip('"').split()]
+CATALOG_FAMILIES = [(c.split(":")[0].rsplit("/", 1)[-1], c.split(":")[1]) for c in PIN["CATALOG_FAMILY_CONFIGS"].strip('"').split()]
 LEGACY, WINDOWS = FAMILIES[0][0], FAMILIES[1][0]
 # family -> (recall@10, recall@50) floors pins.env sets below the validator's own
 G6_FLOORS = dict((e.split("=")[0], tuple(e.split("=")[1].split(","))) for e in PIN.get("G6_FLOORS", "").strip('"').split())
@@ -277,7 +278,7 @@ class Workflow(unittest.TestCase):
 
     def test_a_manual_run_builds_every_family_or_one_alone(self):
         family = self.doc[True]["workflow_dispatch"]["inputs"]["family"]
-        self.assertEqual(family["options"], ["all"] + [name for name, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES])
+        self.assertEqual(family["options"], ["all"] + [name for name, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES])
         self.assertEqual(family["default"], "all")
         # a run the index workflow triggers has no inputs: every family
         self.assertEqual(self.job["env"]["FAMILY"], "${{ inputs.family }}")
@@ -302,13 +303,15 @@ class Workflow(unittest.TestCase):
         for name, job in self.doc["jobs"].items():
             if name == "vectors":
                 self.assertEqual(job.get("timeout-minutes"),
-                                 "${{ inputs.family == 'pardesqa491-windows-onnx' && 4320 || 720 }}")
+                                 "${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'daas-p256-e4l8-v2' || inputs.family == '' || inputs.family == 'all') && 4320 || 720 }}")
             else:
                 self.assertIsInstance(job.get("timeout-minutes"), int, name)
 
     def test_the_workflow_is_thin_and_the_driver_does_the_work(self):
         runs = [s for s in self.job["steps"] if "run" in s]
-        self.assertEqual(len(runs), 3)
+        self.assertEqual(len(runs), 4)
+        self.assertIn("released_families.py", runs[0]["run"])
+        runs = runs[1:]
         # a changed pin is built on the machine before the driver's preflight checks it
         self.assertIn("bash .github/scripts/vectors/bootstrap_runner.sh", runs[0]["run"])
         self.assertIn("bash .github/scripts/vectors/build_library_vectors.sh", runs[1]["run"])
@@ -3188,7 +3191,7 @@ esac
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse((b / "family-model.json").exists() or (b / "chunking.json").exists())
-        self.assertEqual(sorted(d.name for d in (b / "families").iterdir()), sorted(n for n, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES))
+        self.assertEqual(sorted(d.name for d in (b / "families").iterdir()), sorted(n for n, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES))
 
     def test_pip_is_handed_the_system_ca_bundle_unless_it_is_told_another(self):
         for env, expected in (({}, str(self.ca)), ({"PIP_CERT": "/elsewhere/bundle.pem"}, "/elsewhere/bundle.pem"),
