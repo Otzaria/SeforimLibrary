@@ -43,7 +43,7 @@ class FakeGitHub(rt.GitHub):
         for name, data in (files or {}).items():
             self.put(tag, name, data)
 
-    def call(self, args, retry=True):
+    def call(self, args, retry=True, timeout=None):
         self.actions.append(list(args))
         action, tag = args[1:3]
         name = Path(args[3]).name if action == "upload" else action
@@ -84,9 +84,9 @@ class ApiGitHub(FakeGitHub):
     release = rt.GitHub.release
     draft = rt.GitHub.draft
 
-    def call(self, args, retry=True):
+    def call(self, args, retry=True, timeout=None):
         if args[0] != "api":
-            return super().call(args, retry)
+            return super().call(args, retry, timeout)
         self.actions.append(list(args))
         path = args[1].split("?")[0]
         prefix = f"repos/{self.repo}/releases"
@@ -230,8 +230,8 @@ class Transport(TransportFixture):
 
     def test_interleaved_premature_publication_stops_all_later_appends(self):
         original = self.client.call
-        def publish_between_files(args, retry=True):
-            result = original(args, retry)
+        def publish_between_files(args, retry=True, timeout=None):
+            result = original(args, retry, timeout)
             if args[1] == "upload":
                 self.client.releases[args[2]]["draft"] = False
             return result
@@ -511,6 +511,38 @@ class DraftLookup(TransportFixture):
 
     def test_missing_release_is_none(self):
         self.assertIsNone(self.client.release("vectors-v41"))
+
+
+class TransferTimeout(TransportFixture):
+    def test_a_big_upload_or_download_gets_time_for_its_size(self):
+        client = rt.GitHub("o/r")
+        self.assertEqual(client.transfer_timeout(10), 1800)
+        size = 1900516987  # the v42 base that the flat 1,800 s cut off
+        self.assertGreaterEqual(client.transfer_timeout(size), size / (256 * 1024))
+        done = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        with mock.patch.object(rt.subprocess, "run", return_value=done) as execute:
+            client.call(["release", "upload", "t", "f"], retry=False, timeout=client.transfer_timeout(size))
+            client.call(["api", "repos/o/r"])
+        self.assertEqual(execute.call_args_list[0].kwargs["timeout"], client.transfer_timeout(size))
+        self.assertEqual(execute.call_args_list[1].kwargs["timeout"], 1800)
+
+    def test_publish_and_download_pass_the_size_bound(self):
+        seen = []
+        original = FakeGitHub.call
+        def call(fake, args, retry=True, timeout=None):
+            seen.append((args[1], timeout))
+            return original(fake, args, retry, timeout)
+        with mock.patch.object(FakeGitHub, "call", call):
+            self.publish()
+            info = self.client.release("vectors-v41")
+            asset = next(a for a in info["assets"] if a["name"] == "segment.oxv.zst")
+            self.client.download("vectors-v41", asset, self.root / "back")
+        bound = self.client.transfer_timeout
+        uploads = sorted(t for action, t in seen if action == "upload")
+        self.assertEqual(uploads, sorted(bound(path.stat().st_size) for path in self.paths))
+        self.assertEqual([t for action, t in seen if action == "download"], [bound(asset["size"])])
+        with mock.patch.object(rt, "MIN_TRANSFER_BYTES_PER_S", 1):
+            self.assertEqual(bound(5000), 5000)
 
 
 if __name__ == "__main__":
