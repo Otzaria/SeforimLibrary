@@ -25,5 +25,8 @@
       ],
       "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload TEXT NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))"
     }
+  ],
+  "indexes": [
+    "CREATE INDEX IF NOT EXISTS idx_fixed_page_read_order ON fixed_page_page(editionId, volume, ordinal)"
   ]
 }

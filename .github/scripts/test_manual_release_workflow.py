@@ -72,6 +72,18 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertEqual(self.workflow.count(marker), 1, f"step {name!r} must exist exactly once")
         return self.workflow.split(marker, 1)[1].split("\n      - ", 1)[0]
 
+    def test_fixed_pages_sync_runs_once_on_final_release_inputs(self):
+        self.assertIn("-PdeferFixedPages=true", self.step("Generate Seforim Database"))
+        fixed = "Validate fixed-page editions and report required rebuilds"
+        step = self.step(fixed)
+        self.assertIn("steps.discover.outputs.seed_tag", step)
+        self.assertIn('sync_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"', step)
+        sequence = ["Generate Seforim Database", "Compress line text (zstd dictionary)",
+                    "Align generation ids with the previous release", fixed,
+                    "Compact Seforim Database (VACUUM INTO)"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
     # ── the one table the wait script derives both of its numbers from ────────
     # `wait_for_relink_run.sh` mirrors relink.yml's per-job `timeout-minutes:`
     # and its path→jobs mapping in a single `case`. Both readers below parse

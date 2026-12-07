@@ -42,8 +42,21 @@ kotlin {
     }
 }
 
-// Patch regressions exercise the release's generation-lineage normalization.
-tasks.named("jvmTest") {
+tasks.named<ProcessResources>("jvmProcessResources") {
+    from(rootProject.file("fixed-page-schema.json"))
+}
+
+// The Dart suite consumes SQLite databases and manifests produced by the Kotlin test.
+// Gradle must restore them along with JUnit XML for FROM-CACHE and validate them for UP-TO-DATE.
+tasks.named<Test>("jvmTest") {
+    val crossOutput = providers.environmentVariable("SCHEMA8_CROSS_OUTPUT").orNull
+    inputs.property("exportSchema8CrossFixtures", crossOutput != null)
+    if (crossOutput != null) {
+        val directory = rootProject.file(crossOutput)
+        environment("SCHEMA8_CROSS_OUTPUT", directory.absolutePath)
+        outputs.dir(directory).withPropertyName("schema8CrossFixtures")
+    }
+    // Patch regressions exercise the release's generation-lineage normalization.
     inputs.file(rootProject.file(".github/scripts/align_generation_ids.py"))
 }
 
@@ -265,23 +278,25 @@ tasks.register<JavaExec>("writeSchemaBarrier") {
     jvmArgs = listOf("-Xmx256m")
 }
 
+// JavaExec and Exec both resolve existing relative overrides in generator/common.
+val stampedDbFile = providers.gradleProperty("dbPath")
+    .orElse(providers.gradleProperty("seforimDb"))
+    .orElse(providers.environmentVariable("SEFORIM_DB"))
+    .map { file(it) }
+    .orElse(rootProject.layout.buildDirectory.file("seforim.db").map { it.asFile })
+
 tasks.register<JavaExec>("stampSchemaVersion") {
     group = "application"
     description = "Stamps schema_meta.db_version + db_schema_version into the freshly-built seforim.db so the client can read the current release version."
     dependsOn("jvmJar")
     mainClass.set("io.github.kdroidfilter.seforimlibrary.common.patch.StampSchemaVersionCliKt")
     classpath = files(tasks.named("jvmJar")) + configurations.getByName("jvmRuntimeClasspath")
-    // Default the dbPath to <root>/build/seforim.db (where generateSeforimDb
-    // emits) so the operator only needs to pass -PdbVersion in the common case.
-    val dbPath = (project.findProperty("dbPath") ?: project.findProperty("seforimDb")) as String?
-        ?: System.getenv("SEFORIM_DB")
-        ?: rootProject.layout.buildDirectory.file("seforim.db").get().asFile.absolutePath
     // dbVersion falls back to toVersion (release timeline) for convenience
     // when called through publishRelease, then to "1" for the first release.
     val dbVersion = (project.findProperty("dbVersion") as String?)
         ?: (project.findProperty("toVersion") as String?)
         ?: "1"
-    systemProperty("dbPath", dbPath)
+    systemProperty("dbPath", stampedDbFile.get().absolutePath)
     systemProperty("dbVersion", dbVersion)
     project.findProperty("dbSchemaVersion")?.let { systemProperty("dbSchemaVersion", it as String) }
     jvmArgs = listOf("-Xmx512m")
@@ -388,13 +403,30 @@ tasks.register<JavaExec>("diagnoseHashMismatch") {
 }
 
 
-tasks.register<Exec>("syncFixedPages") {
+fun Exec.configureFixedPageSync() {
     group = "application"
     description = "Validate fixed-page inputs, import matching reviewed artifacts and report rebuilds."
-    val dbPath = (project.findProperty("dbPath") as String?)
-        ?: (project.findProperty("seforimDb") as String?)
-        ?: rootProject.layout.buildDirectory.file("seforim.db").get().asFile.absolutePath
-    commandLine(if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3",
-        rootProject.file("tool/fixed_pages.py"), "--db", dbPath,
-        "--report", rootProject.layout.buildDirectory.file("fixed-page-build-plan.json").get().asFile.absolutePath)
+    commandLine(
+        if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3",
+        rootProject.file("tool/fixed_pages.py"),
+        "--db", stampedDbFile.get().absolutePath,
+        "--report", rootProject.layout.buildDirectory.file("fixed-page-build-plan.json").get().asFile.absolutePath,
+    )
+    providers.gradleProperty("fixedPageRegistry").orNull?.let { registry ->
+        args("--registry", rootProject.file(registry).absolutePath)
+    }
+    providers.gradleProperty("previousFixedPageRegistry").orNull?.let { registry ->
+        args("--previous-registry", rootProject.file(registry).absolutePath)
+    }
+}
+
+tasks.register<Exec>("syncFixedPages") {
+    configureFixedPageSync()
+}
+
+// A standalone sync consumes an already-stamped DB. Only the automatic sync has
+// a hard stamp dependency, so a failed stamp can never import into a prior DB.
+tasks.register<Exec>("syncStampedFixedPages") {
+    configureFixedPageSync()
+    dependsOn("stampSchemaVersion")
 }

@@ -25,238 +25,521 @@ def digest(value):
 def ensure_schema(db):
     for table in SCHEMA["tables"]:
         db.execute(table["ddl"])
+    for statement in SCHEMA["indexes"]:
+        db.execute(statement)
 
 
-def exists(db, name):
-    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+class SourceInputs:
+    """Readers and Zstd contexts for one SQLite snapshot."""
 
+    def __init__(self, db):
+        self.db = db
+        self.tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self._shapes = {}
+        self._decompressors = {}
+        self._zstd = None
+        if "line_content" in self.tables:
+            self.line_text = "lc.content"
+            self.line_join = "JOIN line_content lc ON lc.id=l.id"
+        else:
+            self.line_text = "l.content"
+            self.line_join = ""
 
-def decoder(db):
-    dictionaries = [] if not exists(db, "zstd_dict") else list(db.execute("SELECT dict FROM zstd_dict"))
-    def decode(value):
+    def shape(self, table):
+        if table not in self._shapes:
+            info = self.db.execute(f'PRAGMA table_info("{table}")').fetchall()
+            columns = sorted(row[1] for row in info)
+            primary_key = [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5]]
+            self._shapes[table] = columns, primary_key
+        return self._shapes[table]
+
+    def decode(self, value):
         if not isinstance(value, bytes):
             return value
-        try:
-            import zstandard
-        except ImportError as error:
-            raise RuntimeError("Compressed library inputs require zstandard") from error
-        for row in dictionaries or [(None,)]:
+        if self._zstd is None:
             try:
-                kwargs = {} if row[0] is None else {"dict_data": zstandard.ZstdCompressionDict(row[0])}
-                return zstandard.ZstdDecompressor(**kwargs).decompress(value, max_output_size=16*1024*1024).decode("utf-8")
-            except zstandard.ZstdError:
-                continue
-        raise ValueError("Unrecognised compressed source")
-    return decode
+                import zstandard
+            except ImportError as error:
+                raise RuntimeError("Compressed library inputs require zstandard") from error
+            self._zstd = zstandard
+        try:
+            dict_id = self._zstd.get_frame_parameters(value).dict_id
+            if dict_id not in self._decompressors:
+                dictionary = None
+                if dict_id:
+                    row = (self.db.execute("SELECT dict FROM zstd_dict WHERE id=?", (dict_id,)).fetchone()
+                           if "zstd_dict" in self.tables else None)
+                    if row is None:
+                        raise ValueError(f"Missing Zstd dictionary {dict_id}")
+                    dictionary = self._zstd.ZstdCompressionDict(row[0])
+                    if dictionary.dict_id() != dict_id:
+                        raise ValueError(f"Incorrect Zstd dictionary {dict_id}")
+                self._decompressors[dict_id] = self._zstd.ZstdDecompressor(dict_data=dictionary)
+            return self._decompressors[dict_id].decompress(value, max_output_size=16*1024*1024).decode("utf-8")
+        except self._zstd.ZstdError as error:
+            raise ValueError("Unrecognised compressed source") from error
+
+    def lines(self, book_id, first=None, last=None):
+        where, args = "l.bookId=?", [book_id]
+        if first is not None:
+            where += " AND l.lineIndex BETWEEN ? AND ?"
+            args.extend((first, last))
+        rows = self.db.execute(
+            f"SELECT l.lineIndex,{self.line_text} FROM line l {self.line_join} "
+            f"WHERE {where} ORDER BY l.lineIndex,l.id", args)
+        return [[index, self.decode(text)] for index, text in rows]
 
 
-def source_lines(db, book_id, first=None, last=None):
-    decode = decoder(db)
-    split = exists(db, "line_content")
-    content = "c.content" if split else "l.content"
-    join = "JOIN line_content c ON c.id=l.id" if split else ""
-    where, args = "l.bookId=?", [book_id]
-    if first is not None:
-        where += " AND l.lineIndex BETWEEN ? AND ?"
-        args += [first, last]
-    return [[index, decode(text)] for index, text in db.execute(
-        f"SELECT l.lineIndex,{content} FROM line l {join} WHERE {where} ORDER BY l.lineIndex", args)]
+# Every selector is scoped to the official book(s) the recipe declares. Lookup
+# tables are reached through their associations, so an unrelated name change
+# cannot invalidate all editions. Protection and banner tables are read live.
+_LINE_IDS = "SELECT id FROM line WHERE bookId=:book"
+_LINKS = "sourceBookId=:book OR targetBookId=:book"
+_LINK_IDS = f"SELECT id FROM link WHERE {_LINKS}"
+_STRUCTURES = "SELECT id FROM alt_toc_structure WHERE bookId=:book"
+_ALT_ENTRIES = f"structureId IN ({_STRUCTURES})"
+_SOURCE_TABLES = {
+    "line_note": f"lineId IN ({_LINE_IDS})",
+    "line_ref": "bookId=:book",
+    "line_dh": "bookId=:book",
+    "line_divine_name": f"lineId IN ({_LINE_IDS})",
+    "line_note_divine_name": f"lineId IN ({_LINE_IDS})",
+    "tocEntry": "bookId=:book",
+    "line_toc": f"lineId IN ({_LINE_IDS})",
+    "alt_toc_structure": "bookId=:book",
+    "alt_toc_entry": _ALT_ENTRIES,
+    "alt_toc_entry_number": f"altTocEntryId IN (SELECT id FROM alt_toc_entry WHERE {_ALT_ENTRIES})",
+    "line_alt_toc": f"lineId IN ({_LINE_IDS})",
+    "link": _LINKS,
+    "link_anchor": f"linkId IN ({_LINK_IDS})",
+    "link_range": f"linkId IN ({_LINK_IDS})",
+    "link_coverage": f"linkId IN ({_LINK_IDS})",
+    "link_suppressed_side": f"linkId IN ({_LINK_IDS})",
+    "connection_type": f"id IN (SELECT connectionTypeId FROM link WHERE {_LINKS})",
+    "book_base_text": "bookId=:book OR baseBookId=:book",
+    "default_commentator": "bookId=:book OR commentatorBookId=:book",
+    "default_targum": "bookId=:book OR targumBookId=:book",
+    "book_acronym": "bookId=:book",
+    "book_version": "bookId=:book",
+    "source": "id IN (SELECT sourceId FROM book WHERE id=:book)",
+    "category": """id IN (
+        WITH RECURSIVE tree(id) AS (
+            SELECT categoryId FROM book WHERE id=:book UNION
+            SELECT c.parentId FROM category c JOIN tree ON c.id=tree.id WHERE c.parentId IS NOT NULL
+        ) SELECT id FROM tree)""",
+    "author": "id IN (SELECT authorId FROM book_author WHERE bookId=:book)",
+    "topic": "id IN (SELECT topicId FROM book_topic WHERE bookId=:book)",
+    "pub_place": "id IN (SELECT pubPlaceId FROM book_pub_place WHERE bookId=:book)",
+    "pub_date": "id IN (SELECT pubDateId FROM book_pub_date WHERE bookId=:book)",
+}
 
 
-def fingerprint(db, book_id):
-    book = db.execute("SELECT * FROM book WHERE id=?", (book_id,))
-    columns = [c[0] for c in book.description]
-    row = book.fetchone()
-    if row is None:
+def source_lines(db, book_id, first=None, last=None, inputs=None):
+    return (inputs or SourceInputs(db)).lines(book_id, first, last)
+
+
+def fingerprint(db, book_id, inputs=None):
+    inputs = inputs or SourceInputs(db)
+    hasher = hashlib.sha256()
+    params = {"book": book_id}
+
+    def section(name, columns, query, decode_column=None):
+        # The tags and escaped JSON/newline boundaries make the streamed encoding
+        # unambiguous. SQL orders by stable keys only, never by compressed bytes.
+        hasher.update(b"T" + canonical([name, columns]).encode() + b"\n")
+        position = columns.index(decode_column) if decode_column else None
+        for row in db.execute(query, params):
+            if position is not None:
+                row = list(row)
+                row[position] = inputs.decode(row[position])
+            hasher.update(b"R" + canonical(row).encode() + b"\n")
+
+    book_columns = [col for col in inputs.shape("book")[0] if col != "contentHash"]
+    if db.execute("SELECT 1 FROM book WHERE id=:book", params).fetchone() is None:
         raise ValueError(f"Missing source book {book_id}")
-    data = {"book": {c:v for c,v in zip(columns,row) if c != "contentHash"}, "lines": source_lines(db,book_id)}
-    decode = decoder(db)
-    for table, condition in [
-        ("line", "bookId=?"),
-        ("line_note", "lineId IN (SELECT id FROM line WHERE bookId=?)"),
-        ("tocEntry", "bookId=?"), ("line_ref", "bookId=?"), ("line_dh", "bookId=?"),
-        ("book_base_text", "bookId=? OR baseBookId=?"),
-        ("default_commentator", "bookId=? OR commentatorBookId=?"),
-        ("link", "sourceBookId=? OR targetBookId=?"),
-        ("alt_toc_structure", "bookId=?"),
-    ]:
-        if not exists(db,table):
+    section("book", book_columns, f"SELECT {','.join(book_columns)} FROM book WHERE id=:book")
+
+    line_columns = sorted(set(inputs.shape("line")[0]) | {"content"})
+    projection = ",".join(inputs.line_text if col == "content" else f'l."{col}"' for col in line_columns)
+    section("line", line_columns, f"SELECT {projection} FROM line l {inputs.line_join} "
+            "WHERE l.bookId=:book ORDER BY l.lineIndex,l.id", "content")
+
+    for table, where in _SOURCE_TABLES.items():
+        if table not in inputs.tables:
             continue
-        cols = [r[1] for r in db.execute(f'PRAGMA table_info("{table}")')]
-        selected = sorted(c for c in cols if not (table=="line" and c=="content"))
-        query = ','.join('"'+c+'"' for c in selected)
-        rows = db.execute(f'SELECT {query} FROM "{table}" WHERE {condition} ORDER BY {query}', [book_id]*condition.count('?'))
-        data[table] = sorted([[decode(v) if c in ("body","content") else v for c,v in zip(selected,r)] for r in rows],key=canonical)
-    # Link geometry can change without either endpoint changing.
-    for table in ("link_anchor", "link_range", "link_coverage", "link_suppressed_side"):
-        if exists(db, table) and exists(db,"link"):
-            rows = db.execute(f'SELECT * FROM "{table}" WHERE linkId IN (SELECT id FROM link WHERE sourceBookId=? OR targetBookId=?)', (book_id,book_id))
-            data[table] = sorted([list(r) for r in rows], key=canonical)
-    selectors = {
-        "line_toc": "lineId IN (SELECT id FROM line WHERE bookId=?)",
-        "alt_toc_entry": "structureId IN (SELECT id FROM alt_toc_structure WHERE bookId=?)",
-        "line_alt_toc": "lineId IN (SELECT id FROM line WHERE bookId=?)",
-        "alt_toc_entry_number": "altTocEntryId IN (SELECT id FROM alt_toc_entry WHERE structureId IN (SELECT id FROM alt_toc_structure WHERE bookId=?))",
-    }
-    for table,where in selectors.items():
-        if exists(db,table):
-            data[table] = sorted([list(r) for r in db.execute(f'SELECT * FROM "{table}" WHERE {where}',(book_id,))],key=canonical)
-    if exists(db,"tocText"):
-        text_ids = set()
-        for table in ("tocEntry","alt_toc_entry"):
-            if exists(db,table):
-                columns = [r[1] for r in db.execute(f'PRAGMA table_info("{table}")')]
-                if "textId" in columns:
-                    where = "bookId=?" if table=="tocEntry" else selectors[table]
-                    text_ids.update(r[0] for r in db.execute(f'SELECT textId FROM "{table}" WHERE {where}',(book_id,)))
-        data["tocText"] = [list(r) for text_id in sorted(text_ids) for r in db.execute("SELECT * FROM tocText WHERE id=?",(text_id,))]
-    return digest(canonical(data))
+        columns, primary_key = inputs.shape(table)
+        projection = ",".join(f'"{col}"' for col in columns)
+        order = ",".join(f'"{col}"' for col in primary_key)
+        section(table, columns, f'SELECT {projection} FROM "{table}" WHERE {where} ORDER BY {order}',
+                "body" if table == "line_note" else None)
+
+    if "generation" in inputs.tables:
+        # The release pipeline remaps generation IDs after import; a rename or
+        # reassignment matters to a layout, an ID remap preserving its name does not.
+        section("generation", ["name"], "SELECT g.name FROM generation g JOIN book_generation bg "
+                "ON bg.generationId=g.id WHERE bg.bookId=:book ORDER BY g.name")
+
+    if "tocText" in inputs.tables:
+        queries = []
+        for table, where in (("tocEntry", "bookId=:book"), ("alt_toc_entry", _ALT_ENTRIES)):
+            if table in inputs.tables and "textId" in inputs.shape(table)[0]:
+                queries.append(f'SELECT textId FROM "{table}" WHERE {where}')
+        if queries:
+            section("tocText", ["id", "text"],
+                    f"SELECT id,text FROM tocText WHERE id IN ({' UNION '.join(queries)}) ORDER BY id")
+
+    if "version_line" in inputs.tables:
+        # A NULL version value in the split storage shape inherits the merged
+        # line. Use its logical text in both inline and split databases.
+        columns = inputs.shape("version_line")[0]
+        projection = ",".join(f"coalesce(v.content,{inputs.line_text})" if col == "content"
+                              else f'v."{col}"' for col in columns)
+        section("version_line", columns, f"SELECT {projection} FROM version_line v JOIN line l ON l.id=v.lineId "
+                f"{inputs.line_join} WHERE v.versionId IN (SELECT id FROM book_version "
+                "WHERE bookId=:book) ORDER BY v.versionId,v.lineId", "content")
+    return hasher.hexdigest()
 
 
-def input_state(db, spec, cache):
+def validate_recipe(spec):
     ids = spec["books"]
-    if not ids or len(set(ids)) != len(ids) or any(type(v) is not int or v<=0 for v in ids):
+    if (not isinstance(ids, list) or not ids or any(type(v) is not int or v <= 0 for v in ids)
+            or len(set(ids)) != len(ids)):
         raise ValueError("Each recipe needs distinct official source book IDs")
     recipe = spec["recipe"]
-    if not isinstance(recipe,dict) or not all(recipe.get(k) for k in ("generator", "rules", "renderer", "fonts")):
+    if not isinstance(recipe, dict) or not all(recipe.get(k) for k in ("generator", "rules", "renderer", "fonts")):
         raise ValueError("Recipe must pin generator, rules, renderer and fonts")
-    inputs = []
-    for book_id in ids:
+    return canonical({"recipe": recipe, "books": ids})
+
+
+def input_state(db, spec, cache, inputs=None):
+    encoded_recipe = validate_recipe(spec)
+    inputs = inputs or SourceInputs(db)
+    sources = []
+    for book_id in spec["books"]:
         if book_id not in cache:
-            cache[book_id] = fingerprint(db,book_id)
-        inputs.append([book_id,cache[book_id]])
-    return digest(canonical({"contract":1,"recipe":recipe,"inputs":inputs})), canonical({"recipe":recipe,"books":ids})
+            cache[book_id] = fingerprint(db, book_id, inputs)
+        sources.append([book_id, cache[book_id]])
+    return digest(canonical({"contract": 2, "recipe": spec["recipe"], "inputs": sources})), encoded_recipe
 
 
-def verify_page(db, record, source_ids, verified_sources=None):
-    payload = record["payload"]
-    if type(payload.get("v")) is not int or payload["v"] != 1 or any(not isinstance(payload.get(k),str) or not payload[k] for k in ("tract","page")):
-        raise ValueError("Unsupported page identity or format")
-    if not all(type(payload.get(k)) in (int,float) and 0<payload[k]<100000 for k in ("w","h")):
-        raise ValueError("Invalid page dimensions")
-    def number(value):
-        return type(value) in (int,float) and math.isfinite(value)
-    if not all(number(payload.get(k)) and payload[k]>0 for k in ("boldEm","leadEm")):
-        raise ValueError("Invalid page typography")
-    if not isinstance(payload.get("els"),list) or not payload["els"]:
+def finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def page_run_hashes(payload):
+    if type(payload.get("v")) is not int or payload["v"] != 1:
+        raise ValueError("Unsupported page format")
+    for key in ("tract", "page"):
+        if not isinstance(payload.get(key), str) or not payload[key]:
+            raise ValueError("Invalid page identity")
+    for key in ("w", "h"):
+        value = payload.get(key)
+        if type(value) not in (int, float) or not 0 < value < 100_000:
+            raise ValueError("Invalid page dimensions")
+    for key in ("boldEm", "leadEm"):
+        value = payload.get(key)
+        if not finite_number(value) or value <= 0:
+            raise ValueError("Invalid page typography")
+    elements = payload.get("els")
+    if not isinstance(elements, list) or not elements:
         raise ValueError("Empty or malformed page")
+
     expected = {}
-    for i, element in enumerate(payload["els"]):
-        if not isinstance(element.get("c"),list) or any(not isinstance(c,str) for c in element["c"]):
+    for element_index, element in enumerate(elements):
+        if not isinstance(element, dict):
+            raise ValueError("Invalid page element")
+        classes = element.get("c")
+        if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes):
             raise ValueError("Invalid element classes")
-        for field in ("r","l","t","w","h","fs","dw","bw","df","ink"):
-            if field in element and element[field] is not None and not number(element[field]):
-                raise ValueError("Invalid element geometry")
-        if any(field in element and element[field] is not None and not isinstance(element[field],str) for field in ("ta","si","jc","short","dk")):
-            raise ValueError("Invalid element text metadata")
-        if any(field in element and element[field] is not None and type(element[field]) is not int for field in ("db","so")):
-            raise ValueError("Invalid element integer metadata")
-        if not isinstance(element.get("runs"),list): raise ValueError("Invalid element runs")
-        for j, run in enumerate(element.get("runs",[])):
-            if not isinstance(run,list) or len(run) not in (2,3) or not isinstance(run[0],str) or not isinstance(run[1],list) or any(not isinstance(f,str) for f in run[1]):
+        for field in ("r", "l", "t", "w", "h", "fs", "dw", "bw", "df", "ink"):
+            value = element.get(field)
+            if value is not None and not finite_number(value):
+                raise ValueError(f"Invalid element geometry: {field}")
+        for field in ("ta", "si", "jc", "short", "dk"):
+            value = element.get(field)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"Invalid element text metadata: {field}")
+        for field in ("db", "so"):
+            value = element.get(field)
+            if value is not None and type(value) is not int:
+                raise ValueError(f"Invalid element integer metadata: {field}")
+        runs = element.get("runs")
+        if not isinstance(runs, list):
+            raise ValueError("Invalid element runs")
+        for run_index, run in enumerate(runs):
+            if not isinstance(run, list) or len(run) not in (2, 3):
                 raise ValueError("Invalid text run")
-            if run[0]: expected[(i,j)] = digest(run[0])
-    seen = set()
+            text, flags = run[:2]
+            if not isinstance(text, str) or not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
+                raise ValueError("Invalid text run text or flags")
+            if text:
+                expected[element_index, run_index] = digest(text)
+    return expected
+
+
+def verify_source(db, source, source_ids, verified_sources, inputs):
+    if not isinstance(source, dict):
+        raise ValueError("A covered source must be an object")
+    book_id = source.get("bookId")
+    if type(book_id) is not int or book_id not in source_ids:
+        raise ValueError("Undeclared source dependency")
+    first, last = source.get("firstLine"), source.get("lastLine")
+    if type(first) is not int or type(last) is not int or first < 0 or last < first:
+        raise ValueError("Invalid source range")
+    title, source_hash = source.get("title"), source.get("contentSha256")
+    if not isinstance(title, str) or not title or not isinstance(source_hash, str):
+        raise ValueError("Invalid source title or content hash")
+    source_key = (book_id, title, first, last, source_hash)
+    if verified_sources is not None and source_key in verified_sources:
+        return
+    official = db.execute("SELECT title FROM book WHERE id=?", (book_id,)).fetchone()
+    if official is None or official[0] != title:
+        raise ValueError("Source identity changed")
+    lines = source_lines(db, book_id, first, last, inputs)
+    if len(lines) != last - first + 1 or any(row[0] != first + i for i, row in enumerate(lines)):
+        raise ValueError("Incomplete source range")
+    if digest(canonical(lines)) != source_hash:
+        raise ValueError("Source content changed")
+    if verified_sources is not None:
+        verified_sources.add(source_key)
+
+
+def verify_page(db, record, source_ids, verified_sources=None, inputs=None):
+    if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+        raise ValueError("Expected an object with a page payload")
+    if not isinstance(record.get("coverage"), list):
+        raise ValueError("Expected an array of covered runs")
+    payload = record["payload"]
+    remaining = page_run_hashes(payload)
     for run in record["coverage"]:
-        if any(type(run.get(k)) is not int or run[k] < 0 for k in ("element", "run")):
+        if not isinstance(run, dict):
+            raise ValueError("Invalid coverage run")
+        element_index, run_index = run.get("element"), run.get("run")
+        if type(element_index) is not int or type(run_index) is not int:
             raise ValueError("Invalid coverage run identity")
-        key = (run["element"],run["run"])
-        if key in seen or expected.get(key)!=run["textSha256"]:
-            raise ValueError("Duplicate or changed covered run")
-        seen.add(key)
+        expected = remaining.pop((element_index, run_index), None)
+        if expected is None or expected != run.get("textSha256"):
+            raise ValueError("Duplicate, unexpected or changed covered run")
         source = run.get("source")
-        if (source is None) == (run.get("reviewedUnrestricted") is not True):
+        unrestricted = run.get("reviewedUnrestricted", False)
+        if type(unrestricted) is not bool or unrestricted != (source is None):
             raise ValueError("Every run requires exactly one reviewed source classification")
-        if source:
-            source_key = canonical(source)
-            if verified_sources is not None and source_key in verified_sources:
-                continue
-            book_id = source["bookId"]
-            if type(book_id) is not int or book_id not in source_ids:
-                raise ValueError("Undeclared source dependency")
-            title = db.execute("SELECT title FROM book WHERE id=?",(book_id,)).fetchone()
-            if title is None or title[0]!=source["title"]:
-                raise ValueError("Source identity changed")
-            first,last = source["firstLine"],source["lastLine"]
-            if type(first) is not int or type(last) is not int or first<0 or last<first:
-                raise ValueError("Invalid source range")
-            lines = source_lines(db,book_id,first,last)
-            # Source hashes share the reader's ordered, compact JSON encoding.
-            text = json.dumps(lines,ensure_ascii=False,separators=(",",":"))
-            if len(lines)!=last-first+1 or digest(text)!=source["contentSha256"]:
-                raise ValueError("Source content changed")
-            if verified_sources is not None:
-                verified_sources.add(source_key)
-    if seen != expected.keys():
+        if source is not None:
+            verify_source(db, source, source_ids, verified_sources, inputs)
+    if remaining:
         raise ValueError("Incomplete source coverage")
     return canonical(payload)
 
 
-def sync(db, registry, base):
+def registry_editions(registry):
+    if not isinstance(registry, dict) or not isinstance(registry.get("editions"), list):
+        raise ValueError("Registry must contain an editions array")
+    editions = {}
+    for spec in registry["editions"]:
+        edition_id = spec.get("id") if isinstance(spec, dict) else None
+        if not isinstance(edition_id, str) or not edition_id or edition_id in editions:
+            raise ValueError("Duplicate or empty edition identity")
+        editions[edition_id] = spec
+    return editions
+
+
+def store_edition(db, edition_id, title, recipe, state, built):
+    db.execute("""
+        INSERT INTO fixed_page_edition(id,title,formatVersion,recipeJson,inputHash,builtInputHash)
+        VALUES (?,?,1,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET title=excluded.title, recipeJson=excluded.recipeJson,
+            inputHash=excluded.inputHash, builtInputHash=excluded.builtInputHash
+        WHERE title IS NOT excluded.title OR recipeJson IS NOT excluded.recipeJson
+           OR inputHash IS NOT excluded.inputHash OR builtInputHash IS NOT excluded.builtInputHash
+    """, (edition_id, title, canonical(recipe), state, built))
+
+
+def read_artifact(path, previous_digest):
+    """An unchanged artifact needs only a bounded streaming read, even for a whole volume."""
+    with path.open("rb") as stream:
+        if previous_digest:
+            file_hash = hashlib.sha256()
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                file_hash.update(block)
+            if file_hash.hexdigest() == previous_digest:
+                return None, previous_digest
+            stream.seek(0)
+        content = stream.read()
+    # Bind the new receipt to exactly the bytes being parsed.
+    artifact = json.loads(content)
+    if not isinstance(artifact, dict):
+        raise ValueError("An edition artifact must be an object")
+    return artifact, hashlib.sha256(content).hexdigest()
+
+
+def import_pages(db, edition_id, pages, current_hashes, inputs):
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("Empty or malformed edition artifact")
+    if not all(current_hashes.values()):
+        raise ValueError("Source contentHash must be populated before importing pages")
+    old_pages = set(db.execute(
+        "SELECT volume,page FROM fixed_page_page WHERE editionId=?", (edition_id,)))
+    seen = set()
+    orders = {}
+    verified_sources = set()
+    for record in pages:
+        payload = verify_page(db, record, current_hashes, verified_sources, inputs)
+        key = (record["payload"]["tract"], record["payload"]["page"])
+        if key in seen:
+            raise sqlite3.IntegrityError(f"Duplicate page {key!r} in edition {edition_id!r}")
+        seen.add(key)
+        ordinal = orders.get(key[0], 0)
+        orders[key[0]] = ordinal + 1
+        db.execute("""
+            INSERT INTO fixed_page_page(editionId,volume,page,ordinal,payload,payloadSha256,coverageJson)
+            VALUES (?,?,?,?,?,?,?)
+            ON CONFLICT(editionId,volume,page) DO UPDATE SET ordinal=excluded.ordinal,
+                payload=excluded.payload, payloadSha256=excluded.payloadSha256, coverageJson=excluded.coverageJson
+            WHERE ordinal IS NOT excluded.ordinal OR payloadSha256 IS NOT excluded.payloadSha256
+               OR coverageJson IS NOT excluded.coverageJson OR payload IS NOT excluded.payload
+        """, (edition_id, *key, ordinal, payload, digest(payload), canonical(record["coverage"])))
+    db.executemany("DELETE FROM fixed_page_page WHERE editionId=? AND volume=? AND page=?",
+                   ((edition_id, *key) for key in old_pages - seen))
+    old_books = {row[0] for row in db.execute(
+        "SELECT bookId FROM fixed_page_dependency WHERE editionId=?", (edition_id,))}
+    db.executemany("DELETE FROM fixed_page_dependency WHERE editionId=? AND bookId=?",
+                   ((edition_id, book) for book in old_books - current_hashes.keys()))
+    db.executemany("""
+        INSERT INTO fixed_page_dependency(editionId,bookId,contentHash) VALUES (?,?,?)
+        ON CONFLICT(editionId,bookId) DO UPDATE SET contentHash=excluded.contentHash
+        WHERE contentHash IS NOT excluded.contentHash
+    """, ((edition_id, book, str(value)) for book, value in current_hashes.items()))
+
+
+def sync_edition(db, spec, base, previous_books, cache, inputs):
+    edition_id = spec["id"]
+    title = spec.get("title")
+    if not isinstance(title, str) or not title:
+        raise ValueError(f"Missing title for edition {edition_id}")
+    recipe = json.loads(validate_recipe(spec))
+    previous = db.execute("SELECT builtInputHash,recipeJson FROM fixed_page_edition WHERE id=?",
+                          (edition_id,)).fetchone()
+    built, old_recipe = (previous[0], json.loads(previous[1])) if previous else (None, {})
+    current_hashes = {}
+    missing = []
+    for book_id in spec["books"]:
+        row = db.execute("SELECT contentHash FROM book WHERE id=?", (book_id,)).fetchone()
+        if row is None:
+            missing.append(book_id)
+        else:
+            current_hashes[book_id] = row[0]
+    if missing:
+        known = set(previous_books) | set(old_recipe.get("books", []))
+        if not set(missing).issubset(known):
+            raise ValueError(f"Missing source book(s) for edition {edition_id}: {sorted(set(missing) - known)}")
+        state = digest(canonical({"missing": missing, "recipe": recipe}))
+        store_edition(db, edition_id, title, recipe, state, None)
+        return {"editionId": edition_id, "inputHash": state, "needsBuild": True, "missingBooks": missing}
+
+    state, _ = input_state(db, spec, cache, inputs)
+    stored_hashes = dict(db.execute(
+        "SELECT bookId,contentHash FROM fixed_page_dependency WHERE editionId=?", (edition_id,)))
+    page_count = db.execute("SELECT COUNT(*) FROM fixed_page_page WHERE editionId=?", (edition_id,)).fetchone()[0]
+    # Match the reader: all declared books exist, have populated hashes, and exactly match the stored dependencies.
+    ready = (state == built and page_count > 0 and all(current_hashes.values())
+             and stored_hashes == {book: str(value) for book, value in current_hashes.items()})
+    # The receipt belongs to the stored pages (built), even if today's inputs
+    # are stale. Reuse requires both the current input state and dependencies.
+    receipt = old_recipe.get("reviewedArtifact") if built is not None else None
+    if isinstance(receipt, dict) and receipt.get("pageCount") != page_count:
+        # A known incomplete materialization cannot remain visible even when its artifact was withdrawn.
+        ready = False
+        receipt = None
+        built = None
+    artifact = None
+    if spec.get("artifact"):
+        path = (base / spec["artifact"]).resolve()
+        if not path.is_relative_to(base.resolve()):
+            raise ValueError("Artifact leaves registry directory")
+        can_reuse = ready and isinstance(receipt, dict)
+        artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None)
+        if artifact is not None:
+            if artifact.get("editionId") != edition_id:
+                raise ValueError("Mismatched edition artifact")
+            if artifact.get("inputHash") != state:
+                artifact = None
+            elif not isinstance(artifact.get("pages"), list) or not artifact["pages"]:
+                raise ValueError("Empty or malformed edition artifact")
+            else:
+                receipt = {"sha256": artifact_hash, "pageCount": len(artifact["pages"])}
+    if receipt:
+        recipe["reviewedArtifact"] = receipt
+    store_edition(db, edition_id, title, recipe, state, state if artifact is not None else built)
+    if artifact is not None:
+        import_pages(db, edition_id, artifact["pages"], current_hashes, inputs)
+        ready = True
+    return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
+
+
+def sync_locked(db, registry, base, previous_registry):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone():
+        raise ValueError("Missing library schema_meta table")
+    stamp = db.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()
+    if stamp is None or not str(stamp[0]).isascii() or not str(stamp[0]).isdecimal():
+        raise ValueError("Missing or invalid library db_schema_version")
+    version = int(stamp[0])
+    if 1 <= version < SCHEMA["version"]:
+        return []
+    if version != SCHEMA["version"]:
+        raise ValueError(f"Unsupported library db_schema_version {version}")
+    # Reject a wrong database, including an empty SQLite file, before any DDL.
+    db.execute("SELECT id,title,contentHash FROM book LIMIT 0")
+    db.execute("SELECT id,bookId,lineIndex FROM line LIMIT 0")
     ensure_schema(db)
-    specs = registry["editions"]
-    ids = [s["id"] for s in specs]
-    if len(ids)!=len(set(ids)) or any(not isinstance(v,str) or not v for v in ids):
-        raise ValueError("Duplicate or empty edition identity")
+    specs = registry_editions(registry)
+    previous = registry_editions(previous_registry) if previous_registry is not None else {}
     cache, report = {}, []
-    for spec in specs:
-        edition_id = spec["id"]
-        missing = [b for b in spec["books"] if db.execute("SELECT 1 FROM book WHERE id=?",(b,)).fetchone() is None]
-        if missing and db.execute("SELECT 1 FROM fixed_page_edition WHERE id=?",(edition_id,)).fetchone():
-            state = digest(canonical({"missing":missing,"spec":spec}))
-            db.execute("UPDATE fixed_page_edition SET inputHash=?,builtInputHash=NULL WHERE id=?",(state,edition_id))
-            report.append({"editionId":edition_id,"inputHash":state,"needsBuild":True,"missingBooks":missing})
-            continue
-        state, recipe = input_state(db,spec,cache)
-        previous = db.execute("SELECT builtInputHash FROM fixed_page_edition WHERE id=?",(edition_id,)).fetchone()
-        db.execute("INSERT INTO fixed_page_edition VALUES (?,?,1,?,?,NULL) ON CONFLICT(id) DO UPDATE SET title=excluded.title,recipeJson=excluded.recipeJson,inputHash=excluded.inputHash",
-                   (edition_id,spec["title"],recipe,state))
-        artifact_path = spec.get("artifact")
-        if artifact_path:
-            path = (base/artifact_path).resolve()
-            if not path.is_relative_to(base.resolve()): raise ValueError("Artifact leaves registry directory")
-            artifact = json.loads(path.read_text(encoding="utf-8"))
-            if artifact.get("inputHash") == state and all(not cache[b].startswith("missing:") for b in spec["books"]):
-                if artifact.get("editionId")!=edition_id or not artifact.get("pages"):
-                    raise ValueError("Empty or mismatched edition artifact")
-                verified_sources = set()
-                pages = [(r,verify_page(db,r,set(spec["books"]),verified_sources)) for r in artifact["pages"]]
-                db.execute("DELETE FROM fixed_page_page WHERE editionId=?",(edition_id,))
-                orders = {}
-                for record,payload in pages:
-                    p = record["payload"]; volume = p["tract"]
-                    ordinal = orders.get(volume,0); orders[volume]=ordinal+1
-                    db.execute("INSERT INTO fixed_page_page VALUES (?,?,?,?,?,?,?)",
-                               (edition_id,volume,p["page"],ordinal,payload,digest(payload),canonical(record["coverage"])))
-                db.execute("DELETE FROM fixed_page_dependency WHERE editionId=?",(edition_id,))
-                for book_id in spec["books"]:
-                    content_hash = db.execute("SELECT contentHash FROM book WHERE id=?",(book_id,)).fetchone()[0]
-                    if not content_hash: raise ValueError("Source contentHash must be populated before importing pages")
-                    db.execute("INSERT INTO fixed_page_dependency VALUES (?,?,?)",(edition_id,book_id,str(content_hash)))
-                db.execute("UPDATE fixed_page_edition SET builtInputHash=? WHERE id=?",(state,edition_id))
-        ready = db.execute("SELECT builtInputHash=inputHash AND EXISTS(SELECT 1 FROM fixed_page_page p WHERE p.editionId=e.id) FROM fixed_page_edition e WHERE id=?",(edition_id,)).fetchone()[0]
-        report.append({"editionId":edition_id,"inputHash":state,"needsBuild":not bool(ready),"previousInputHash":previous[0] if previous else None})
-    for (edition_id,) in db.execute("SELECT id FROM fixed_page_edition").fetchall():
-        if edition_id not in ids:
-            db.execute("DELETE FROM fixed_page_edition WHERE id=?",(edition_id,))
+    inputs = SourceInputs(db) if specs else None
+    for edition_id, spec in specs.items():
+        report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs))
+    old_ids = {row[0] for row in db.execute("SELECT id FROM fixed_page_edition")}
+    db.executemany("DELETE FROM fixed_page_edition WHERE id=?", ((x,) for x in old_ids - specs.keys()))
+    return report
+
+
+def sync(db, registry, base, previous_registry=None):
+    """Read the source snapshot, validate the asset and publish it in a single transaction."""
+    db.execute("PRAGMA foreign_keys=ON")
+    if not db.execute("PRAGMA foreign_keys").fetchone()[0]:
+        raise ValueError("Fixed-page import requires foreign keys")
+    if not db.in_transaction:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            return sync_locked(db, registry, base, previous_registry)
+    # Embedded callers own their outer transaction. A later failure must undo only this import.
+    db.execute("SAVEPOINT import_fixed_pages")
+    try:
+        report = sync_locked(db, registry, base, previous_registry)
+    except BaseException:
+        db.execute("ROLLBACK TO import_fixed_pages")
+        raise
+    finally:
+        db.execute("RELEASE import_fixed_pages")
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db",required=True)
-    parser.add_argument("--registry",default=str(ROOT/"fixed-pages/editions.json"))
-    parser.add_argument("--report",required=True)
+    parser.add_argument("--db", required=True, type=Path)
+    parser.add_argument("--registry", type=Path, default=ROOT / "fixed-pages/editions.json")
+    parser.add_argument("--previous-registry", type=Path,
+                        help="Registry from the previous published release, to identify retired source books")
+    parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
-    registry = Path(args.registry)
-    db = sqlite3.connect(args.db)
+    registry = json.loads(args.registry.read_text(encoding="utf-8"))
+    previous = json.loads(args.previous_registry.read_text(encoding="utf-8")) if args.previous_registry else None
+    db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
-        db.execute("PRAGMA foreign_keys=ON")
-        with db:
-            report = sync(db,json.loads(registry.read_text(encoding="utf-8")),registry.parent)
-        Path(args.report).write_text(json.dumps(report,ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+        report = sync(db, registry, args.registry.parent, previous)
     finally:
         db.close()
+    args.report.parent.mkdir(parents=True, exist_ok=True)
+    args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

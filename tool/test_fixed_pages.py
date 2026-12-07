@@ -33,6 +33,8 @@ class FixedPagesTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.executescript("""
             PRAGMA foreign_keys=ON;
+            CREATE TABLE schema_meta(key TEXT PRIMARY KEY,value TEXT);
+            INSERT INTO schema_meta VALUES('db_schema_version','8');
             CREATE TABLE book(id INTEGER PRIMARY KEY,title TEXT NOT NULL,contentHash INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE line(id INTEGER PRIMARY KEY,bookId INTEGER NOT NULL REFERENCES book(id),lineIndex INTEGER NOT NULL,heRef TEXT,content TEXT NOT NULL);
             CREATE TABLE line_note(lineId INTEGER NOT NULL,noteIndex INTEGER NOT NULL,charPos INTEGER NOT NULL,body TEXT,PRIMARY KEY(lineId,noteIndex));

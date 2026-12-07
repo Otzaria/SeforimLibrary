@@ -1255,6 +1255,7 @@ jobs:
           mkdir -p "$IMAGE_CACHE_DIR"
           python3 .pipeline-control/.github/scripts/step_metrics.py run --name generate-db --jvm -- \
             "$GRADLE" generateSeforimDb \
+            -PdeferFixedPages=true \
             -PexportDir="$SEFARIA_EXTRACT_ROOT" \
             -PsourceDir="$OTZARIA_EXTRACT_ROOT" \
             -PreleaseName=${{ steps.release_meta.outputs.release_tag }} \
@@ -2148,19 +2149,6 @@ jobs:
 
       # The allocator seed fixes the lineage; prefetch availability cannot choose it.
       # Retired generation ids live in schema_meta and travel through normal patches.
-      - name: Validate fixed-page editions and report required rebuilds
-        if: steps.resume.outputs.resume != 'true'
-        run: |
-          set -euo pipefail
-          if [ ! -f tool/fixed_pages.py ]; then
-            python3 -c "import sqlite3; c=sqlite3.connect('build/seforim.db'); s=c.execute(\"SELECT value FROM schema_meta WHERE key='db_schema_version'\").fetchone(); assert s and int(s[0]) < 8, 'Schema 8 requires fixed_pages.py'"
-            echo "::notice::source_commit predates integrated page layouts"
-            exit 0
-          fi
-          python3 -m pip install zstandard==0.25.0
-          python3 tool/fixed_pages.py --db build/seforim.db --report build/fixed-page-build-plan.json
-          cat build/fixed-page-build-plan.json
-
       - name: Align generation ids with the previous release
         if: steps.resume.outputs.resume != 'true'
         env:
@@ -2176,6 +2164,12 @@ jobs:
             --db build/seforim.db --seed-tag "${ALLOCATOR_SEED_TAG:-}" \
             --repo "$GITHUB_REPOSITORY" --anchors "$RUNNER_TEMP/patch-fan-anchors.tsv" \
             --prefetch-dir prefetch --work-dir "$RUNNER_TEMP"
+
+      - name: Validate fixed-page editions and report required rebuilds
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}
+        run: bash .pipeline-control/.github/scripts/sync_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist

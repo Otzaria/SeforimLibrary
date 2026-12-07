@@ -140,7 +140,7 @@ jobs:
               errors += int(root.get("errors", 0))
               skipped += int(root.get("skipped", 0))
           print(
-              f"tests: PatchTablesContractTest+LogicalHashContractTest {tests - failures - errors - skipped} passed, "
+              f"tests: Kotlin patch and hash contracts {tests - failures - errors - skipped} passed, "
               f"{failures + errors} failed, {skipped} skipped "
               f"({classes} test classes)"
           )
@@ -149,6 +149,9 @@ jobs:
               raise SystemExit(1)
           PY
           exit "$rc"
+
+      - name: Verify the Gradle stamp and fixed-page sync on schema 7 and 8
+        run: bash .github/scripts/test_fixed_page_gradle.sh
 
       - uses: dart-lang/setup-dart@v1
       - name: Apply Kotlin-produced schema-8 deltas with the Dart updater
