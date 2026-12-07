@@ -261,7 +261,8 @@ def page_run_hashes(payload):
                 raise ValueError(f"Invalid element text metadata: {field}")
         for field in ("db", "so"):
             value = element.get(field)
-            if value is not None and type(value) is not int:
+            # Dart's native JSON decoder returns a double outside signed int64.
+            if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
                 raise ValueError(f"Invalid element integer metadata: {field}")
         runs = element.get("runs")
         if not isinstance(runs, list):
@@ -332,6 +333,8 @@ def verify_page(db, record, source_ids, verified_sources=None, inputs=None):
 
 
 def registry_editions(registry):
+    if isinstance(registry, Path):
+        registry = json.loads(registry.read_text(encoding="utf-8"))
     if not isinstance(registry, dict) or not isinstance(registry.get("editions"), list):
         raise ValueError("Registry must contain an editions array")
     editions = {}
@@ -531,11 +534,9 @@ def main():
                         help="Registry from the previous published release, to identify retired source books")
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
-    registry = json.loads(args.registry.read_text(encoding="utf-8"))
-    previous = json.loads(args.previous_registry.read_text(encoding="utf-8")) if args.previous_registry else None
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
-        report = sync(db, registry, args.registry.parent, previous)
+        report = sync(db, args.registry, args.registry.parent, args.previous_registry)
     finally:
         db.close()
     args.report.parent.mkdir(parents=True, exist_ok=True)
