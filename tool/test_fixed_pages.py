@@ -243,6 +243,20 @@ class FixedPagesTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fp.verify_page(self.db, record, {101,102})
 
+    def test_dart_integer_element_fields_use_signed_int64(self):
+        for field in ("db", "so"):
+            for value in (-(1 << 63), (1 << 63) - 1):
+                with self.subTest(field=field, value=value):
+                    record = self.record()
+                    record["payload"]["els"][0][field] = value
+                    fp.verify_page(self.db, record, {101, 102})
+            for value in (-(1 << 63) - 1, 1 << 63, 1 << 73):
+                with self.subTest(field=field, value=value):
+                    record = self.record()
+                    record["payload"]["els"][0][field] = value
+                    with self.assertRaisesRegex(ValueError, field):
+                        fp.verify_page(self.db, record, {101, 102})
+
     def test_wrong_source_identity_range_hash_and_dependency_are_rejected(self):
         variants = [{"title": "כותרת אחרת"}, {"firstLine": -1}, {"lastLine": 4}, {"firstLine": True}, {"contentSha256": "0"*64}, {"bookId": 103}, {"bookId": 101.0}, {"bookId": True}]
         for mutation in variants:

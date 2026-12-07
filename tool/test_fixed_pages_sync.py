@@ -42,6 +42,12 @@ class SyncTest(unittest.TestCase):
             other.commit()
             self.assertEqual(self.run_cli(missing).returncode, 0)
             self.assertEqual(json.loads(self.report.read_text()), [])
+            # Historical stamps do not require a schema-8 registry to exist.
+            absent = self.fixture.base / "no-such-registry.json"
+            result = subprocess.run([sys.executable, fp.__file__, "--db", str(missing),
+                                     "--registry", str(absent), "--previous-registry", str(absent),
+                                     "--report", str(self.report)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
             other.execute("UPDATE schema_meta SET value='9'")
             other.commit()
             self.assertNotEqual(self.run_cli(missing).returncode, 0)
