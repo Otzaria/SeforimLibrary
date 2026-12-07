@@ -2148,6 +2148,19 @@ jobs:
 
       # The allocator seed fixes the lineage; prefetch availability cannot choose it.
       # Retired generation ids live in schema_meta and travel through normal patches.
+      - name: Validate fixed-page editions and report required rebuilds
+        if: steps.resume.outputs.resume != 'true'
+        run: |
+          set -euo pipefail
+          if [ ! -f tool/fixed_pages.py ]; then
+            python3 -c "import sqlite3; c=sqlite3.connect('build/seforim.db'); s=c.execute(\"SELECT value FROM schema_meta WHERE key='db_schema_version'\").fetchone(); assert s and int(s[0]) < 8, 'Schema 8 requires fixed_pages.py'"
+            echo "::notice::source_commit predates integrated page layouts"
+            exit 0
+          fi
+          python3 -m pip install zstandard==0.25.0
+          python3 tool/fixed_pages.py --db build/seforim.db --report build/fixed-page-build-plan.json
+          cat build/fixed-page-build-plan.json
+
       - name: Align generation ids with the previous release
         if: steps.resume.outputs.resume != 'true'
         env:
