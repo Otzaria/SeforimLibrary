@@ -206,7 +206,7 @@ class CiWorkflowTest(unittest.TestCase):
     def test_contract_ends_with_an_explicit_test_count(self):
         body = "\n".join(self.run_bodies(self.contract))
         self.assertIn(
-            'f"tests: PatchTablesContractTest+LogicalHashContractTest {tests - failures - errors - skipped} passed, "',
+            'f"tests: Kotlin patch and hash contracts {tests - failures - errors - skipped} passed, "',
             body,
         )
         self.assertIn("generator/common/build/test-results/jvmTest/*.xml", body)
@@ -217,8 +217,13 @@ class CiWorkflowTest(unittest.TestCase):
 
     def test_contract_fixture_steps_say_what_they_checked(self):
         body = "\n".join(self.run_bodies(self.contract))
-        self.assertIn('echo "fixtures: 8 present"', body)
-        self.assertIn('echo "fixtures: 4 pairs byte-identical"', body)
+        declared = {key for key in self.contract["jobs"]["contract"]["env"] if key.endswith("_FIXTURE")}
+        checked = re.findall(r'^test -f "\$(\w+)"$', body, re.MULTILINE)
+        pairs = re.findall(r'^cmp "\$(\w+)" "\$(\w+)"$', body, re.MULTILINE)
+        self.assertCountEqual(checked, declared)
+        self.assertCountEqual([item for pair in pairs for item in pair], declared)
+        self.assertIn(f'echo "fixtures: {len(checked)} present"', body)
+        self.assertIn(f'echo "fixtures: {len(pairs)} pairs byte-identical"', body)
 
     def test_pull_requests_run_the_local_orchestration_contract_suites(self):
         # Those suites used to run in exactly one place: the release workflow's

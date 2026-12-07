@@ -140,6 +140,14 @@ class PatchTablesContractTest {
     }
 
     @Test
+    fun `schema 7 canonical contract remains byte frozen`() {
+        assertEquals(
+            fixture("/patch_tables_contract_schema_7.json"),
+            canonicalContract(PATCH_TABLES_SCHEMA_7, LogicalContentHasher.TABLES_SCHEMA_7, 7),
+        )
+    }
+
+    @Test
     fun `schema 6 canonical contract remains byte frozen`() {
         val expected = fixture("/patch_tables_contract_schema_6.json")
         val actual = canonicalContract(

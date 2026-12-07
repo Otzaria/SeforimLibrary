@@ -20,7 +20,7 @@ internal data class PatchTable(
 
 // Bumping this? Also add the transition to produce_anchor's list in .github/scripts/patch_fan_lib.sh, or the
 // fan skips every older-schema anchor past the line_content split (test_manual_release_workflow.py checks).
-internal val SCHEMA_8_TABLES = setOf("fixed_page_edition","fixed_page_dependency","fixed_page_page")
+internal val SCHEMA_8_TABLES = setOf("fixed_page_edition", "fixed_page_dependency", "fixed_page_page")
 
 /** Current `seforim.db` schema produced by this revision. */
 internal const val CURRENT_DB_SCHEMA_VERSION: Int = 8
@@ -231,12 +231,4 @@ val SCHEMA_7_TABLE_DDL: Map<String, String> = linkedMapOf(
             FOREIGN KEY (lineId, noteIndex) REFERENCES line_note(lineId, noteIndex) ON DELETE CASCADE
         ) WITHOUT ROWID
     """.trimIndent(),
-)
-
-
-
-val SCHEMA_8_TABLE_DDL: Map<String, String> = linkedMapOf(
-    "fixed_page_edition" to """CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion=1), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)""",
-    "fixed_page_dependency" to """CREATE TABLE IF NOT EXISTS fixed_page_dependency (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, bookId INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE, contentHash TEXT NOT NULL, PRIMARY KEY(editionId,bookId))""",
-    "fixed_page_page" to """CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload TEXT NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))""",
 )

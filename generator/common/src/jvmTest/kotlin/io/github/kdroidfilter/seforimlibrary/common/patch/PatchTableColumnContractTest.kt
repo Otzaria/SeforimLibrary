@@ -75,7 +75,7 @@ class PatchTableColumnContractTest {
 
         // A frozen fixture predates the columns a later schema added to its tables.
         val laterColumns = if (dbSchemaVersion < 7) SCHEMA_7_COLUMNS else emptyMap()
-        val actual = freshDatabaseColumns(tables, split, compressed).mapValues { (table, cols) ->
+        val actual = freshDatabaseColumns(dbSchemaVersion, tables, split, compressed).mapValues { (table, cols) ->
             cols - laterColumns[table].orEmpty()
         }
 
@@ -104,6 +104,7 @@ class PatchTableColumnContractTest {
 
     /** Column names (alphabetical, like LogicalContentHasher) per patch table. */
     private fun freshDatabaseColumns(
+        dbSchemaVersion: Int,
         tables: List<PatchTable>,
         split: Boolean,
         compressed: Boolean,
@@ -117,6 +118,7 @@ class PatchTableColumnContractTest {
         DriverManager.getConnection("jdbc:sqlite:${db.toAbsolutePath()}").use { conn ->
             if (split) splitLineContent(conn)
             if (compressed) compressLineContent(conn, threads = 1)
+            if (dbSchemaVersion == 8) stampSchemaVersion(conn, dbVersion = 1, dbSchemaVersion = 8)
             for (table in tables) {
                 val cols = PatchDbSchema.readTableInfo(conn, "main", table.name).map { it.name }
                 if (cols.isEmpty()) error("patch table '${table.name}' is missing from a freshly created DB")

@@ -126,6 +126,19 @@ class StampSchemaVersionCliTest {
         }
     }
 
+    @Test
+    fun `a legacy stamp cannot silently retain unsigned fixed pages`() {
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT)")
+                st.execute("INSERT INTO schema_meta VALUES ('db_schema_version', '8')")
+            }
+            createFixedPageSchema(conn)
+            assertFailsWith<IllegalArgumentException> { stampSchemaVersion(conn, 1, 7) }
+            assertEquals("8", meta(conn, "db_schema_version"))
+        }
+    }
+
     private fun meta(conn: java.sql.Connection, key: String): String =
         conn.prepareStatement("SELECT value FROM schema_meta WHERE key = ?").use { ps ->
             ps.setString(1, key)

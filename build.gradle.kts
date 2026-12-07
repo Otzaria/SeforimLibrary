@@ -75,7 +75,6 @@ tasks.register("generateSeforimDb") {
     // finished DB to schema 6 before the stamp asserts that shape.
     finalizedBy(":generator-common:splitLineContent")
     finalizedBy(":generator-common:stampSchemaVersion")
-    finalizedBy(":generator-common:syncFixedPages")
     finalizedBy(":generator-common:analyzeSeforimDb")
 }
 // Every stage that writes seforim.db in the working shape; the split and the
@@ -106,11 +105,13 @@ project(":generator-common").tasks.matching { it.name == "splitLineContent" }.co
 // stamp runs at the very end of the pipeline (not concurrently with content
 // inserts).
 project(":generator-common").tasks.matching { it.name == "stampSchemaVersion" }.configureEach {
-    finalizedBy(":generator-common:syncFixedPages")
+    if (!providers.gradleProperty("deferFixedPages").map { it.toBooleanStrict() }.getOrElse(false)) {
+        finalizedBy(":generator-common:syncStampedFixedPages")
+    }
     lineContentWriters.forEach { mustRunAfter(it) }
     mustRunAfter(":generator-common:splitLineContent")
 }
-project(":generator-common").tasks.matching { it.name == "syncFixedPages" }.configureEach {
+project(":generator-common").tasks.matching { it.name in setOf("syncFixedPages", "syncStampedFixedPages") }.configureEach {
     lineContentWriters.forEach { mustRunAfter(it) }
     mustRunAfter(":generator-common:stampSchemaVersion")
     mustRunAfter(":sefariasqlite:generateLinkerLinks")
@@ -121,7 +122,7 @@ project(":generator-common").tasks.matching { it.name == "analyzeSeforimDb" }.co
     mustRunAfter(":generator-common:splitLineContent")
     mustRunAfter(":generator-common:stampSchemaVersion")
     mustRunAfter(":sefariasqlite:generateLinkerLinks")
-    mustRunAfter(":generator-common:syncFixedPages")
+    mustRunAfter(":generator-common:syncFixedPages", ":generator-common:syncStampedFixedPages")
 }
 // Compression follows the last reader of plain text (Phase-2), and compaction
 // reclaims the space the shorter rows free.

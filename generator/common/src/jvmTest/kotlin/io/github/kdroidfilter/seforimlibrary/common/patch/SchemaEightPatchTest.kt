@@ -6,14 +6,20 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.sql.DriverManager
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class SchemaEightPatchTest {
+    @get:Rule
+    val temporary = TemporaryFolder()
+
     private fun connection(path: Path) = DriverManager.getConnection("jdbc:sqlite:$path")
     private fun create(path: Path, schema: Int) {
         val fixturePath = if (schema == 6) "/logical_hash_contract.json" else "/logical_hash_contract_schema_$schema.json"
@@ -21,6 +27,7 @@ class SchemaEightPatchTest {
         connection(path).use { conn ->
             conn.createStatement().use { st ->
                 fixture.getValue("setupSql").jsonArray.forEach { st.execute(it.jsonPrimitive.content) }
+                if (schema == 8) createFixedPageSchema(conn)
                 st.execute("UPDATE schema_meta SET value='$schema' WHERE key='db_version'")
             }
         }
@@ -29,7 +36,7 @@ class SchemaEightPatchTest {
     @Test
     fun `schema 6 and 7 to 8 and page replacement deltas reproduce the signed target`() {
         val directory = System.getenv("SCHEMA8_CROSS_OUTPUT")?.let { Path.of(it).also { path -> Files.createDirectories(path) } }
-            ?: Files.createTempDirectory("schema8-cross")
+            ?: temporary.newFolder("schema8-cross").toPath()
         val oldest = directory.resolve("v6.db")
         val prev = directory.resolve("v7.db")
         val next = directory.resolve("v8.db")
@@ -64,6 +71,11 @@ class SchemaEightPatchTest {
             connection(applied).use { conn ->
                 PatchApplier().apply(conn, patch, expectedToContentHash=toHash, expectedToSchemaVersion=to)
                 assertEquals(toHash, LogicalContentHasher.forSchemaVersion(to).compute(conn))
+                conn.createStatement().use { st ->
+                    st.executeQuery("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_fixed_page_read_order'").use {
+                        assertTrue(it.next(), "Missing page-order index after $name")
+                    }
+                }
             }
             Files.writeString(directory.resolve("$name.json"), buildJsonObject {
                 put("fromSchemaVersion", from); put("toSchemaVersion", to)
