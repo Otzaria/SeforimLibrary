@@ -800,7 +800,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$CONTEXT" \
     --file "$RUN_CONTEXT" --file "$WORK/input-identity.json" --file "$FAMILY" \
     --value "mode=$MODE" --value "codec=$codec" --value "alias=$threshold" --value "floors=${G6_FLOORS:-}" \
-    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
+    --value "queries=${G6_QUERIES:-}" --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
   PREV=""; PV=""; PREV_TAG=""; PREV_RELEASE=""; PREVIOUS=(); CHAIN=(); ROTATION=""; ROTATION_FITTED=""
   # A fitted rotation is the warehouse's: another warehouse fits its own.
   ROTATION_KEY=$name.${WAREHOUSE##*/}; ROTATION_KEPT=$LEDGERS/rotations/$ROTATION_KEY.bin

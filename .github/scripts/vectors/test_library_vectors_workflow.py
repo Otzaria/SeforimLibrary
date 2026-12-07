@@ -93,6 +93,9 @@ LEGACY, WINDOWS = FAMILIES[0][0], FAMILIES[1][0]
 # family -> (recall@10, recall@50) floors pins.env sets below the validator's own
 G6_FLOORS = dict((e.split("=")[0], tuple(e.split("=")[1].split(","))) for e in PIN.get("G6_FLOORS", "").strip('"').split())
 G6_FLOORS["meivin-round2-windows-onnx"] = ("0.97", "0.97")
+# family -> the G6 sample size pins.env sets above the validator's 200
+G6_QUERIES = dict(e.split("=") for e in PIN.get("G6_QUERIES", "").strip('"').split())
+G6_QUERIES["meivin-round2-windows-onnx"] = "2000"
 ROTATION_KEY = f"{FAMILIES[1][0]}.fp32-4a4a2ae8"   # the windows family's rotation, fitted on the stub warehouse
 CHUNKING_IDENTITY = {"meivin-round2-onnx": 2685558872390372738, "meivin-round2-windows-onnx": 320260894818558297}
 CHUNKING_IDENTITY.update({"meivin-qa491-onnx": 2685558872390372738, "meivin-qa491-windows-onnx": 320260894818558297})
@@ -1740,6 +1743,8 @@ else:
                     "--report":str(fw/"release/validation.json")}
                 if name in G6_FLOORS:
                     expected.update({"--min-recall-10":G6_FLOORS[name][0],"--min-recall-50":G6_FLOORS[name][1]})
+                if name in G6_QUERIES:
+                    expected["--sample-queries"]=G6_QUERIES[name]
                 self.assertEqual(pairs,expected)
                 self.assertGreater(int(pairs["--threads"]),0)
                 self.assertEqual(calls[i+1],"validate-env TMPDIR="+str(fw))
@@ -2634,7 +2639,8 @@ else:
                       'FAMILY_MODEL_PROFILES="$FAMILY_MODEL_PROFILES meivin-qa491-complete-notes-onnx:qa491"\n'
                       'DELTA_PREFIXES="$DELTA_PREFIXES vectors-windows"\n'
                       'G6_FLOORS="$G6_FLOORS meivin-round2-windows-onnx=0.97,0.97 '
-                      'meivin-qa491-complete-notes-onnx=0.98,0.99"\n')
+                      'meivin-qa491-complete-notes-onnx=0.98,0.99"\n'
+                      'G6_QUERIES="$G6_QUERIES meivin-round2-windows-onnx=2000"\n')
         return copy / "vectors" / DRIVER.name
 
     def unpinned_driver(self):

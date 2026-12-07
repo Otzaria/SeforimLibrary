@@ -321,6 +321,9 @@ validate_candidates() {  # Independent topology reports; shared source/query pre
   for entry in ${G6_FLOORS:-}; do
     [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; floors=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
   done
+  for entry in ${G6_QUERIES:-}; do
+    [ "${entry%%=*}" != "$name" ] || floors+=(--sample-queries "${entry#*=}")
+  done
   local args=(--arg base "$FW/release" --arg report "$FW/release/validation.json")
   jq -n "${args[@]}" '{version:1,candidates:[{name:"base",releases:[$base],report:$report}]}' > "$candidates"
   if [ -n "$DELTA" ]; then
