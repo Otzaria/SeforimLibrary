@@ -44,11 +44,12 @@ class LogicalHashContractTest {
     private val oracles = listOf(
         Oracle("/logical_hash_contract.json"),
         Oracle("/logical_hash_contract_schema_7.json"),
+        Oracle("/logical_hash_contract_schema_8.json"),
     )
 
     @Test
     fun `the oracles cover the frozen schema 6 and schema 7`() {
-        assertEquals(listOf(6, 7), oracles.map { it.schemaVersion })
+        assertEquals(listOf(6, 7, 8), oracles.map { it.schemaVersion })
     }
 
     @Test

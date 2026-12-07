@@ -75,6 +75,7 @@ tasks.register("generateSeforimDb") {
     // finished DB to schema 6 before the stamp asserts that shape.
     finalizedBy(":generator-common:splitLineContent")
     finalizedBy(":generator-common:stampSchemaVersion")
+    finalizedBy(":generator-common:syncFixedPages")
     finalizedBy(":generator-common:analyzeSeforimDb")
 }
 // Every stage that writes seforim.db in the working shape; the split and the
@@ -105,8 +106,14 @@ project(":generator-common").tasks.matching { it.name == "splitLineContent" }.co
 // stamp runs at the very end of the pipeline (not concurrently with content
 // inserts).
 project(":generator-common").tasks.matching { it.name == "stampSchemaVersion" }.configureEach {
+    finalizedBy(":generator-common:syncFixedPages")
     lineContentWriters.forEach { mustRunAfter(it) }
     mustRunAfter(":generator-common:splitLineContent")
+}
+project(":generator-common").tasks.matching { it.name == "syncFixedPages" }.configureEach {
+    lineContentWriters.forEach { mustRunAfter(it) }
+    mustRunAfter(":generator-common:stampSchemaVersion")
+    mustRunAfter(":sefariasqlite:generateLinkerLinks")
 }
 // sqlite_stat1 must describe the final rows, so ANALYZE follows the split, the
 // stamp and Phase-2 (generateLinkerLinks), the last writer in the release workflow.
@@ -114,6 +121,7 @@ project(":generator-common").tasks.matching { it.name == "analyzeSeforimDb" }.co
     mustRunAfter(":generator-common:splitLineContent")
     mustRunAfter(":generator-common:stampSchemaVersion")
     mustRunAfter(":sefariasqlite:generateLinkerLinks")
+    mustRunAfter(":generator-common:syncFixedPages")
 }
 // Compression follows the last reader of plain text (Phase-2), and compaction
 // reclaims the space the shorter rows free.

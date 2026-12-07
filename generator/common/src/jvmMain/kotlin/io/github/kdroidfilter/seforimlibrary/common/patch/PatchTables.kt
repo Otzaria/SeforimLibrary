@@ -20,8 +20,10 @@ internal data class PatchTable(
 
 // Bumping this? Also add the transition to produce_anchor's list in .github/scripts/patch_fan_lib.sh, or the
 // fan skips every older-schema anchor past the line_content split (test_manual_release_workflow.py checks).
+internal val SCHEMA_8_TABLES = setOf("fixed_page_edition","fixed_page_dependency","fixed_page_page")
+
 /** Current `seforim.db` schema produced by this revision. */
-internal const val CURRENT_DB_SCHEMA_VERSION: Int = 7
+internal const val CURRENT_DB_SCHEMA_VERSION: Int = 8
 
 /** First schema that keeps line text in `line_content` (see SplitLineContentCli). */
 internal const val LINE_CONTENT_SPLIT_SCHEMA_VERSION: Int = 6
@@ -114,6 +116,10 @@ internal val PATCH_TABLES_IN_FK_ORDER: List<PatchTable> = listOf(
     PatchTable("line_note",          listOf("lineId", "noteIndex"), updatable = true),
     PatchTable("line_note_divine_name", listOf("lineId", "noteIndex", "charStart"), updatable = true),
 
+    PatchTable("fixed_page_edition", listOf("id"), updatable = true),
+    PatchTable("fixed_page_dependency", listOf("editionId","bookId"), updatable = true),
+    PatchTable("fixed_page_page", listOf("editionId","volume","page"), updatable = true),
+
     // Versioning. Keyed by a string `key` column.
     PatchTable("schema_meta",        listOf("key"),      updatable = true),
 )
@@ -133,8 +139,11 @@ internal val SCHEMA_7_TABLES: Set<String> =
 internal val SCHEMA_7_COLUMNS: Map<String, Set<String>> = mapOf("book" to setOf("contentHash"))
 
 /** Schema-6 contract, frozen. */
+internal val PATCH_TABLES_SCHEMA_7: List<PatchTable> =
+    PATCH_TABLES_IN_FK_ORDER.filterNot { it.name in SCHEMA_8_TABLES }
+
 internal val PATCH_TABLES_SCHEMA_6: List<PatchTable> =
-    PATCH_TABLES_IN_FK_ORDER.filterNot { it.name in SCHEMA_7_TABLES }
+    PATCH_TABLES_SCHEMA_7.filterNot { it.name in SCHEMA_7_TABLES }
 
 /** Schema-5 contract, frozen: line text still lived in `line.content`. */
 internal val PATCH_TABLES_SCHEMA_5: List<PatchTable> =
@@ -166,7 +175,8 @@ internal fun patchTablesForSchemaVersion(schemaVersion: Int): List<PatchTable> =
     4 -> PATCH_TABLES_SCHEMA_4
     5 -> PATCH_TABLES_SCHEMA_5
     6 -> PATCH_TABLES_SCHEMA_6
-    7 -> PATCH_TABLES_IN_FK_ORDER
+    7 -> PATCH_TABLES_SCHEMA_7
+    8 -> PATCH_TABLES_IN_FK_ORDER
     else -> error("Unsupported patch-table schema version $schemaVersion")
 }
 
@@ -221,4 +231,12 @@ val SCHEMA_7_TABLE_DDL: Map<String, String> = linkedMapOf(
             FOREIGN KEY (lineId, noteIndex) REFERENCES line_note(lineId, noteIndex) ON DELETE CASCADE
         ) WITHOUT ROWID
     """.trimIndent(),
+)
+
+
+
+val SCHEMA_8_TABLE_DDL: Map<String, String> = linkedMapOf(
+    "fixed_page_edition" to """CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion=1), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)""",
+    "fixed_page_dependency" to """CREATE TABLE IF NOT EXISTS fixed_page_dependency (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, bookId INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE, contentHash TEXT NOT NULL, PRIMARY KEY(editionId,bookId))""",
+    "fixed_page_page" to """CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload TEXT NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))""",
 )

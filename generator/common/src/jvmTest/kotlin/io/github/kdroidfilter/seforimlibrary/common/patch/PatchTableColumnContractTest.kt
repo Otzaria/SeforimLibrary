@@ -39,6 +39,11 @@ class PatchTableColumnContractTest {
     }
 
     @Test
+    fun `the schema 7 tables still match the frozen schema 7 expectation`() {
+        assertColumns(7, PATCH_TABLES_SCHEMA_7, split = true, compressed = true)
+    }
+
+    @Test
     fun `the schema 6 tables still match the frozen schema 6 expectation`() {
         assertColumns(6, PATCH_TABLES_SCHEMA_6, split = true, compressed = true)
     }

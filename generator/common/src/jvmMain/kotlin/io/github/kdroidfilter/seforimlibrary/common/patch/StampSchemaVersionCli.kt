@@ -40,6 +40,9 @@ fun main() {
     require(Files.isRegularFile(path)) { "Database file not found: $dbPath" }
 
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
+        if (dbSchemaVersion >= 8) {
+            conn.createStatement().use { st -> SCHEMA_8_TABLE_DDL.values.forEach { st.execute(it) } }
+        }
         stampSchemaVersion(conn, dbVersion, dbSchemaVersion)
     }
     logger.i {
@@ -59,6 +62,7 @@ internal fun stampSchemaVersion(conn: Connection, dbVersion: Int, dbSchemaVersio
         4, 5 -> setOf("line_ref", "line_dh")
         6 -> setOf("line_ref", "line_dh", "line_content", "version_line")
         7 -> setOf("line_ref", "line_dh", "line_content", "version_line") + SCHEMA_7_TABLES
+        8 -> setOf("line_ref", "line_dh", "line_content", "version_line") + SCHEMA_7_TABLES + SCHEMA_8_TABLES
         else -> emptySet()
     }
     val existingTables = if (requiredTables.isEmpty()) {

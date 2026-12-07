@@ -386,3 +386,15 @@ tasks.register<JavaExec>("diagnoseHashMismatch") {
     }
     jvmArgs = listOf("-Xmx$generatorHeap", "-XX:+UseG1GC")
 }
+
+
+tasks.register<Exec>("syncFixedPages") {
+    group = "application"
+    description = "Validate fixed-page inputs, import matching reviewed artifacts and report rebuilds."
+    val dbPath = (project.findProperty("dbPath") as String?)
+        ?: (project.findProperty("seforimDb") as String?)
+        ?: rootProject.layout.buildDirectory.file("seforim.db").get().asFile.absolutePath
+    commandLine(if (System.getProperty("os.name").startsWith("Windows")) "python" else "python3",
+        rootProject.file("tool/fixed_pages.py"), "--db", dbPath,
+        "--report", rootProject.layout.buildDirectory.file("fixed-page-build-plan.json").get().asFile.absolutePath)
+}

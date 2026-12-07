@@ -28,7 +28,7 @@ class PatchTablesContractTest {
             PATCH_TABLES_SCHEMA_3,
         )
         assertEquals(
-            PATCH_TABLES_IN_FK_ORDER.filterNot {
+            PATCH_TABLES_SCHEMA_7.filterNot {
                 it.name in setOf("banner", "book_banner", "book_protection", "line_divine_name", "line_note", "line_note_divine_name")
             },
             PATCH_TABLES_SCHEMA_6,
@@ -93,7 +93,8 @@ class PatchTablesContractTest {
             },
             LogicalContentHasher.TABLES_SCHEMA_7,
         )
-        assertEquals(PATCH_TABLES_IN_FK_ORDER, patchTablesForSchemaVersion(7))
+        assertEquals(PATCH_TABLES_SCHEMA_7, patchTablesForSchemaVersion(7))
+        assertEquals(PATCH_TABLES_IN_FK_ORDER, patchTablesForSchemaVersion(8))
         assertEquals(PATCH_TABLES_SCHEMA_6, patchTablesForSchemaVersion(6))
         assertEquals(PATCH_TABLES_SCHEMA_5, patchTablesForSchemaVersion(5))
     }

@@ -287,7 +287,9 @@ produce_anchor() {  # <offset> <target-version> <tag>
        { [ "$PREV_SCHEMA" = 2 ] && [ "$THIS_SCHEMA" = 5 ]; } || \
        { [ "$PREV_SCHEMA" = 3 ] && [ "$THIS_SCHEMA" = 5 ]; } || \
        { [ "$PREV_SCHEMA" = 4 ] && [ "$THIS_SCHEMA" = 5 ]; } || \
-       { [ "$PREV_SCHEMA" = 6 ] && [ "$THIS_SCHEMA" = 7 ]; }; then
+       { [ "$PREV_SCHEMA" = 6 ] && [ "$THIS_SCHEMA" = 7 ]; } || \
+       { [ "$PREV_SCHEMA" = 6 ] && [ "$THIS_SCHEMA" = 8 ]; } || \
+       { [ "$PREV_SCHEMA" = 7 ] && [ "$THIS_SCHEMA" = 8 ]; }; then
       echo "schema $PREV_SCHEMA → $THIS_SCHEMA — producing the supported cross-schema delta"
     else
       echo "schema $PREV_SCHEMA → $THIS_SCHEMA is unsupported — skip anchor"
