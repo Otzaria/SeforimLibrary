@@ -1,6 +1,7 @@
 """Imported complete-notes recovery fails closed without modifying retained work."""
 import json
 import hashlib
+import sqlite3
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,7 +24,9 @@ def fixture(work,model_path,warehouse,tag=TAG,window=2,count=5):
     write(model_path,model)
     write(work/'library-release.json',{'tag_name':tag,'published_at':'2026-11-12T16:38:47Z'})
     write(work/'dl/otzaria-library-index.provenance.json',{'schemaVersion':1,'libraryReleaseTag':tag})
-    (work/'seforim.db').write_bytes(b'verified DB')
+    with sqlite3.connect(work/'seforim.db') as db:
+        db.execute('CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT)')
+        db.execute("INSERT INTO schema_meta VALUES ('db_schema_version', '7')")
     source=work/'index/index';private=work/'complete-notes-index'
     for path in (source,private):
         write(path/'meta.json',{'segments':[{'segment_id':'f'*32}]})
@@ -89,6 +92,24 @@ class Recovery(unittest.TestCase):
         self.assertEqual(result['over_budget_passages'],3);self.assertEqual(result['discarded_tokens'],9)
         self.assertEqual(before,{k:v for k,v in after.items() if k in before});self.assertEqual(len(after)-len(before),1)
         self.assertTrue(result['full_index_and_retrieval_validation_required'])
+
+    def set_schema(self, actual, declared):
+        with sqlite3.connect(self.work/'seforim.db') as db:
+            db.execute("UPDATE schema_meta SET value=? WHERE key='db_schema_version'", (str(actual),))
+        self.change(self.work/'complete-notes-index/build-provenance.json', lambda m:m.update(
+            db_schema_version=declared, database_sha256=vs.sha256_file(self.work/'seforim.db')))
+
+    def test_schema8_verified_rebuild_recovers(self):
+        self.set_schema(8, 8)
+        self.assertEqual(rc.validate(*self.args)['verified_records'], 5)
+
+    def test_provenance_must_match_database_schema(self):
+        self.set_schema(8, 7)
+        self.refused()
+
+    def test_future_schema_refuses(self):
+        self.set_schema(9, 9)
+        self.refused()
 
     def test_corrupt_vector_refuses_without_mutation(self):
         p=self.fw/'shards/s000/vectors.f32';p.write_bytes(b'x'+p.read_bytes()[1:]);self.refused()
