@@ -111,8 +111,8 @@ internal class SefariaLinksImporter(
 
         logger.i { "Processing ${csvFiles.size} link files..." }
 
-        // Pre-scan: which (dependant, base) pairs have daf-aligned addressing.
-        val dafAlignedPairs = computeDafAlignedBookPairs(
+        // Pre-scan of typed commentary rows: daf alignment and Mishnah homes.
+        val typedEvidence = computeTypedCommentaryEvidence(
             csvFiles = csvFiles,
             refsByCanonical = refsByCanonical,
             refsByBase = refsByBase,
@@ -141,7 +141,8 @@ internal class SefariaLinksImporter(
                     linkChannel = linkChannel,
                     charLevelPending = charLevelPending,
                     refsByPath = refsByPath,
-                    dafAlignedPairs = dafAlignedPairs,
+                    dafAlignedPairs = typedEvidence.dafAlignedPairs,
+                    mishnahEvidence = typedEvidence.mishnah,
                     wholeUnitCitations = wholeUnitCitations,
                     suppressionChannel = suppressionChannel,
                     observedVisibility = observedVisibility,
@@ -206,17 +207,22 @@ internal class SefariaLinksImporter(
      * top-level daf on both sides. Only aligned pairs are eligible for the blank-row
      * daf gate in [inferBlankConnectionType] — books with their own pagination (Rif,
      * Baal HaMaor, Milchamot) never reach a same-daf majority and stay exempt.
+     *
+     * The same pass gathers [MishnahCommentaryEvidence] for the blank-row mishnah gate.
      */
-    private suspend fun computeDafAlignedBookPairs(
+    private suspend fun computeTypedCommentaryEvidence(
         csvFiles: List<Path>,
         refsByCanonical: Map<String, List<RefEntry>>,
         refsByBase: Map<String, RefEntry>,
         lineKeyToId: Map<Pair<String, Int>, Long>,
         lineIdToBookId: Map<Long, Long>,
         bookMetaById: Map<Long, BookMeta>,
-    ): Set<Pair<Long, Long>> = coroutineScope {
+    ): TypedCommentaryEvidence = coroutineScope {
         val equalByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
         val differByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
+        val mishnahEqualByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
+        val mishnahDifferByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
+        val mishnahHomes = ConcurrentHashMap<String, MutableSet<String>>()
         csvFiles.map { file ->
             launch(Dispatchers.IO) {
                 Files.newBufferedReader(file).use { reader ->
@@ -245,7 +251,10 @@ internal class SefariaLinksImporter(
                         ) continue
                         val tok1 = topLevelAddressToken(c1)
                         val tok2 = topLevelAddressToken(c2)
-                        if (!tok1.matches(DAF_TOKEN_REGEX) || !tok2.matches(DAF_TOKEN_REGEX)) continue
+                        val dafRow = tok1.matches(DAF_TOKEN_REGEX) && tok2.matches(DAF_TOKEN_REGEX)
+                        val mishnahRow = !dafRow && tok1.toIntOrNull() != null && tok2.toIntOrNull() != null &&
+                            (startsWithChapterSegment(c1) || startsWithChapterSegment(c2))
+                        if (!dafRow && !mishnahRow) continue
                         for (from in resolveRefs(c1, refsByCanonical, refsByBase)) {
                             for (to in resolveRefs(c2, refsByCanonical, refsByBase)) {
                                 val srcLine = lineKeyToId[from.path to (from.lineIndex - 1)] ?: continue
@@ -263,7 +272,18 @@ internal class SefariaLinksImporter(
                                 } else {
                                     Triple(srcBookId to tgtBookId, tok1, tok2)
                                 }
-                                (if (depTok == baseTok) equalByPair else differByPair)
+                                if (dafRow) {
+                                    (if (depTok == baseTok) equalByPair else differByPair)
+                                        .computeIfAbsent(pair) { LongAdder() }.increment()
+                                    continue
+                                }
+                                if (!isMishnahBaseText(bookMetaById[pair.second])) continue
+                                val (depRef, baseRef) = if (tgtDependsOnSrc) c2 to c1 else c1 to c2
+                                mishnahHomes.computeIfAbsent(depRef) { ConcurrentHashMap.newKeySet() }.add(baseRef)
+                                val base = mishnahChapterSegment(baseRef) ?: continue
+                                val depSegment = dependantSegmentIndex(depRef) ?: continue
+                                if (depTok.toIntOrNull() != base.first) continue
+                                (if (depSegment == base.second) mishnahEqualByPair else mishnahDifferByPair)
                                     .computeIfAbsent(pair) { LongAdder() }.increment()
                             }
                         }
@@ -281,7 +301,21 @@ internal class SefariaLinksImporter(
             "Daf-alignment pre-scan: $scanned pairs with typed daf-daf rows, " +
                 "${aligned.size} aligned (blank-row daf gate ON), ${scanned - aligned.size} exempt"
         }
-        aligned
+        val mishnahAligned = buildSet {
+            for ((pair, eq) in mishnahEqualByPair) {
+                val differ = mishnahDifferByPair[pair]?.sum() ?: 0L
+                if (isMishnahSegmentAligned(eq.sum(), differ)) add(pair)
+            }
+        }
+        logger.i {
+            val scanned = (mishnahEqualByPair.keys + mishnahDifferByPair.keys).size
+            "Mishnah pre-scan: ${mishnahHomes.size} commentary segments with typed homes; " +
+                "$scanned pairs, ${mishnahAligned.size} segment-aligned"
+        }
+        TypedCommentaryEvidence(
+            dafAlignedPairs = aligned,
+            mishnah = MishnahCommentaryEvidence(mishnahAligned, mishnahHomes),
+        )
     }
 
     private suspend fun insertSuppressedSides(accumulator: LinkSuppressionAccumulator) {
@@ -390,6 +424,7 @@ internal class SefariaLinksImporter(
         charLevelPending: Queue<PendingCharLevelAnchor>? = null,
         refsByPath: Map<String, List<RefEntry>> = emptyMap(),
         dafAlignedPairs: Set<Pair<Long, Long>> = emptySet(),
+        mishnahEvidence: MishnahCommentaryEvidence = MishnahCommentaryEvidence.EMPTY,
         wholeUnitCitations: Set<String> = emptySet(),
         suppressionChannel: Channel<List<SuppressionContribution>>,
         observedVisibility: LinkVisibilityObservedCounts?,
@@ -558,6 +593,7 @@ internal class SefariaLinksImporter(
                                 srcRef = c1,
                                 tgtRef = c2,
                                 dafAlignedPairs = dafAlignedPairs,
+                                mishnahEvidence = mishnahEvidence,
                             ) ?: csvConnectionType
                         } else {
                             reclassifyProvenanceConnectionType(
@@ -1407,9 +1443,82 @@ private val KNOWN_SEGMENT_CROSS_REFERENCES = mapOf(
     "Genesis 26:16" to setOf("Rashi on Genesis 26:29:1"),
     // Otzaria/otzaria#1509
     "Deuteronomy 31:23" to setOf("Ramban on Deuteronomy 31:14:1"),
-    // Otzaria/otzaria#6107: Boaz's first comment on 6:1 cites 6:7 (כלקמן מ"ז).
-    "Mishnah Tahorot 6:7" to setOf("Boaz on Mishnah Tahorot 6:1"),
 )
+
+// Otzaria/otzaria#6107: [homes] = the mishnayot a comment's typed rows expound; [alignedPairs] =
+// book pairs whose typed rows nest each comment under its mishnah (not Yachin/Boaz).
+internal class MishnahCommentaryEvidence(
+    val alignedPairs: Set<Pair<Long, Long>>,
+    val homes: Map<String, Set<String>>,
+) {
+    companion object {
+        val EMPTY = MishnahCommentaryEvidence(emptySet(), emptyMap())
+    }
+}
+
+// Verified comments that expound the next mishnah too; the mishnah gate keeps them.
+private val KNOWN_MULTI_MISHNAH_COMMENTARY = mapOf(
+    // Expounds 3:5's opening (ר' שמעון אומר אין זכות תולה) after 3:4.
+    "Mishnah Sotah 3:5" to setOf("Rambam on Mishnah Sotah 3:4:1"),
+)
+
+internal class TypedCommentaryEvidence(
+    val dafAlignedPairs: Set<Pair<Long, Long>>,
+    val mishnah: MishnahCommentaryEvidence,
+)
+
+// Aligned = 10+ typed same-chapter rows, at most 1 in 20 of them on another mishnah
+// (Boaz on Mishnah Niddah has only 2 rows, both by chance on their own number).
+private const val MISHNAH_ALIGNMENT_RATIO = 20L
+private const val MISHNAH_ALIGNMENT_MIN_ROWS = 10L
+
+internal fun isMishnahSegmentAligned(sameMishnahRows: Long, otherMishnahRows: Long): Boolean =
+    sameMishnahRows >= MISHNAH_ALIGNMENT_MIN_ROWS && otherMishnahRows * MISHNAH_ALIGNMENT_RATIO <= sameMishnahRows
+
+private val MISHNAH_SEGMENT_REGEX = Regex("^([0-9]+):([0-9]+)$")
+private val MISHNAH_HOME_REGEX = Regex("^([0-9]+):([0-9]+)(?:-([0-9]+))?$")
+private val CHAPTER_SEGMENT_PREFIX_REGEX = Regex("^[0-9]+:[0-9]+.*")
+
+/** A base text in Sefaria's Mishnah category (the tractates, Pirkei Avot). */
+internal fun isMishnahBaseText(meta: BookMeta?): Boolean =
+    meta != null && meta.dependence == null && meta.topCategoryEn == "Mishnah"
+
+/** `Mishnah Tahorot 6:7` → (6, 7); null for ranges, whole chapters and deeper refs. */
+internal fun mishnahChapterSegment(ref: String): Pair<Int, Int>? =
+    MISHNAH_SEGMENT_REGEX.matchEntire(ref.trim().substringAfterLast(' '))
+        ?.destructured?.let { (chapter, segment) -> chapter.toInt() to segment.toInt() }
+
+/** Cheap pre-scan filter: the address starts with a chapter:segment pair. */
+internal fun startsWithChapterSegment(ref: String): Boolean =
+    ref.trim().substringAfterLast(' ').matches(CHAPTER_SEGMENT_PREFIX_REGEX)
+
+/** Second address component of a commentary ref (`6:1:3` → 1); null when not a plain number. */
+internal fun dependantSegmentIndex(ref: String): Int? =
+    ref.trim().substringAfterLast(' ').split(':').getOrNull(1)?.toIntOrNull()
+
+// Citation, not commentary: the typed homes all miss the target, or (no homes) the aligned
+// comment sits on another mishnah. A home covering the target, or of unknown shape, keeps it.
+internal fun isSameChapterMishnahCitation(
+    dependantRef: String,
+    baseRef: String,
+    segmentAligned: Boolean,
+    homes: Set<String>?,
+): Boolean {
+    if (KNOWN_MULTI_MISHNAH_COMMENTARY[baseRef]?.contains(dependantRef) == true) return false
+    val (chapter, segment) = mishnahChapterSegment(baseRef) ?: return false
+    val baseTitle = baseRef.trim().substringBeforeLast(' ')
+    val bookHomes = homes.orEmpty().filter { it.trim().substringBeforeLast(' ') == baseTitle }
+    val covered = bookHomes.any { home ->
+        val match = MISHNAH_HOME_REGEX.matchEntire(home.trim().substringAfterLast(' '))
+            ?: return@any true
+        val (homeChapter, first, last) = match.destructured
+        homeChapter.toInt() == chapter &&
+            segment in first.toInt()..(last.toIntOrNull() ?: first.toInt())
+    }
+    if (covered) return false
+    if (bookHomes.isNotEmpty()) return true
+    return segmentAligned && dependantSegmentIndex(dependantRef).let { it != null && it != segment }
+}
 
 /**
  * Blank `Conection Type` recovery, gated by a structural-home check.
@@ -1424,7 +1533,9 @@ private val KNOWN_SEGMENT_CROSS_REFERENCES = mapOf(
  *
  * Blank rows can contain genuine commentary spanning multiple verses. Keep the
  * top-level structural check (siman / perek), and correct only the verified
- * segment-level cross-references in [KNOWN_SEGMENT_CROSS_REFERENCES].
+ * segment-level cross-references in [KNOWN_SEGMENT_CROSS_REFERENCES]. Mishnah
+ * commentaries are per-mishnah, so inside one chapter [mishnahEvidence] demotes
+ * a link to another mishnah (see [isSameChapterMishnahCitation]).
  *
  * Daf-style tokens (`4b` vs `11a`) are compared only when [dafAlignedPairs] contains the
  * (dependant, base) book pair — i.e. the pair's explicitly-typed commentary rows proved
@@ -1440,6 +1551,7 @@ internal fun inferBlankConnectionType(
     srcRef: String,
     tgtRef: String,
     dafAlignedPairs: Set<Pair<Long, Long>> = emptySet(),
+    mishnahEvidence: MishnahCommentaryEvidence = MishnahCommentaryEvidence.EMPTY,
 ): ConnectionType? {
     val inferred = inferConnectionTypeFromSchema(srcBookId, tgtBookId, srcMeta, tgtMeta)
         ?: return null
@@ -1464,7 +1576,19 @@ internal fun inferBlankConnectionType(
     val dependantNum = dependantTok.toIntOrNull()
     val baseNum = baseTok.toIntOrNull()
     if (dependantNum != null && baseNum != null) {
-        return if (dependantNum != baseNum) ConnectionType.REFERENCE else inferred
+        if (dependantNum != baseNum) return ConnectionType.REFERENCE
+        val baseMeta = if (targetDependsOnSource) srcMeta else tgtMeta
+        if (inferred == ConnectionType.COMMENTARY && isMishnahBaseText(baseMeta) &&
+            isSameChapterMishnahCitation(
+                dependantRef = dependantRef,
+                baseRef = baseRef,
+                segmentAligned = (dependantBookId to baseBookId) in mishnahEvidence.alignedPairs,
+                homes = mishnahEvidence.homes[dependantRef],
+            )
+        ) {
+            return ConnectionType.REFERENCE
+        }
+        return inferred
     }
 
     // Daf-vs-daf: comparable only for pairs whose typed rows proved daf alignment.

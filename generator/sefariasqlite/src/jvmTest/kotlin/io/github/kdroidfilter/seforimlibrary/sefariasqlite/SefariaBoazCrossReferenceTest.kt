@@ -35,17 +35,24 @@ class SefariaBoazCrossReferenceTest {
     )
 
     @Test
-    fun verifiedBlankCitationIsAReferenceInEitherCsvDirection() {
+    fun blankCitationOutsideTheTypedHomeIsAReferenceInEitherCsvDirection() {
+        val mishnahMeta = baseMeta.copy(topCategoryEn = "Mishnah")
+        val evidence = MishnahCommentaryEvidence(
+            alignedPairs = emptySet(),
+            homes = mapOf("Boaz on Mishnah Tahorot 6:1" to setOf("Mishnah Tahorot 6:1")),
+        )
         assertEquals(ConnectionType.REFERENCE, inferBlankConnectionType(
-            20, 10, boazMeta, baseMeta, "Boaz on Mishnah Tahorot 6:1", "Mishnah Tahorot 6:7",
+            20, 10, boazMeta, mishnahMeta, "Boaz on Mishnah Tahorot 6:1", "Mishnah Tahorot 6:7",
+            mishnahEvidence = evidence,
         ))
         assertEquals(ConnectionType.REFERENCE, inferBlankConnectionType(
-            10, 20, baseMeta, boazMeta, "Mishnah Tahorot 6:7", "Boaz on Mishnah Tahorot 6:1",
+            10, 20, mishnahMeta, boazMeta, "Mishnah Tahorot 6:7", "Boaz on Mishnah Tahorot 6:1",
+            mishnahEvidence = evidence,
         ))
     }
 
     @Test
-    fun otherBlankLinksAndRangesKeepTheirExistingCommentaryInference() {
+    fun blankLinksWithoutTypedEvidenceKeepTheirCommentaryInference() {
         for ((comment, base) in listOf(
             "6:1" to "6:1",
             "6:2" to "6:1",
