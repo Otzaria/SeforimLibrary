@@ -9,12 +9,27 @@ import java.sql.Connection
  * A commentary whose print sets a letter in the base text after each comment's dibbur, and
  * whose Sefaria refs number the comments through the chapter (`יכין ברכות, א, יב, א`: the
  * twelfth comment of chapter 1, its first segment) the way the letters run.
+ *
+ * With [sign], the print instead sets that sign before the dibbur. With [commentsPerSeif], the
+ * refs number the comments within each seif (`ביאור הלכה, א, א, ב`: siman 1, seif 1, second comment).
  */
-internal data class DibburAnchorRule(val commentaryTitlePrefix: String, val baseTitlePrefix: String)
+internal data class DibburAnchorRule(
+    val commentaryTitlePrefix: String,
+    val baseTitlePrefix: String,
+    val sign: String? = null,
+    val commentsPerSeif: Boolean = false,
+)
 
 internal val DIBBUR_ANCHOR_RULES = listOf(
     // Otzaria/otzaria#5953: Sefaria ships no positions for Tiferet Yisrael's letters.
     DibburAnchorRule(commentaryTitlePrefix = "יכין ", baseTitlePrefix = "משנה "),
+    // Sefaria's Shulchan Arukh has no marker for Biur Halacha's asterisks.
+    DibburAnchorRule(
+        commentaryTitlePrefix = "ביאור הלכה",
+        baseTitlePrefix = "שולחן ערוך, אורח חיים",
+        sign = "*",
+        commentsPerSeif = true,
+    ),
 )
 
 data class DibburAnchorReport(
@@ -38,10 +53,10 @@ data class DibburAnchorReport(
 }
 
 /**
- * Base-side point anchors, labelled with the printed letter, for the commentaries in [rules]
- * (`:generator-common:buildDibburAnchors`). Each COMMENTARY link's dibbur is located in its
- * base line by [DibburMatcher], the comments of a line in commentary order; the anchor
- * stands right after the quoted words.
+ * Base-side point anchors, labelled with the printed letter or sign, for the commentaries in
+ * [rules] (`:generator-common:buildDibburAnchors`). Each COMMENTARY link's dibbur is located in
+ * its base line by [DibburMatcher], the comments of a line in commentary order; the anchor
+ * stands right after the quoted words, or right before them for a rule with a sign.
  *
  * A comment linked to several base lines is searched in each only between its neighbours by
  * number, and kept only where exactly one line fits ([resolveByOrder]). Nothing is guessed: a
@@ -89,7 +104,13 @@ private data class Candidate(
     fun sameChapter(o: Candidate) = commentaryBookId == o.commentaryBookId && label.chapter == o.label.chapter
 }
 
-private data class Found(val candidate: Candidate, val baseLineIndex: Int, val match: DibburMatcher.Match)
+private data class Found(
+    val candidate: Candidate,
+    val baseLineIndex: Int,
+    val match: DibburMatcher.Match,
+    /** Where the dibbur's first word starts. */
+    val visStart: Int,
+)
 
 private fun hebrewNumber(letters: String): Int = letters.sumOf { HEBREW_VALUES[it] ?: 0 }
 
@@ -106,14 +127,17 @@ internal sealed interface CommentLabel {
     data object None : CommentLabel
 }
 
-internal fun commentLabel(heRef: String?): CommentLabel {
+internal fun commentLabel(heRef: String?, perSeif: Boolean = false): CommentLabel {
     val parts = heRef?.split(',')?.map(String::trim) ?: return CommentLabel.None
     if (parts.size != 4) return CommentLabel.None
     if (!HEBREW_NUMBER.matches(parts[2]) || !HEBREW_NUMBER.matches(parts[3])) return CommentLabel.None
+    // Per-seif comments are single segments: the last level numbers them within the seif.
+    if (perSeif) return CommentLabel.Letter(parts[3], "${parts[1]}, ${parts[2]}")
     return if (parts[3] == "א") CommentLabel.Letter(parts[2], parts[1]) else CommentLabel.LaterSegment
 }
 
 private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int): DibburAnchorReport {
+    val perSeif = rule.commentsPerSeif
     var candidates = 0
     var later = 0
     var noDibbur = 0
@@ -148,11 +172,11 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                 candidates++
                 if (rs.getInt(7) != 0) {
                     already++
-                    (commentLabel(rs.getString(4)) as? CommentLabel.Letter)
+                    (commentLabel(rs.getString(4), perSeif) as? CommentLabel.Letter)
                         ?.let { anchoredChapters += rs.getLong(6) to it.chapter }
                     continue
                 }
-                val label = when (val l = commentLabel(rs.getString(4))) {
+                val label = when (val l = commentLabel(rs.getString(4), perSeif)) {
                     is CommentLabel.Letter -> l
                     CommentLabel.LaterSegment -> { later++; continue }
                     CommentLabel.None -> { noLabel++; continue }
@@ -204,7 +228,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         val (words, lineIndex) = baseLines.getValue(baseLineId)
         val single = list.filter { linesPerComment.getValue(it.commentaryLineId) == 1 }
         val matches = DibburMatcher.matchInOrder(words, single.map { it.tokens })
-        single.zip(matches).forEach { (c, m) -> if (m == null) notFound++ else accepted += Found(c, lineIndex, m) }
+        single.zip(matches).forEach { (c, m) -> if (m == null) notFound++ else accepted += Found(c, lineIndex, m, words[m.firstWord].visStart) }
     }
 
     // Each line's anchored comments bound where a multi-line comment may stand in it, by number.
@@ -221,7 +245,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
             val before = bounds.filter { it.candidate.number > c.number }.minOfOrNull { it.match.visEnd } ?: Int.MAX_VALUE
             val fromWord = words.indexOfFirst { it.visEnd > after }.let { if (it < 0) words.size else it }
             val m = DibburMatcher.find(c.tokens, words, fromWord)
-            if (m != null && m.visEnd < before) placed += Found(c, lineIndex, m) else notFound++
+            if (m != null && m.visEnd < before) placed += Found(c, lineIndex, m, words[m.firstWord].visStart) else notFound++
         }
         options += placed
     }
@@ -246,8 +270,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
             var pending = 0
             for (f in accepted) {
                 ps.setLong(1, f.candidate.linkId)
-                ps.setInt(2, f.match.visEnd)
-                ps.setString(3, f.candidate.label.value)
+                ps.setInt(2, if (rule.sign != null) f.visStart else f.match.visEnd)
+                ps.setString(3, rule.sign ?: f.candidate.label.value)
                 ps.addBatch()
                 if (++pending >= batchSize) {
                     ps.executeBatch()

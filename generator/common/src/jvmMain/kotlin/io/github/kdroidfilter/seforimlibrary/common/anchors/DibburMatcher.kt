@@ -6,7 +6,7 @@ import io.github.kdroidfilter.seforimlibrary.common.visibleUnits
 
 /**
  * Locates commentary dibburim in a base line, for printed markers that stand after the
- * quoted words (Tiferet Yisrael's letters in the Mishnah).
+ * quoted words (Tiferet Yisrael's letters in the Mishnah) or before them (Biur Halacha's asterisk).
  *
  * Words are compared on their letters only (points, punctuation and tags ignored). A
  * plain word also matches across full/defective spelling (only ו and י added, three letters

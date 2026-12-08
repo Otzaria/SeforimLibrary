@@ -382,11 +382,78 @@ class DibburMatchedAnchorsTest {
         assertEquals(emptyList(), query(db, "SELECT linkId FROM link_anchor"))
     }
 
+    @Test
+    fun `per-seif comment label numbers comments within the seif`() {
+        assertEquals(CommentLabel.Letter("ב", "א, ג"), commentLabel("ביאור הלכה, א, ג, ב", perSeif = true))
+        assertEquals(CommentLabel.None, commentLabel("ביאור הלכה, הקדמה", perSeif = true))
+    }
+
+    @Test
+    fun `Biur Halacha's asterisk stands before each dibbur, in order within the seif`() {
+        // Shulchan Arukh OC 1:1 with Biur Halacha 1:1:1–2 (Sefaria). The third comment quotes
+        // words that come before the second one's, out of order, so it is not guessed.
+        val seif = "<b>דין השכמת הבוקר. ובו ט סעיפים:</b><br>יתגבר כארי לעמוד בבוקר לעבודת בוראו " +
+            "שיהא הוא מעורר השחר: <small>הגה ועכ\"פ לא יאחר זמן התפלה שהצבור מתפללין (טור). " +
+            "הגה שויתי ה' לנגדי תמיד הוא כלל גדול בתורה ובמעלות הצדיקים אשר הולכים לפני האלהים</small>"
+        val db = db(
+            baseLines = listOf(seif),
+            comments = listOf(
+                "ביאור הלכה, א, א, א" to "<b> שיהא הוא מעורר השחר</b> - נכון מאד",
+                "ביאור הלכה, א, א, ב" to "<b> הוא כלל גדול בתורה וכו'</b> - הרוצה לקיים",
+                "ביאור הלכה, א, א, ג" to "<b> לא יאחר</b> - פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1), Triple(3L, 0, 2)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+        val before = { word: String -> countVisibleChars(seif, seif.indexOf(word)) }
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(2, report.written)
+        assertEquals(1, report.notFound)
+        val anchors = listOf(
+            listOf<Any?>(1, before("שיהא"), null, "*"),
+            listOf<Any?>(2, before("הוא כלל"), null, "*"),
+        )
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"))
+        assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"))
+    }
+
+    @Test
+    fun `per-seif comments are told apart by seif, also on a rerun`() {
+        val first = "(א) יתגבר כארי לעמוד בבוקר"
+        val second = "(ב) המשכים להתחנן לפני בוראו"
+        val db = db(
+            baseLines = listOf(first, second),
+            comments = listOf(
+                "ביאור הלכה, א, א, א" to "<b> לעמוד בבוקר</b> - פירוש",
+                "ביאור הלכה, א, ב, א" to "<b> להתחנן לפני בוראו</b> - פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 1, 1)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+        // Seif א is already anchored; comment א of seif ב must still be placed.
+        connect(db).use { it.createStatement().use { st -> st.execute("INSERT INTO link_anchor(linkId, side, charStart, label) VALUES (1, 0, 4, '*')") } }
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.written)
+        assertEquals(1, report.alreadyAnchored)
+        assertEquals(
+            listOf(listOf<Any?>(1, 4, "*"), listOf<Any?>(2, countVisibleChars(second, second.indexOf("להתחנן")), "*")),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"),
+        )
+    }
+
     private fun db(
         baseLines: List<String>,
         comments: List<Pair<String, String>>,
         links: List<Triple<Long, Int, Int>>,
         commentaryTitle: String = "יכין ברכות",
+        baseTitle: String = "משנה ברכות",
     ): Path {
         val path = tmp.newFolder().toPath().resolve("seforim.db")
         JdbcSqliteDriver("jdbc:sqlite:${path.toAbsolutePath()}").use { SeforimDb.Schema.create(it) }
@@ -394,7 +461,7 @@ class DibburMatchedAnchorsTest {
             conn.createStatement().use { st ->
                 st.execute("INSERT INTO source(id, name) VALUES (1, 'Sefaria')")
                 st.execute("INSERT INTO category(id, title) VALUES (1, 'cat')")
-                st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (1, 1, 1, 'משנה ברכות')")
+                st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (1, 1, 1, '$baseTitle')")
                 st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (2, 1, 1, '$commentaryTitle')")
                 st.execute("INSERT INTO connection_type(id, name) VALUES (1, 'COMMENTARY')")
             }
