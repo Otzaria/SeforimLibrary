@@ -29,6 +29,31 @@ import kotlin.test.assertTrue
 
 class SefariaLinkSourceCorrectionsTest {
     @Test
+    fun kehatiQuotesRambamAndTheInventedMishnahMustNeverFallBackToTheChapterStart() {
+        val kehati = "Kehati on Mishnah Bikkurim 2:3:1"
+        val wrong = "Mishnah Bikkurim 2:17"
+        val rambam = "Mishneh Torah, First Fruits and other Gifts to Priests Outside the Sanctuary 2:17"
+        val refs = listOf(
+            RefEntry(path = "Kehati", lineIndex = 3, ref = kehati, heRef = ""),
+            RefEntry(path = "Rambam", lineIndex = 17, ref = rambam, heRef = ""),
+        ).groupBy { canonicalCitation(it.ref) }
+        for ((first, second) in listOf(kehati to wrong, wrong to kehati)) {
+            val corrected = assertNotNull(correctKnownSefariaLinkCitations(
+                ConnectionType.OTHER, first, second, blankType = true,
+            ))
+            assertEquals(if (first == wrong) rambam else kehati, corrected.citation1)
+            assertEquals(if (second == wrong) rambam else kehati, corrected.citation2)
+            assertEquals(first == wrong, corrected.discardCharLevelData1)
+            assertEquals(second == wrong, corrected.discardCharLevelData2)
+            assertEquals(ConnectionType.REFERENCE, corrected.connectionType)
+            assertTrue(corrected.hasExactEndpoints(refs))
+            assertFalse(corrected.hasExactEndpoints(refs - canonicalCitation(rambam)))
+            assertFalse(corrected.hasExactEndpoints(refs - canonicalCitation(kehati)))
+            assertNull(correctKnownSefariaLinkCitations(ConnectionType.COMMENTARY, first, second))
+        }
+    }
+
+    @Test
     fun onlyTheVerifiedCommentaryPairIsRewrittenInEitherCsvOrder() {
         assertEquals(
             CorrectedSefariaLinkCitations(RAMBAN, CORRECTED, discardCharLevelData2 = true),
