@@ -414,9 +414,12 @@ class SefariaDirectImporter(
                 val lineCharCount = lineCharCounts[idx]
                 // A reviewed content correction is stored only after both stable
                 // key schemes have allocated the original source line's ID.
-                val corrected = SefariaMekhiltaTextCorrection.apply(
-                    content, payload.enTitle, payload.sourceVersionTitle, refEntry?.ref,
-                    payload.cleanShiftByLineIndex[idx], payload.generatedInsertionByLineIndex[idx],
+                val corrected = SefariaReviewedSpellingCorrections.apply(
+                    SefariaMekhiltaTextCorrection.apply(
+                        content, payload.enTitle, payload.sourceVersionTitle, refEntry?.ref,
+                        payload.cleanShiftByLineIndex[idx], payload.generatedInsertionByLineIndex[idx],
+                    ),
+                    payload.enTitle, refEntry?.ref,
                 )
                 if (corrected !== content) {
                     anchorCleanShifts = anchorCleanShifts + (
