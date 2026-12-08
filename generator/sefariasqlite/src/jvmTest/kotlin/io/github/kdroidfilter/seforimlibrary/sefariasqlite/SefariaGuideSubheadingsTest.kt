@@ -132,6 +132,45 @@ class SefariaGuideSubheadingsTest {
     }
 
     @Test
+    fun `a chapter opening with a verse has its title and subheading in the second segment`() {
+        // Part 1 1:1 is the verse, 1:2 opens with the chapter title.
+        val verse = "<b>נַעֲשֶׂה אָדָם בְּצַלְמֵנוּ כִּדְמוּתֵנוּ</b> (בראשית א,כו)"
+        val opening = "<b>המונחים צלם ודמות</b><br><span class=\"mediumGrey\">משמעות שגויה של המונח צלם</span>" +
+            "<br><sup>1</sup> <b>צלם ודמות</b>. אנשים חשבו"
+        val built = walk(listOf(verse, opening, "<b>עניין</b><br>טקסט"))
+
+        assertEquals(
+            listOf(
+                verse,
+                "<b>המונחים צלם ודמות</b>",
+                "<h3>משמעות שגויה של המונח צלם</h3>",
+                "(1) <b>צלם ודמות</b>. אנשים חשבו",
+                // Without a subheading after it, a bold run past the first segment stays.
+                "<b>עניין</b><br>טקסט",
+            ),
+            built.lines.drop(2),
+        )
+        assertEquals(listOf(3, 6, 7), built.refs.map { it.lineIndex })
+        assertContentEquals(
+            IdAllocatorBindings.lineNaturalKeyHash(cleanSefariaLine(opening, collapseInlineBreaks = true)),
+            keyHash(built, 5),
+        )
+    }
+
+    @Test
+    fun `a number touching the text is spaced from it but not from a tag`() {
+        assertEquals(
+            "שנאמר \"וזה שמו\". (3) הוא זה",
+            walk(listOf(plain, "שנאמר \"וזה שמו\".<sup>3</sup> הוא זה")).lines.last(),
+        )
+        assertEquals(
+            "<small>הנחה טו: הזמן</small> נמצאת (15)<br><small>ביאור</small>",
+            walk(listOf(plain, "<small>הנחה טו: הזמן</small> נמצאת<sup>15</sup><br><small>ביאור</small>")).lines.last(),
+        )
+        assertEquals("מבוא.<br>(10) הנה", walk(listOf(plain, "מבוא.<br><sup>10</sup>הנה")).lines.last())
+    }
+
+    @Test
     fun `a segment that is only marks keeps them inline`() {
         val onlyHeading = "<span class=\"mediumGrey\">שיר סיום</span><br>"
         val built = walk(listOf(plain, onlyHeading))
