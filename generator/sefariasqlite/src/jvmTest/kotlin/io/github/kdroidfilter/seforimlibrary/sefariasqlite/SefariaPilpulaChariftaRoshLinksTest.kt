@@ -21,9 +21,12 @@ class SefariaPilpulaChariftaRoshLinksTest {
 
     @Test
     fun `resource names the verified targets from the report`() {
-        // Bava Metzia 1:7 explains Rosh 1:2 (the Tosefta), not the segment Sefaria numbered 2:x.
-        assertEquals("Rosh on Bava Metzia 1:2:1", target("Pilpula Charifta on Bava Metzia 1:7"))
+        // Bava Metzia 1:5-1:10 explain Rosh 1:2 (the Tosefta), not the segments Sefaria numbered 2:x.
+        for (segment in 5..10) assertEquals("Rosh on Bava Metzia 1:2:1", target("Pilpula Charifta on Bava Metzia 1:$segment"))
         assertEquals("Rosh on Bava Metzia 1:1:1", target("Pilpula Charifta on Bava Metzia 1:1"))
+        // ת"ר stands for the Rosh's "תנו רבנן".
+        val tannuRabanan = byCommentary.getValue("Pilpula Charifta on Bava Metzia 1:5")
+        assertEquals("תר" to "תנו רבנן", tannuRabanan.opening to tannuRabanan.baseGuard)
         // Sefaria sends this one to Rosh Sanhedrin 3:4:2; it quotes "קרי ביה שמע" of 1:11.
         assertEquals("Rosh on Sanhedrin 1:11:1", target("Pilpula Charifta on Sanhedrin 16:2"))
         // The Makkot control link Sefaria already gets right stays Sefaria's.
@@ -33,7 +36,7 @@ class SefariaPilpulaChariftaRoshLinksTest {
     @Test
     fun `bava metzia rows stay within the perek and skip the hadran lines`() {
         val bavaMetzia = entries.filter { it.commentaryRef.startsWith("Pilpula Charifta on Bava Metzia ") }
-        assertTrue(bavaMetzia.size > 300)
+        assertTrue(bavaMetzia.size > 550)
         for (entry in bavaMetzia) {
             val chapter = entry.commentaryRef.substringAfterLast(' ').substringBefore(':')
             assertEquals(chapter, entry.baseRef!!.substringAfterLast(' ').substringBefore(':'), entry.toString())
