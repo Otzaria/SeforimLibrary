@@ -399,6 +399,7 @@ internal class SefariaBookPayloadReader(
         val textPath = header.textPath
         val englishTitle = header.enTitle
         val hebrewTitle = header.heTitle
+        val guide = SefariaGuideSubheadings.forMain(header, json, logger)
         fun build(preservedTitleRefs: Set<String> = emptySet(), recordStats: Boolean = true) =
             buildBookContent(
                 schemaObj = header.schemaObj,
@@ -406,6 +407,7 @@ internal class SefariaBookPayloadReader(
                 bookHeTitle = hebrewTitle,
                 bookEnTitle = englishTitle,
                 authors = header.authorLines,
+                guide = guide,
                 preservedTitleRefs = preservedTitleRefs,
                 recordStats = recordStats,
             )
@@ -709,6 +711,7 @@ internal class SefariaBookPayloadReader(
         bookEnTitle: String,
         collectLineKeyOverrides: Boolean = true,
         foldTitleSegments: Boolean = true,
+        versionTitle: String? = null,
     ): BuiltBookContent = buildBookContent(
         schemaObj = schemaObj,
         textElement = textElement,
@@ -717,6 +720,7 @@ internal class SefariaBookPayloadReader(
         authors = emptyList(),
         collectLineKeyOverrides = collectLineKeyOverrides,
         foldTitleSegments = foldTitleSegments,
+        guide = SefariaGuideSubheadings.forEdition(bookEnTitle, versionTitle),
     )
 
     /** Inspect editions only for books with fold candidates; retain at most one edition walk at a time. */
@@ -774,10 +778,11 @@ internal class SefariaBookPayloadReader(
         foldTitleSegments: Boolean = true,
         preservedTitleRefs: Set<String> = emptySet(),
         recordStats: Boolean = true,
+        guide: SefariaGuideSubheadings? = null,
     ): BuiltBookContent {
         fun walk(labels: OwnLabelPass) = walkBook(
             schemaObj, textElement, bookHeTitle, bookEnTitle, authors, collectLineKeyOverrides, labels,
-            foldTitleSegments, preservedTitleRefs,
+            foldTitleSegments, preservedTitleRefs, guide,
         )
         val first = OwnLabelPass(recordStats = recordStats)
         val built = walk(first)
@@ -799,6 +804,7 @@ internal class SefariaBookPayloadReader(
         labels: OwnLabelPass,
         foldTitleSegments: Boolean,
         preservedTitleRefs: Set<String>,
+        guide: SefariaGuideSubheadings?,
     ): BuiltBookContent {
         // Pre-allocate with estimated capacity
         val output = ArrayList<String>(1000)
@@ -934,6 +940,7 @@ internal class SefariaBookPayloadReader(
                     generatedInsertions = generatedInsertions,
                     lineKeyHashOverrides = lineKeyHashOverrides,
                     simanTopicLines = simanTopicLines,
+                    guide = guide,
                     numbersIntegerLeaf = numbersIntegerLeaf(node, refPrefix),
                     lettersLoneLeaf = lettersLoneLeaf(refPrefix),
                     labels = labels.section(refPrefix),
@@ -1009,6 +1016,7 @@ internal class SefariaBookPayloadReader(
                 generatedInsertions = generatedInsertions,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 simanTopicLines = simanTopicLines,
+                guide = guide,
                 numbersIntegerLeaf = numbersIntegerLeaf(schemaObj, "$bookEnTitle, "),
                 lettersLoneLeaf = lettersLoneLeaf("$bookEnTitle, "),
                 labels = labels.section(bookEnTitle),
@@ -1122,6 +1130,7 @@ internal class SefariaBookPayloadReader(
         generatedInsertions: MutableMap<Int, GeneratedTextInsertion>? = null,
         lineKeyHashOverrides: MutableMap<Int, ByteArray>? = null,
         simanTopicLines: MutableSet<Int>? = null,
+        guide: SefariaGuideSubheadings? = null,
         numbersIntegerLeaf: Boolean = false,
         // A section's only leaf is lettered too (BASE_ANCHOR_LETTERED_SECTIONS).
         lettersLoneLeaf: Boolean = false,
@@ -1161,7 +1170,13 @@ internal class SefariaBookPayloadReader(
                         simanTopicLines?.add(output.size)
                         output += topic.line
                     }
-                    val originalStored = topic?.seif ?: cleaned
+                    val marked = guide?.format(leafPrimitive, cleaned)
+                    // The edition owns the printed header. Its TOC entry targets the existing
+                    // segment so other editions and historical line-index links keep their text.
+                    if (marked?.subheading != null) {
+                        headings += Heading(title = marked.subheading, level = level - 1, lineIndex = output.size)
+                    }
+                    val originalStored = topic?.seif ?: marked?.text ?: cleaned
                     // Issur VeHeter HaArokh repeats the footnote label at the start of
                     // each body. Keep using the pre-cleanup segment for its line key
                     // while Sefaria still ships the repeated label.
@@ -1401,6 +1416,7 @@ internal class SefariaBookPayloadReader(
                 generatedInsertions = generatedInsertions,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 simanTopicLines = simanTopicLines,
+                guide = guide,
                 numbersIntegerLeaf = numbersIntegerLeaf,
                 lettersLoneLeaf = lettersLoneLeaf,
                 labels = labels,
