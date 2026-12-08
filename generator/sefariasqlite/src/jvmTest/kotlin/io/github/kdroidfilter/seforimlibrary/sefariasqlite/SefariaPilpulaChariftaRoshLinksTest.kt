@@ -126,15 +126,68 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertTrue(written.all { it.baseLineId == 100L && it.baseBookId == 1L && it.commentaryBookId == 2L })
     }
 
+    private fun rows(tractate: String, count: Int) = (1..count).map {
+        Entry("Pilpula Charifta on $tractate 1:$it", "Rosh on $tractate 1:1:1", "אבג", "אבג", Evidence.DIBBUR)
+    }
+
+    /** Resolves [rows] to fake lines and writes the first [written] of them. */
+    private fun outcome(rows: List<Entry>, written: Int): Pair<List<DerivedCommentaryLink>, List<SefariaPilpulaChariftaRoshLinks.Resolved>> {
+        val resolved = rows.mapIndexed { i, entry ->
+            SefariaPilpulaChariftaRoshLinks.Resolved(entry, 2L, 1000L + i, i, 1L, 1L)
+        }
+        val links = resolved.take(written).map {
+            DerivedCommentaryLink(DerivedLinkStage.CURATED, it.baseBookId, it.commentaryBookId, it.baseLineId, it.commentaryLineId, it.commentaryLineIndex)
+        }
+        return links to resolved
+    }
+
     @Test
-    fun `fails the build when too few links of an imported tractate match`() {
-        // 4 linking rows in an imported tractate: 4 written pass, 3 fall below 90%.
-        SefariaPilpulaChariftaRoshLinks.requireMostWritten(4, refsByCanonical, sample)
-        assertFailsWith<IllegalStateException> { SefariaPilpulaChariftaRoshLinks.requireMostWritten(3, refsByCanonical, sample) }
-        // An import without the book owes nothing.
-        SefariaPilpulaChariftaRoshLinks.requireMostWritten(0, emptyMap(), sample)
-        // The bundled resource against an import of all its segments.
-        val all = entries.associate { canonicalCitation(it.commentaryRef) to emptyList<RefEntry>() }
-        assertFailsWith<IllegalStateException> { SefariaPilpulaChariftaRoshLinks.requireMostWritten(0, all) }
+    fun `the threshold applies to each imported tractate on its own`() {
+        val bavaMetzia = rows("Bava Metzia", 40)
+        val makkot = rows("Makkot", 3)
+        val imported = setOf("bava metzia", "makkot")
+        // 40 of 43 overall would pass a pooled 90%, but Makkot lost all of its links.
+        val (links, resolved) = outcome(bavaMetzia + makkot, 40)
+        val error = assertFailsWith<IllegalStateException> {
+            SefariaPilpulaChariftaRoshLinks.requireMostWritten(links, resolved, imported, bavaMetzia + makkot)
+        }
+        assertTrue("makkot 0 of 3" in error.message!!, error.message)
+        assertFalse("bava metzia" in error.message!!, error.message)
+        // 36 of 40 is exactly 90%; Makkot is not in this import.
+        val (enough, resolvedBm) = outcome(bavaMetzia, 36)
+        SefariaPilpulaChariftaRoshLinks.requireMostWritten(enough, resolvedBm, setOf("bava metzia"), bavaMetzia + makkot)
+        val (tooFew, _) = outcome(bavaMetzia, 35)
+        assertFailsWith<IllegalStateException> {
+            SefariaPilpulaChariftaRoshLinks.requireMostWritten(tooFew, resolvedBm, setOf("bava metzia"), bavaMetzia + makkot)
+        }
+        // An import without any of the books owes nothing.
+        SefariaPilpulaChariftaRoshLinks.requireMostWritten(emptyList(), emptyList(), emptySet(), bavaMetzia + makkot)
+    }
+
+    @Test
+    fun `a tractate counts as imported by its book even when none of the listed refs exist`() {
+        // Sefaria renumbered the book: only segments the resource does not name are in the import.
+        val renumbered = mapOf(
+            canonicalCitation("Pilpula Charifta on Bava Metzia 11:1") to emptyList<RefEntry>(),
+            canonicalCitation("Rosh on Makkot 1:1:1") to emptyList(),
+            canonicalCitation("Pilpula Charifta on Makkotiyot 1:1") to emptyList(),
+        )
+        assertEquals(setOf("bava metzia", "makkotiyot"), SefariaPilpulaChariftaRoshLinks.importedTractates(renumbered))
+        val error = assertFailsWith<IllegalStateException> {
+            SefariaPilpulaChariftaRoshLinks.requireMostWritten(
+                emptyList(), emptyList(), SefariaPilpulaChariftaRoshLinks.importedTractates(renumbered),
+            )
+        }
+        assertTrue("bava metzia 0 of " in error.message!!, error.message)
+        assertFalse("makkot" in error.message!!, error.message)
+    }
+
+    @Test
+    fun `the bundled resource owes links in every tractate`() {
+        val all = setOf("avodah zarah", "bava batra", "bava metzia", "makkot", "sanhedrin", "shevuot")
+        val error = assertFailsWith<IllegalStateException> {
+            SefariaPilpulaChariftaRoshLinks.requireMostWritten(emptyList(), emptyList(), all)
+        }
+        for (tractate in all) assertTrue("$tractate 0 of " in error.message!!, error.message)
     }
 }

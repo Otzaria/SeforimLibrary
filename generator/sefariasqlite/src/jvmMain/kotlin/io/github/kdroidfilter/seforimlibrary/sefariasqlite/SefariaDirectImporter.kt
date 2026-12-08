@@ -728,7 +728,11 @@ class SefariaDirectImporter(
             )
             val pilpulaToWrite =
                 SefariaPilpulaChariftaRoshLinks.linksToWrite(pilpulaLinks, { repository.getLine(it)?.content }, logger)
-            SefariaPilpulaChariftaRoshLinks.requireMostWritten(pilpulaToWrite.size, refsByCanonical)
+            SefariaPilpulaChariftaRoshLinks.requireMostWritten(
+                pilpulaToWrite,
+                pilpulaLinks,
+                SefariaPilpulaChariftaRoshLinks.importedTractates(refsByCanonical),
+            )
             val pilpula = linksImporter.insertDerivedCommentaryLinks(pilpulaToWrite, bookMetaById)
             logger.i { "Wrote $pilpula of ${pilpulaLinks.size} Pilpula Charifta links to the Rosh" }
             val parallelSections = linksImporter.insertParallelSectionLinks(

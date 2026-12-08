@@ -199,21 +199,30 @@ internal object SefariaPilpulaChariftaRoshLinks {
         )
     }
 
+    /** Tractates whose Pilpula Charifta book is in this import, whatever its segment numbering. */
+    fun importedTractates(refsByCanonical: Map<String, List<RefEntry>>): Set<String> =
+        refsByCanonical.keys.filter { it.startsWith(COMMENTARY_PREFIX) }.mapTo(HashSet()) { tractate(it, COMMENTARY_PREFIX) }
+
     /**
-     * Fails the build when fewer than [MIN_WRITTEN_SHARE] of the listed links of the imported
-     * Pilpula Charifta tractates survive their refs and guards. Imports without the book check nothing.
+     * Fails the build when, in any imported tractate, fewer than [MIN_WRITTEN_SHARE] of its listed
+     * links survive their refs and guards. Tractates not in the import check nothing.
      */
     fun requireMostWritten(
-        written: Int,
-        refsByCanonical: Map<String, List<RefEntry>>,
+        written: List<DerivedCommentaryLink>,
+        resolved: List<Resolved>,
+        importedTractates: Set<String>,
         entries: List<Entry> = this.entries,
     ) {
-        fun tractateOf(entry: Entry) = tractate(canonicalCitation(entry.commentaryRef), COMMENTARY_PREFIX)
-        // A tractate any of whose segments is imported owes all of its links, even if refs moved.
-        val imported = entries.filter { canonicalCitation(it.commentaryRef) in refsByCanonical }.mapTo(HashSet(), ::tractateOf)
-        val expected = entries.count { it.baseRef != null && tractateOf(it) in imported }
-        check(expected == 0 || written >= expected * MIN_WRITTEN_SHARE) {
-            "$RESOURCE: only $written of $expected Pilpula Charifta links matched the source; regenerate the resource"
+        fun tractateOf(ref: String) = tractate(canonicalCitation(ref), COMMENTARY_PREFIX)
+        val tractateByLine = resolved.associate { it.commentaryLineId to tractateOf(it.entry.commentaryRef) }
+        val writtenBy = written.groupingBy { tractateByLine.getValue(it.commentaryLineId) }.eachCount()
+        val expectedBy = entries.filter { it.baseRef != null }.groupingBy { tractateOf(it.commentaryRef) }.eachCount()
+        val short = expectedBy.filter { (tractate, expected) ->
+            tractate in importedTractates && (writtenBy[tractate] ?: 0) < expected * MIN_WRITTEN_SHARE
+        }
+        check(short.isEmpty()) {
+            "$RESOURCE: too few Pilpula Charifta links matched the source; regenerate the resource: " +
+                short.entries.sortedBy { it.key }.joinToString { (t, expected) -> "$t ${writtenBy[t] ?: 0} of $expected" }
         }
     }
 }
