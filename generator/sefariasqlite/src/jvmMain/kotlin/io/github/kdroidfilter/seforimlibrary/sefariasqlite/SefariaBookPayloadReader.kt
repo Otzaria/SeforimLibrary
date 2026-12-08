@@ -841,6 +841,7 @@ internal class SefariaBookPayloadReader(
         val generatedInsertions = HashMap<Int, GeneratedTextInsertion>()
         val lineKeyHashOverrides = if (collectLineKeyOverrides) HashMap<Int, ByteArray>() else null
         val simanTopicLines = HashSet<Int>()
+        val insertedLines = HashSet<Int>()
         val omittedLineIndices = HashSet<Int>()
         // Omitted segment line -> the heading line that takes over its ref.
         val titleSegmentHeadings = HashMap<Int, Int>()
@@ -934,6 +935,7 @@ internal class SefariaBookPayloadReader(
                     generatedInsertions = generatedInsertions,
                     lineKeyHashOverrides = lineKeyHashOverrides,
                     simanTopicLines = simanTopicLines,
+                    insertedLines = insertedLines,
                     numbersIntegerLeaf = numbersIntegerLeaf(node, refPrefix),
                     lettersLoneLeaf = lettersLoneLeaf(refPrefix),
                     labels = labels.section(refPrefix),
@@ -1009,6 +1011,7 @@ internal class SefariaBookPayloadReader(
                 generatedInsertions = generatedInsertions,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 simanTopicLines = simanTopicLines,
+                insertedLines = insertedLines,
                 numbersIntegerLeaf = numbersIntegerLeaf(schemaObj, "$bookEnTitle, "),
                 lettersLoneLeaf = lettersLoneLeaf("$bookEnTitle, "),
                 labels = labels.section(bookEnTitle),
@@ -1019,6 +1022,7 @@ internal class SefariaBookPayloadReader(
             recordParagraphLines(schemaObj, firstRefIndex)
         }
 
+        if (insertedLines.isNotEmpty()) keepTocKeysOfOriginalHeadings(headings, insertedLines)
         omittedLineIndices += titleSegmentHeadings.keys
         if (omittedLineIndices.isEmpty()) {
             return BuiltBookContent(
@@ -1122,6 +1126,8 @@ internal class SefariaBookPayloadReader(
         generatedInsertions: MutableMap<Int, GeneratedTextInsertion>? = null,
         lineKeyHashOverrides: MutableMap<Int, ByteArray>? = null,
         simanTopicLines: MutableSet<Int>? = null,
+        // Lines the Guide's subheadings add (SefariaGuideSubheadings); TOC keys skip them.
+        insertedLines: MutableSet<Int>? = null,
         numbersIntegerLeaf: Boolean = false,
         // A section's only leaf is lettered too (BASE_ANCHOR_LETTERED_SECTIONS).
         lettersLoneLeaf: Boolean = false,
@@ -1152,7 +1158,8 @@ internal class SefariaBookPayloadReader(
                 // A second walk of the book repeats the same separations: count them once.
                 val cleaned = SefariaDashlessDibburim.separate(bookHeTitle, normalized, recordStats = !labels.repeatedWalk)
                 if (cleaned.isNotEmpty()) {
-                    val topic = if (output.lastOrNull()?.startsWith("<h") == true) {
+                    val opensSection = output.lastOrNull()?.startsWith("<h") == true
+                    val topic = if (opensSection) {
                         SefariaSimanTopicLines.split(bookHeTitle, cleaned)
                     } else {
                         null
@@ -1161,7 +1168,19 @@ internal class SefariaBookPayloadReader(
                         simanTopicLines?.add(output.size)
                         output += topic.line
                     }
-                    val originalStored = topic?.seif ?: cleaned
+                    val guide = if (topic == null) SefariaGuideSubheadings.split(bookEnTitle, cleaned, opensSection) else null
+                    guide?.chapterTitle?.let {
+                        insertedLines?.add(output.size)
+                        output += it
+                    }
+                    guide?.subheading?.let {
+                        // A segment's level is two below its section's: one below is its paragraph array's.
+                        val tag = sectionHeadingTag(level - 1)
+                        insertedLines?.add(output.size)
+                        output += "${tag.first}$it${tag.second}"
+                        headings += Heading(title = it, level = level - 1, lineIndex = output.size - 1)
+                    }
+                    val originalStored = topic?.seif ?: guide?.text ?: cleaned
                     // Issur VeHeter HaArokh repeats the footnote label at the start of
                     // each body. Keep using the pre-cleanup segment for its line key
                     // while Sefaria still ships the repeated label.
@@ -1341,12 +1360,7 @@ internal class SefariaBookPayloadReader(
             val isHeading = isReferenceable || sectionName == "הלכה"
             var sectionTitle: String? = null
             if (depth > 1 && sectionName?.isBlank() != true && isHeading) {
-                val tag = when (level) {
-                    1 -> "<h2>" to "</h2>"
-                    2 -> "<h3>" to "</h3>"
-                    3 -> "<h4>" to "</h4>"
-                    else -> "<h5>" to "</h5>"
-                }
+                val tag = sectionHeadingTag(level)
                 val sourceTitle = sectionName?.let { "$it $letter" } ?: letter
                 val headingName = headingSectionNames.getOrElse(index) { sectionName }
                 val title = headingName?.let { "$it $letter" } ?: letter
@@ -1401,6 +1415,7 @@ internal class SefariaBookPayloadReader(
                 generatedInsertions = generatedInsertions,
                 lineKeyHashOverrides = lineKeyHashOverrides,
                 simanTopicLines = simanTopicLines,
+                insertedLines = insertedLines,
                 numbersIntegerLeaf = numbersIntegerLeaf,
                 lettersLoneLeaf = lettersLoneLeaf,
                 labels = labels,
@@ -1438,6 +1453,23 @@ internal class SefariaBookPayloadReader(
     }
 
     private fun lettersLoneLeaf(refPrefix: String): Boolean = BASE_ANCHOR_LETTERED_SECTIONS.any(refPrefix::startsWith)
+
+    // TOC ids key on the heading's line position: the headings the book had keep the one they had.
+    private fun keepTocKeysOfOriginalHeadings(headings: MutableList<Heading>, insertedLines: Set<Int>) {
+        val sorted = insertedLines.sorted()
+        headings.replaceAll { heading ->
+            if (heading.lineIndex in insertedLines) return@replaceAll heading
+            val before = sorted.binarySearch(heading.keyLineIndex).let { if (it < 0) -it - 1 else it }
+            if (before == 0) heading else heading.copy(keyLineIndex = heading.keyLineIndex - before)
+        }
+    }
+
+    private fun sectionHeadingTag(level: Int): Pair<String, String> = when (level) {
+        1 -> "<h2>" to "</h2>"
+        2 -> "<h3>" to "</h3>"
+        3 -> "<h4>" to "</h4>"
+        else -> "<h5>" to "</h5>"
+    }
 
     /**
      * Reads `index_offsets_by_depth` from a schema node. Sefaria keys it by the
