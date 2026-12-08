@@ -25,7 +25,7 @@ internal object DibburMatcher {
         val followsOpening: Boolean = false,
     )
 
-    enum class Quality { EXACT, FUZZY, PRINTED }
+    enum class Quality { EXACT, FUZZY, PRINTED, PARTIAL }
 
     data class Match(val firstWord: Int, val lastWord: Int, val visEnd: Int, val quality: Quality)
 

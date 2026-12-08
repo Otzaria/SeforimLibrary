@@ -70,8 +70,10 @@ data class DibburAnchorReport(
     val printed: Int = 0,
     /** Of the written anchors: found in another line of the base chapter, their link moved there. */
     val relinked: Int = 0,
+    /** Of the written anchors (searchChapter only): the opening of a long dibbur the base words otherwise further on. */
+    val partial: Int = 0,
 ) {
-    val written: Int get() = exact + fuzzy + printed
+    val written: Int get() = exact + fuzzy + printed + partial
 }
 
 /**
@@ -113,7 +115,7 @@ private fun DibburAnchorReport.plus(o: DibburAnchorReport) = DibburAnchorReport(
     candidates + o.candidates, exact + o.exact, fuzzy + o.fuzzy, laterSegments + o.laterSegments,
     noDibbur + o.noDibbur, noLabel + o.noLabel, notFound + o.notFound, ambiguous + o.ambiguous,
     alreadyAnchored + o.alreadyAnchored, resolvedByOrder + o.resolvedByOrder, printed + o.printed,
-    relinked + o.relinked,
+    relinked + o.relinked, partial + o.partial,
 )
 
 private data class Candidate(
@@ -329,7 +331,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         val disordered = outOfOrder(accepted).filter { linesPerComment.getValue(it.candidate.commentaryLineId) == 1 }
         accepted.removeAll(disordered)
         notFound += disordered.size
-        val inChapter = placeInChapter(conn, missing + disordered.map { it.candidate }, accepted)
+        // A disordered dibbur is in the base as quoted, so its opening alone is no evidence.
+        val inChapter = placeInChapter(conn, missing + disordered.map { it.candidate }, accepted, disordered.mapTo(HashSet()) { it.candidate.linkId })
         accepted += inChapter
         notFound -= inChapter.size
     }
@@ -383,6 +386,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         candidates = candidates,
         exact = accepted.count { it.match.quality == DibburMatcher.Quality.EXACT },
         fuzzy = accepted.count { it.match.quality == DibburMatcher.Quality.FUZZY },
+        partial = accepted.count { it.match.quality == DibburMatcher.Quality.PARTIAL },
         printed = accepted.count { it.match.quality == DibburMatcher.Quality.PRINTED },
         laterSegments = later,
         noDibbur = noDibbur,
@@ -428,10 +432,13 @@ private fun resolveByOrder(ambiguous: List<List<Found>>, accepted: List<Found>):
 
 /**
  * Places [missing] in their base line's chapter (heRef without its last part), only where the dibbur
- * occurs once between the anchored comments numbered below and above it. Links with a base-side
+ * occurs once between the anchored comments numbered below and above it, or failing that anywhere,
+ * by its opening ([longestOpening]). Links with a base-side
  * range or coverage stay, since moving their line would leave those behind.
  */
-private fun placeInChapter(conn: Connection, missing: List<Candidate>, accepted: List<Found>): List<Found> {
+private fun placeInChapter(
+    conn: Connection, missing: List<Candidate>, accepted: List<Found>, disordered: Set<Long> = emptySet(),
+): List<Found> {
     if (missing.isEmpty()) return emptyList()
     val movable = HashSet<Long>()
     val baseOf = HashMap<Long, Pair<Long, String>>()
@@ -472,25 +479,58 @@ private fun placeInChapter(conn: Connection, missing: List<Candidate>, accepted:
 
     val placed = accepted.toMutableList()
     val result = ArrayList<Found>()
-    for (c in missing.filter { it.linkId in movable }.sortedBy { it.number }) {
-        val (bookId, ref) = baseOf[c.baseLineId] ?: continue
-        val lines = chapters[bookId to chapterOf(ref)] ?: continue
+    fun place(f: Found) {
+        placed += f
+        result += f
+    }
+    fun bounds(c: Candidate): LongRange {
         val neighbours = placed.filter { it.candidate.sameChapter(c) && it.candidate.number != c.number }
         val after = neighbours.filter { it.candidate.number < c.number }.maxOfOrNull { it.position } ?: -1L
         val before = neighbours.filter { it.candidate.number > c.number }.minOfOrNull { it.position } ?: Long.MAX_VALUE
-        fun hits(fuzzy: Boolean) = lines.flatMap { line ->
-            DibburMatcher.findAll(c.tokens, line.words, fuzzy).map { m ->
-                Found(c.copy(baseLineId = line.id), line.lineIndex, m, m.visEnd, c.baseLineId)
-            }
-        }.filter { it.position > after && it.position < before }
-        val exact = hits(fuzzy = false)
-        (if (exact.isEmpty() && c.tokens.size >= 3) hits(fuzzy = true) else exact).singleOrNull()?.let {
-            placed += it
-            result += it
+        return after + 1 until before
+    }
+    // Openings come second, so a long dibbur's opening cannot take a later comment's full dibbur.
+    val byOpening = ArrayList<Pair<Candidate, List<ChapterLine>>>()
+    for (c in missing.filter { it.linkId in movable }.sortedBy { it.number }) {
+        val (bookId, ref) = baseOf[c.baseLineId] ?: continue
+        val lines = chapters[bookId to chapterOf(ref)] ?: continue
+        val range = bounds(c)
+        val exactAll = chapterHits(c, c.tokens, lines, fuzzy = false)
+        val exact = exactAll.filter { it.position in range }
+        val typos = if (exact.isEmpty() && c.tokens.size >= 3) chapterHits(c, c.tokens, lines, fuzzy = true) else emptyList()
+        val found = (if (exact.isEmpty()) typos.filter { it.position in range } else exact).singleOrNull()
+        when {
+            found != null -> place(found)
+            exactAll.isEmpty() && typos.isEmpty() && c.linkId !in disordered -> byOpening += c to lines
         }
     }
+    for ((c, lines) in byOpening) longestOpening(c, lines, bounds(c))?.let(::place)
     return result
 }
+
+private fun chapterHits(c: Candidate, tokens: List<DibburMatcher.Token>, lines: List<ChapterLine>, fuzzy: Boolean) =
+    lines.flatMap { line ->
+        DibburMatcher.findAll(tokens, line.words, fuzzy).map { m ->
+            Found(c.copy(baseLineId = line.id), line.lineIndex, m, m.visEnd, c.baseLineId)
+        }
+    }
+
+/**
+ * A long dibbur the base words differently further on (`שלא להותיר דבר מבשר חגיגת י"ד` for
+ * `…חגיגת ארבעה עשר`): its longest opening of three tokens or more, found once in the whole chapter
+ * and within [range]. The anchor then follows that opening.
+ */
+private fun longestOpening(c: Candidate, lines: List<ChapterLine>, range: LongRange): Found? {
+    for (size in c.tokens.size - 1 downTo OPENING_MIN_TOKENS) {
+        val hits = chapterHits(c, c.tokens.subList(0, size), lines, fuzzy = false)
+        if (hits.isEmpty()) continue
+        val hit = hits.singleOrNull()?.takeIf { it.position in range } ?: return null
+        return hit.copy(match = hit.match.copy(quality = DibburMatcher.Quality.PARTIAL))
+    }
+    return null
+}
+
+private const val OPENING_MIN_TOKENS = 3
 
 /** Anchors that stand before a lower-numbered comment of their chapter, or after a higher one. */
 private fun outOfOrder(accepted: List<Found>): Set<Found> {
