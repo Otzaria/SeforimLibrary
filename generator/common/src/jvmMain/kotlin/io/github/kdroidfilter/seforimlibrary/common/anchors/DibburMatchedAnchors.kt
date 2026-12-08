@@ -9,12 +9,29 @@ import java.sql.Connection
  * A commentary whose print sets a letter in the base text after each comment's dibbur, and
  * whose Sefaria refs number the comments through the chapter (`יכין ברכות, א, יב, א`: the
  * twelfth comment of chapter 1, its first segment) the way the letters run.
+ *
+ * With [sign], the print instead sets that sign before the dibbur. With [commentsPerSeif], the
+ * refs number the comments within each seif (`ביאור הלכה, א, א, ב`: siman 1, seif 1, second comment).
  */
-internal data class DibburAnchorRule(val commentaryTitlePrefix: String, val baseTitlePrefix: String)
+internal data class DibburAnchorRule(
+    val commentaryTitleGlob: String,
+    val baseTitleGlob: String,
+    val sign: String? = null,
+    val commentsPerSeif: Boolean = false,
+    val sourceName: String? = null,
+)
 
 internal val DIBBUR_ANCHOR_RULES = listOf(
     // Otzaria/otzaria#5953: Sefaria ships no positions for Tiferet Yisrael's letters.
-    DibburAnchorRule(commentaryTitlePrefix = "יכין ", baseTitlePrefix = "משנה "),
+    DibburAnchorRule(commentaryTitleGlob = "יכין *", baseTitleGlob = "משנה *"),
+    // Sefaria's Shulchan Arukh has no marker for Biur Halacha's asterisks.
+    DibburAnchorRule(
+        commentaryTitleGlob = "ביאור הלכה",
+        baseTitleGlob = "שולחן ערוך, אורח חיים",
+        sign = "*",
+        commentsPerSeif = true,
+        sourceName = "Sefaria",
+    ),
 )
 
 data class DibburAnchorReport(
@@ -27,21 +44,23 @@ data class DibburAnchorReport(
     val noLabel: Int = 0,
     /** Links whose base line does not hold the dibbur (also the other lines of a comment placed elsewhere). */
     val notFound: Int = 0,
-    /** Matches, per link, of comments found in several base lines that order could not tell apart. */
+    /** Links with multiple possible positions or base lines that order could not tell apart. */
     val ambiguous: Int = 0,
     /** Links already anchored, or in a chapter that already has anchors (a rerun leaves those chapters alone). */
     val alreadyAnchored: Int = 0,
     /** Of the written anchors: comments matched in several base lines, placed by their number. */
     val resolvedByOrder: Int = 0,
+    /** Exact context independently checked against a printed marker. */
+    val printed: Int = 0,
 ) {
-    val written: Int get() = exact + fuzzy
+    val written: Int get() = exact + fuzzy + printed
 }
 
 /**
- * Base-side point anchors, labelled with the printed letter, for the commentaries in [rules]
- * (`:generator-common:buildDibburAnchors`). Each COMMENTARY link's dibbur is located in its
- * base line by [DibburMatcher], the comments of a line in commentary order; the anchor
- * stands right after the quoted words.
+ * Base-side point anchors, labelled with the printed letter or sign, for the commentaries in
+ * [rules] (`:generator-common:buildDibburAnchors`). Each COMMENTARY link's dibbur is located in
+ * its base line by [DibburMatcher], the comments of a line in commentary order; the anchor
+ * stands right after the quoted words, or right before them for a rule with a sign.
  *
  * A comment linked to several base lines is searched in each only between its neighbours by
  * number, and kept only where exactly one line fits ([resolveByOrder]). Nothing is guessed: a
@@ -64,7 +83,7 @@ internal fun buildDibburMatchedAnchors(
     var report = DibburAnchorReport()
     for (rule in rules) {
         val r = anchorRule(conn, rule, batchSize)
-        logger.i { "Dibbur anchors '${rule.commentaryTitlePrefix.trim()}': $r" }
+        logger.i { "Dibbur anchors '${rule.commentaryTitleGlob}': $r" }
         report = report.plus(r)
     }
     return report
@@ -73,7 +92,7 @@ internal fun buildDibburMatchedAnchors(
 private fun DibburAnchorReport.plus(o: DibburAnchorReport) = DibburAnchorReport(
     candidates + o.candidates, exact + o.exact, fuzzy + o.fuzzy, laterSegments + o.laterSegments,
     noDibbur + o.noDibbur, noLabel + o.noLabel, notFound + o.notFound, ambiguous + o.ambiguous,
-    alreadyAnchored + o.alreadyAnchored, resolvedByOrder + o.resolvedByOrder,
+    alreadyAnchored + o.alreadyAnchored, resolvedByOrder + o.resolvedByOrder, printed + o.printed,
 )
 
 private data class Candidate(
@@ -83,13 +102,27 @@ private data class Candidate(
     val commentaryBookId: Long,
     val label: CommentLabel.Letter,
     val tokens: List<DibburMatcher.Token>,
+    val printedStart: PrintedBiurHalachaStart?,
 ) {
     val number = hebrewNumber(label.value)
+
+    fun possibleStarts(words: List<DibburMatcher.Word>, baseRef: String?): List<DibburMatcher.Match> {
+        if (printedStart == null) return DibburMatcher.possibleStarts(tokens, words)
+        return listOfNotNull(printedStart.locate(baseRef, words))
+    }
+
+    fun markerOffset(word: DibburMatcher.Word): Int = printedStart?.markerOffset(word) ?: word.visStart
 
     fun sameChapter(o: Candidate) = commentaryBookId == o.commentaryBookId && label.chapter == o.label.chapter
 }
 
-private data class Found(val candidate: Candidate, val baseLineIndex: Int, val match: DibburMatcher.Match)
+private data class Found(
+    val candidate: Candidate,
+    val baseLineIndex: Int,
+    val match: DibburMatcher.Match,
+    /** The printed sign's visible offset, before or after the quotation according to its rule. */
+    val point: Int,
+)
 
 private fun hebrewNumber(letters: String): Int = letters.sumOf { HEBREW_VALUES[it] ?: 0 }
 
@@ -106,14 +139,17 @@ internal sealed interface CommentLabel {
     data object None : CommentLabel
 }
 
-internal fun commentLabel(heRef: String?): CommentLabel {
+internal fun commentLabel(heRef: String?, perSeif: Boolean = false): CommentLabel {
     val parts = heRef?.split(',')?.map(String::trim) ?: return CommentLabel.None
     if (parts.size != 4) return CommentLabel.None
     if (!HEBREW_NUMBER.matches(parts[2]) || !HEBREW_NUMBER.matches(parts[3])) return CommentLabel.None
+    // Per-seif comments are single segments: the last level numbers them within the seif.
+    if (perSeif) return CommentLabel.Letter(parts[3], "${parts[1]}, ${parts[2]}")
     return if (parts[3] == "א") CommentLabel.Letter(parts[2], parts[1]) else CommentLabel.LaterSegment
 }
 
 private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int): DibburAnchorReport {
+    val perSeif = rule.commentsPerSeif
     var candidates = 0
     var later = 0
     var noDibbur = 0
@@ -125,34 +161,36 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     // A second link between the same two lines takes the first one's anchor.
     val duplicates = HashMap<Pair<Long, Long>, MutableList<Candidate>>()
 
+    // Start with the matching books, then visit their indexed links, even before ANALYZE.
     conn.prepareStatement(
         """
         SELECT l.id, l.sourceLineId, l.targetLineId, cl.heRef, cl.content, l.targetBookId,
                EXISTS (SELECT 1 FROM link_anchor x WHERE x.linkId = l.id AND x.side = 0)
-        FROM link l
-        JOIN connection_type ct ON ct.id = l.connectionTypeId
-        JOIN book cb ON cb.id = l.targetBookId
+        FROM book cb
+        CROSS JOIN link l INDEXED BY idx_link_target_book ON l.targetBookId = cb.id
         JOIN book bb ON bb.id = l.sourceBookId
+        JOIN connection_type ct ON ct.id = l.connectionTypeId
         JOIN line cl ON cl.id = l.targetLineId
         WHERE ct.name = 'COMMENTARY'
-          AND substr(cb.title, 1, ?) = ? AND substr(bb.title, 1, ?) = ?
+          AND cb.title GLOB ? AND bb.title GLOB ?
+          AND (? IS NULL OR (bb.sourceId = cb.sourceId AND cb.sourceId = (SELECT id FROM source WHERE name = ?)))
         ORDER BY l.sourceLineId, cb.id, cl.lineIndex, l.id
         """.trimIndent(),
     ).use { ps ->
-        ps.setInt(1, rule.commentaryTitlePrefix.length)
-        ps.setString(2, rule.commentaryTitlePrefix)
-        ps.setInt(3, rule.baseTitlePrefix.length)
-        ps.setString(4, rule.baseTitlePrefix)
+        ps.setString(1, rule.commentaryTitleGlob)
+        ps.setString(2, rule.baseTitleGlob)
+        ps.setString(3, rule.sourceName)
+        ps.setString(4, rule.sourceName)
         ps.executeQuery().use { rs ->
             while (rs.next()) {
                 candidates++
                 if (rs.getInt(7) != 0) {
                     already++
-                    (commentLabel(rs.getString(4)) as? CommentLabel.Letter)
+                    (commentLabel(rs.getString(4), perSeif) as? CommentLabel.Letter)
                         ?.let { anchoredChapters += rs.getLong(6) to it.chapter }
                     continue
                 }
-                val label = when (val l = commentLabel(rs.getString(4))) {
+                val label = when (val l = commentLabel(rs.getString(4), perSeif)) {
                     is CommentLabel.Letter -> l
                     CommentLabel.LaterSegment -> { later++; continue }
                     CommentLabel.None -> { noLabel++; continue }
@@ -163,7 +201,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                     noDibbur++
                     continue
                 }
-                val c = Candidate(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(6), label, tokens)
+                val printed = if (perSeif) PrintedBiurHalachaStart.get(rs.getString(4), dh?.display) else null
+                val c = Candidate(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(6), label, tokens, printed)
                 val line = byBaseLine.getOrPut(c.baseLineId) { ArrayList() }
                 if (line.any { it.commentaryLineId == c.commentaryLineId }) {
                     duplicates.getOrPut(c.commentaryLineId to c.baseLineId) { ArrayList() } += c
@@ -184,12 +223,14 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         }
     }
 
-    val baseLines = HashMap<Long, Pair<List<DibburMatcher.Word>, Int>>()
-    conn.prepareStatement("SELECT content, lineIndex FROM line WHERE id = ?").use { ps ->
+    data class BaseLine(val words: List<DibburMatcher.Word>, val index: Int, val heRef: String?)
+    val baseLines = HashMap<Long, BaseLine>()
+    conn.prepareStatement("SELECT content, lineIndex, heRef FROM line WHERE id = ?").use { ps ->
         for (baseLineId in byBaseLine.keys) {
             ps.setLong(1, baseLineId)
             baseLines[baseLineId] = ps.executeQuery().use { rs ->
-                if (rs.next()) DibburMatcher.words(rs.getString(1) ?: "") to rs.getInt(2) else emptyList<DibburMatcher.Word>() to 0
+                if (rs.next()) BaseLine(DibburMatcher.words(rs.getString(1) ?: ""), rs.getInt(2), rs.getString(3))
+                else BaseLine(emptyList(), 0, null)
             }
         }
     }
@@ -198,36 +239,61 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     // the wrong line cannot push the in-order search past that line's own comments.
     val linesPerComment = byBaseLine.values.flatten().groupBy { it.commentaryLineId }
         .mapValues { (_, v) -> v.mapTo(HashSet()) { it.baseLineId }.size }
+    val beforeDibbur = rule.sign != null
+    fun found(c: Candidate, lineIndex: Int, words: List<DibburMatcher.Word>, match: DibburMatcher.Match): Found {
+        val point = if (beforeDibbur) c.markerOffset(words[match.firstWord]) else match.visEnd
+        return Found(c, lineIndex, match, point)
+    }
     val accepted = ArrayList<Found>()
     var notFound = 0
+    var ambiguousStarts = 0
     for ((baseLineId, list) in byBaseLine) {
-        val (words, lineIndex) = baseLines.getValue(baseLineId)
+        val (words, lineIndex, baseRef) = baseLines.getValue(baseLineId)
         val single = list.filter { linesPerComment.getValue(it.commentaryLineId) == 1 }
-        val matches = DibburMatcher.matchInOrder(words, single.map { it.tokens })
-        single.zip(matches).forEach { (c, m) -> if (m == null) notFound++ else accepted += Found(c, lineIndex, m) }
+        val matches = if (beforeDibbur) {
+            val result = DibburMatcher.orderedStarts(single.map { it.possibleStarts(words, baseRef) })
+            ambiguousStarts += result.ambiguousCount
+            notFound += result.matches.count { it == null } - result.ambiguousCount
+            result.matches
+        } else {
+            DibburMatcher.matchInOrder(words, single.map { it.tokens }).also { matches -> notFound += matches.count { it == null } }
+        }
+        single.zip(matches).forEach { (c, m) ->
+            if (m != null) accepted += found(c, lineIndex, words, m)
+        }
     }
 
     // Each line's anchored comments bound where a multi-line comment may stand in it, by number.
     val acceptedByLine = accepted.groupBy { it.candidate.baseLineId }
     val options = ArrayList<Found>()
     for ((baseLineId, list) in byBaseLine) {
-        val (words, lineIndex) = baseLines.getValue(baseLineId)
+        val (words, lineIndex, baseRef) = baseLines.getValue(baseLineId)
         val neighbours = acceptedByLine[baseLineId].orEmpty()
         val placed = ArrayList<Found>()
         // In number order, so consecutive multi-line comments keep their order too.
         for (c in list.filter { linesPerComment.getValue(it.commentaryLineId) > 1 }.sortedBy { it.number }) {
-            val bounds = (neighbours + placed).filter { it.candidate.sameChapter(c) }
-            val after = bounds.filter { it.candidate.number < c.number }.maxOfOrNull { it.match.visEnd } ?: -1
-            val before = bounds.filter { it.candidate.number > c.number }.minOfOrNull { it.match.visEnd } ?: Int.MAX_VALUE
-            val fromWord = words.indexOfFirst { it.visEnd > after }.let { if (it < 0) words.size else it }
-            val m = DibburMatcher.find(c.tokens, words, fromWord)
-            if (m != null && m.visEnd < before) placed += Found(c, lineIndex, m) else notFound++
+            // Multiple possible starting points of a preceding range cannot bound another one.
+            val bounds = (if (beforeDibbur) neighbours else neighbours + placed).filter { it.candidate.sameChapter(c) }
+            val after = bounds.filter { it.candidate.number < c.number }.maxOfOrNull { it.point } ?: -1
+            val before = bounds.filter { it.candidate.number > c.number }.minOfOrNull { it.point } ?: Int.MAX_VALUE
+            if (beforeDibbur) {
+                val starts = c.possibleStarts(words, baseRef).filter {
+                    val start = c.markerOffset(words[it.firstWord])
+                    start > after && start < before
+                }
+                if (starts.isEmpty()) notFound++
+                starts.forEach { placed += found(c, lineIndex, words, it) }
+            } else {
+                val fromWord = words.indexOfFirst { it.visEnd > after }.let { if (it < 0) words.size else it }
+                val m = DibburMatcher.find(c.tokens, words, fromWord)
+                if (m != null && m.visEnd < before) placed += found(c, lineIndex, words, m) else notFound++
+            }
         }
         options += placed
     }
     val ambiguous = ArrayList<List<Found>>()
     for (group in options.groupBy { it.candidate.commentaryLineId }.values) {
-        if (group.mapTo(HashSet()) { it.candidate.baseLineId }.size == 1) accepted += group else ambiguous += group
+        if (group.size == 1) accepted += group else ambiguous += group
     }
     val resolved = resolveByOrder(ambiguous, accepted)
     accepted += resolved
@@ -246,8 +312,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
             var pending = 0
             for (f in accepted) {
                 ps.setLong(1, f.candidate.linkId)
-                ps.setInt(2, f.match.visEnd)
-                ps.setString(3, f.candidate.label.value)
+                ps.setInt(2, f.point)
+                ps.setString(3, rule.sign ?: f.candidate.label.value)
                 ps.addBatch()
                 if (++pending >= batchSize) {
                     ps.executeBatch()
@@ -268,11 +334,12 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         candidates = candidates,
         exact = accepted.count { it.match.quality == DibburMatcher.Quality.EXACT },
         fuzzy = accepted.count { it.match.quality == DibburMatcher.Quality.FUZZY },
+        printed = accepted.count { it.match.quality == DibburMatcher.Quality.PRINTED },
         laterSegments = later,
         noDibbur = noDibbur,
         noLabel = noLabel,
         notFound = notFound,
-        ambiguous = ambiguous.sumOf { it.size } - resolved.size,
+        ambiguous = ambiguousStarts + ambiguous.sumOf { group -> group.distinctBy { it.candidate.linkId }.size } - resolved.size,
         alreadyAnchored = already,
         resolvedByOrder = resolved.size,
     )
@@ -297,8 +364,8 @@ private fun resolveByOrder(ambiguous: List<List<Found>>, accepted: List<Found>):
                     when {
                         other.baseLineIndex < option.baseLineIndex -> n.candidate.number < c.number
                         other.baseLineIndex > option.baseLineIndex -> n.candidate.number > c.number
-                        n.candidate.number < c.number -> n.match.visEnd <= option.match.visEnd
-                        else -> n.match.visEnd >= option.match.visEnd
+                        n.candidate.number < c.number -> n.point <= option.point
+                        else -> n.point >= option.point
                     }
                 }
             }

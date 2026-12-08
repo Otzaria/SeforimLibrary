@@ -382,11 +382,205 @@ class DibburMatchedAnchorsTest {
         assertEquals(emptyList(), query(db, "SELECT linkId FROM link_anchor"))
     }
 
+    @Test
+    fun `per-seif comment label numbers comments within the seif`() {
+        assertEquals(CommentLabel.Letter("ב", "א, ג"), commentLabel("ביאור הלכה, א, ג, ב", perSeif = true))
+        assertEquals(CommentLabel.None, commentLabel("ביאור הלכה, הקדמה", perSeif = true))
+    }
+
+    @Test
+    fun `Biur Halacha's asterisk stands before each dibbur, in order within the seif`() {
+        // Shulchan Arukh OC 1:1 with Biur Halacha 1:1:1–2 (Sefaria). The third comment quotes
+        // words that precede the second one's. The first point is certain; either later
+        // comment would fit by itself, so the two conflicting points are withheld.
+        val seif = "<b>דין השכמת הבוקר. ובו ט סעיפים:</b><br>יתגבר כארי לעמוד בבוקר לעבודת בוראו " +
+            "שיהא הוא מעורר השחר: <small>הגה ועכ\"פ לא יאחר זמן התפלה שהצבור מתפללין (טור). " +
+            "הגה שויתי ה' לנגדי תמיד הוא כלל גדול בתורה ובמעלות הצדיקים אשר הולכים לפני האלהים</small>"
+        val db = db(
+            baseLines = listOf(seif),
+            comments = listOf(
+                "ביאור הלכה, א, א, א" to "<b> שיהא הוא מעורר השחר</b> - נכון מאד",
+                "ביאור הלכה, א, א, ב" to "<b> הוא כלל גדול בתורה וכו'</b> - הרוצה לקיים",
+                "ביאור הלכה, א, א, ג" to "<b> לא יאחר</b> - פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1), Triple(3L, 0, 2)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+        val before = { word: String -> countVisibleChars(seif, seif.indexOf(word)) }
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.written)
+        assertEquals(2, report.ambiguous)
+        val anchors = listOf(listOf<Any?>(1, before("שיהא"), null, "*"))
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"))
+        assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"))
+    }
+
+    @Test
+    fun `per-seif comments are told apart by seif, also on a rerun`() {
+        val first = "(א) יתגבר כארי לעמוד בבוקר"
+        val second = "(ב) המשכים להתחנן לפני בוראו"
+        val db = db(
+            baseLines = listOf(first, second),
+            comments = listOf(
+                "ביאור הלכה, א, א, א" to "<b> לעמוד בבוקר</b> - פירוש",
+                "ביאור הלכה, א, ב, א" to "<b> להתחנן לפני בוראו</b> - פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 1, 1)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+        // Seif א is already anchored; comment א of seif ב must still be placed.
+        connect(db).use { it.createStatement().use { st -> st.execute("INSERT INTO link_anchor(linkId, side, charStart, label) VALUES (1, 0, 4, '*')") } }
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.written)
+        assertEquals(1, report.alreadyAnchored)
+        assertEquals(
+            listOf(listOf<Any?>(1, 4, "*"), listOf<Any?>(2, countVisibleChars(second, second.indexOf("להתחנן")), "*")),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"),
+        )
+    }
+
+    @Test
+    fun `Biur Halacha markers belong to the exact Sefaria book pair`() {
+        fun assertSkipped(commentaryTitle: String, baseTitle: String, differentSource: Boolean = false) {
+            val db = db(
+                baseLines = listOf("שיהא הוא מעורר השחר"),
+                comments = listOf("ביאור הלכה, א, א, א" to "<b>שיהא הוא מעורר</b> - פירוש"),
+                links = listOf(Triple(1L, 0, 0)),
+                commentaryTitle = commentaryTitle,
+                baseTitle = baseTitle,
+            )
+            connect(db).use { conn ->
+                if (differentSource) conn.createStatement().use { st ->
+                    st.execute("INSERT INTO source(id, name) VALUES (2, 'Other')")
+                    st.execute("UPDATE book SET sourceId = 2 WHERE id = 2")
+                }
+                assertEquals(0, buildDibburMatchedAnchors(conn, logger).candidates)
+            }
+        }
+        assertSkipped("ביאור הלכה נוסף", "שולחן ערוך, אורח חיים")
+        assertSkipped("ביאור הלכה", "שולחן ערוך, אורח חיים עם פירוש")
+        assertSkipped("ביאור הלכה", "שולחן ערוך, אורח חיים", differentSource = true)
+    }
+
+    @Test
+    fun `two Biur Halacha comments on hamashkim in OC 47 13 occupy separate occurrences`() {
+        val base = "המשכים קודם אור היום ללמוד מברך ברכת התורה. המשכים קודם אור היום מברך כל סדר הברכות"
+        val db = db(
+            baseLines = listOf(base),
+            comments = listOf(
+                "ביאור הלכה, מז, יג, א" to "<b>המשכים וכו' מברך בה״ת</b> - פירוש",
+                "ביאור הלכה, מז, יג, ב" to "<b>המשכים קודם אור היום וכו'</b> - פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+        connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(listOf(listOf<Any?>(1, 0), listOf<Any?>(2, base.lastIndexOf("המשכים"))),
+            query(db, "SELECT linkId, charStart FROM link_anchor ORDER BY linkId"))
+
+        val words = DibburMatcher.words(base)
+        val repeated = DibburMatcher.tokens("המשכים קודם אור היום")
+        val ambiguous = DibburMatcher.orderedStarts(listOf(DibburMatcher.possibleStarts(repeated, words)))
+        assertEquals(listOf(null), ambiguous.matches)
+        assertEquals(1, ambiguous.ambiguousCount)
+    }
+
+    @Test
+    fun `repeated starts in one of several linked lines cannot make the other line unique`() {
+        val db = db(
+            baseLines = listOf("קודם אור היום קודם אור היום", "קודם אור היום"),
+            comments = listOf("ביאור הלכה, מז, יג, א" to "<b>קודם אור היום</b> - פירוש"),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 1, 0)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(2, report.ambiguous)
+        assertEquals(0, report.written)
+    }
+
+    @Test
+    fun `a later literal occurrence cannot displace three clear intervening comments in OC 398 6`() {
+        val base = "והאוצרו' שיש בהם בית דירה תקרה ומעזיבה ומערה שיש בנין על פיה ואם היו שני בתים והאוצרות שאין בהם בית דירה"
+        val words = DibburMatcher.words(base)
+        val quotes = listOf("והאוצרות", "תקרה ומעזיבה", "שיש בנין על פיה", "ואם היו שני בתים").map(DibburMatcher::tokens)
+        val result = DibburMatcher.orderedStarts(quotes.map { DibburMatcher.possibleStarts(it, words) })
+        assertEquals(listOf(0, base.indexOf("תקרה"), base.indexOf("שיש בנין"), base.indexOf("ואם היו")),
+            result.matches.map { m -> m?.let { words[it.firstWord].visStart } })
+    }
+
+    @Test
+    fun `an unsupported late quotation is skipped when later comments have a longer consistent sequence`() {
+        val words = DibburMatcher.words("שני שלישי רביעי ראשון")
+        val quotes = listOf("ראשון", "שני", "שלישי", "רביעי").map(DibburMatcher::tokens)
+        assertEquals(listOf(null, 0, 1, 2), DibburMatcher.orderedStarts(quotes.map { DibburMatcher.possibleStarts(it, words) }).matches.map { it?.firstWord })
+    }
+
+    @Test
+    fun `printed evidence is tied to the quotation and its surrounding words`() {
+        val verified = requireNotNull(PrintedBiurHalachaStart.get("ביאור הלכה, קסט, א, ד", "מיד"))
+        val words = DibburMatcher.words("מיד נתנו לו ומיד אחר כך מיד מכל מין ומין")
+        assertEquals(listOf(6), words.indices.filter { verified.matches(words, it) })
+        assertEquals(null, PrintedBiurHalachaStart.get("ביאור הלכה, קסט, א, ד", "מיד אחרת"))
+        assertEquals(false, verified.matches(DibburMatcher.words("מיד באותו יום"), 0))
+    }
+
+    @Test
+    fun `a printed marker belongs to its verified base seif and a unique excerpt`() {
+        val evidence = requireNotNull(PrintedBiurHalachaStart.get("ביאור הלכה, קיד, ד, ד", "מחזירין אותו"))
+        val excerpt = "מחזירין אותו וה״מ שלא הזכיר טל"
+        val words = DibburMatcher.words("הגשם $excerpt אבל אם הזכיר טל אין מחזירין אותו")
+        val baseRef = "שולחן ערוך, אורח חיים, קיד, ה"
+        assertEquals(1, evidence.locate(baseRef, words)?.firstWord)
+        assertNull(evidence.locate("שולחן ערוך, אורח חיים, קיד, ד", words))
+        assertNull(evidence.locate(baseRef, DibburMatcher.words("$excerpt $excerpt")))
+        assertNull(evidence.locate(baseRef, DibburMatcher.words("מחזירין אותו אם הזכיר טל")))
+    }
+
+    @Test
+    fun `printed evidence prevails when neighbouring inferred quotations occur out of order`() {
+        fun match(word: Int, quality: DibburMatcher.Quality = DibburMatcher.Quality.EXACT) =
+            DibburMatcher.Match(word, word, word + 1, quality)
+        val positions = listOf(listOf(match(2)), listOf(match(3)), listOf(match(1, DibburMatcher.Quality.PRINTED)),
+            listOf(match(0), match(4)))
+        assertEquals(listOf(null, null, 1, 4), DibburMatcher.orderedStarts(positions).matches.map { it?.firstWord })
+        val reversed = listOf(listOf(match(2)), listOf(match(3, DibburMatcher.Quality.PRINTED)),
+            listOf(match(0, DibburMatcher.Quality.PRINTED)), listOf(match(1)))
+        val matches = DibburMatcher.orderedStarts(reversed)
+        assertEquals(listOf(null, 3, 0, null), matches.matches.map { it?.firstWord })
+        assertEquals(2, matches.ambiguousCount)
+    }
+
+    @Test
+    fun `a star before a printed parenthesis includes the opening visible delimiter`() {
+        val evidence = requireNotNull(PrintedBiurHalachaStart.get("ביאור הלכה, ג, ה, א", "ולהטיל מים בכ\"ע שרי"))
+        for (delimiter in listOf("(", "[")) {
+            val base = "(ה) אסור $delimiter<b>ולהטיל מים בכל ענין שרי</b>)"
+            val words = DibburMatcher.words(base)
+            val match = requireNotNull(evidence.locate("שולחן ערוך, אורח חיים, ג, ה", words))
+            assertEquals(countVisibleChars(base, base.indexOf("<b>") - 1), evidence.markerOffset(words[match.firstWord]))
+        }
+        val plain = DibburMatcher.words("אסור ולהטיל מים בכל ענין שרי")
+        assertEquals(plain[1].visStart, evidence.markerOffset(plain[1]))
+        val wordEvidence = requireNotNull(PrintedBiurHalachaStart.get("ביאור הלכה, קסט, א, ד", "מיד"))
+        val unchanged = DibburMatcher.words("[מיד מכל מין ומין")
+        assertEquals(unchanged[0].visStart, wordEvidence.markerOffset(unchanged[0]))
+    }
+
     private fun db(
         baseLines: List<String>,
         comments: List<Pair<String, String>>,
         links: List<Triple<Long, Int, Int>>,
         commentaryTitle: String = "יכין ברכות",
+        baseTitle: String = "משנה ברכות",
     ): Path {
         val path = tmp.newFolder().toPath().resolve("seforim.db")
         JdbcSqliteDriver("jdbc:sqlite:${path.toAbsolutePath()}").use { SeforimDb.Schema.create(it) }
@@ -394,7 +588,7 @@ class DibburMatchedAnchorsTest {
             conn.createStatement().use { st ->
                 st.execute("INSERT INTO source(id, name) VALUES (1, 'Sefaria')")
                 st.execute("INSERT INTO category(id, title) VALUES (1, 'cat')")
-                st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (1, 1, 1, 'משנה ברכות')")
+                st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (1, 1, 1, '$baseTitle')")
                 st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (2, 1, 1, '$commentaryTitle')")
                 st.execute("INSERT INTO connection_type(id, name) VALUES (1, 'COMMENTARY')")
             }
