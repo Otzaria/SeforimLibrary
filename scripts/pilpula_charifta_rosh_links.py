@@ -6,7 +6,7 @@
 The resource's header comment documents the evidence rules; keep it and replace the rows.
 """
 import glob, json, re, sys, csv, bisect, collections, os
-sys.stdout.reconfigure(encoding='utf-8')
+sys.stdout.reconfigure(encoding='utf-8', newline='\n')
 csv.field_size_limit(1 << 30)
 
 B = sys.argv[1] if __name__ == '__main__' else '.'
