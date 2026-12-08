@@ -354,7 +354,7 @@ tasks.register<JavaExec>("buildCommentarySideAnchors") {
 
 tasks.register<JavaExec>("buildDibburAnchors") {
     group = "application"
-    description = "Anchor a commentary's printed letters in the base text after each comment's dibbur (link_anchor side 0)."
+    description = "Anchor a commentary's printed letters in the base text after each comment's dibbur (link_anchor side 0); some rules move the link to the base line holding it."
     dependsOn("jvmJar")
     mainClass.set("io.github.kdroidfilter.seforimlibrary.common.anchors.BuildDibburAnchorsCliKt")
     classpath = files(tasks.named("jvmJar")) + configurations.getByName("jvmRuntimeClasspath")

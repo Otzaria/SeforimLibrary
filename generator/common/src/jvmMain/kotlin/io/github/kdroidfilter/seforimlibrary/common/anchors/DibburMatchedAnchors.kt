@@ -12,6 +12,9 @@ import java.sql.Connection
  *
  * With [sign], the print instead sets that sign before the dibbur. With [commentsPerSeif], the
  * refs number the comments within each seif (`ביאור הלכה, א, א, ב`: siman 1, seif 1, second comment).
+ * With [searchChapter], a dibbur missing from its linked base line is also searched in the other
+ * lines of the base chapter, and the link moves to the line where it is found ([placeInChapter]).
+ * Anchors out of number order in their chapter are searched again the same way.
  */
 internal data class DibburAnchorRule(
     val commentaryTitleGlob: String,
@@ -19,7 +22,12 @@ internal data class DibburAnchorRule(
     val sign: String? = null,
     val commentsPerSeif: Boolean = false,
     val sourceName: String? = null,
-)
+    val searchChapter: Boolean = false,
+) {
+    init {
+        require(!searchChapter || sign == null) { "searchChapter places anchors after the dibbur only" }
+    }
+}
 
 internal val DIBBUR_ANCHOR_RULES = listOf(
     // Otzaria/otzaria#5953: Sefaria ships no positions for Tiferet Yisrael's letters.
@@ -31,6 +39,14 @@ internal val DIBBUR_ANCHOR_RULES = listOf(
         sign = "*",
         commentsPerSeif = true,
         sourceName = "Sefaria",
+    ),
+    // Sefaria's Sefer HaChinuch has no marker for Minchat Chinuch, and often links a comment to
+    // the mitzvah's first paragraph rather than the one it quotes.
+    DibburAnchorRule(
+        commentaryTitleGlob = "מנחת חינוך",
+        baseTitleGlob = "ספר החינוך",
+        sourceName = "Sefaria",
+        searchChapter = true,
     ),
 )
 
@@ -52,6 +68,8 @@ data class DibburAnchorReport(
     val resolvedByOrder: Int = 0,
     /** Exact context independently checked against a printed marker. */
     val printed: Int = 0,
+    /** Of the written anchors: found in another line of the base chapter, their link moved there. */
+    val relinked: Int = 0,
 ) {
     val written: Int get() = exact + fuzzy + printed
 }
@@ -66,6 +84,8 @@ data class DibburAnchorReport(
  * number, and kept only where exactly one line fits ([resolveByOrder]). Nothing is guessed: a
  * comment without a dibbur or a numbered ref, not found, or left ambiguous is counted and
  * skipped. Links that already carry a base-side anchor are left alone, so a rerun is a no-op.
+ *
+ * A rule with [DibburAnchorRule.searchChapter] also moves `link.sourceLineId` to the line it anchors in.
  *
  * Offsets count the full line (footnote bodies included), so this runs before
  * `buildLineNoteIndex`, and before `buildCommentarySideAnchors` reads base-side labels.
@@ -93,6 +113,7 @@ private fun DibburAnchorReport.plus(o: DibburAnchorReport) = DibburAnchorReport(
     candidates + o.candidates, exact + o.exact, fuzzy + o.fuzzy, laterSegments + o.laterSegments,
     noDibbur + o.noDibbur, noLabel + o.noLabel, notFound + o.notFound, ambiguous + o.ambiguous,
     alreadyAnchored + o.alreadyAnchored, resolvedByOrder + o.resolvedByOrder, printed + o.printed,
+    relinked + o.relinked,
 )
 
 private data class Candidate(
@@ -122,7 +143,12 @@ private data class Found(
     val match: DibburMatcher.Match,
     /** The printed sign's visible offset, before or after the quotation according to its rule. */
     val point: Int,
-)
+    /** The base line the link named before [placeInChapter] moved it. */
+    val originalBaseLineId: Long = candidate.baseLineId,
+) {
+    /** Text order within a base chapter. */
+    val position get() = baseLineIndex.toLong() shl 32 or point.toLong()
+}
 
 private fun hebrewNumber(letters: String): Int = letters.sumOf { HEBREW_VALUES[it] ?: 0 }
 
@@ -245,6 +271,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         return Found(c, lineIndex, match, point)
     }
     val accepted = ArrayList<Found>()
+    val missing = ArrayList<Candidate>()
     var notFound = 0
     var ambiguousStarts = 0
     for ((baseLineId, list) in byBaseLine) {
@@ -259,7 +286,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
             DibburMatcher.matchInOrder(words, single.map { it.tokens }).also { matches -> notFound += matches.count { it == null } }
         }
         single.zip(matches).forEach { (c, m) ->
-            if (m != null) accepted += found(c, lineIndex, words, m)
+            if (m != null) accepted += found(c, lineIndex, words, m) else missing += c
         }
     }
 
@@ -297,15 +324,37 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     }
     val resolved = resolveByOrder(ambiguous, accepted)
     accepted += resolved
-    val placed = accepted.associateBy { it.candidate.commentaryLineId to it.candidate.baseLineId }
+    if (rule.searchChapter) {
+        // A comment linked to several lines keeps its links: moving one would stack it on another.
+        val disordered = outOfOrder(accepted).filter { linesPerComment.getValue(it.candidate.commentaryLineId) == 1 }
+        accepted.removeAll(disordered)
+        notFound += disordered.size
+        val inChapter = placeInChapter(conn, missing + disordered.map { it.candidate }, accepted)
+        accepted += inChapter
+        notFound -= inChapter.size
+    }
+    val placed = accepted.associateBy { it.candidate.commentaryLineId to it.originalBaseLineId }
     for ((key, extra) in duplicates) {
         val f = placed[key]
-        if (f == null) notFound += extra.size else extra.forEach { accepted += f.copy(candidate = it) }
+        if (f == null) {
+            notFound += extra.size
+        } else {
+            extra.forEach { accepted += f.copy(candidate = it.copy(baseLineId = f.candidate.baseLineId), originalBaseLineId = it.baseLineId) }
+        }
     }
+    val moved = accepted.filter { it.candidate.baseLineId != it.originalBaseLineId }
 
     val autoCommit = conn.autoCommit
     conn.autoCommit = false
     try {
+        conn.prepareStatement("UPDATE link SET sourceLineId = ? WHERE id = ?").use { ps ->
+            for (f in moved) {
+                ps.setLong(1, f.candidate.baseLineId)
+                ps.setLong(2, f.candidate.linkId)
+                ps.addBatch()
+            }
+            ps.executeBatch()
+        }
         conn.prepareStatement(
             "INSERT OR IGNORE INTO link_anchor(linkId, side, charStart, charEnd, label) VALUES (?, 0, ?, NULL, ?)",
         ).use { ps ->
@@ -342,6 +391,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         ambiguous = ambiguousStarts + ambiguous.sumOf { group -> group.distinctBy { it.candidate.linkId }.size } - resolved.size,
         alreadyAnchored = already,
         resolvedByOrder = resolved.size,
+        relinked = moved.size,
     )
 }
 
@@ -375,3 +425,89 @@ private fun resolveByOrder(ambiguous: List<List<Found>>, accepted: List<Found>):
     }
     return resolved
 }
+
+/**
+ * Places [missing] in their base line's chapter (heRef without its last part), only where the dibbur
+ * occurs once between the anchored comments numbered below and above it. Links with a base-side
+ * range or coverage stay, since moving their line would leave those behind.
+ */
+private fun placeInChapter(conn: Connection, missing: List<Candidate>, accepted: List<Found>): List<Found> {
+    if (missing.isEmpty()) return emptyList()
+    val movable = HashSet<Long>()
+    val baseOf = HashMap<Long, Pair<Long, String>>()
+    conn.prepareStatement(
+        """
+        SELECT b.bookId, b.heRef,
+               NOT EXISTS (SELECT 1 FROM link_range r WHERE r.linkId = ? AND r.side = 0)
+               AND NOT EXISTS (SELECT 1 FROM link_coverage v WHERE v.linkId = ? AND v.side = 0)
+        FROM line b WHERE b.id = ?
+        """.trimIndent(),
+    ).use { ps ->
+        for (c in missing) {
+            ps.setLong(1, c.linkId)
+            ps.setLong(2, c.linkId)
+            ps.setLong(3, c.baseLineId)
+            ps.executeQuery().use { rs ->
+                if (rs.next() && rs.getString(2) != null) {
+                    baseOf[c.baseLineId] = rs.getLong(1) to rs.getString(2)
+                    if (rs.getInt(3) != 0) movable += c.linkId
+                }
+            }
+        }
+    }
+    val chapters = HashMap<Pair<Long, String>, List<ChapterLine>>()
+    conn.prepareStatement("SELECT id, lineIndex, heRef, content FROM line WHERE bookId = ? ORDER BY lineIndex").use { ps ->
+        for (bookId in baseOf.values.mapTo(HashSet()) { it.first }) {
+            ps.setLong(1, bookId)
+            ps.executeQuery().use { rs ->
+                val lines = ArrayList<Pair<String, ChapterLine>>()
+                while (rs.next()) {
+                    val ref = rs.getString(3) ?: continue
+                    lines += chapterOf(ref) to ChapterLine(rs.getLong(1), rs.getInt(2), rs.getString(4) ?: "")
+                }
+                lines.groupBy({ it.first }, { it.second }).forEach { (chapter, list) -> chapters[bookId to chapter] = list }
+            }
+        }
+    }
+
+    val placed = accepted.toMutableList()
+    val result = ArrayList<Found>()
+    for (c in missing.filter { it.linkId in movable }.sortedBy { it.number }) {
+        val (bookId, ref) = baseOf[c.baseLineId] ?: continue
+        val lines = chapters[bookId to chapterOf(ref)] ?: continue
+        val neighbours = placed.filter { it.candidate.sameChapter(c) && it.candidate.number != c.number }
+        val after = neighbours.filter { it.candidate.number < c.number }.maxOfOrNull { it.position } ?: -1L
+        val before = neighbours.filter { it.candidate.number > c.number }.minOfOrNull { it.position } ?: Long.MAX_VALUE
+        fun hits(fuzzy: Boolean) = lines.flatMap { line ->
+            DibburMatcher.findAll(c.tokens, line.words, fuzzy).map { m ->
+                Found(c.copy(baseLineId = line.id), line.lineIndex, m, m.visEnd, c.baseLineId)
+            }
+        }.filter { it.position > after && it.position < before }
+        val exact = hits(fuzzy = false)
+        (if (exact.isEmpty() && c.tokens.size >= 3) hits(fuzzy = true) else exact).singleOrNull()?.let {
+            placed += it
+            result += it
+        }
+    }
+    return result
+}
+
+/** Anchors that stand before a lower-numbered comment of their chapter, or after a higher one. */
+private fun outOfOrder(accepted: List<Found>): Set<Found> {
+    val bad = HashSet<Found>()
+    for (chapter in accepted.groupBy { it.candidate.commentaryBookId to it.candidate.label.chapter }.values) {
+        for (a in chapter) for (b in chapter) {
+            if (a.candidate.number < b.candidate.number && a.position > b.position) {
+                bad += a
+                bad += b
+            }
+        }
+    }
+    return bad
+}
+
+private class ChapterLine(val id: Long, val lineIndex: Int, content: String) {
+    val words by lazy { DibburMatcher.words(content) }
+}
+
+private fun chapterOf(heRef: String) = heRef.substringBeforeLast(',').trim()

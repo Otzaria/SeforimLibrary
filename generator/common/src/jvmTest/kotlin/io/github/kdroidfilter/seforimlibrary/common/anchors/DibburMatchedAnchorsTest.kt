@@ -575,12 +575,146 @@ class DibburMatchedAnchorsTest {
         assertEquals(unchanged[0].visStart, wordEvidence.markerOffset(unchanged[0]))
     }
 
+    private fun chinuch(baseLines: List<String>, comments: List<Pair<String, String>>, links: List<Triple<Long, Int, Int>>) = db(
+        baseLines = baseLines,
+        comments = comments,
+        links = links,
+        commentaryTitle = "מנחת חינוך",
+        baseTitle = "ספר החינוך",
+        baseRefs = baseLines.indices.map { if (it < 3) "ספר החינוך,  יח, ${"אבג"[it]}" else "ספר החינוך,  יט, א" },
+    )
+
+    private fun sourceLines(p: Path) = query(p, "SELECT id, sourceLineId FROM link ORDER BY id")
+
+    @Test
+    fun `a Minchat Chinuch dibbur in another paragraph of the mitzvah moves its link there`() {
+        // Sefaria links Minchat Chinuch 18:2 to the mitzvah's first paragraph; its dibbur is in the third.
+        val third = "וְעִנְיַן הַמּוּמִין הַפּוֹסְלִין בּוֹ, וְאֵיזֶה מוּם קָבוּעַ"
+        val db = chinuch(
+            baseLines = listOf(
+                "מִצְוַת קְדֻשַּׁת בְּכוֹר – לְהַקְדִּישׁ כָּל בְּכוֹר זָכָר",
+                "מִשָּׁרְשֵׁי הַמִּצְוָה",
+                third,
+                "וְעִנְיַן הַמּוּמִין שֶׁבַּמִּצְוָה הַבָּאָה",
+            ),
+            comments = listOf(
+                "מנחת חינוך,  יח, א, א" to "<b>להקדיש כל בכור. </b>פירוש",
+                "מנחת חינוך,  יח, ב, א" to "<b>וענין המומין וכו'. </b>פירוש",
+                "מנחת חינוך,  יח, ב, ב" to "<b>והנה </b>המשך",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1)),
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(2, report.written)
+        assertEquals(1, report.relinked)
+        assertEquals(0, report.notFound)
+        assertEquals(listOf(listOf<Any?>(1, 10), listOf<Any?>(2, 12)), sourceLines(db))
+        val anchors = listOf(
+            listOf<Any?>(1, after("מִצְוַת קְדֻשַּׁת בְּכוֹר – לְהַקְדִּישׁ כָּל בְּכוֹר זָכָר", "לְהַקְדִּישׁ כָּל בְּכוֹר"), "א"),
+            listOf<Any?>(2, after(third, "הַמּוּמִין"), "ב"),
+        )
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
+
+        val rerun = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(0, rerun.written)
+        assertEquals(listOf(listOf<Any?>(1, 10), listOf<Any?>(2, 12)), sourceLines(db))
+        assertEquals(anchors, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
+    }
+
+    @Test
+    fun `a spelling variant out of seif order is searched again in the mitzvah`() {
+        // Minchat Chinuch 26:2–4: שאסרו also matches the defective שאסר of the first paragraph,
+        // which stands before seif ב's anchor; the dibbur itself follows it in the second.
+        val second = "מִדִּינֵי הַמִּצְוָה. וְכֵן מַה שֶּׁאָסְרוּ חֲכָמִים"
+        val db = chinuch(
+            baseLines = listOf("וְכֵן מַה שֶּׁאָסַר לַעֲשׂוֹת", second),
+            comments = listOf(
+                "מנחת חינוך,  יח, ב, א" to "<b>מדיני המצוה. </b>פירוש",
+                "מנחת חינוך,  יח, ד, א" to "<b>וכן מה שאסרו וכו'. </b>פירוש",
+            ),
+            links = listOf(Triple(1L, 1, 0), Triple(2L, 0, 1)),
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(2, report.written)
+        assertEquals(1, report.relinked)
+        assertEquals(listOf(listOf<Any?>(1, 11), listOf<Any?>(2, 11)), sourceLines(db))
+        assertEquals(
+            listOf(listOf<Any?>(1, after(second, "הַמִּצְוָה"), "ב"), listOf<Any?>(2, after(second, "שֶּׁאָסְרוּ"), "ד")),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"),
+        )
+    }
+
+    @Test
+    fun `a dibbur twice between its neighbours is not anchored`() {
+        val db = chinuch(
+            baseLines = listOf("פְּתִיחָה", "וְנוֹהֶגֶת בְּכָל מָקוֹם", "וְנוֹהֶגֶת בְּכָל מָקוֹם"),
+            comments = listOf("מנחת חינוך,  יח, א, א" to "<b>ונוהגת בכל מקום. </b>פירוש"),
+            links = listOf(Triple(1L, 0, 0)),
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(0, report.written)
+        assertEquals(1, report.notFound)
+        assertEquals(listOf(listOf<Any?>(1, 10)), sourceLines(db))
+        assertEquals(emptyList(), query(db, "SELECT linkId FROM link_anchor"))
+    }
+
+    @Test
+    fun `a link with a base-side range or coverage keeps its line`() {
+        val db = chinuch(
+            baseLines = listOf("פְּתִיחָה", "מִשָּׁרְשֵׁי הַמִּצְוָה", "וְנוֹהֶגֶת בְּכָל מָקוֹם"),
+            comments = listOf(
+                "מנחת חינוך,  יח, א, א" to "<b>משרשי המצוה. </b>פירוש",
+                "מנחת חינוך,  יח, ב, א" to "<b>ונוהגת בכל מקום. </b>פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1)),
+        )
+        connect(db).use {
+            it.createStatement().use { st ->
+                st.execute("INSERT INTO link_range(linkId, side, endLineId, endLineIndex) VALUES (1, 0, 12, 2)")
+                st.execute("INSERT INTO link_coverage(lineId, linkId, side) VALUES (10, 2, 0)")
+            }
+        }
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(0, report.written)
+        assertEquals(2, report.notFound)
+        assertEquals(listOf(listOf<Any?>(1, 10), listOf<Any?>(2, 10)), sourceLines(db))
+    }
+
+    @Test
+    fun `a second link between the same lines moves with the first`() {
+        val third = "וְעִנְיַן הַמּוּמִין הַפּוֹסְלִין בּוֹ"
+        val db = chinuch(
+            baseLines = listOf("פְּתִיחָה", "מִשָּׁרְשֵׁי הַמִּצְוָה", third),
+            comments = listOf("מנחת חינוך,  יח, ב, א" to "<b>וענין המומין. </b>פירוש"),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 0)),
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(2, report.written)
+        assertEquals(2, report.relinked)
+        assertEquals(listOf(listOf<Any?>(1, 12), listOf<Any?>(2, 12)), sourceLines(db))
+        assertEquals(
+            listOf(listOf<Any?>(1, after(third, "הַמּוּמִין")), listOf<Any?>(2, after(third, "הַמּוּמִין"))),
+            query(db, "SELECT linkId, charStart FROM link_anchor ORDER BY linkId"),
+        )
+    }
+
     private fun db(
         baseLines: List<String>,
         comments: List<Pair<String, String>>,
         links: List<Triple<Long, Int, Int>>,
         commentaryTitle: String = "יכין ברכות",
         baseTitle: String = "משנה ברכות",
+        baseRefs: List<String>? = null,
     ): Path {
         val path = tmp.newFolder().toPath().resolve("seforim.db")
         JdbcSqliteDriver("jdbc:sqlite:${path.toAbsolutePath()}").use { SeforimDb.Schema.create(it) }
@@ -592,9 +726,10 @@ class DibburMatchedAnchorsTest {
                 st.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (2, 1, 1, '$commentaryTitle')")
                 st.execute("INSERT INTO connection_type(id, name) VALUES (1, 'COMMENTARY')")
             }
-            conn.prepareStatement("INSERT INTO line(id, bookId, lineIndex, content) VALUES (?, 1, ?, ?)").use { ps ->
+            conn.prepareStatement("INSERT INTO line(id, bookId, lineIndex, heRef, content) VALUES (?, 1, ?, ?, ?)").use { ps ->
                 baseLines.forEachIndexed { i, content ->
-                    ps.setLong(1, 10L + i); ps.setInt(2, i); ps.setString(3, content); ps.executeUpdate()
+                    ps.setLong(1, 10L + i); ps.setInt(2, i); ps.setString(3, baseRefs?.get(i)); ps.setString(4, content)
+                    ps.executeUpdate()
                 }
             }
             conn.prepareStatement("INSERT INTO line(id, bookId, lineIndex, heRef, content) VALUES (?, 2, ?, ?, ?)").use { ps ->

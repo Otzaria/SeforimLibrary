@@ -414,6 +414,23 @@ internal object DibburMatcher {
     fun find(tokens: List<Token>, words: List<Word>, fromWord: Int = 0, minEnd: Int = 0): Match? =
         findCandidate(tokens, words, fromWord, minEnd, requireUnique = false)
 
+    /**
+     * Every place [tokens] match in [words]: as [find] accepts them without typos, or with [fuzzy]
+     * only those with one long-word typo.
+     */
+    fun findAll(tokens: List<Token>, words: List<Word>, fuzzy: Boolean): List<Match> = buildList {
+        for (start in words.indices) {
+            if (fuzzy) {
+                for (end in typoEnds(tokens, words, start)) {
+                    if (end > start && exactAt(tokens, words, start) == null) add(Match(start, end - 1, words[end - 1].visEnd, Quality.FUZZY))
+                }
+            } else {
+                val end = exactAt(tokens, words, start) ?: continue
+                if (end > start) add(Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT))
+            }
+        }
+    }
+
     private fun findCandidate(
         tokens: List<Token>, words: List<Word>, fromWord: Int, minEnd: Int, requireUnique: Boolean,
     ): Match? {
