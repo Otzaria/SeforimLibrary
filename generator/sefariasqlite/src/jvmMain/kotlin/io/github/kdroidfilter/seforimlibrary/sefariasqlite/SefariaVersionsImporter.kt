@@ -183,6 +183,7 @@ internal class SefariaVersionsImporter(
                 // Each edition retains its own text, including title segments
                 // whose corresponding main-text segment was not folded.
                 foldTitleSegments = false,
+                versionTitle = versionTitle,
             )
             val versionId = allocator.bookVersionId(input.bookId, versionTitle)
             val rows = ArrayList<VersionLine>(walk.refs.size)
