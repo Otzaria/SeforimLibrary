@@ -89,6 +89,37 @@ class SefariaMishnahSameChapterCitationTest {
     }
 
     @Test
+    fun rangedCommentaryDoesNotVoteOrLoseCoverageAcrossItsParagraphs() {
+        val base = "Mishnah Kelim 6:4"
+        for (address in listOf("6:1:1-2", "6:1:1-2:3", "6:1-2:1")) {
+            val comment = "Rambam on Mishnah Kelim $address"
+            val withHome = MishnahCommentaryEvidence(setOf(COMMENT to BASE),
+                mapOf(comment to setOf("Mishnah Kelim 6:1")))
+            assertEquals(null, dependantSegmentIndex(comment))
+            assertEquals(ConnectionType.COMMENTARY, infer(comment, base, aligned))
+            assertEquals(ConnectionType.COMMENTARY, infer(comment, base, withHome))
+        }
+    }
+
+    @Test
+    fun malformedAndOverflowingHomesDoNotDemoteLinksOrFailTheImport() {
+        val comment = "Rambam on Mishnah Kelim 6:1:1"
+        for (home in listOf("6:7-2", "6:1-9999999999", "9999999999:1", "6:9999999999")) {
+            val evidence = MishnahCommentaryEvidence(setOf(COMMENT to BASE),
+                mapOf(comment to setOf("Mishnah Kelim $home")))
+            assertEquals(ConnectionType.COMMENTARY, infer(comment, "Mishnah Kelim 6:4", evidence))
+        }
+        assertEquals(ConnectionType.COMMENTARY, infer(comment, "Mishnah Kelim 6:9999999999", aligned))
+    }
+
+    @Test
+    fun verifiedBoazReferenceSurvivesAnExportWithoutTypedHomes() {
+        assertEquals(ConnectionType.REFERENCE, infer(
+            "Boaz on Mishnah Tahorot 6:1", "Mishnah Tahorot 6:7", MishnahCommentaryEvidence.EMPTY,
+        ))
+    }
+
+    @Test
     fun verifiedMultiMishnahCommentaryIsKept() {
         val evidence = MishnahCommentaryEvidence(setOf(COMMENT to BASE),
             mapOf("Rambam on Mishnah Sotah 3:4:1" to setOf("Mishnah Sotah 3:4")))

@@ -222,7 +222,12 @@ internal class SefariaLinksImporter(
         val differByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
         val mishnahEqualByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
         val mishnahDifferByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
-        val mishnahHomes = ConcurrentHashMap<String, MutableSet<String>>()
+        val mishnahHomes = ConcurrentHashMap<String, Set<String>>()
+        // Resolve numeric rows only if one endpoint can be a Mishnah base; otherwise this
+        // would resolve both sides of virtually every Tanakh or halakhah commentary row too.
+        val bases = bookMetaById.values.filter(::isMishnahBaseText)
+        val baseTitles = bases.mapNotNullTo(HashSet()) { it.enTitle?.let(::canonicalCitation) }
+        val hasUnnamedBase = bases.any { it.enTitle == null }
         csvFiles.map { file ->
             launch(Dispatchers.IO) {
                 Files.newBufferedReader(file).use { reader ->
@@ -253,7 +258,8 @@ internal class SefariaLinksImporter(
                         val tok2 = topLevelAddressToken(c2)
                         val dafRow = tok1.matches(DAF_TOKEN_REGEX) && tok2.matches(DAF_TOKEN_REGEX)
                         val mishnahRow = !dafRow && tok1.toIntOrNull() != null && tok2.toIntOrNull() != null &&
-                            (startsWithChapterSegment(c1) || startsWithChapterSegment(c2))
+                            (hasUnnamedBase || canonicalCitation(c1.substringBeforeLast(' ')) in baseTitles ||
+                                canonicalCitation(c2.substringBeforeLast(' ')) in baseTitles)
                         if (!dafRow && !mishnahRow) continue
                         for (from in resolveRefs(c1, refsByCanonical, refsByBase)) {
                             for (to in resolveRefs(c2, refsByCanonical, refsByBase)) {
@@ -279,7 +285,15 @@ internal class SefariaLinksImporter(
                                 }
                                 if (!isMishnahBaseText(bookMetaById[pair.second])) continue
                                 val (depRef, baseRef) = if (tgtDependsOnSrc) c2 to c1 else c1 to c2
-                                mishnahHomes.computeIfAbsent(depRef) { ConcurrentHashMap.newKeySet() }.add(baseRef)
+                                // Most comments have one home. Keep singleton sets instead of a
+                                // separate concurrent hash table for every segment.
+                                mishnahHomes.compute(depRef) { _, homes ->
+                                    when {
+                                        homes == null -> setOf(baseRef)
+                                        baseRef in homes -> homes
+                                        else -> homes + baseRef
+                                    }
+                                }
                                 val base = mishnahChapterSegment(baseRef) ?: continue
                                 val depSegment = dependantSegmentIndex(depRef) ?: continue
                                 if (depTok.toIntOrNull() != base.first) continue
@@ -1443,6 +1457,8 @@ private val KNOWN_SEGMENT_CROSS_REFERENCES = mapOf(
     "Genesis 26:16" to setOf("Rashi on Genesis 26:29:1"),
     // Otzaria/otzaria#1509
     "Deuteronomy 31:23" to setOf("Ramban on Deuteronomy 31:14:1"),
+    // Keep the previously verified Boaz citation even in exports without a typed home.
+    "Mishnah Tahorot 6:7" to setOf("Boaz on Mishnah Tahorot 6:1"),
 )
 
 // Otzaria/otzaria#6107: [homes] = the mishnayot a comment's typed rows expound; [alignedPairs] =
@@ -1467,7 +1483,7 @@ internal class TypedCommentaryEvidence(
     val mishnah: MishnahCommentaryEvidence,
 )
 
-// Aligned = 10+ typed same-chapter rows, at most 1 in 20 of them on another mishnah
+// Require at least 10 agreements and at least 20 agreements for each disagreement
 // (Boaz on Mishnah Niddah has only 2 rows, both by chance on their own number).
 private const val MISHNAH_ALIGNMENT_RATIO = 20L
 private const val MISHNAH_ALIGNMENT_MIN_ROWS = 10L
@@ -1477,7 +1493,7 @@ internal fun isMishnahSegmentAligned(sameMishnahRows: Long, otherMishnahRows: Lo
 
 private val MISHNAH_SEGMENT_REGEX = Regex("^([0-9]+):([0-9]+)$")
 private val MISHNAH_HOME_REGEX = Regex("^([0-9]+):([0-9]+)(?:-([0-9]+))?$")
-private val CHAPTER_SEGMENT_PREFIX_REGEX = Regex("^[0-9]+:[0-9]+.*")
+private val COMMENTARY_POINT_REGEX = Regex("^[0-9]+:[0-9]+(?::[0-9]+)*$")
 
 /** A base text in Sefaria's Mishnah category (the tractates, Pirkei Avot). */
 internal fun isMishnahBaseText(meta: BookMeta?): Boolean =
@@ -1485,16 +1501,18 @@ internal fun isMishnahBaseText(meta: BookMeta?): Boolean =
 
 /** `Mishnah Tahorot 6:7` → (6, 7); null for ranges, whole chapters and deeper refs. */
 internal fun mishnahChapterSegment(ref: String): Pair<Int, Int>? =
-    MISHNAH_SEGMENT_REGEX.matchEntire(ref.trim().substringAfterLast(' '))
-        ?.destructured?.let { (chapter, segment) -> chapter.toInt() to segment.toInt() }
+    MISHNAH_SEGMENT_REGEX.matchEntire(ref.trim().substringAfterLast(' '))?.let { match ->
+        val chapter = match.groupValues[1].toIntOrNull() ?: return null
+        val segment = match.groupValues[2].toIntOrNull() ?: return null
+        chapter to segment
+    }
 
-/** Cheap pre-scan filter: the address starts with a chapter:segment pair. */
-internal fun startsWithChapterSegment(ref: String): Boolean =
-    ref.trim().substringAfterLast(' ').matches(CHAPTER_SEGMENT_PREFIX_REGEX)
-
-/** Second address component of a commentary ref (`6:1:3` → 1); null when not a plain number. */
-internal fun dependantSegmentIndex(ref: String): Int? =
-    ref.trim().substringAfterLast(' ').split(':').getOrNull(1)?.toIntOrNull()
+/** Second component of a single point ref. Ranges of paragraphs or mishnayot cannot vote. */
+internal fun dependantSegmentIndex(ref: String): Int? {
+    val address = ref.substringAfterLast(' ')
+    if (!COMMENTARY_POINT_REGEX.matches(address)) return null
+    return address.substringAfter(':').substringBefore(':').toIntOrNull()
+}
 
 // Citation, not commentary: the typed homes all miss the target, or (no homes) the aligned
 // comment sits on another mishnah. A home covering the target, or of unknown shape, keeps it.
@@ -1505,19 +1523,21 @@ internal fun isSameChapterMishnahCitation(
     homes: Set<String>?,
 ): Boolean {
     if (KNOWN_MULTI_MISHNAH_COMMENTARY[baseRef]?.contains(dependantRef) == true) return false
+    val depSegment = dependantSegmentIndex(dependantRef) ?: return false
     val (chapter, segment) = mishnahChapterSegment(baseRef) ?: return false
     val baseTitle = baseRef.trim().substringBeforeLast(' ')
-    val bookHomes = homes.orEmpty().filter { it.trim().substringBeforeLast(' ') == baseTitle }
-    val covered = bookHomes.any { home ->
-        val match = MISHNAH_HOME_REGEX.matchEntire(home.trim().substringAfterLast(' '))
-            ?: return@any true
-        val (homeChapter, first, last) = match.destructured
-        homeChapter.toInt() == chapter &&
-            segment in first.toInt()..(last.toIntOrNull() ?: first.toInt())
+    var hasHome = false
+    for (home in homes.orEmpty()) {
+        if (home.substringBeforeLast(' ') != baseTitle) continue
+        hasHome = true
+        val match = MISHNAH_HOME_REGEX.matchEntire(home.substringAfterLast(' ')) ?: return false
+        val homeChapter = match.groupValues[1].toIntOrNull() ?: return false
+        val first = match.groupValues[2].toIntOrNull() ?: return false
+        val last = match.groups[3]?.let { it.value.toIntOrNull() ?: return false } ?: first
+        if (last < first || homeChapter == chapter && segment in first..last) return false
     }
-    if (covered) return false
-    if (bookHomes.isNotEmpty()) return true
-    return segmentAligned && dependantSegmentIndex(dependantRef).let { it != null && it != segment }
+    if (hasHome) return true
+    return segmentAligned && depSegment != segment
 }
 
 /**
@@ -1563,7 +1583,8 @@ internal fun inferBlankConnectionType(
     val dependantRef = if (targetDependsOnSource) tgtRef else srcRef
     val baseRef = if (targetDependsOnSource) srcRef else tgtRef
     if (inferred == ConnectionType.COMMENTARY &&
-        KNOWN_SEGMENT_CROSS_REFERENCES[baseRef]?.contains(dependantRef) == true
+        KNOWN_SEGMENT_CROSS_REFERENCES[baseRef]?.contains(dependantRef) == true &&
+        mishnahEvidence.homes[dependantRef].isNullOrEmpty()
     ) {
         return ConnectionType.REFERENCE
     }
