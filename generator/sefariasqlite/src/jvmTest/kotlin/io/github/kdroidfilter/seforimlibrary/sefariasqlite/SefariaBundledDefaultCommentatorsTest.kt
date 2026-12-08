@@ -27,4 +27,21 @@ class SefariaBundledDefaultCommentatorsTest {
             config["נדרים"]
         )
     }
+
+    @Test
+    fun shulchanArukhListsBiurHaGraAsFourthAfterBeerHaGolah() {
+        val parts = mapOf(
+            "אורח חיים" to listOf("מגן אברהם", "טורי זהב על שולחן ערוך אורח חיים"),
+            "יורה דעה" to listOf("שפתי כהן על שולחן ערוך יורה דעה", "טורי זהב על שולחן ערוך יורה דעה"),
+            "אבן העזר" to listOf("חלקת מחוקק", "בית שמואל"),
+            "חושן משפט" to listOf("שפתי כהן על שולחן ערוך חושן משפט", "מאירת עיניים על שולחן ערוך חושן משפט")
+        )
+        parts.forEach { (part, firstTwo) ->
+            assertEquals(
+                firstTwo + listOf("באר הגולה על שולחן ערוך $part", "ביאור הגרא על שולחן ערוך $part"),
+                config["שולחן ערוך, $part"],
+                "שולחן ערוך, $part"
+            )
+        }
+    }
 }
