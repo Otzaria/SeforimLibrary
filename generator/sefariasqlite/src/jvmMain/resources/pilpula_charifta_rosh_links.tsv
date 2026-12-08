@@ -1,0 +1,369 @@
+# Pilpula Charifta segments and the Rosh paragraph their dibbur hamatchil quotes (Otzaria/otzaria#6170).
+# Input: SefariaExport 2026-11-26_17-15-45846886986-1 (library v41), links/*.csv and the merged texts.
+# Columns: commentaryRef, baseRef, dibbur (tab-separated, English Sefaria refs).
+# The dibbur is normalized: no markup, vocalization, bracketed glosses, abbreviation quotes or punctuation.
+# A row was kept only when the dibbur opens the segment and is found word for word in that Rosh paragraph:
+#   - unique in the whole Rosh tractate (at least 3 words), in reading order with the other such rows; or
+#   - unique between the two nearest such rows, both in the same Rosh chapter, matching
+#     the whole dibbur (at least 3 words) or its first 4 words or more.
+# Bava Metzia: every verified segment. Sefaria's rows there use an older addressing and are all dropped.
+# Bava Metzia
+Pilpula Charifta on Bava Metzia 1:1	Rosh on Bava Metzia 1:1:1	ועוד שמי שהדין עמו
+Pilpula Charifta on Bava Metzia 1:2	Rosh on Bava Metzia 1:1:1	אפה אמרינן יחלוקו
+Pilpula Charifta on Bava Metzia 1:3	Rosh on Bava Metzia 1:1:1	ולא הזכיר טעמא דרמאי
+Pilpula Charifta on Bava Metzia 1:4	Rosh on Bava Metzia 1:1:1	דאיכא למימר דתרוייהו הוא
+Pilpula Charifta on Bava Metzia 1:7	Rosh on Bava Metzia 1:2:1	והלא אין מקחו בידו
+Pilpula Charifta on Bava Metzia 1:9	Rosh on Bava Metzia 1:2:1	ולכל הפחות תועיל
+Pilpula Charifta on Bava Metzia 1:10	Rosh on Bava Metzia 1:2:1	שיטול בלא שבועה
+Pilpula Charifta on Bava Metzia 1:11	Rosh on Bava Metzia 1:3:1	ומדברי רת יש ללמוד
+Pilpula Charifta on Bava Metzia 1:13	Rosh on Bava Metzia 1:3:1	והלא השואל מעיד
+Pilpula Charifta on Bava Metzia 1:14	Rosh on Bava Metzia 1:3:1	דלפעמים דאין השואל יודע
+Pilpula Charifta on Bava Metzia 1:17	Rosh on Bava Metzia 1:3:1	נקט נמי התם בעדים
+Pilpula Charifta on Bava Metzia 1:18	Rosh on Bava Metzia 1:4:1	אלמא בד פוסקין
+Pilpula Charifta on Bava Metzia 1:19	Rosh on Bava Metzia 1:4:1	דומיא דהעדאת עדים
+Pilpula Charifta on Bava Metzia 1:21	Rosh on Bava Metzia 1:4:1	אבל מדאורייתא מודה
+Pilpula Charifta on Bava Metzia 1:22	Rosh on Bava Metzia 1:4:1	אכ בכל מקום דפיו מחייבו שבועה
+Pilpula Charifta on Bava Metzia 1:23	Rosh on Bava Metzia 1:5:1	קרקע אמאי איצטריך
+Pilpula Charifta on Bava Metzia 1:27	Rosh on Bava Metzia 1:7:1	אלמא פשיטא ליה דכן הלכה
+Pilpula Charifta on Bava Metzia 1:29	Rosh on Bava Metzia 1:7:1	ורב אלפס זל פסק כלישנא קמא
+Pilpula Charifta on Bava Metzia 1:31	Rosh on Bava Metzia 1:9:1	ומיהו אין נפקותא בזה
+Pilpula Charifta on Bava Metzia 1:34	Rosh on Bava Metzia 1:11:1	כיון דעד הנה היו נידונים עליה
+Pilpula Charifta on Bava Metzia 1:36	Rosh on Bava Metzia 1:12:1	וקאמר התם דהוו הקדש
+Pilpula Charifta on Bava Metzia 1:37	Rosh on Bava Metzia 1:13:1	דתפיסה לא מהניא
+Pilpula Charifta on Bava Metzia 1:38	Rosh on Bava Metzia 1:13:1	בפ בית כור
+Pilpula Charifta on Bava Metzia 1:39	Rosh on Bava Metzia 1:13:1	ודאי אודויי אודי ליה
+Pilpula Charifta on Bava Metzia 1:41	Rosh on Bava Metzia 1:16:2	ומוקי לה בגמ
+Pilpula Charifta on Bava Metzia 1:42	Rosh on Bava Metzia 1:16:2	דהיינו מנהיג גמור
+Pilpula Charifta on Bava Metzia 1:47	Rosh on Bava Metzia 1:18:1	וכן במקח וממכר
+Pilpula Charifta on Bava Metzia 1:49	Rosh on Bava Metzia 1:20:1	וראש השני היה מוגבה מן הקרקע ג טפחים
+Pilpula Charifta on Bava Metzia 1:50	Rosh on Bava Metzia 1:23:1	משוך קופה זו לקנות
+Pilpula Charifta on Bava Metzia 1:51	Rosh on Bava Metzia 1:24:1	לקנותה ואת הכלים
+Pilpula Charifta on Bava Metzia 1:53	Rosh on Bava Metzia 1:27:1	ועל אותן אחרים לא כתב לו הרשאה
+Pilpula Charifta on Bava Metzia 1:55	Rosh on Bava Metzia 1:27:1	לימא ליה לאו בעל דברים דידי את
+Pilpula Charifta on Bava Metzia 1:57	Rosh on Bava Metzia 1:27:1	ולא נהירא לי
+Pilpula Charifta on Bava Metzia 1:64	Rosh on Bava Metzia 1:29:1	ורב אלפס זל
+Pilpula Charifta on Bava Metzia 1:65	Rosh on Bava Metzia 1:29:1	דמר אמר חדא
+Pilpula Charifta on Bava Metzia 1:68	Rosh on Bava Metzia 1:31:2	שלא היה משתמר אותו מקום לדעתם
+Pilpula Charifta on Bava Metzia 1:70	Rosh on Bava Metzia 1:31:2	הלכך מטעם יד קנה
+Pilpula Charifta on Bava Metzia 1:72	Rosh on Bava Metzia 1:32:1	אבל בהפקר הואיל ונסתלקו
+Pilpula Charifta on Bava Metzia 1:78	Rosh on Bava Metzia 1:36:1	בין ילוה בין לא ילוה
+Pilpula Charifta on Bava Metzia 1:79	Rosh on Bava Metzia 1:38:1	אם עשה אפותיקי
+Pilpula Charifta on Bava Metzia 1:82	Rosh on Bava Metzia 1:38:1	והקנין לפי המנהג
+Pilpula Charifta on Bava Metzia 1:84	Rosh on Bava Metzia 1:38:1	כיון דאין מחזיר לו מעות
+Pilpula Charifta on Bava Metzia 1:85	Rosh on Bava Metzia 1:38:1	בין שבח דמכר
+Pilpula Charifta on Bava Metzia 1:87	Rosh on Bava Metzia 1:39:1	וחל שעבוד המלוה והלוקח כאחד עליו
+Pilpula Charifta on Bava Metzia 1:90	Rosh on Bava Metzia 1:39:1	ולא כתב ללוקח דאקני
+Pilpula Charifta on Bava Metzia 1:92	Rosh on Bava Metzia 1:39:1	והשתא לא צריכנא למימר דמסיק ביה שיעור ארעא
+Pilpula Charifta on Bava Metzia 1:93	Rosh on Bava Metzia 1:39:1	כיון דעשאה אפותיקי
+Pilpula Charifta on Bava Metzia 1:94	Rosh on Bava Metzia 1:39:1	ושבח מבני חרי
+Pilpula Charifta on Bava Metzia 1:96	Rosh on Bava Metzia 1:39:1	אלא יהיב ליה דמי
+Pilpula Charifta on Bava Metzia 1:98	Rosh on Bava Metzia 1:39:1	ומותר השבח שקיל מגזלן
+Pilpula Charifta on Bava Metzia 1:99	Rosh on Bava Metzia 1:39:1	וטעמא דבנות במזונותיהן
+Pilpula Charifta on Bava Metzia 1:100	Rosh on Bava Metzia 1:39:1	ואל אם לא אפרע לך עד זמן פלוני תהא
+Pilpula Charifta on Bava Metzia 1:101	Rosh on Bava Metzia 1:39:1	והשתא דעשאה אפותיקי גרע כח בעח
+Pilpula Charifta on Bava Metzia 1:102	Rosh on Bava Metzia 1:39:1	ולא הוחלט ואי בעי
+Pilpula Charifta on Bava Metzia 1:103	Rosh on Bava Metzia 1:39:1	ויפו כח היתומים
+Pilpula Charifta on Bava Metzia 1:108	Rosh on Bava Metzia 1:39:1	שיזכה במה שהוקרה
+Pilpula Charifta on Bava Metzia 1:109	Rosh on Bava Metzia 1:39:1	אבל שבח דאתי מחמת הוצאה
+Pilpula Charifta on Bava Metzia 1:113	Rosh on Bava Metzia 1:40:1	והלכתא כרבינא לקולא
+Pilpula Charifta on Bava Metzia 1:114	Rosh on Bava Metzia 1:40:1	דלית הלכתא כרב
+Pilpula Charifta on Bava Metzia 1:117	Rosh on Bava Metzia 1:41:1	ומכר מה שאירש
+Pilpula Charifta on Bava Metzia 1:119	Rosh on Bava Metzia 1:42:1	ואפה חייב אתה ליתן לו לא הוחזק כפרן כיון שאנו יכולין למצוא
+Pilpula Charifta on Bava Metzia 1:120	Rosh on Bava Metzia 1:42:1	אבל הכא שבתביעה זו הוחזק כפרן
+Pilpula Charifta on Bava Metzia 1:121	Rosh on Bava Metzia 1:43:1	והוא שחייב מודה דליכא למיחש
+Pilpula Charifta on Bava Metzia 1:126	Rosh on Bava Metzia 1:45:2	או בחד מהני
+Pilpula Charifta on Bava Metzia 1:127	Rosh on Bava Metzia 1:45:2	או שליח או בעל קודם שראוהו
+Pilpula Charifta on Bava Metzia 1:129	Rosh on Bava Metzia 1:46:1	ואסיקנא דכי אתי למיטרף
+Pilpula Charifta on Bava Metzia 1:132	Rosh on Bava Metzia 1:47:1	וכן נמי מתנת בריא
+Pilpula Charifta on Bava Metzia 1:136	Rosh on Bava Metzia 1:48:1	ואת וניחוש שמא מכרה כתובה במעמד שלשתן
+Pilpula Charifta on Bava Metzia 1:137	Rosh on Bava Metzia 1:48:1	ועוד מדלא קאמר
+Pilpula Charifta on Bava Metzia 1:138	Rosh on Bava Metzia 1:48:1	והנותן או המוכר שטר במעמד שלשתן
+Pilpula Charifta on Bava Metzia 1:139	Rosh on Bava Metzia 1:48:1	כתובתה מאי בעיא גבה
+Pilpula Charifta on Bava Metzia 1:140	Rosh on Bava Metzia 1:48:1	דלא סמכי דעתייהו דלקוחות אם לא שתמסור
+Pilpula Charifta on Bava Metzia 1:141	Rosh on Bava Metzia 1:49:1	ועוד שובר בזמנו טורף
+Pilpula Charifta on Bava Metzia 1:142	Rosh on Bava Metzia 1:49:1	מתוך דברי רב אלפס
+Pilpula Charifta on Bava Metzia 1:143	Rosh on Bava Metzia 1:49:1	ורשי לא פי כן
+Pilpula Charifta on Bava Metzia 1:144	Rosh on Bava Metzia 1:49:1	וקיל מאביי ורבא ואילך
+Pilpula Charifta on Bava Metzia 1:145	Rosh on Bava Metzia 1:49:1	לא מתוקמא כאביי
+Pilpula Charifta on Bava Metzia 1:147	Rosh on Bava Metzia 1:50:1	אבל לענין ממון
+Pilpula Charifta on Bava Metzia 1:148	Rosh on Bava Metzia 1:50:1	ממ יכולין לתקן
+Pilpula Charifta on Bava Metzia 1:149	Rosh on Bava Metzia 1:50:1	מדלא אייתי ביבמות מתני דמצא פירות בכלי
+Pilpula Charifta on Bava Metzia 1:150	Rosh on Bava Metzia 1:52:1	ולשמא כתב ללות
+Pilpula Charifta on Bava Metzia 1:152	Rosh on Bava Metzia 1:52:2	בעוד שלא התחילו לטעון
+Pilpula Charifta on Bava Metzia 1:153	Rosh on Bava Metzia 1:52:2	ותכריך ואגודה היינו כדי שיוכל ליתן סימן במנין
+Pilpula Charifta on Bava Metzia 1:154	Rosh on Bava Metzia 1:52:2	ודלמא לקיומינהו אזול
+Pilpula Charifta on Bava Metzia 1:155	Rosh on Bava Metzia 1:52:2	לוה לא מקיים שטרא
+Pilpula Charifta on Bava Metzia 1:156	Rosh on Bava Metzia 1:53:1	פירוש אם ישנו עם שטרותיו של אדם
+Pilpula Charifta on Bava Metzia 1:157	Rosh on Bava Metzia 1:54:1	ואם אין עליו אשראתא
+Pilpula Charifta on Bava Metzia 1:158	Rosh on Bava Metzia 1:54:1	דהא הימניה לשליש
+Pilpula Charifta on Bava Metzia 2:3	Rosh on Bava Metzia 2:2:1	והא חדא מינייהו
+Pilpula Charifta on Bava Metzia 2:4	Rosh on Bava Metzia 2:2:1	כיון דמידי דמיכל נינהו
+Pilpula Charifta on Bava Metzia 2:5	Rosh on Bava Metzia 2:3:1	כיון שמן השותפות קודם
+Pilpula Charifta on Bava Metzia 2:7	Rosh on Bava Metzia 2:3:1	אבל במקום הפקר נוטל
+Pilpula Charifta on Bava Metzia 2:8	Rosh on Bava Metzia 2:3:1	מנין הוי סימן
+Pilpula Charifta on Bava Metzia 2:9	Rosh on Bava Metzia 2:3:1	ומדמשקל הוי סימן
+Pilpula Charifta on Bava Metzia 2:11	Rosh on Bava Metzia 2:3:1	דהתם בישראל חשוד איירי וגרע מכותי
+Pilpula Charifta on Bava Metzia 2:12	Rosh on Bava Metzia 2:4:1	משום דרבא כשמעתא דנפשיה פסק
+Pilpula Charifta on Bava Metzia 2:15	Rosh on Bava Metzia 2:5:1	אלא בהני תלת
+Pilpula Charifta on Bava Metzia 2:17	Rosh on Bava Metzia 2:5:1	לא מודה להו
+Pilpula Charifta on Bava Metzia 2:18	Rosh on Bava Metzia 2:5:1	ולא חשדינן ליה דמשקר
+Pilpula Charifta on Bava Metzia 2:19	Rosh on Bava Metzia 2:5:1	שמצאן אחד אחד
+Pilpula Charifta on Bava Metzia 2:20	Rosh on Bava Metzia 2:5:1	והלה אומר בדין היו ושנים היו
+Pilpula Charifta on Bava Metzia 2:21	Rosh on Bava Metzia 2:6:1	המציל מן הארי
+Pilpula Charifta on Bava Metzia 2:23	Rosh on Bava Metzia 2:6:1	האי מתייאשין אסרטיא ופלטיא
+Pilpula Charifta on Bava Metzia 2:24	Rosh on Bava Metzia 2:6:1	אפי עומד וצווח
+Pilpula Charifta on Bava Metzia 2:27	Rosh on Bava Metzia 2:7:1	ופליג עליה בחדא
+Pilpula Charifta on Bava Metzia 2:31	Rosh on Bava Metzia 2:7:1	והא אמר רב בשר שנתעלם מן העין אסור
+Pilpula Charifta on Bava Metzia 2:32	Rosh on Bava Metzia 2:7:1	אלא משום דלא חיישינן לעורב
+Pilpula Charifta on Bava Metzia 2:33	Rosh on Bava Metzia 2:7:1	ובלבד שיהו רוב גנבי העיר ישראל
+Pilpula Charifta on Bava Metzia 2:35	Rosh on Bava Metzia 2:8:2	דרב פפא לא פליג
+Pilpula Charifta on Bava Metzia 2:36	Rosh on Bava Metzia 2:8:2	ומאיניש אחרינא נפל
+Pilpula Charifta on Bava Metzia 2:37	Rosh on Bava Metzia 2:8:3	כגון קורדום בצד גדר
+Pilpula Charifta on Bava Metzia 2:39	Rosh on Bava Metzia 2:9:2	וכן מוכח לקמן גבי הלוקח מן התגר
+Pilpula Charifta on Bava Metzia 2:40	Rosh on Bava Metzia 2:9:2	וכיון דהראשון לא קנאה הה בנו
+Pilpula Charifta on Bava Metzia 2:42	Rosh on Bava Metzia 2:9:2	מחציו ולחוץ שלו
+Pilpula Charifta on Bava Metzia 2:43	Rosh on Bava Metzia 2:9:2	אין עתיד לימצא לבעל
+Pilpula Charifta on Bava Metzia 2:44	Rosh on Bava Metzia 2:9:2	כי הוא טוען עליו ברי ויכול להשביעו
+Pilpula Charifta on Bava Metzia 2:46	Rosh on Bava Metzia 2:9:2	וקיים עשה דוהשיב את הגזילה
+Pilpula Charifta on Bava Metzia 2:47	Rosh on Bava Metzia 2:10:1	ולא מצינא לאוקמינהו בדינא
+Pilpula Charifta on Bava Metzia 2:48	Rosh on Bava Metzia 2:10:1	כיון דרבים נכנסין ויוצאין
+Pilpula Charifta on Bava Metzia 2:49	Rosh on Bava Metzia 2:11:2	משום דמייאש בעל המעות
+Pilpula Charifta on Bava Metzia 2:52	Rosh on Bava Metzia 2:13:2	איבעיא להו סימנים דאורייתא
+Pilpula Charifta on Bava Metzia 2:53	Rosh on Bava Metzia 2:13:2	דלא הוי סימנא
+Pilpula Charifta on Bava Metzia 2:55	Rosh on Bava Metzia 2:14:1	כיון שבא לידה קודם נפילה
+Pilpula Charifta on Bava Metzia 2:56	Rosh on Bava Metzia 2:14:1	דדרך להניח חפצים בכלים
+Pilpula Charifta on Bava Metzia 2:57	Rosh on Bava Metzia 2:14:4	עד שתדרוש את אחיך אם רמאי
+Pilpula Charifta on Bava Metzia 2:58	Rosh on Bava Metzia 2:14:5	אבל בסימן מובהק יראה שמחזירין לכל אדם ולא איירי
+Pilpula Charifta on Bava Metzia 2:59	Rosh on Bava Metzia 2:16:2	תדע דלא בעינן
+Pilpula Charifta on Bava Metzia 2:60	Rosh on Bava Metzia 2:16:2	ולא ידענא טעמא מאי
+Pilpula Charifta on Bava Metzia 2:62	Rosh on Bava Metzia 2:17:1	בר משדה ענין ומחצה
+Pilpula Charifta on Bava Metzia 2:65	Rosh on Bava Metzia 2:17:1	והלכה כרב יוסף בזוזי
+Pilpula Charifta on Bava Metzia 2:77	Rosh on Bava Metzia 2:21:1	ושהיתה שלו מרובה משל חבירו
+Pilpula Charifta on Bava Metzia 2:80	Rosh on Bava Metzia 2:22:1	כגון דאפה לגבי דברא
+Pilpula Charifta on Bava Metzia 2:85	Rosh on Bava Metzia 2:23:2	דאי אהדרה לדוכתא דמינטרא
+Pilpula Charifta on Bava Metzia 2:87	Rosh on Bava Metzia 2:24:1	נותן לו שני זוזים
+Pilpula Charifta on Bava Metzia 2:89	Rosh on Bava Metzia 2:24:1	שמין נמי בכמה יניח
+Pilpula Charifta on Bava Metzia 2:92	Rosh on Bava Metzia 2:28:2	עד כדי דמי אבידה
+Pilpula Charifta on Bava Metzia 2:93	Rosh on Bava Metzia 2:28:2	אבל אין מחויב
+Pilpula Charifta on Bava Metzia 2:94	Rosh on Bava Metzia 2:28:2	וכיון שיש לו קצת הפסד
+Pilpula Charifta on Bava Metzia 2:95	Rosh on Bava Metzia 2:28:2	אלא נוטל כמו ששמין
+Pilpula Charifta on Bava Metzia 2:96	Rosh on Bava Metzia 2:28:2	צריך ליתן לו דמי חמורו
+Pilpula Charifta on Bava Metzia 2:97	Rosh on Bava Metzia 2:29:1	ויטול החלב לעצמו
+Pilpula Charifta on Bava Metzia 3:2	Rosh on Bava Metzia 3:1:2	כדי שלא יחזור בו
+Pilpula Charifta on Bava Metzia 3:4	Rosh on Bava Metzia 3:2:1	דודאי חזקה איכא
+Pilpula Charifta on Bava Metzia 3:6	Rosh on Bava Metzia 3:3:1	אלא ודאי חייב
+Pilpula Charifta on Bava Metzia 3:7	Rosh on Bava Metzia 3:4:1	ולא מהדרינן ליה
+Pilpula Charifta on Bava Metzia 3:10	Rosh on Bava Metzia 3:4:1	אבל במטלטלי לא
+Pilpula Charifta on Bava Metzia 3:11	Rosh on Bava Metzia 3:4:1	הלכך מרישא הוא דקזבין
+Pilpula Charifta on Bava Metzia 3:14	Rosh on Bava Metzia 3:6:1	אי איכא עדים שנאנסה
+Pilpula Charifta on Bava Metzia 3:18	Rosh on Bava Metzia 3:8:2	דאכתי צריכנא לשנויא דלעיל
+Pilpula Charifta on Bava Metzia 3:20	Rosh on Bava Metzia 3:8:2	ובשתי כריכות חייב בפקדון אי תבעי ליה
+Pilpula Charifta on Bava Metzia 3:21	Rosh on Bava Metzia 3:8:2	ולא דמי למנה לי בידך
+Pilpula Charifta on Bava Metzia 3:22	Rosh on Bava Metzia 3:8:2	והכא ברי וברי
+Pilpula Charifta on Bava Metzia 3:30	Rosh on Bava Metzia 3:8:2	אי תבעי ליה פטור
+Pilpula Charifta on Bava Metzia 3:31	Rosh on Bava Metzia 3:8:2	ובשתי כריכות אי לא תבעי ליה חייב
+Pilpula Charifta on Bava Metzia 3:32	Rosh on Bava Metzia 3:10:2	ולא ידענא למה
+Pilpula Charifta on Bava Metzia 3:34	Rosh on Bava Metzia 3:10:2	ואי משום דרבא בתראה הוא
+Pilpula Charifta on Bava Metzia 3:35	Rosh on Bava Metzia 3:10:2	ולא כנגד רבותיו
+Pilpula Charifta on Bava Metzia 3:38	Rosh on Bava Metzia 3:13:1	אחר שחלקו ירושתן
+Pilpula Charifta on Bava Metzia 3:39	Rosh on Bava Metzia 3:13:1	דלמא אתי לאחזוקי בהו
+Pilpula Charifta on Bava Metzia 3:40	Rosh on Bava Metzia 3:13:1	שהוא אחיו מאב
+Pilpula Charifta on Bava Metzia 3:42	Rosh on Bava Metzia 3:14:1	ואין מורידין קרוב לנכסי קטן
+Pilpula Charifta on Bava Metzia 3:45	Rosh on Bava Metzia 3:14:1	מי ידע שיבא אחיו
+Pilpula Charifta on Bava Metzia 3:47	Rosh on Bava Metzia 3:15:2	בדא שמדד לו בימות הגורן
+Pilpula Charifta on Bava Metzia 3:49	Rosh on Bava Metzia 3:16:1	ופשיטא שאם היה רוצה
+Pilpula Charifta on Bava Metzia 3:50	Rosh on Bava Metzia 3:17:1	וסד דאיירי בחנוני אלמא אפילו
+Pilpula Charifta on Bava Metzia 3:55	Rosh on Bava Metzia 3:20:1	והלכתא שואל שלא מדעת
+Pilpula Charifta on Bava Metzia 3:58	Rosh on Bava Metzia 3:21:1	וגם אינו מתקלקל בקרקע
+Pilpula Charifta on Bava Metzia 3:60	Rosh on Bava Metzia 3:21:1	אלא אומרים אילו היה שם היה יכול להציל
+Pilpula Charifta on Bava Metzia 3:61	Rosh on Bava Metzia 3:21:1	וכי ידוע היה לו
+Pilpula Charifta on Bava Metzia 3:63	Rosh on Bava Metzia 3:21:1	ולא בין השמשות ממש
+Pilpula Charifta on Bava Metzia 3:66	Rosh on Bava Metzia 3:22:1	אתו לקמיה דרבא אמר כל לא ידענא
+Pilpula Charifta on Bava Metzia 3:69	Rosh on Bava Metzia 3:23:1	וגם בנה אמר כן
+Pilpula Charifta on Bava Metzia 3:70	Rosh on Bava Metzia 3:24:1	ניחא דלא הוי פשרה
+Pilpula Charifta on Bava Metzia 3:71	Rosh on Bava Metzia 3:24:1	והם לא יפרעו לו אלא דמי שור לשחיטה
+Pilpula Charifta on Bava Metzia 3:72	Rosh on Bava Metzia 3:27:2	כגון רחל ונטענה אצלו
+Pilpula Charifta on Bava Metzia 3:74	Rosh on Bava Metzia 3:27:2	האי מאן דגזל חביתא דחמרא
+Pilpula Charifta on Bava Metzia 3:75	Rosh on Bava Metzia 3:28:3	ונשברה אינו משלם אלא רביעית
+Pilpula Charifta on Bava Metzia 3:76	Rosh on Bava Metzia 3:28:4	הדרן עלך המפקיד
+Pilpula Charifta on Bava Metzia 4:3	Rosh on Bava Metzia 4:1:2	וגם אינו נעשה חליפין
+Pilpula Charifta on Bava Metzia 4:4	Rosh on Bava Metzia 4:1:2	דמטבע דלא סגי הוי פירא
+Pilpula Charifta on Bava Metzia 4:5	Rosh on Bava Metzia 4:1:2	אבל מטבע דסגי
+Pilpula Charifta on Bava Metzia 4:7	Rosh on Bava Metzia 4:1:2	ממעות הרעות שנסדקו
+Pilpula Charifta on Bava Metzia 4:8	Rosh on Bava Metzia 4:2:1	דהא מטבע לאו פירא הוא
+Pilpula Charifta on Bava Metzia 4:12	Rosh on Bava Metzia 4:3:1	ואין בודקין אחריו
+Pilpula Charifta on Bava Metzia 4:13	Rosh on Bava Metzia 4:5:1	והאי דהחליף דמי שור
+Pilpula Charifta on Bava Metzia 4:14	Rosh on Bava Metzia 4:6:1	דהלכה כרבא דבתראה הוא
+Pilpula Charifta on Bava Metzia 4:17	Rosh on Bava Metzia 4:8:2	מדלא קאמר אם חזר
+Pilpula Charifta on Bava Metzia 4:18	Rosh on Bava Metzia 4:8:2	ואי נפלה דליקה באונס
+Pilpula Charifta on Bava Metzia 4:21	Rosh on Bava Metzia 4:11:1	אם פרע קצת המעות
+Pilpula Charifta on Bava Metzia 4:22	Rosh on Bava Metzia 4:12:1	אלא בשעה שאומר צריך לומר מדעת גמורה
+Pilpula Charifta on Bava Metzia 4:24	Rosh on Bava Metzia 4:13:1	אלים כוחיה טפי
+Pilpula Charifta on Bava Metzia 4:29	Rosh on Bava Metzia 4:19:2	וכבר פסק רבא בטלית
+Pilpula Charifta on Bava Metzia 4:30	Rosh on Bava Metzia 4:19:2	אכ הלכה כאביי דבתראה הוא
+Pilpula Charifta on Bava Metzia 4:36	Rosh on Bava Metzia 4:20:5	זהו שתי מעות
+Pilpula Charifta on Bava Metzia 4:37	Rosh on Bava Metzia 4:20:5	וכתב רב אלפס זל דלית הלכתא כוותיה
+Pilpula Charifta on Bava Metzia 4:39	Rosh on Bava Metzia 4:21:2	אר אבין הדא מסייע
+Pilpula Charifta on Bava Metzia 4:41	Rosh on Bava Metzia 4:21:2	וכן הא דקיל הלכה כרב נחמן
+Pilpula Charifta on Bava Metzia 4:46	Rosh on Bava Metzia 4:23:1	לפי שזה שקונה חדשים הוא רוצה לישנן
+Pilpula Charifta on Bava Metzia 4:49	Rosh on Bava Metzia 4:24:2	הדרן עלך הזהב
+Pilpula Charifta on Bava Metzia 5:3	Rosh on Bava Metzia 5:1:2	אבל עבדים ושטרות ליכא למעוטי
+Pilpula Charifta on Bava Metzia 5:4	Rosh on Bava Metzia 5:1:2	דבר שניתן להוצאה ולפרוע אחר במקומן
+Pilpula Charifta on Bava Metzia 5:5	Rosh on Bava Metzia 5:2:1	וכן גזל הא דמייאש
+Pilpula Charifta on Bava Metzia 5:8	Rosh on Bava Metzia 5:4:1	הקפידה עליו תורה
+Pilpula Charifta on Bava Metzia 5:11	Rosh on Bava Metzia 5:6:1	הך דרשא שמעינן מעמך דמשמע
+Pilpula Charifta on Bava Metzia 5:12	Rosh on Bava Metzia 5:7:1	פירוש אין לו לא מעות ולא חטין אסור
+Pilpula Charifta on Bava Metzia 5:13	Rosh on Bava Metzia 5:7:1	ומאי לקח דקתני במתני לקח בהלואה
+Pilpula Charifta on Bava Metzia 5:14	Rosh on Bava Metzia 5:7:1	דפוסקין על שוק של עיירות
+Pilpula Charifta on Bava Metzia 5:15	Rosh on Bava Metzia 5:7:1	לפרוע לו דמים
+Pilpula Charifta on Bava Metzia 5:17	Rosh on Bava Metzia 5:8:1	ומאחר שעבר על דברי חכמים
+Pilpula Charifta on Bava Metzia 5:20	Rosh on Bava Metzia 5:16:2	בחצר דקיימא לאגרא דחסריה ממונא
+Pilpula Charifta on Bava Metzia 5:21	Rosh on Bava Metzia 5:16:2	דאין תרבית בלא נשך
+Pilpula Charifta on Bava Metzia 5:22	Rosh on Bava Metzia 5:16:2	ולא מנכינן אגר ביתא
+Pilpula Charifta on Bava Metzia 5:23	Rosh on Bava Metzia 5:16:2	דאף אבק רבית אין כאן
+Pilpula Charifta on Bava Metzia 5:25	Rosh on Bava Metzia 5:16:2	בשביל מלוה שלו
+Pilpula Charifta on Bava Metzia 5:28	Rosh on Bava Metzia 5:22:1	רב אלפס זל לא הביא טרשא
+Pilpula Charifta on Bava Metzia 5:30	Rosh on Bava Metzia 5:27:1	אבל אם בתחלת הדברים
+Pilpula Charifta on Bava Metzia 5:31	Rosh on Bava Metzia 5:27:1	וכן גבי גיטא
+Pilpula Charifta on Bava Metzia 5:35	Rosh on Bava Metzia 5:32:1	אבל בפירות דקל ידע ומחיל
+Pilpula Charifta on Bava Metzia 5:36	Rosh on Bava Metzia 5:34:1	דהויא מחילה בטעות והוי כמניח את חבירו ליטול
+Pilpula Charifta on Bava Metzia 5:40	Rosh on Bava Metzia 5:34:2	האי משכנתא באתרא דמסלקי
+Pilpula Charifta on Bava Metzia 5:41	Rosh on Bava Metzia 5:34:2	אעג דלפרשי מצי למיכל בלא סילוק אפי בלא נכייתא
+Pilpula Charifta on Bava Metzia 5:43	Rosh on Bava Metzia 5:34:2	אין לפרש משום דמלוה קאמר
+Pilpula Charifta on Bava Metzia 5:44	Rosh on Bava Metzia 5:34:2	לא היה רוצה ליטול את השם
+Pilpula Charifta on Bava Metzia 5:45	Rosh on Bava Metzia 5:34:2	אלא שרשי אסרה בבתים
+Pilpula Charifta on Bava Metzia 5:52	Rosh on Bava Metzia 5:39:2	קטרחת טפי פורתא
+Pilpula Charifta on Bava Metzia 5:54	Rosh on Bava Metzia 5:41:1	לא יהא לוקח בשלו חטין
+Pilpula Charifta on Bava Metzia 5:56	Rosh on Bava Metzia 5:41:1	ובהמה טמאה תמיה לי
+Pilpula Charifta on Bava Metzia 5:57	Rosh on Bava Metzia 5:41:1	רשאי הלוקח ליקח מאותו המין
+Pilpula Charifta on Bava Metzia 5:58	Rosh on Bava Metzia 5:41:1	שכר כתף למעות מעלין לבהמה מעלין
+Pilpula Charifta on Bava Metzia 5:60	Rosh on Bava Metzia 5:41:1	ואפילו במקום שנהגו להעלות שכר כתף למעות
+Pilpula Charifta on Bava Metzia 5:61	Rosh on Bava Metzia 5:42:1	אלא משום לפני עור
+Pilpula Charifta on Bava Metzia 5:63	Rosh on Bava Metzia 5:47:1	אבל פלוני יתן לך לאהבתי
+Pilpula Charifta on Bava Metzia 5:65	Rosh on Bava Metzia 5:47:1	דבנו קטן כגופו דמי
+Pilpula Charifta on Bava Metzia 5:66	Rosh on Bava Metzia 5:49:1	כדאמר לקמן גבי דודא
+Pilpula Charifta on Bava Metzia 5:68	Rosh on Bava Metzia 5:50:1	קרוב לזה ולזה או רחוק לזה ולזה
+Pilpula Charifta on Bava Metzia 5:69	Rosh on Bava Metzia 5:50:1	ואי חיישינן דלמא מודה
+Pilpula Charifta on Bava Metzia 5:70	Rosh on Bava Metzia 5:50:1	כלי שיש בו סימן
+Pilpula Charifta on Bava Metzia 5:71	Rosh on Bava Metzia 5:51:1	אבל ליתמי לא טענינן מלתא דלא
+Pilpula Charifta on Bava Metzia 5:72	Rosh on Bava Metzia 5:51:1	אימור מציאה אשכח
+Pilpula Charifta on Bava Metzia 5:74	Rosh on Bava Metzia 5:51:1	ומהימן ולא מקבל
+Pilpula Charifta on Bava Metzia 5:76	Rosh on Bava Metzia 5:52:1	כיון שמותר להלוותן ברבית
+Pilpula Charifta on Bava Metzia 5:78	Rosh on Bava Metzia 5:54:1	כגון שנשא ונתן ביד
+Pilpula Charifta on Bava Metzia 5:81	Rosh on Bava Metzia 5:56:1	ובלבד שיהא אחריות המשכון והמעות
+Pilpula Charifta on Bava Metzia 5:83	Rosh on Bava Metzia 5:56:1	ישראל שאמר לנכרי
+Pilpula Charifta on Bava Metzia 5:84	Rosh on Bava Metzia 5:56:1	מעותיו של נכרי
+Pilpula Charifta on Bava Metzia 5:85	Rosh on Bava Metzia 5:56:1	באחריות נכרי מותר
+Pilpula Charifta on Bava Metzia 5:93	Rosh on Bava Metzia 5:61:1	ולא בהלואה אחריתי
+Pilpula Charifta on Bava Metzia 5:94	Rosh on Bava Metzia 5:62:1	שכר עמלו ומזונו
+Pilpula Charifta on Bava Metzia 5:95	Rosh on Bava Metzia 5:62:1	וקמל דלא חיישינן דלמא אתי לזלזולי
+Pilpula Charifta on Bava Metzia 5:97	Rosh on Bava Metzia 5:64:1	ולמעלה פירשתי מש פרדיסא ממשכנתא דסורא
+Pilpula Charifta on Bava Metzia 5:103	Rosh on Bava Metzia 5:69:1	הא קיל המבטל כיסו
+Pilpula Charifta on Bava Metzia 5:105	Rosh on Bava Metzia 5:74:1	נוטל מהן כשער הזול
+Pilpula Charifta on Bava Metzia 5:106	Rosh on Bava Metzia 5:74:2	הק אם לא קצץ
+Pilpula Charifta on Bava Metzia 5:108	Rosh on Bava Metzia 5:75:2	אבל חכמים אומרים לוין סתם ופורעין סתם
+Pilpula Charifta on Bava Metzia 5:110	Rosh on Bava Metzia 5:76:1	אומר אדם לחבירו תן לי כ אגוזים
+Pilpula Charifta on Bava Metzia 5:114	Rosh on Bava Metzia 5:80:2	מי שיש לו מעות
+Pilpula Charifta on Bava Metzia 5:115	Rosh on Bava Metzia 5:81:1	הדרן עלך איזהו נשך
+Pilpula Charifta on Bava Metzia 6:1	Rosh on Bava Metzia 6:1:2	דשקלי כמנהג המדינה
+Pilpula Charifta on Bava Metzia 6:4	Rosh on Bava Metzia 6:2:1	דקיל כרמ דדאין דינא דגרמי
+Pilpula Charifta on Bava Metzia 6:7	Rosh on Bava Metzia 6:2:1	דלית להו לרבנן יד פועל על התחתונה
+Pilpula Charifta on Bava Metzia 6:12	Rosh on Bava Metzia 6:4:1	ואתא מיטרא פסידא דפועלים
+Pilpula Charifta on Bava Metzia 6:14	Rosh on Bava Metzia 6:5:1	או יגמרו מלאכתן
+Pilpula Charifta on Bava Metzia 6:16	Rosh on Bava Metzia 6:5:1	אמר רב הונא בר נתן לא צריכא
+Pilpula Charifta on Bava Metzia 6:19	Rosh on Bava Metzia 6:6:1	ושמין לו מה שעשה
+Pilpula Charifta on Bava Metzia 6:20	Rosh on Bava Metzia 6:6:1	אבל בדבר האבד
+Pilpula Charifta on Bava Metzia 6:21	Rosh on Bava Metzia 6:6:1	אינו נותן לו אלא שכרו שלפני האונס
+Pilpula Charifta on Bava Metzia 6:22	Rosh on Bava Metzia 6:6:1	בלאו הכי משני התם
+Pilpula Charifta on Bava Metzia 6:24	Rosh on Bava Metzia 6:6:1	כדאמרינן במקח טעות עד כדי דמיהן
+Pilpula Charifta on Bava Metzia 6:26	Rosh on Bava Metzia 6:6:1	כשבאת חבילה לידו
+Pilpula Charifta on Bava Metzia 6:27	Rosh on Bava Metzia 6:7:1	השוכר את האומנין
+Pilpula Charifta on Bava Metzia 6:29	Rosh on Bava Metzia 6:7:2	ואין המקח קיים לחצאין
+Pilpula Charifta on Bava Metzia 6:30	Rosh on Bava Metzia 6:7:2	והמוכר אין רוצה
+Pilpula Charifta on Bava Metzia 6:35	Rosh on Bava Metzia 6:8:1	ממ הוא ירא
+Pilpula Charifta on Bava Metzia 6:38	Rosh on Bava Metzia 6:9:2	ודוקא שהיה האויר משונה שם בו ביום
+Pilpula Charifta on Bava Metzia 6:40	Rosh on Bava Metzia 6:10:1	לא יאמר לו הריני לפניך
+Pilpula Charifta on Bava Metzia 6:42	Rosh on Bava Metzia 6:10:1	תרוייהו אית להו דלא מכלינא קרנא
+Pilpula Charifta on Bava Metzia 6:44	Rosh on Bava Metzia 6:11:1	וצריך לקנות חבלים ביוקר
+Pilpula Charifta on Bava Metzia 6:46	Rosh on Bava Metzia 6:14:1	ולהשביח דעתי אומר כך
+Pilpula Charifta on Bava Metzia 6:47	Rosh on Bava Metzia 6:14:1	היו בה כל המומין הללו
+Pilpula Charifta on Bava Metzia 6:49	Rosh on Bava Metzia 6:15:2	דלא בעי למיתב ליה אגרא יתירא
+Pilpula Charifta on Bava Metzia 6:50	Rosh on Bava Metzia 6:16:1	ואעפ שלא משכו השומר
+Pilpula Charifta on Bava Metzia 6:55	Rosh on Bava Metzia 6:18:2	דרא שמותי הוא
+Pilpula Charifta on Bava Metzia 6:64	Rosh on Bava Metzia 6:19:2	הדרן עלך האומנין
+Pilpula Charifta on Bava Metzia 7:2	Rosh on Bava Metzia 7:2:2	רעך ולא הקדש
+Pilpula Charifta on Bava Metzia 7:4	Rosh on Bava Metzia 7:2:2	שלא נגמר מלאכתו למעשר ולחלה פועל אוכל בו
+Pilpula Charifta on Bava Metzia 7:5	Rosh on Bava Metzia 7:2:2	ומהנך ברייתות דלקמן ליכא
+Pilpula Charifta on Bava Metzia 7:6	Rosh on Bava Metzia 7:3:1	תניא אין הפועל
+Pilpula Charifta on Bava Metzia 7:9	Rosh on Bava Metzia 7:6:1	וקנה בשבת כך וכך
+Pilpula Charifta on Bava Metzia 7:13	Rosh on Bava Metzia 7:10:2	כדאמר לעיל גבי משכנתא
+Pilpula Charifta on Bava Metzia 7:14	Rosh on Bava Metzia 7:13:2	ושמואל אמר לש אלא שומרי
+Pilpula Charifta on Bava Metzia 7:15	Rosh on Bava Metzia 7:14:1	והא דלא אמר איפכא
+Pilpula Charifta on Bava Metzia 7:17	Rosh on Bava Metzia 7:15:2	ואם לאו פטור
+Pilpula Charifta on Bava Metzia 7:19	Rosh on Bava Metzia 7:16:1	ואליביה מסיק שתקפתו ועלתה
+Pilpula Charifta on Bava Metzia 7:20	Rosh on Bava Metzia 7:17:2	כגון שקנו מידו
+Pilpula Charifta on Bava Metzia 7:21	Rosh on Bava Metzia 7:18:1	וכל תנאי שאפשר
+Pilpula Charifta on Bava Metzia 8:7	Rosh on Bava Metzia 8:4:1	אפילו לא מתה מיד
+Pilpula Charifta on Bava Metzia 8:10	Rosh on Bava Metzia 8:6:1	נימא ליה משוך
+Pilpula Charifta on Bava Metzia 8:11	Rosh on Bava Metzia 8:6:1	בזמן הראוי למלאכה
+Pilpula Charifta on Bava Metzia 8:12	Rosh on Bava Metzia 8:6:1	מידי דהוה אשותפין
+Pilpula Charifta on Bava Metzia 8:17	Rosh on Bava Metzia 8:10:2	לא טענו כתב הראבד זל
+Pilpula Charifta on Bava Metzia 8:20	Rosh on Bava Metzia 8:10:2	יפטר לגמרי ולא בעי לאשתבועי דכדרכה מתה
+Pilpula Charifta on Bava Metzia 8:21	Rosh on Bava Metzia 8:10:2	דלהאי נמי דמיא
+Pilpula Charifta on Bava Metzia 8:24	Rosh on Bava Metzia 8:10:2	ומיהו עיקר הדין שאמר הרב במלוה ופקדון
+Pilpula Charifta on Bava Metzia 8:25	Rosh on Bava Metzia 8:10:2	לרבה בר נתן
+Pilpula Charifta on Bava Metzia 8:28	Rosh on Bava Metzia 8:10:2	וכן שאלה ושכירות תרוייהו פקדון נינהו
+Pilpula Charifta on Bava Metzia 8:29	Rosh on Bava Metzia 8:10:2	מחל לו השעורין וכן
+Pilpula Charifta on Bava Metzia 8:30	Rosh on Bava Metzia 8:10:2	הודה שלא הזיק הקטן
+Pilpula Charifta on Bava Metzia 8:31	Rosh on Bava Metzia 8:10:2	אבל עיקר הדין של הרב זל בטענו מלוה ופקדון והודה לו
+Pilpula Charifta on Bava Metzia 8:33	Rosh on Bava Metzia 8:11:1	זו הגירסא היא עיקר
+Pilpula Charifta on Bava Metzia 8:34	Rosh on Bava Metzia 8:11:1	דכל אתל פשיטות
+Pilpula Charifta on Bava Metzia 8:38	Rosh on Bava Metzia 8:12:2	מדלא פליג שמואל
+Pilpula Charifta on Bava Metzia 8:40	Rosh on Bava Metzia 8:14:1	למכור מיד באותן דמים
+Pilpula Charifta on Bava Metzia 8:43	Rosh on Bava Metzia 8:17:1	ולא ידעתי לפרשה
+Pilpula Charifta on Bava Metzia 8:44	Rosh on Bava Metzia 8:18:1	זה אומר עד שלא מכרתי ילדה
+Pilpula Charifta on Bava Metzia 8:45	Rosh on Bava Metzia 8:18:1	והלה אומר איני יודע זכה בגדול
+Pilpula Charifta on Bava Metzia 8:49	Rosh on Bava Metzia 8:22:1	ורב האי גאון זל כתב
+Pilpula Charifta on Bava Metzia 8:51	Rosh on Bava Metzia 8:22:1	אכ מאי הדר תו
+Pilpula Charifta on Bava Metzia 8:52	Rosh on Bava Metzia 8:22:1	לא הוה אמר דידו על העליונה
+Pilpula Charifta on Bava Metzia 8:55	Rosh on Bava Metzia 8:23:1	היכא שלא היה משתמש בחורבה ויש לו
+Pilpula Charifta on Bava Metzia 8:56	Rosh on Bava Metzia 8:25:1	אבל אם אין לו מה יאכל יכול למוכרו
+Pilpula Charifta on Bava Metzia 8:60	Rosh on Bava Metzia 8:25:1	אינו יכול להוציאו עד שיכלה זמן כל השכירות
+Pilpula Charifta on Bava Metzia 8:61	Rosh on Bava Metzia 8:25:1	אבל הקדים לו שכרו
+Pilpula Charifta on Bava Metzia 8:63	Rosh on Bava Metzia 8:29:1	זאת אומרת המשכיר חצירו סתם לא השכיר רפת שבה
+Pilpula Charifta on Bava Metzia 8:68	Rosh on Bava Metzia 8:33:1	ועוד למה צריך קנייה
+Pilpula Charifta on Bava Metzia 8:69	Rosh on Bava Metzia 8:34:1	אזלינן בתר מאן דתפיס
+Pilpula Charifta on Bava Metzia 8:70	Rosh on Bava Metzia 8:35:2	כדפירש טעמא לעיל
+Pilpula Charifta on Bava Metzia 8:71	Rosh on Bava Metzia 8:35:2	הדרן עלך פרק השואל
+Pilpula Charifta on Bava Metzia 9:4	Rosh on Bava Metzia 9:5:1	וכן האשה כשתבא לגבות
+Pilpula Charifta on Bava Metzia 9:5	Rosh on Bava Metzia 9:6:1	ואי אמר כתובו לה בכתובתה
+Pilpula Charifta on Bava Metzia 9:9	Rosh on Bava Metzia 9:9:1	ואי אל הב לי פלגא
+Pilpula Charifta on Bava Metzia 9:10	Rosh on Bava Metzia 9:9:1	מזלא דבי תרי עדיף
+Pilpula Charifta on Bava Metzia 9:13	Rosh on Bava Metzia 9:11:2	אר יוסי בר חנינא
+Pilpula Charifta on Bava Metzia 9:14	Rosh on Bava Metzia 9:12:1	היה נושא משוי בראשו
+Pilpula Charifta on Bava Metzia 9:19	Rosh on Bava Metzia 9:23:1	אם לא סייע אותו
+Pilpula Charifta on Bava Metzia 9:20	Rosh on Bava Metzia 9:23:1	ולא מסתבר כלל שיוכל לסלקו לעולם
+Pilpula Charifta on Bava Metzia 9:22	Rosh on Bava Metzia 9:23:1	דקנין המצרן אינו אלא סילוק ומחילה
+Pilpula Charifta on Bava Metzia 9:23	Rosh on Bava Metzia 9:24:1	יהיב המצרן זוזי ללוקח לאלתר
+Pilpula Charifta on Bava Metzia 9:24	Rosh on Bava Metzia 9:25:1	אין אונאה לקרקעות
+Pilpula Charifta on Bava Metzia 9:27	Rosh on Bava Metzia 9:25:1	ויש לו דין מצרן
+Pilpula Charifta on Bava Metzia 9:29	Rosh on Bava Metzia 9:27:1	אין לו להודיע למצרן שמא בתוך כך ימלך הלוקח
+Pilpula Charifta on Bava Metzia 9:30	Rosh on Bava Metzia 9:28:1	והוא שיוכל למכור לישראל באותן דמים
+Pilpula Charifta on Bava Metzia 9:31	Rosh on Bava Metzia 9:30:1	כיון שיש לו חלק בכל השדה
+Pilpula Charifta on Bava Metzia 9:32	Rosh on Bava Metzia 9:32:1	שכך ניתנו לו ואין רשאי
+Pilpula Charifta on Bava Metzia 9:33	Rosh on Bava Metzia 9:32:2	כמו יומו או קרוב
+Pilpula Charifta on Bava Metzia 9:35	Rosh on Bava Metzia 9:36:1	אין לך אלא דמי עצים
+Pilpula Charifta on Bava Metzia 9:38	Rosh on Bava Metzia 9:38:1	ואין חולק אלא בפירות
+Pilpula Charifta on Bava Metzia 9:41	Rosh on Bava Metzia 9:40:1	אל איבעי ליה למחויי
+Pilpula Charifta on Bava Metzia 9:42	Rosh on Bava Metzia 9:42:1	אפילו השביחו יתומין בעח גובה את השבח
+Pilpula Charifta on Bava Metzia 9:43	Rosh on Bava Metzia 9:42:1	כשיעור שבחייהו אי בעו
+Pilpula Charifta on Bava Metzia 9:44	Rosh on Bava Metzia 9:42:1	לית ליה הוצאה אלא כנגד
+Pilpula Charifta on Bava Metzia 9:48	Rosh on Bava Metzia 9:43:4	ולא משמע דאיירי בקנין אלא בדבור בעלמא
+Pilpula Charifta on Bava Metzia 9:49	Rosh on Bava Metzia 9:43:4	משום שלא יסרבו מלקיים הפשרה
+Pilpula Charifta on Bava Metzia 9:52	Rosh on Bava Metzia 9:44:2	נאמן לומר נתתי לך שכרך
+Pilpula Charifta on Bava Metzia 9:61	Rosh on Bava Metzia 9:47:2	לא קאי אשליח בד
+Pilpula Charifta on Bava Metzia 9:63	Rosh on Bava Metzia 9:47:2	משום דרוב ארונות יש בהן פותח טפח ויש מקומות שלא גזרו
+Pilpula Charifta on Bava Metzia 10:2	Rosh on Bava Metzia 10:2:2	כדפרישית טעמא לעיל
+Pilpula Charifta on Bava Metzia 10:6	Rosh on Bava Metzia 10:3:3	וקסבר כמה מפסיד
+Pilpula Charifta on Bava Metzia 10:7	Rosh on Bava Metzia 10:5:4	עד דמפני ליה באפיה
+Pilpula Charifta on Bava Metzia 10:9	Rosh on Bava Metzia 10:7:2	ולית הלכתא כחד מינייהו
