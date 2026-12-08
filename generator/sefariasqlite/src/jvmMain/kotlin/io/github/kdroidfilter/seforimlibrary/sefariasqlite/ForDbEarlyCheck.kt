@@ -102,10 +102,13 @@ internal class CategoryTreeBound {
             }
         }
         visit(root, listOf(emptyList()))
+        // A category move creates only its destination parent's leaf, like a book move.
+        fun parentReachable(path: List<String>) = path.size == 1 || path.dropLast(1) in reachable
         for (move in categoryMoves) {
             val source = keys(move.sourcePath)
             if (source.isEmpty()) continue
             val dest = keys(move.destParentPath)
+            if (dest.isNotEmpty() && parentReachable(dest)) reachable += dest
             reachable += reachable.filter { it.size >= source.size && it.subList(0, source.size) == source }
                 .map { dest + it.drop(source.size - 1) }
         }

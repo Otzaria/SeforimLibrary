@@ -48,15 +48,51 @@ class CategoryMovesTest {
     }
 
     @Test
-    fun `missing destination parent fails`() {
+    fun `missing destination parent above its leaf fails`() {
         withConnection { conn ->
             insert(conn, 1, "root", parentId = null, level = 0)
             insert(conn, 2, "moved", parentId = 1, level = 1)
 
             assertFailsWith<IllegalStateException> {
-                applyCategoryMove(conn, CategoryMove("root/moved", "root/missing"), logger)
+                applyCategoryMove(conn, CategoryMove("root/moved", "root/missing/leaf"), logger)
             }
             assertEquals(1L, parentOf(conn, 2))
+            assertEquals(null, idOf(conn, "missing"))
+        }
+    }
+
+    @Test
+    fun `missing destination leaf is created and the move stays idempotent`() {
+        withConnection { conn ->
+            // תנ״ך(1) > אחרונים(2) > אדרת אליהו(3) > ספר(4)
+            insert(conn, 1, "תנ״ך", parentId = null, level = 0)
+            insert(conn, 2, "אחרונים", parentId = 1, level = 1)
+            insert(conn, 3, "אדרת אליהו", parentId = 2, level = 2)
+            insert(conn, 4, "ספר", parentId = 3, level = 3)
+
+            val move = CategoryMove("תנ״ך/אחרונים/אדרת אליהו", "תנ״ך/אחרונים/הגר״א")
+            assertEquals(1, applyCategoryMove(conn, move, logger))
+            val created = idOf(conn, "הגר״א")!!
+            assertEquals(2L, parentOf(conn, created))
+            assertEquals(2, levelOf(conn, created))
+            assertEquals(created, parentOf(conn, 3))
+            assertEquals(3, levelOf(conn, 3))
+            assertEquals(4, levelOf(conn, 4))
+
+            assertEquals(0, applyCategoryMove(conn, move, logger))
+            assertEquals(created, parentOf(conn, 3))
+        }
+    }
+
+    @Test
+    fun `missing source does not create the destination leaf`() {
+        withConnection { conn ->
+            insert(conn, 1, "root", parentId = null, level = 0)
+
+            assertFailsWith<IllegalStateException> {
+                applyCategoryMove(conn, CategoryMove("root/missing", "root/new"), logger)
+            }
+            assertEquals(null, idOf(conn, "new"))
         }
     }
 
@@ -143,6 +179,12 @@ class CategoryMovesTest {
                 check(rs.next())
                 rs.getLong(1).let { if (rs.wasNull()) null else it }
             }
+        }
+
+    private fun idOf(conn: Connection, title: String): Long? =
+        conn.prepareStatement("SELECT id FROM category WHERE title = ?").use { stmt ->
+            stmt.setString(1, title)
+            stmt.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
         }
 
     private fun levelOf(conn: Connection, id: Long): Int =

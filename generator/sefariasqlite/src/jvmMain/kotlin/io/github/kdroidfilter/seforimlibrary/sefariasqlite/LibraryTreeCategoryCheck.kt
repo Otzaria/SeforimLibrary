@@ -102,7 +102,7 @@ internal fun findCategoriesLostWithLibraryFolders(
     val liveCategories = categoriesByFolder.filterKeys { it !in goneKeys }.values.flatten().toSet()
 
     // Full paths the next build can still produce: candidate folders after the category
-    // renames and moves, plus every book-move destination.
+    // renames and moves, plus every move destination (each may be created).
     fun comparableSegments(path: String) = path.split('/').filter { it.isNotBlank() }.map { CategoryLabels.comparable(it) }
     var candidatePaths = candidateFiles.flatMap { file ->
         val folder = file.split('/').dropLast(1)
@@ -119,6 +119,7 @@ internal fun findCategoriesLostWithLibraryFolders(
     }
     val survivingPaths = candidatePaths.mapTo(HashSet()) { it.joinToString("/") }
     bookMoves.mapTo(survivingPaths) { comparableSegments(it.destPath).joinToString("/") }
+    categoryMoves.mapTo(survivingPaths) { comparableSegments(it.destParentPath).joinToString("/") }
 
     fun comparableCategoryPath(categoryId: Long): String? {
         val segments = ArrayDeque<String>()

@@ -77,6 +77,20 @@ class ForDbEarlyCheckTest {
     }
 
     @Test
+    fun `a category move creates only its destination parent's leaf`() {
+        val paths = listOf(listOf("תנ״ך", "אחרונים", "אדרת אליהו"))
+        val move = CategoryMove("תנ״ך/אחרונים/אדרת אליהו", "תנ״ך/אחרונים/הגר״א")
+        assertEquals(
+            emptyList(),
+            unreachable(paths, listOf("תנ״ך/אחרונים/הגר״א", "תנ״ך/אחרונים/הגר״א/אדרת אליהו"), categoryMoves = listOf(move)),
+        )
+        assertEquals(
+            listOf("category_moves.csv: destination parent 'תנ״ך/חסר/הגר״א' of 'תנ״ך/אחרונים/אדרת אליהו'"),
+            unreachable(paths, categoryMoves = listOf(CategoryMove("תנ״ך/אחרונים/אדרת אליהו", "תנ״ך/חסר/הגר״א"))),
+        )
+    }
+
+    @Test
     fun `a book move creates only its leaf`() {
         val paths = listOf(listOf("הלכה", "מקור"), listOf("הלכה", "יעד"))
         val move = BookMove("ספר", "הלכה/מקור", "הלכה/יעד/חדש")

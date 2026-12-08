@@ -32,7 +32,8 @@ class ValidateForDbInputsTest {
                 categoryMoves = listOf(
                     CategoryMove("root/מקור", "root/יעד"),          // good
                     CategoryMove("root/לא-קיים", "root/יעד"),       // bad: source missing
-                    CategoryMove("root/יעד", "root/איננו"),         // bad: dest parent missing (the מהרש"ם class)
+                    // bad: dest parent missing above its leaf, the only segment a move creates (the מהרש"ם class)
+                    CategoryMove("root/יעד", "root/איננו/עלה"),
                 ),
                 bookRenames = emptyList(),
                 bookMoves = listOf(

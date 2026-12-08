@@ -46,9 +46,10 @@ import kotlin.system.exitProcess
  * -PbuildStatePath), which must exist: see [BookMoveLeafIds].
  *
  * Category moves reparent an existing category (books and subcategories follow).
- * The destination parent must already exist (nothing is auto-created); moving a
- * category under itself or its own descendant fails. Idempotent: once applied,
- * the source path no longer resolves and the row is skipped.
+ * Like a book move's destination, only the destination parent's final segment is
+ * auto-created (with a build-state id); moving a category under itself or its own
+ * descendant fails. Idempotent: once applied, the source path no longer resolves
+ * and the row is skipped.
  *
  * Order of operations: category renames → category moves → book renames → book
  * moves. Paths in category_moves.csv and book_moves.csv must therefore reference
@@ -173,7 +174,7 @@ fun main(args: Array<String>) {
             }
 
             val categoriesMoved = runSection("Category moves", categoryMoves, logger) { move ->
-                applyCategoryMove(conn, move, logger)
+                applyCategoryMove(conn, move, logger, leafIds)
             }
 
             val booksRenamed = runSection("Book renames", bookRenames, logger) { (oldTitle, newTitle) ->
@@ -723,23 +724,40 @@ internal data class CategoryMove(val sourcePath: String, val destParentPath: Str
 
 /**
  * Reparents the category at [CategoryMove.sourcePath] (books and subtree follow via
- * parentId) under [CategoryMove.destParentPath], which must already exist. Subtree
+ * parentId, so they keep their ids) under [CategoryMove.destParentPath]. Subtree
  * levels are shifted to match the new depth. Idempotent: a source path that no
  * longer resolves but whose leaf already sits under the destination is skipped.
+ *
+ * As with book moves, only the destination parent's final segment is created when
+ * missing (its own parents must exist), and only when the source resolves. It takes
+ * its id from [leafIds] (see [BookMoveLeafIds]); null (the ForDB dry-run validator,
+ * which always rolls back) keeps SQLite's implicit rowid. An Otzaria folder whose
+ * name lacks the gershayim Windows forbids (`הגרא`) is filed into that category by
+ * the Otzaria stage, so the tree shows the spelling the rule gives (`הגר״א`).
  */
-internal fun applyCategoryMove(conn: Connection, move: CategoryMove, logger: Logger): Int {
+internal fun applyCategoryMove(
+    conn: Connection,
+    move: CategoryMove,
+    logger: Logger,
+    leafIds: BookMoveLeafIds? = null,
+): Int {
     val title = move.sourcePath.split('/').map { it.trim() }.filter { it.isNotEmpty() }.lastOrNull()
         ?: error("Category move has an empty source path")
-    val destParentId = resolveCategoryPath(conn, move.destParentPath)
-        ?: error("Category move destination parent '${move.destParentPath}' not found for '${move.sourcePath}' (nothing is auto-created)")
 
     val sourceId = resolveCategoryPath(conn, move.sourcePath)
     if (sourceId == null) {
+        val destParentId = resolveCategoryPath(conn, move.destParentPath)
+            ?: error("Category move destination parent '${move.destParentPath}' not found for '${move.sourcePath}'")
         val existing = findCategoryByNameAndParent(conn, title, destParentId)
         require(existing != null) { "Category move source '${move.sourcePath}' not found" }
         logger.i { "Category move '${move.sourcePath}' already applied (id=$existing, dest=${move.destParentPath})" }
         return 0
     }
+    val destParentId = resolveOrCreateDestCategory(conn, move.destParentPath, logger, leafIds)
+        ?: error(
+            "Category move destination parent '${move.destParentPath}' not found for '${move.sourcePath}' " +
+                "(only its final segment is auto-created)",
+        )
     if (categoryParent(conn, sourceId) == destParentId) {
         logger.i { "Category move '${move.sourcePath}' already applied (id=$sourceId, dest=${move.destParentPath})" }
         return 0
@@ -946,7 +964,8 @@ internal val CATEGORY_ID_RESTORES: List<CategoryIdRestore> = listOf(
 )
 
 /**
- * Stable ids for the leaves renameCategories creates for book_moves.csv destinations.
+ * Stable ids for the leaves renameCategories creates for book_moves.csv destinations
+ * and category_moves.csv destination parents (one key namespace for both).
  *
  * These leaves used to get SQLite's implicit rowid, MAX(category.id) + 1: the id right
  * after the Sefaria stage's categories, which the build state may already reserve for
