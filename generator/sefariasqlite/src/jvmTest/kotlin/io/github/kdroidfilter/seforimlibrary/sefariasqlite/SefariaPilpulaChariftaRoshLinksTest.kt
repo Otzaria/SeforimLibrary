@@ -19,6 +19,8 @@ class SefariaPilpulaChariftaRoshLinksTest {
         // Bava Metzia 1:5-1:10 explain Rosh 1:2 (the Tosefta), not the segments Sefaria numbered 2:x.
         assertEquals("Rosh on Bava Metzia 1:2:1", byCommentary["Pilpula Charifta on Bava Metzia 1:7"])
         assertEquals("Rosh on Bava Metzia 1:1:1", byCommentary["Pilpula Charifta on Bava Metzia 1:1"])
+        // Sefaria sends this one to Rosh Sanhedrin 3:4:2; it quotes "קרי ביה שמע" of 1:11.
+        assertEquals("Rosh on Sanhedrin 1:11:1", byCommentary["Pilpula Charifta on Sanhedrin 16:2"])
         // The Makkot control link Sefaria already gets right stays Sefaria's.
         assertFalse("Pilpula Charifta on Makkot 1:1" in byCommentary)
     }
@@ -67,6 +69,7 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertTrue(drop("Rosh on Bava Metzia 1:2:1", "Pilpula Charifta on Bava Metzia 2:1"))
         assertTrue(drop("Pilpula Charifta on Bava Metzia 2:1", "Rosh on Bava Metzia 1:2:1"))
         assertTrue(drop("Pilpula Charifta on Bava Metzia 11:1", "Rosh on Bava Metzia 1:11:1"))
+        assertTrue(drop("Pilpula Charifta on Sanhedrin 16:2", "Rosh on Sanhedrin 3:4:2"))
         assertFalse(drop("Pilpula Charifta on Makkot 1:1", "Rosh on Makkot 1:1:2"))
         // Links to other books and to another tractate's Rosh are Sefaria's.
         assertFalse(drop("Pilpula Charifta on Bava Metzia 1:5", "Bava Metzia 2a:1"))
