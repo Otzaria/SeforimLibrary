@@ -242,41 +242,51 @@ def fill(psegs, rsegs, verified, prior, by_perek, by_chapter, find):
     return filled
 
 
-_ROWS = None
-
-
-def sefaria_links(t):
-    global _ROWS
-    if _ROWS is None:
-        _ROWS = []
-        paths = sorted(glob.glob(os.path.join(B, 'links', 'links[0-9]*.csv')))
-        if not paths:
-            raise ValueError(f"No Sefaria links CSV files in {B}/links")
-        for path in paths:
-            with open(path, encoding='utf-8', newline='') as f:
-                reader = csv.reader(f)
-                header = next(reader)
-                c1, c2, kind = (header.index(name) for name in ('Citation 1', 'Citation 2', 'Conection Type'))
-                for row in reader:
-                    if (row[c1].startswith('Pilpula Charifta on ') or row[c2].startswith('Pilpula Charifta on ')) and row[kind].strip().lower() == 'commentary':
-                        _ROWS.append((row[c1], row[c2]))
-    out = collections.defaultdict(set)
-    for a, b in _ROWS:
-        if a.startswith('Rosh on'):
-            a, b = b, a
-        if a.startswith(f'Pilpula Charifta on {t} ') and b.startswith(f'Rosh on {t} '):
-            out[tuple(int(x) for x in a.rsplit(' ', 1)[1].split(':'))].add(tuple(int(x) for x in b.rsplit(' ', 1)[1].split(':')))
-    return out
-
-
 TRACTATES = ['Bava Metzia', 'Avodah Zarah', 'Bava Batra', 'Makkot', 'Sanhedrin', 'Shevuot']
 
 
+def sefaria_links(root):
+    """Load the six original maps in one pass, checking that no release shard was omitted."""
+    with open(os.path.join(root, 'metadata', 'export_report.json'), encoding='utf-8') as f:
+        expected = json.load(f)['links']['counts']['written']
+    paths = sorted(glob.glob(os.path.join(root, 'links', 'links[0-9]*.csv')))
+    if not paths or not isinstance(expected, int) or expected <= 0:
+        raise ValueError(f"Missing numbered link CSVs or invalid link count in {root}")
+
+    maps = {t: collections.defaultdict(set) for t in TRACTATES}
+    total = 0
+    for path in paths:
+        with open(path, encoding='utf-8', newline='') as f:
+            reader = csv.reader(f)
+            header = next(reader)
+            c1, c2, kind = (header.index(name) for name in ('Citation 1', 'Citation 2', 'Conection Type'))
+            for row in reader:
+                total += 1
+                a, b = row[c1], row[c2]
+                if b.startswith('Pilpula Charifta on '):
+                    a, b = b, a
+                if not a.startswith('Pilpula Charifta on ') or row[kind].strip().lower() != 'commentary':
+                    continue
+                title, address = a.rsplit(' ', 1)
+                tractate = title[len('Pilpula Charifta on '):]
+                if tractate not in maps or not b.startswith(f'Rosh on {tractate} '):
+                    continue
+                source = tuple(map(int, address.split(':')))
+                target = tuple(map(int, b.rsplit(' ', 1)[1].split(':')))
+                if len(source) != 2 or len(target) != 3:
+                    raise ValueError(f"Unexpected paragraph address: {a} -> {b}")
+                maps[tractate][source].add(target)
+    if total != expected:
+        raise ValueError(f"Incomplete or mismatched Sefaria link CSVs: read {total} rows, release report expects {expected}")
+    return maps
+
+
 def emit():
-    rows, report, originals = [], {}, {}
+    originals = sefaria_links(B)
+    rows, report = [], {}
     for t in TRACTATES:
         psegs, rsegs, verified, filled = build(t)
-        sef = originals[t] = sefaria_links(t)
+        sef = originals[t]
         st = collections.Counter()
         vpos = sorted(set(verified) | {p for p, v in filled.items() if v[3] == 'range-text'})
         allv = {**verified, **filled}

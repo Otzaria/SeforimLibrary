@@ -6,7 +6,7 @@ import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 /**
  * Pilpula Charifta segments linked to the Rosh paragraph they comment on
  * (Otzaria/otzaria#6170). Sefaria links them by number: in Bava Metzia by an older addressing
- * that no longer matches the text (96 of 128 rows name missing segments, the rest wrong ones),
+ * that no longer matches the text (96 of 128 rows name missing segments; four match verified targets),
  * in the other tractates by a siman count that drifts from the Rosh's halakhot.
  *
  * [RESOURCE] lists each segment with its [Evidence]. Sefaria's Pilpula Charifta–Rosh rows for a
