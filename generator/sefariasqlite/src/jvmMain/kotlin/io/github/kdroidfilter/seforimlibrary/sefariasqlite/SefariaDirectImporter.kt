@@ -731,7 +731,7 @@ class SefariaDirectImporter(
             SefariaPilpulaChariftaRoshLinks.requireMostWritten(
                 pilpulaToWrite,
                 pilpulaLinks,
-                SefariaPilpulaChariftaRoshLinks.importedTractates(refsByCanonical),
+                SefariaPilpulaChariftaRoshLinks.importedTractates(orderedDescriptors.asSequence().map { it.enTitle }),
             )
             val pilpula = linksImporter.insertDerivedCommentaryLinks(pilpulaToWrite, bookMetaById)
             logger.i { "Wrote $pilpula of ${pilpulaLinks.size} Pilpula Charifta links to the Rosh" }

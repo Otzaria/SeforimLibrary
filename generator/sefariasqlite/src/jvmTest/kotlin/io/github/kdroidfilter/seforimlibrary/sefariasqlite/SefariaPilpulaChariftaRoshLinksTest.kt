@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaPilpulaChariftaRoshLinks.Entry
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaPilpulaChariftaRoshLinks.Evidence
 import kotlinx.coroutines.runBlocking
@@ -29,6 +30,11 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertEquals("תר" to "תנו רבנן", tannuRabanan.opening to tannuRabanan.baseGuard)
         // Sefaria sends this one to Rosh Sanhedrin 3:4:2; it quotes "קרי ביה שמע" of 1:11.
         assertEquals("Rosh on Sanhedrin 1:11:1", target("Pilpula Charifta on Sanhedrin 16:2"))
+        // Same halakha, different paragraphs: the Rosh quotes the dibbur in just one of them.
+        assertNull(target("Pilpula Charifta on Bava Metzia 4:34")) // neighbours span two paragraphs
+        assertEquals("Rosh on Bava Metzia 5:34:2", target("Pilpula Charifta on Bava Metzia 5:38"))
+        assertEquals("Rosh on Avodah Zarah 1:13:1", target("Pilpula Charifta on Avodah Zarah 13:1"))
+        assertEquals("Rosh on Avodah Zarah 1:14:2", target("Pilpula Charifta on Avodah Zarah 14:1"))
         // Between two comments on Rosh Avodah Zarah 1:16, not Sefaria's 1:15:2.
         for (segment in listOf(3, 4, 7, 8)) {
             assertEquals("Rosh on Avodah Zarah 1:16:2", target("Pilpula Charifta on Avodah Zarah 15:$segment"))
@@ -41,7 +47,7 @@ class SefariaPilpulaChariftaRoshLinksTest {
     fun `bava metzia rows stay within the perek and skip the hadran lines`() {
         val bavaMetzia = entries.filter { it.commentaryRef.startsWith("Pilpula Charifta on Bava Metzia ") }
         assertTrue(bavaMetzia.size > 550)
-        for (entry in bavaMetzia) {
+        for (entry in bavaMetzia.filter { it.baseRef != null }) {
             val chapter = entry.commentaryRef.substringAfterLast(' ').substringBefore(':')
             assertEquals(chapter, entry.baseRef!!.substringAfterLast(' ').substringBefore(':'), entry.toString())
         }
@@ -52,7 +58,7 @@ class SefariaPilpulaChariftaRoshLinksTest {
     @Test
     fun `rejects malformed rows`() {
         fun parse(vararg rows: String) = SefariaPilpulaChariftaRoshLinks.parse(rows.asSequence())
-        val ok = "Pilpula Charifta on Makkot 1:1\tRosh on Makkot 1:1:1\tרמז לעדים\tרמז לעדים\tdibbur"
+        val ok = "Pilpula Charifta on Makkot 1:1\tRosh on Makkot 1:1:1\tרמז לעדים\tרמז לעדים\tdibbur\t-"
         assertEquals(1, parse("# note", "", ok).size)
         assertFailsWith<IllegalArgumentException> { parse("a\tb\tc") }
         assertFailsWith<IllegalArgumentException> { parse(ok.replace("dibbur", "guess")) }
@@ -61,14 +67,14 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertFailsWith<IllegalArgumentException> { parse(ok.replace("רמז לעדים\tdibbur", "רמז לעדים.\tdibbur")) }
         assertFailsWith<IllegalArgumentException> { parse(ok, ok.replace("1:1:1", "1:1:2")) }
         assertFailsWith<IllegalArgumentException> { parse("Pilpula Charifta on Makkot 1:1\tRosh on Makkot 1:1:1\t-\t-\tout-of-range") }
-        val dropped = parse("Pilpula Charifta on Makkot 1:1\t-\t-\t-\tout-of-range").single()
+        val dropped = parse("Pilpula Charifta on Makkot 1:1\t-\t-\t-\tout-of-range\t1:2:1").single()
         assertEquals(Evidence.OUT_OF_RANGE, dropped.evidence)
         assertNull(dropped.baseRef)
     }
 
     @Test
-    fun `drops every Bava Metzia row and only listed segments elsewhere`() {
-        val drop = SefariaPilpulaChariftaRoshLinks::replacesSefariaRow
+    fun `only the obsolete source pairs are retired`() {
+        fun drop(c1: String, c2: String) = SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(ConnectionType.COMMENTARY, c1, c2)
         // The row from the report, in both CSV orders, and one naming a missing segment.
         assertTrue(drop("Rosh on Bava Metzia 1:2:1", "Pilpula Charifta on Bava Metzia 2:1"))
         assertTrue(drop("Pilpula Charifta on Bava Metzia 2:1", "Rosh on Bava Metzia 1:2:1"))
@@ -81,6 +87,15 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertFalse(drop("Pilpula Charifta on Bava Metzia 1:5", "Bava Metzia 2a:1"))
         assertFalse(drop("Pilpula Charifta on Bava Metzia 6:33", "Rosh on Bava Kamma 1:6:1"))
         assertFalse(drop("Rosh on Bava Metzia 1:2:1", "Bava Metzia 2a:1"))
+        assertFalse(SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(
+            ConnectionType.REFERENCE, "Pilpula Charifta on Bava Metzia 2:1", "Rosh on Bava Metzia 1:2:1",
+        ))
+        // Sefaria independently corrected a retired pair or contributed a previously unlisted segment.
+        assertFalse(drop("Pilpula Charifta on Bava Metzia 1:5", "Rosh on Bava Metzia 1:2:1"))
+        assertFalse(drop("Pilpula Charifta on Bava Metzia 99:9", "Rosh on Bava Metzia 1:1:1"))
+        assertFailsWith<IllegalStateException> {
+            drop("Pilpula Charifta on Avodah Zarah 13:1", "Rosh on Avodah Zarah 1:16:1")
+        }
     }
 
     @Test
@@ -90,13 +105,14 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertFalse(SefariaPilpulaChariftaRoshLinks.commentaryOpensWith(segment, "ממנו בספק"))
         assertTrue(SefariaPilpulaChariftaRoshLinks.commentaryOpensWith("<b>ת\"ר כו'.</b> תוספתא", "תר"))
         val rosh = "תנו רבנן <small>(תוספתא בפרקין)</small> הוֹדָאַת בעל דין כמאה עדים דמי."
-        assertTrue(SefariaPilpulaChariftaRoshLinks.baseQuotes(rosh, "תנו רבנן הודאת בעל דין"))
-        assertFalse(SefariaPilpulaChariftaRoshLinks.baseQuotes(rosh, "רבנן הודאת בעל דינא"))
+        val paragraph = SefariaPilpulaChariftaRoshLinks.searchableParagraph(rosh)
+        assertTrue(" תנו רבנן הודאת בעל דין " in paragraph)
+        assertFalse(" רבנן הודאת בעל דינא " in paragraph)
     }
 
     private val sample = listOf(
         Entry("Pilpula Charifta on Bava Metzia 1:7", "Rosh on Bava Metzia 1:2:1", "והלא אין מקחו בידו", "והלא אין מקחו בידו", Evidence.DIBBUR),
-        Entry("Pilpula Charifta on Bava Metzia 1:9", "Rosh on Bava Metzia 1:2:1", "ולכל הפחות", "תנו רבנן", Evidence.RANGE_HALAKHA),
+        Entry("Pilpula Charifta on Bava Metzia 1:9", "Rosh on Bava Metzia 1:2:1", "ולכל הפחות", "תנו רבנן", Evidence.RANGE_PARAGRAPH),
         Entry("Pilpula Charifta on Bava Metzia 1:10", "Rosh on Bava Metzia 1:2:1", "שיטול בלא שבועה", "שיטול בלא שבועה", Evidence.DIBBUR),
         Entry("Pilpula Charifta on Bava Metzia 9:9", "Rosh on Bava Metzia 1:2:1", "שיטול בלא", "שיטול בלא", Evidence.DIBBUR),
         Entry("Pilpula Charifta on Bava Metzia 1:8", null, null, null, Evidence.OUT_OF_RANGE),
@@ -120,7 +136,12 @@ class SefariaPilpulaChariftaRoshLinksTest {
 
         val resolved = SefariaPilpulaChariftaRoshLinks.resolve(sample, refsByCanonical, lineKeyToId, lineIdToBookId, logger)
         assertEquals(3, resolved.size) // 9:9 names no line; the dropped row writes nothing
-        val written = SefariaPilpulaChariftaRoshLinks.linksToWrite(resolved, { content[it] }, logger)
+        val reads = mutableMapOf<Long, Int>()
+        val written = SefariaPilpulaChariftaRoshLinks.linksToWrite(resolved, {
+            reads[it] = reads.getOrDefault(it, 0) + 1
+            content[it]
+        }, logger)
+        assertEquals(1, reads[100L]) // three guards share one Rosh paragraph
         // 1:10's dibbur is not in this Rosh paragraph.
         assertEquals(listOf(200L, 202L), written.map { it.commentaryLineId })
         assertTrue(written.all { it.baseLineId == 100L && it.baseBookId == 1L && it.commentaryBookId == 2L })
@@ -167,15 +188,13 @@ class SefariaPilpulaChariftaRoshLinksTest {
     @Test
     fun `a tractate counts as imported by its book even when none of the listed refs exist`() {
         // Sefaria renumbered the book: only segments the resource does not name are in the import.
-        val renumbered = mapOf(
-            canonicalCitation("Pilpula Charifta on Bava Metzia 11:1") to emptyList<RefEntry>(),
-            canonicalCitation("Rosh on Makkot 1:1:1") to emptyList(),
-            canonicalCitation("Pilpula Charifta on Makkotiyot 1:1") to emptyList(),
+        val imported = SefariaPilpulaChariftaRoshLinks.importedTractates(
+            sequenceOf("Pilpula Charifta on Bava Metzia", "Rosh on Makkot", "Pilpula Charifta on Makkotiyot")
         )
-        assertEquals(setOf("bava metzia", "makkotiyot"), SefariaPilpulaChariftaRoshLinks.importedTractates(renumbered))
+        assertEquals(setOf("bava metzia", "makkotiyot"), imported)
         val error = assertFailsWith<IllegalStateException> {
             SefariaPilpulaChariftaRoshLinks.requireMostWritten(
-                emptyList(), emptyList(), SefariaPilpulaChariftaRoshLinks.importedTractates(renumbered),
+                emptyList(), emptyList(), imported,
             )
         }
         assertTrue("bava metzia 0 of " in error.message!!, error.message)

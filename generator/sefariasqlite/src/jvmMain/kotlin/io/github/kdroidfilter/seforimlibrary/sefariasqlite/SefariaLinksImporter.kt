@@ -253,7 +253,7 @@ internal class SefariaLinksImporter(
                         val c2 = correction?.citation2 ?: originalC2
                         if (c1.isEmpty() || c2.isEmpty() ||
                             correction != null && !correction.hasExactEndpoints(refsByCanonical) ||
-                            SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(c1, c2)
+                            SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(ConnectionType.COMMENTARY, c1, c2)
                         ) continue
                         val tok1 = topLevelAddressToken(c1)
                         val tok2 = topLevelAddressToken(c2)
@@ -519,7 +519,7 @@ internal class SefariaLinksImporter(
                 val c2 = correction?.citation2 ?: originalC2
                 if (c1.isEmpty() || c2.isEmpty() ||
                     correction != null && !correction.hasExactEndpoints(refsByCanonical) ||
-                    SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(c1, c2)
+                    SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(csvConnectionType, c1, c2)
                 ) {
                     rowsDroppedByType.bump(csvConnectionType)
                     continue
