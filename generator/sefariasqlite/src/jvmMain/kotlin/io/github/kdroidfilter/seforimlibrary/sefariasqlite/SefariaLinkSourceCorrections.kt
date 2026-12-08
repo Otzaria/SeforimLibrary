@@ -59,8 +59,29 @@ internal fun correctKnownSefariaLinkCitations(
             CorrectedSefariaLinkCitations(
                 correctedBase, citation2, discardCharLevelData1 = true,
             )
-        else -> null
+        else -> correctedBiurHalachaBase(citation1, citation2)?.let {
+            CorrectedSefariaLinkCitations(citation1, it, discardCharLevelData2 = true)
+        } ?: correctedBiurHalachaBase(citation2, citation1)?.let {
+            CorrectedSefariaLinkCitations(it, citation2, discardCharLevelData1 = true)
+        }
     }
+}
+
+/** Verified against the printed siman headings as well as the text of each comment. */
+private fun correctedBiurHalachaBase(comment: String, base: String): String? = when {
+    // links3.csv:299341 (2026-12-03). The second "יצא" discusses אונס and cites
+    // Mishnah Berurah 62:7 on se'if 4. The first "יצא" still belongs to se'if 3.
+    // https://mishnaberurayomi.org/pdf_pages/Chelek_1/0180_Siman_62_Seif_2b-4a.pdf
+    comment == "Biur Halacha 62:3:2" && base == "Shulchan Arukh, Orach Chayim 62:3" ->
+        "Shulchan Arukh, Orach Chayim 62:4"
+
+    // links3.csv:294320. "מחזירין אותו" quotes R. Akiva Eiger on omitting משיב הרוח.
+    // The printed commentary labels this se'if 5, which treats the omission of rain in winter.
+    // https://mishnaberurayomi.org/pdf_pages/Chelek_1/0271_Siman_114_Seif_4b-6a.pdf
+    comment == "Biur Halacha 114:4:4" && base == "Shulchan Arukh, Orach Chayim 114:4" ->
+        "Shulchan Arukh, Orach Chayim 114:5"
+
+    else -> null
 }
 
 /**

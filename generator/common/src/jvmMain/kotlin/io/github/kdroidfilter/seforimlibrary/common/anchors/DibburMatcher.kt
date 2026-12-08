@@ -17,9 +17,15 @@ import io.github.kdroidfilter.seforimlibrary.common.visibleUnits
 internal object DibburMatcher {
 
     /** A base-line word: its letters (finals folded) and visible-char span. */
-    data class Word(val letters: String, val visStart: Int, val visEnd: Int)
+    data class Word(
+        val letters: String,
+        val visStart: Int,
+        val visEnd: Int,
+        val abbreviatedPlural: Boolean = false,
+        val followsOpening: Boolean = false,
+    )
 
-    enum class Quality { EXACT, FUZZY }
+    enum class Quality { EXACT, FUZZY, PRINTED }
 
     data class Match(val firstWord: Int, val lastWord: Int, val visEnd: Int, val quality: Quality)
 
@@ -48,6 +54,7 @@ internal object DibburMatcher {
 
     private fun fold(c: Char): Char = FINALS.indexOf(c).let { if (it >= 0) REGULAR[it] else c }
 
+    private val PLURAL_APOSTROPHES = setOf("'", "׳", "’")
     private val SUP = Regex("""<sup\b[^>]*>.*?</sup>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 
     /**
@@ -86,7 +93,13 @@ internal object DibburMatcher {
                 }
                 i++
             }
-            if (letters.isNotEmpty()) words += Word(letters.toString(), start, end)
+            if (letters.isNotEmpty()) {
+                // Lemberg's base text sometimes shortens a final ות to ו׳, e.g. והאוצרו׳.
+                val abbreviatedPlural = letters.length >= 3 && letters.last() == 'ו' && i == end + 1 &&
+                    units[end] in PLURAL_APOSTROPHES
+                val preceding = units.getOrNull(start - 1)
+                words += Word(letters.toString(), start, end, abbreviatedPlural, preceding == "(" || preceding == "[")
+            }
         }
         return words
     }
@@ -194,11 +207,16 @@ internal object DibburMatcher {
      * or truncated token takes one word; an abbreviation takes one word per head group and
      * one for its tail.
      */
-    private fun consume(token: Token, words: List<Word>, from: Int, near: Boolean = false): List<Int> {
+    private fun consume(
+        token: Token, words: List<Word>, from: Int, near: Boolean = false, expandPlural: Boolean = false,
+    ): List<Int> {
         if (from >= words.size) return emptyList()
         val word = words[from].letters
         return when (token) {
-            is Token.Plain -> if (plainMatches(token.letters, word, near)) listOf(from + 1) else emptyList()
+            is Token.Plain -> {
+                val plural = expandPlural && words[from].abbreviatedPlural && token.letters == word + "ת"
+                if (plural || plainMatches(token.letters, word, near)) listOf(from + 1) else emptyList()
+            }
             is Token.Truncated -> if (word.startsWith(token.letters)) listOf(from + 1) else emptyList()
             // The base may print the same abbreviation (`אלפ"א`) as one word.
             is Token.Abbreviation ->
@@ -230,10 +248,10 @@ internal object DibburMatcher {
     }
 
     /** Last base word (exclusive) when all [tokens] match consecutively from [start], else null. */
-    private fun exactAt(tokens: List<Token>, words: List<Word>, start: Int): Int? {
+    private fun exactAt(tokens: List<Token>, words: List<Word>, start: Int, expandPlural: Boolean = false): Int? {
         fun go(t: Int, w: Int): Int? {
             if (t == tokens.size) return w
-            for (end in consume(tokens[t], words, w)) go(t + 1, end)?.let { return it }
+            for (end in consume(tokens[t], words, w, expandPlural = expandPlural)) go(t + 1, end)?.let { return it }
             return null
         }
         return go(0, start)
@@ -291,6 +309,101 @@ internal object DibburMatcher {
     }
 
     /**
+     * Positions at which a printed sign can precede the quotation. All spelling-equivalent
+     * occurrences remain candidates. Use a fuzzy match only when it is unique in the line.
+     */
+    fun possibleStarts(tokens: List<Token>, words: List<Word>): List<Match> {
+        val exact = words.indices.mapNotNull { start ->
+            val end = exactAt(tokens, words, start, expandPlural = true) ?: return@mapNotNull null
+            if (end <= start) null else Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
+        }
+        return exact.ifEmpty { listOfNotNull(uniqueTypo(tokens, words, 0, 0)) }
+    }
+
+    data class OrderedStarts(val matches: List<Match?>, val ambiguousCount: Int)
+
+    private class StartOption(val comment: Int, val match: Match) {
+        var prefix = 0
+        var suffix = 0
+    }
+
+    /**
+     * Use the starts shared by all maximum-length ordered placements. The print orders
+     * points by the first word, including when two quotes overlap (OC 47:13). A late false
+     * match must not rule out several subsequent comments with clear positions (OC 398:6).
+     */
+    fun orderedStarts(byComment: List<List<Match>>): OrderedStarts {
+        val pinned = byComment.indices.filter { byComment[it].singleOrNull()?.quality == Quality.PRINTED }
+        if (pinned.isEmpty()) return orderedInterval(byComment)
+        val printedWords = pinned.map { byComment[it].single().firstWord }
+        if (printedWords.zipWithNext().any { (left, right) -> left >= right }) {
+            // The print itself breaks the order. Its verified positions remain usable,
+            // but order cannot disambiguate the other quotations on this line.
+            val matches = byComment.map { it.singleOrNull()?.takeIf { match -> match.quality == Quality.PRINTED } }
+            return OrderedStarts(matches, byComment.indices.count { matches[it] == null && byComment[it].isNotEmpty() })
+        }
+        // Printed evidence takes precedence over an inferred order. Solve only between
+        // consecutive known points; neither an out-of-order nor a missing quote can move one.
+        val result = ArrayList<Match?>(byComment.size)
+        var ambiguous = 0
+        var first = 0
+        var lower = -1
+        for (end in pinned + byComment.size) {
+            val pin = byComment.getOrNull(end)?.single()
+            val upper = pin?.firstWord ?: Int.MAX_VALUE
+            val interval = byComment.subList(first, end).map { choices ->
+                choices.filter { it.firstWord > lower && it.firstWord < upper }
+            }
+            val solved = orderedInterval(interval)
+            result.addAll(solved.matches)
+            ambiguous += solved.ambiguousCount
+            if (pin != null) {
+                result.add(pin)
+                lower = pin.firstWord
+                first = end + 1
+            }
+        }
+        return OrderedStarts(result, ambiguous)
+    }
+
+    private fun orderedInterval(byComment: List<List<Match>>): OrderedStarts {
+        val options = buildList {
+            for ((index, matches) in byComment.withIndex()) {
+                // Descending starts for one comment: an increasing subsequence uses it at most once.
+                for (match in matches.asReversed()) add(StartOption(index, match))
+            }
+        }
+        val matches = MutableList<Match?>(byComment.size) { null }
+        if (options.isEmpty()) return OrderedStarts(matches, 0)
+
+        // Patience sorting gives the length of the longest increasing sequence ending at
+        // each option, in O(k log k). Reverse both axes for lengths starting at each option.
+        val tails = IntArray(byComment.size)
+        fun measure(reverse: Boolean): Int {
+            var length = 0
+            for (opt in if (reverse) options.asReversed() else options) {
+                val pos = if (reverse) -opt.match.firstWord else opt.match.firstWord
+                val result = tails.binarySearch(pos, 0, length)
+                val rank = if (result < 0) -result - 1 else result
+                tails[rank] = pos
+                if (rank == length) length++
+                if (reverse) opt.suffix = rank + 1 else opt.prefix = rank + 1
+            }
+            return length
+        }
+        val longest = measure(reverse = false)
+        measure(reverse = true)
+        val viable = options.filter { it.prefix + it.suffix - 1 == longest }
+        // Every longest sequence uses exactly one option at each rank. A sole option at
+        // its rank is therefore forced, even when other comments have multiple placements.
+        val choices = IntArray(longest + 1)
+        for (opt in viable) choices[opt.prefix]++
+        for (opt in viable) if (choices[opt.prefix] == 1) matches[opt.comment] = opt.match
+        val ambiguous = viable.mapTo(HashSet()) { it.comment }.count { matches[it] == null }
+        return OrderedStarts(matches, ambiguous)
+    }
+
+    /**
      * The first match from [fromWord] that ends at or after [minEnd]; a letter-for-letter match
      * further on beats a spelling variant (`אלא תחתון` is not the earlier `אלא התחתון`).
      * An otherwise literal first match with a short word's omitted conjunction is accepted
@@ -321,6 +434,10 @@ internal object DibburMatcher {
             }
         }
         if (variant != null) return variant
+        return uniqueTypo(tokens, words, fromWord, minEnd)
+    }
+
+    private fun uniqueTypo(tokens: List<Token>, words: List<Word>, fromWord: Int, minEnd: Int): Match? {
         if (tokens.size < 3) return null
         var typo: Match? = null
         for (start in fromWord until words.size) {
