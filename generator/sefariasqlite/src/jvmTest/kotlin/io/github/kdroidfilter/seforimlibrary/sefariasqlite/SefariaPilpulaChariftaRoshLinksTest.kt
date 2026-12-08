@@ -29,6 +29,10 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertEquals("תר" to "תנו רבנן", tannuRabanan.opening to tannuRabanan.baseGuard)
         // Sefaria sends this one to Rosh Sanhedrin 3:4:2; it quotes "קרי ביה שמע" of 1:11.
         assertEquals("Rosh on Sanhedrin 1:11:1", target("Pilpula Charifta on Sanhedrin 16:2"))
+        // Between two comments on Rosh Avodah Zarah 1:16, not Sefaria's 1:15:2.
+        for (segment in listOf(3, 4, 7, 8)) {
+            assertEquals("Rosh on Avodah Zarah 1:16:2", target("Pilpula Charifta on Avodah Zarah 15:$segment"))
+        }
         // The Makkot control link Sefaria already gets right stays Sefaria's.
         assertFalse("Pilpula Charifta on Makkot 1:1" in byCommentary)
     }
@@ -70,6 +74,8 @@ class SefariaPilpulaChariftaRoshLinksTest {
         assertTrue(drop("Pilpula Charifta on Bava Metzia 2:1", "Rosh on Bava Metzia 1:2:1"))
         assertTrue(drop("Pilpula Charifta on Bava Metzia 11:1", "Rosh on Bava Metzia 1:11:1"))
         assertTrue(drop("Pilpula Charifta on Sanhedrin 16:2", "Rosh on Sanhedrin 3:4:2"))
+        // Unproven, and Sefaria's Rosh halakha lies outside the range of its proven neighbours.
+        assertTrue(drop("Pilpula Charifta on Bava Batra 108:1", "Rosh on Bava Batra 3:29:1"))
         assertFalse(drop("Pilpula Charifta on Makkot 1:1", "Rosh on Makkot 1:1:2"))
         // Links to other books and to another tractate's Rosh are Sefaria's.
         assertFalse(drop("Pilpula Charifta on Bava Metzia 1:5", "Bava Metzia 2a:1"))
