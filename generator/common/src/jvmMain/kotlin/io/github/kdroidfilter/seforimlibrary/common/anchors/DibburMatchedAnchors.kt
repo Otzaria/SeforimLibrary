@@ -1,9 +1,11 @@
 package io.github.kdroidfilter.seforimlibrary.common.anchors
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.core.models.SuppressionReason
 import io.github.kdroidfilter.seforimlibrary.common.db.LineContentShape
 import io.github.kdroidfilter.seforimlibrary.common.dh.DhExtractor
 import java.sql.Connection
+import java.util.TreeMap
 
 /**
  * A commentary whose print sets a letter in the base text after each comment's dibbur, and
@@ -12,9 +14,8 @@ import java.sql.Connection
  *
  * With [sign], the print instead sets that sign before the dibbur. With [commentsPerSeif], the
  * refs number the comments within each seif (`ביאור הלכה, א, א, ב`: siman 1, seif 1, second comment).
- * With [searchChapter], a dibbur missing from its linked base line is also searched in the other
- * lines of the base chapter, and the link moves to the line where it is found ([placeInChapter]).
- * Anchors out of number order in their chapter are searched again the same way.
+ * With [searchChapter], locate the quotation among the paragraphs of the numbered mitzvah
+ * ([matchChapters]). A source link may name only the mitzvah, represented by its first paragraph.
  */
 internal data class DibburAnchorRule(
     val commentaryTitleGlob: String,
@@ -70,7 +71,7 @@ data class DibburAnchorReport(
     val printed: Int = 0,
     /** Of the written anchors: found in another line of the base chapter, their link moved there. */
     val relinked: Int = 0,
-    /** Of the written anchors (searchChapter only): the opening of a long dibbur the base words otherwise further on. */
+    /** Of the written anchors (searchChapter only): a unique opening of a dibbur whose continuation differs. */
     val partial: Int = 0,
 ) {
     val written: Int get() = exact + fuzzy + printed + partial
@@ -126,6 +127,9 @@ private data class Candidate(
     val label: CommentLabel.Letter,
     val tokens: List<DibburMatcher.Token>,
     val printedStart: PrintedBiurHalachaStart?,
+    val baseBookId: Long,
+    val fixedLine: Boolean,
+    val sectionOnly: Boolean,
 ) {
     val number = hebrewNumber(label.value)
 
@@ -145,7 +149,7 @@ private data class Found(
     val match: DibburMatcher.Match,
     /** The printed sign's visible offset, before or after the quotation according to its rule. */
     val point: Int,
-    /** The base line the link named before [placeInChapter] moved it. */
+    /** The base line the link named before chapter matching. */
     val originalBaseLineId: Long = candidate.baseLineId,
 ) {
     /** Text order within a base chapter. */
@@ -189,11 +193,23 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     // A second link between the same two lines takes the first one's anchor.
     val duplicates = HashMap<Pair<Long, Long>, MutableList<Candidate>>()
 
+    // Other anchor rules never move links and need no range/coverage lookups.
+    val fixedLine = if (rule.searchChapter) """
+        EXISTS (SELECT 1 FROM link_range r WHERE r.linkId = l.id AND r.side = 0)
+        OR EXISTS (SELECT 1 FROM link_coverage v WHERE v.linkId = l.id AND v.side = 0)
+    """.trimIndent() else "0"
+
+    val sectionOnly = if (rule.searchChapter) """
+        EXISTS (SELECT 1 FROM link_suppressed_side s WHERE s.linkId = l.id AND s.side = 0
+                AND (s.reasonMask & ${SuppressionReason.ANCHOR_NOT_SEGMENT}) != 0)
+    """.trimIndent() else "0"
+
     // Start with the matching books, then visit their indexed links, even before ANALYZE.
     conn.prepareStatement(
         """
         SELECT l.id, l.sourceLineId, l.targetLineId, cl.heRef, cl.content, l.targetBookId,
-               EXISTS (SELECT 1 FROM link_anchor x WHERE x.linkId = l.id AND x.side = 0)
+               EXISTS (SELECT 1 FROM link_anchor x WHERE x.linkId = l.id AND x.side = 0),
+               l.sourceBookId, $fixedLine, $sectionOnly
         FROM book cb
         CROSS JOIN link l INDEXED BY idx_link_target_book ON l.targetBookId = cb.id
         JOIN book bb ON bb.id = l.sourceBookId
@@ -230,7 +246,10 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                     continue
                 }
                 val printed = if (perSeif) PrintedBiurHalachaStart.get(rs.getString(4), dh?.display) else null
-                val c = Candidate(rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(6), label, tokens, printed)
+                val c = Candidate(
+                    rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(6), label, tokens, printed,
+                    rs.getLong(8), rs.getInt(9) != 0, rs.getInt(10) != 0,
+                )
                 val line = byBaseLine.getOrPut(c.baseLineId) { ArrayList() }
                 if (line.any { it.commentaryLineId == c.commentaryLineId }) {
                     duplicates.getOrPut(c.commentaryLineId to c.baseLineId) { ArrayList() } += c
@@ -251,6 +270,84 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         }
     }
 
+    val matches = if (rule.searchChapter) {
+        matchChapters(conn, byBaseLine.values.flatten(), duplicates)
+    } else {
+        matchLinkedLines(conn, byBaseLine, rule.sign != null)
+    }
+    val accepted = matches.found.toMutableList()
+    var notFound = matches.notFound
+    val placed = accepted.associateBy { it.candidate.commentaryLineId to it.originalBaseLineId }
+    for ((key, extra) in duplicates) {
+        val f = placed[key]
+        if (f == null) {
+            notFound += extra.size
+        } else {
+            extra.forEach { accepted += f.copy(candidate = it.copy(baseLineId = f.candidate.baseLineId), originalBaseLineId = it.baseLineId) }
+        }
+    }
+    val moved = accepted.filter { it.candidate.baseLineId != it.originalBaseLineId }
+
+    val autoCommit = conn.autoCommit
+    conn.autoCommit = false
+    try {
+        if (moved.isNotEmpty()) conn.prepareStatement("UPDATE link SET sourceLineId = ? WHERE id = ?").use { ps ->
+            for (f in moved) {
+                ps.setLong(1, f.candidate.baseLineId)
+                ps.setLong(2, f.candidate.linkId)
+                ps.addBatch()
+            }
+            ps.executeBatch()
+        }
+        conn.prepareStatement(
+            "INSERT OR IGNORE INTO link_anchor(linkId, side, charStart, charEnd, label) VALUES (?, 0, ?, NULL, ?)",
+        ).use { ps ->
+            var pending = 0
+            for (f in accepted) {
+                ps.setLong(1, f.candidate.linkId)
+                ps.setInt(2, f.point)
+                ps.setString(3, rule.sign ?: f.candidate.label.value)
+                ps.addBatch()
+                if (++pending >= batchSize) {
+                    ps.executeBatch()
+                    pending = 0
+                }
+            }
+            if (pending > 0) ps.executeBatch()
+        }
+        if (rule.searchChapter) exposeMatchedBasePoints(conn, accepted.map { it.candidate.linkId })
+        conn.commit()
+    } catch (failure: Throwable) {
+        runCatching { conn.rollback() }.exceptionOrNull()?.let(failure::addSuppressed)
+        throw failure
+    } finally {
+        conn.autoCommit = autoCommit
+    }
+
+    return DibburAnchorReport(
+        candidates = candidates,
+        exact = accepted.count { it.match.quality == DibburMatcher.Quality.EXACT },
+        fuzzy = accepted.count { it.match.quality == DibburMatcher.Quality.FUZZY },
+        partial = accepted.count { it.match.quality == DibburMatcher.Quality.PARTIAL },
+        printed = accepted.count { it.match.quality == DibburMatcher.Quality.PRINTED },
+        laterSegments = later,
+        noDibbur = noDibbur,
+        noLabel = noLabel,
+        notFound = notFound,
+        ambiguous = matches.ambiguous,
+        alreadyAnchored = already,
+        resolvedByOrder = matches.resolvedByOrder,
+        relinked = moved.size,
+    )
+}
+
+private data class Placements(
+    val found: List<Found>, val notFound: Int, val ambiguous: Int, val resolvedByOrder: Int = 0,
+)
+
+private fun matchLinkedLines(
+    conn: Connection, byBaseLine: Map<Long, List<Candidate>>, beforeDibbur: Boolean,
+): Placements {
     data class BaseLine(val words: List<DibburMatcher.Word>, val index: Int, val heRef: String?)
     val baseLines = HashMap<Long, BaseLine>()
     conn.prepareStatement("SELECT content, lineIndex, heRef FROM line WHERE id = ?").use { ps ->
@@ -267,13 +364,11 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     // the wrong line cannot push the in-order search past that line's own comments.
     val linesPerComment = byBaseLine.values.flatten().groupBy { it.commentaryLineId }
         .mapValues { (_, v) -> v.mapTo(HashSet()) { it.baseLineId }.size }
-    val beforeDibbur = rule.sign != null
     fun found(c: Candidate, lineIndex: Int, words: List<DibburMatcher.Word>, match: DibburMatcher.Match): Found {
         val point = if (beforeDibbur) c.markerOffset(words[match.firstWord]) else match.visEnd
         return Found(c, lineIndex, match, point)
     }
     val accepted = ArrayList<Found>()
-    val missing = ArrayList<Candidate>()
     var notFound = 0
     var ambiguousStarts = 0
     for ((baseLineId, list) in byBaseLine) {
@@ -288,7 +383,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
             DibburMatcher.matchInOrder(words, single.map { it.tokens }).also { matches -> notFound += matches.count { it == null } }
         }
         single.zip(matches).forEach { (c, m) ->
-            if (m != null) accepted += found(c, lineIndex, words, m) else missing += c
+            if (m != null) accepted += found(c, lineIndex, words, m)
         }
     }
 
@@ -326,76 +421,9 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     }
     val resolved = resolveByOrder(ambiguous, accepted)
     accepted += resolved
-    if (rule.searchChapter) {
-        // A comment linked to several lines keeps its links: moving one would stack it on another.
-        val disordered = outOfOrder(accepted).filter { linesPerComment.getValue(it.candidate.commentaryLineId) == 1 }
-        accepted.removeAll(disordered)
-        notFound += disordered.size
-        // A disordered dibbur is in the base as quoted, so its opening alone is no evidence.
-        val inChapter = placeInChapter(conn, missing + disordered.map { it.candidate }, accepted, disordered.mapTo(HashSet()) { it.candidate.linkId })
-        accepted += inChapter
-        notFound -= inChapter.size
-    }
-    val placed = accepted.associateBy { it.candidate.commentaryLineId to it.originalBaseLineId }
-    for ((key, extra) in duplicates) {
-        val f = placed[key]
-        if (f == null) {
-            notFound += extra.size
-        } else {
-            extra.forEach { accepted += f.copy(candidate = it.copy(baseLineId = f.candidate.baseLineId), originalBaseLineId = it.baseLineId) }
-        }
-    }
-    val moved = accepted.filter { it.candidate.baseLineId != it.originalBaseLineId }
-
-    val autoCommit = conn.autoCommit
-    conn.autoCommit = false
-    try {
-        conn.prepareStatement("UPDATE link SET sourceLineId = ? WHERE id = ?").use { ps ->
-            for (f in moved) {
-                ps.setLong(1, f.candidate.baseLineId)
-                ps.setLong(2, f.candidate.linkId)
-                ps.addBatch()
-            }
-            ps.executeBatch()
-        }
-        conn.prepareStatement(
-            "INSERT OR IGNORE INTO link_anchor(linkId, side, charStart, charEnd, label) VALUES (?, 0, ?, NULL, ?)",
-        ).use { ps ->
-            var pending = 0
-            for (f in accepted) {
-                ps.setLong(1, f.candidate.linkId)
-                ps.setInt(2, f.point)
-                ps.setString(3, rule.sign ?: f.candidate.label.value)
-                ps.addBatch()
-                if (++pending >= batchSize) {
-                    ps.executeBatch()
-                    pending = 0
-                }
-            }
-            if (pending > 0) ps.executeBatch()
-        }
-        conn.commit()
-    } catch (failure: Throwable) {
-        runCatching { conn.rollback() }.exceptionOrNull()?.let(failure::addSuppressed)
-        throw failure
-    } finally {
-        conn.autoCommit = autoCommit
-    }
-
-    return DibburAnchorReport(
-        candidates = candidates,
-        exact = accepted.count { it.match.quality == DibburMatcher.Quality.EXACT },
-        fuzzy = accepted.count { it.match.quality == DibburMatcher.Quality.FUZZY },
-        partial = accepted.count { it.match.quality == DibburMatcher.Quality.PARTIAL },
-        printed = accepted.count { it.match.quality == DibburMatcher.Quality.PRINTED },
-        laterSegments = later,
-        noDibbur = noDibbur,
-        noLabel = noLabel,
-        notFound = notFound,
-        ambiguous = ambiguousStarts + ambiguous.sumOf { group -> group.distinctBy { it.candidate.linkId }.size } - resolved.size,
-        alreadyAnchored = already,
-        resolvedByOrder = resolved.size,
-        relinked = moved.size,
+    return Placements(
+        accepted, notFound, ambiguousStarts + ambiguous.sumOf { group -> group.distinctBy { it.candidate.linkId }.size } - resolved.size,
+        resolved.size,
     )
 }
 
@@ -430,124 +458,183 @@ private fun resolveByOrder(ambiguous: List<List<Found>>, accepted: List<Found>):
     return resolved
 }
 
+private class ChapterLine(val id: Long, val index: Int, content: String) {
+    val words by lazy(LazyThreadSafetyMode.NONE) { DibburMatcher.words(content) }
+}
+
+private data class Choices(val number: Int, val hits: List<Found>)
+
 /**
- * Places [missing] in their base line's chapter (heRef without its last part), only where the dibbur
- * occurs once between the anchored comments numbered below and above it, or failing that anywhere,
- * by its opening ([longestOpening]). Links with a base-side
- * range or coverage stay, since moving their line would leave those behind.
+ * A first-paragraph link can represent a whole mitzvah. Use the commentary's number and verify it
+ * against the linked base ref before searching. Even a hit on the linked line must be unambiguous
+ * in its chapter. Range/coverage links and comments linked to several paragraphs may be anchored
+ * in an existing linked paragraph only. If any duplicate has a range, their group stays together.
  */
-private fun placeInChapter(
-    conn: Connection, missing: List<Candidate>, accepted: List<Found>, disordered: Set<Long> = emptySet(),
-): List<Found> {
-    if (missing.isEmpty()) return emptyList()
-    val movable = HashSet<Long>()
-    val baseOf = HashMap<Long, Pair<Long, String>>()
-    conn.prepareStatement(
-        """
-        SELECT b.bookId, b.heRef,
-               NOT EXISTS (SELECT 1 FROM link_range r WHERE r.linkId = ? AND r.side = 0)
-               AND NOT EXISTS (SELECT 1 FROM link_coverage v WHERE v.linkId = ? AND v.side = 0)
-        FROM line b WHERE b.id = ?
-        """.trimIndent(),
-    ).use { ps ->
-        for (c in missing) {
-            ps.setLong(1, c.linkId)
-            ps.setLong(2, c.linkId)
-            ps.setLong(3, c.baseLineId)
-            ps.executeQuery().use { rs ->
-                if (rs.next() && rs.getString(2) != null) {
-                    baseOf[c.baseLineId] = rs.getLong(1) to rs.getString(2)
-                    if (rs.getInt(3) != 0) movable += c.linkId
-                }
-            }
-        }
+private fun matchChapters(
+    conn: Connection, candidates: List<Candidate>, duplicates: Map<Pair<Long, Long>, List<Candidate>>,
+): Placements {
+    if (candidates.isEmpty()) return Placements(emptyList(), 0, 0)
+    val primary = candidates.map { c ->
+        val copies = duplicates[c.commentaryLineId to c.baseLineId].orEmpty()
+        if (copies.isEmpty()) c else c.copy(
+            fixedLine = c.fixedLine || copies.any { it.fixedLine },
+            sectionOnly = c.sectionOnly && copies.all { it.sectionOnly },
+        )
     }
-    val chapters = HashMap<Pair<Long, String>, List<ChapterLine>>()
+    val multi = primary.groupingBy { it.commentaryLineId }.eachCount()
+    val result = ArrayList<Found>()
+    var ambiguous = 0
     conn.prepareStatement("SELECT id, lineIndex, heRef, content FROM line WHERE bookId = ? ORDER BY lineIndex").use { ps ->
-        for (bookId in baseOf.values.mapTo(HashSet()) { it.first }) {
+        for ((bookId, book) in primary.groupBy { it.baseBookId }) {
+            val chapters = HashMap<String, MutableList<ChapterLine>>()
+            val chapterByLine = HashMap<Long, String>()
+            val needed = book.mapTo(HashSet()) { it.label.chapter }
             ps.setLong(1, bookId)
             ps.executeQuery().use { rs ->
-                val lines = ArrayList<Pair<String, ChapterLine>>()
                 while (rs.next()) {
-                    val ref = rs.getString(3) ?: continue
-                    lines += chapterOf(ref) to ChapterLine(rs.getLong(1), rs.getInt(2), rs.getString(4) ?: "")
+                    val parts = rs.getString(3)?.split(',') ?: continue
+                    if (parts.size != 3) continue
+                    val chapter = parts[1].trim()
+                    if (chapter !in needed || !HEBREW_NUMBER.matches(chapter) || !HEBREW_NUMBER.matches(parts[2].trim())) continue
+                    val line = ChapterLine(rs.getLong(1), rs.getInt(2), rs.getString(4).orEmpty())
+                    chapters.getOrPut(chapter) { ArrayList() } += line
+                    chapterByLine[line.id] = chapter
                 }
-                lines.groupBy({ it.first }, { it.second }).forEach { (chapter, list) -> chapters[bookId to chapter] = list }
+            }
+            val valid = book.filter { chapterByLine[it.baseLineId] == it.label.chapter }
+            for ((chapter, related) in valid.groupBy { it.label.chapter }) {
+                // Release the tokenized paragraphs as soon as this mitzvah is complete.
+                val lines = chapters.remove(chapter) ?: continue
+                for (comments in related.groupBy { it.commentaryBookId }.values) {
+                    val placed = matchChapter(lines, comments, multi)
+                    ambiguous += placed.ambiguous
+                    result += placed.found
+                }
             }
         }
     }
+    return Placements(result, candidates.size - result.size - ambiguous, ambiguous)
+}
 
-    val placed = accepted.toMutableList()
-    val result = ArrayList<Found>()
-    fun place(f: Found) {
-        placed += f
-        result += f
-    }
-    fun bounds(c: Candidate): LongRange {
-        val neighbours = placed.filter { it.candidate.sameChapter(c) && it.candidate.number != c.number }
-        val after = neighbours.filter { it.candidate.number < c.number }.maxOfOrNull { it.position } ?: -1L
-        val before = neighbours.filter { it.candidate.number > c.number }.minOfOrNull { it.position } ?: Long.MAX_VALUE
-        return after + 1 until before
-    }
-    // Openings come second, so a long dibbur's opening cannot take a later comment's full dibbur.
-    val byOpening = ArrayList<Pair<Candidate, List<ChapterLine>>>()
-    for (c in missing.filter { it.linkId in movable }.sortedBy { it.number }) {
-        val (bookId, ref) = baseOf[c.baseLineId] ?: continue
-        val lines = chapters[bookId to chapterOf(ref)] ?: continue
-        val range = bounds(c)
-        val exactAll = chapterHits(c, c.tokens, lines, fuzzy = false)
-        val exact = exactAll.filter { it.position in range }
-        val typos = if (exact.isEmpty() && c.tokens.size >= 3) chapterHits(c, c.tokens, lines, fuzzy = true) else emptyList()
-        val found = (if (exact.isEmpty()) typos.filter { it.position in range } else exact).singleOrNull()
+private fun matchChapter(
+    lines: List<ChapterLine>, comments: List<Candidate>, linksPerComment: Map<Long, Int>,
+): Placements {
+    var ambiguous = 0
+    val local = ArrayList<Choices>()
+    val declared = ArrayList<Pair<Choices, Choices>>()
+    val exact = ArrayList<Choices>()
+    val fuzzy = ArrayList<Choices>()
+    val openings = ArrayList<Choices>()
+    for ((number, group) in comments.groupBy { it.number }) {
+        val c = group.first()
+        // Distinct target lines claiming the same section cannot disambiguate each other.
+        if (group.any { it.commentaryLineId != c.commentaryLineId }) {
+            ambiguous += group.size
+            continue
+        }
+        val byLine = group.associateBy { it.baseLineId }
+        val mayMove = linksPerComment.getValue(c.commentaryLineId) == 1 && !c.fixedLine
+        val evidence = quotationEvidence(c, byLine, lines)
+        fun allowed(hits: List<Found>) = if (mayMove) hits else hits.filter { it.candidate.baseLineId in byLine }
         when {
-            found != null -> place(found)
-            exactAll.isEmpty() && typos.isEmpty() && c.linkId !in disordered -> byOpening += c to lines
-        }
-    }
-    for ((c, lines) in byOpening) longestOpening(c, lines, bounds(c))?.let(::place)
-    return result
-}
-
-private fun chapterHits(c: Candidate, tokens: List<DibburMatcher.Token>, lines: List<ChapterLine>, fuzzy: Boolean) =
-    lines.flatMap { line ->
-        DibburMatcher.findAll(tokens, line.words, fuzzy).map { m ->
-            Found(c.copy(baseLineId = line.id), line.lineIndex, m, m.visEnd, c.baseLineId)
-        }
-    }
-
-/**
- * A long dibbur the base words differently further on (`שלא להותיר דבר מבשר חגיגת י"ד` for
- * `…חגיגת ארבעה עשר`): its longest opening of three tokens or more, found once in the whole chapter
- * and within [range]. The anchor then follows that opening.
- */
-private fun longestOpening(c: Candidate, lines: List<ChapterLine>, range: LongRange): Found? {
-    for (size in c.tokens.size - 1 downTo OPENING_MIN_TOKENS) {
-        val hits = chapterHits(c, c.tokens.subList(0, size), lines, fuzzy = false)
-        if (hits.isEmpty()) continue
-        val hit = hits.singleOrNull()?.takeIf { it.position in range } ?: return null
-        return hit.copy(match = hit.match.copy(quality = DibburMatcher.Quality.PARTIAL))
-    }
-    return null
-}
-
-private const val OPENING_MIN_TOKENS = 3
-
-/** Anchors that stand before a lower-numbered comment of their chapter, or after a higher one. */
-private fun outOfOrder(accepted: List<Found>): Set<Found> {
-    val bad = HashSet<Found>()
-    for (chapter in accepted.groupBy { it.candidate.commentaryBookId to it.candidate.label.chapter }.values) {
-        for (a in chapter) for (b in chapter) {
-            if (a.candidate.number < b.candidate.number && a.position > b.position) {
-                bad += a
-                bad += b
+            evidence.full.isNotEmpty() -> {
+                val hits = allowed(evidence.full)
+                // An explicitly cited paragraph is independent evidence; the first paragraph
+                // standing in for a whole mitzvah is not. Repetition *in* an explicit paragraph
+                // still needs neighbouring anchors to distinguish the positions.
+                val explicit = hits.filter { hit -> byLine[hit.candidate.baseLineId]?.sectionOnly == false }
+                if (hits.size == 1 && evidence.full.size == 1 && hits.single().candidate.baseLineId in byLine) {
+                    local += Choices(number, hits)
+                } else if (explicit.isNotEmpty()) {
+                    declared += Choices(number, explicit) to Choices(number, hits)
+                } else {
+                    exact += Choices(number, hits)
+                }
             }
+            evidence.near.isNotEmpty() -> fuzzy += Choices(number, allowed(evidence.near))
+            evidence.prefix.size == 1 -> openings += Choices(number, allowed(evidence.prefix))
+            evidence.prefix.isNotEmpty() -> ambiguous++
         }
     }
-    return bad
+    val pinned = TreeMap<Int, Found>()
+    // Stronger evidence bounds each later pass. Contradictory proposals are never
+    // accepted on the strength of SQL iteration order or the section's number alone.
+    ambiguous += placeUnique(local, pinned)
+    val consistent = ArrayList<Choices>()
+    for ((paragraph, chapter) in declared) {
+        if (withinBounds(paragraph, pinned).isEmpty()) exact += chapter else consistent += paragraph
+    }
+    for (tier in listOf(consistent, exact, fuzzy, openings)) ambiguous += placeUnique(tier, pinned)
+    return Placements(pinned.values.toList(), comments.size - pinned.size - ambiguous, ambiguous)
 }
 
-private class ChapterLine(val id: Long, val lineIndex: Int, content: String) {
-    val words by lazy { DibburMatcher.words(content) }
+private data class Evidence(val full: List<Found>, val near: List<Found>, val prefix: List<Found>)
+
+/** The best whole-quote evidence is chosen across the entire chapter, before applying bounds. */
+private fun quotationEvidence(c: Candidate, byLine: Map<Long, Candidate>, lines: List<ChapterLine>): Evidence {
+    val full = ArrayList<Found>()
+    val near = ArrayList<Found>()
+    val prefix = ArrayList<Found>()
+    var longest = 0
+    fun located(line: ChapterLine, m: DibburMatcher.Match): Found {
+        val original = byLine[line.id] ?: c
+        return Found(original.copy(baseLineId = line.id), line.index, m, m.visEnd, original.baseLineId)
+    }
+    for (line in lines) {
+        val evidence = DibburMatcher.chapterMatches(c.tokens, line.words)
+        full += evidence.exact.map { located(line, it) }
+        if (evidence.openingLength > longest) {
+            prefix.clear()
+            longest = evidence.openingLength
+        }
+        if (evidence.openingLength == longest) prefix += evidence.openings.map { located(line, it) }
+    }
+    if (full.isEmpty() && c.tokens.size >= 3) {
+        for (line in lines) {
+            near += DibburMatcher.chapterTypos(c.tokens, line.words).map { located(line, it) }
+        }
+    }
+    return Evidence(full, near, prefix)
 }
 
-private fun chapterOf(heRef: String) = heRef.substringBeforeLast(',').trim()
+private fun withinBounds(choice: Choices, pinned: TreeMap<Int, Found>): List<Found> {
+    val lower = pinned.lowerEntry(choice.number)?.value?.position ?: -1L
+    val upper = pinned.higherEntry(choice.number)?.value?.position ?: Long.MAX_VALUE
+    return choice.hits.filter { it.position > lower && it.position < upper }
+}
+
+/** Place only unique endpoints between strict neighbours. Retry ties after new neighbours are known. */
+private fun placeUnique(choices: List<Choices>, pinned: TreeMap<Int, Found>): Int {
+    var pending = choices.filter { it.hits.isNotEmpty() }
+    var conflicts = 0
+    while (pending.isNotEmpty()) {
+        val proposed = ArrayList<Pair<Int, Found>>()
+        val ties = ArrayList<Choices>()
+        for (choice in pending) {
+            val fits = withinBounds(choice, pinned)
+            if (fits.size == 1) proposed += choice.number to fits.single()
+            else if (fits.size > 1) ties += Choices(choice.number, fits)
+        }
+        val ordered = proposed.sortedBy { it.first }
+        // Both sides of an inversion are suspect. Prefix maxima and suffix minima mark them in O(n).
+        val bad = BooleanArray(ordered.size)
+        var max = -1L
+        for (i in ordered.indices) {
+            val pos = ordered[i].second.position
+            if (pos <= max) bad[i] = true
+            max = maxOf(max, pos)
+        }
+        var min = Long.MAX_VALUE
+        for (i in ordered.indices.reversed()) {
+            val pos = ordered[i].second.position
+            if (pos >= min) bad[i] = true
+            min = minOf(min, pos)
+        }
+        for ((i, placement) in ordered.withIndex()) {
+            if (bad[i]) conflicts++ else pinned[placement.first] = placement.second
+        }
+        if (bad.all { it }) return conflicts + ties.size
+        pending = ties
+    }
+    return conflicts
+}

@@ -19,6 +19,29 @@ class DibburMatchedAnchorsTest {
 
     private val logger = Logger.withTag("DibburMatchedAnchorsTest")
 
+    @Test
+    fun `a verified base point becomes visible only when its sole suppression was a coarse base ref`() {
+        val db = chinuch(
+            baseLines = listOf("דיני המצוה ענין הקרבן וענין המומין פרטי ההלכה"),
+            comments = listOf("דיני המצוה", "ענין הקרבן", "וענין המומין", "פרטי ההלכה", "מילים אחרות")
+                .mapIndexed { index, dh -> "מנחת חינוך, יח, ${"אבגדה"[index]}, א" to "<b>$dh.</b> הפירוש" },
+            links = (0..4).map { Triple(it + 1L, 0, it) },
+        )
+        connect(db).use { conn ->
+            conn.createStatement().use { st ->
+                st.execute("INSERT INTO link_suppressed_side VALUES (1,0,1),(1,1,1),(2,0,3),(3,0,1),(4,0,1),(5,0,1)")
+                st.execute("INSERT INTO link_range VALUES (3,0,10,0)")
+                st.execute("INSERT INTO link_coverage VALUES (10,4,0)")
+            }
+            val report = buildDibburMatchedAnchors(conn, logger)
+            assertEquals(4, report.written)
+        }
+        assertEquals(
+            listOf(listOf(1,1,1), listOf(2,0,3), listOf(3,0,1), listOf(4,0,1), listOf(5,0,1)),
+            query(db, "SELECT linkId, side, reasonMask FROM link_suppressed_side ORDER BY linkId, side"),
+        )
+    }
+
     private val berakhot =
         "(א) מֵאֵימָתַי קוֹרִין אֶת שְׁמַע בְּעַרְבִית. מִשָּׁעָה שֶׁהַכֹּהֲנִים נִכְנָסִים לֶאֱכֹל בִּתְרוּמָתָן, " +
             "עַד סוֹף הָאַשְׁמוּרָה הָרִאשׁוֹנָה, דִּבְרֵי רַבִּי אֱלִיעֶזֶר. וַחֲכָמִים אוֹמְרִים, עַד חֲצוֹת."
@@ -588,19 +611,20 @@ class DibburMatchedAnchorsTest {
 
     @Test
     fun `a Minchat Chinuch dibbur in another paragraph of the mitzvah moves its link there`() {
-        // Sefaria links Minchat Chinuch 18:2 to the mitzvah's first paragraph; its dibbur is in the third.
-        val third = "וְעִנְיַן הַמּוּמִין הַפּוֹסְלִין בּוֹ, וְאֵיזֶה מוּם קָבוּעַ"
+        // Sefaria links Minchat Chinuch 18:7 to the mitzvah's first paragraph; its dibbur is in the third.
+        val first = "קֹדֶשׁ לַשֵּׁם, שֶׁנֶּאֱמַר (שמות יג ב) קַדֶּשׁ לִי כָל בְּכוֹר"
+        val third = "וְעִנְיַן הַמּוּמִין הַפּוֹסְלִין בּוֹ, וְאֵי זֶה מוּם קָבוּעַ"
         val db = chinuch(
             baseLines = listOf(
-                "מִצְוַת קְדֻשַּׁת בְּכוֹר – לְהַקְדִּישׁ כָּל בְּכוֹר זָכָר",
+                first,
                 "מִשָּׁרְשֵׁי הַמִּצְוָה",
                 third,
                 "וְעִנְיַן הַמּוּמִין שֶׁבַּמִּצְוָה הַבָּאָה",
             ),
             comments = listOf(
-                "מנחת חינוך,  יח, א, א" to "<b>להקדיש כל בכור. </b>פירוש",
-                "מנחת חינוך,  יח, ב, א" to "<b>וענין המומין וכו'. </b>פירוש",
-                "מנחת חינוך,  יח, ב, ב" to "<b>והנה </b>המשך",
+                "מנחת חינוך,  יח, א, א" to "<b>שנאמר וכו'. </b>פירוש",
+                "מנחת חינוך,  יח, ז, א" to "<b>וענין המומין וכו' ואיזה מום קבוע וכו'. </b>פירוש",
+                "מנחת חינוך,  יח, ז, ב" to "<b>והנה </b>המשך",
             ),
             links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1)),
         )
@@ -612,8 +636,8 @@ class DibburMatchedAnchorsTest {
         assertEquals(0, report.notFound)
         assertEquals(listOf(listOf<Any?>(1, 10), listOf<Any?>(2, 12)), sourceLines(db))
         val anchors = listOf(
-            listOf<Any?>(1, after("מִצְוַת קְדֻשַּׁת בְּכוֹר – לְהַקְדִּישׁ כָּל בְּכוֹר זָכָר", "לְהַקְדִּישׁ כָּל בְּכוֹר"), "א"),
-            listOf<Any?>(2, after(third, "הַמּוּמִין"), "ב"),
+            listOf<Any?>(1, after(first, "שֶׁנֶּאֱמַר"), "א"),
+            listOf<Any?>(2, after(third, "הַמּוּמִין"), "ז"),
         )
         assertEquals(anchors, query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"))
 
@@ -625,8 +649,8 @@ class DibburMatchedAnchorsTest {
 
     @Test
     fun `a spelling variant out of seif order is searched again in the mitzvah`() {
-        // Minchat Chinuch 26:2–4: שאסרו also matches the defective שאסר of the first paragraph,
-        // which stands before seif ב's anchor; the dibbur itself follows it in the second.
+        // Synthetic collision: שאסרו also matches שאסר. In v42 the real quote belongs to
+        // Minchat Chinuch 26:2 and is already linked to paragraph 2.
         val second = "מִדִּינֵי הַמִּצְוָה. וְכֵן מַה שֶּׁאָסְרוּ חֲכָמִים"
         val db = chinuch(
             baseLines = listOf("וְכֵן מַה שֶּׁאָסַר לַעֲשׂוֹת", second),
@@ -659,7 +683,7 @@ class DibburMatchedAnchorsTest {
         val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
 
         assertEquals(0, report.written)
-        assertEquals(1, report.notFound)
+        assertEquals(1, report.ambiguous)
         assertEquals(listOf(listOf<Any?>(1, 10)), sourceLines(db))
         assertEquals(emptyList(), query(db, "SELECT linkId FROM link_anchor"))
     }
@@ -784,6 +808,101 @@ class DibburMatchedAnchorsTest {
         assertEquals(1, report.written)
         assertEquals(0, report.partial)
         assertEquals(listOf(listOf<Any?>(1)), query(db, "SELECT linkId FROM link_anchor"))
+    }
+
+    @Test
+    fun `a repeated quote on the linked paragraph is ambiguous even before the first neighbour`() {
+        for (lines in listOf(listOf("והעובר לוקה והעובר לוקה"), listOf("והעובר לוקה", "והעובר לוקה"))) {
+            val db = chinuch(lines, listOf("מנחת חינוך, יח, א, א" to "<b>והעובר לוקה.</b>פירוש"), listOf(Triple(1L, 0, 0)))
+            connect(db).use { conn ->
+                conn.createStatement().use { it.execute("INSERT INTO link_suppressed_side VALUES (1, 0, 1)") }
+            }
+            val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+            assertEquals(0, report.written)
+            assertEquals(1, report.ambiguous)
+        }
+    }
+
+    @Test
+    fun `a segment-level reference distinguishes paragraphs but not repeated words within a paragraph`() {
+        for (repeated in listOf(false, true)) {
+            val phrase = "והעובר לוקה"
+            val db = chinuch(
+                listOf(if (repeated) "$phrase ושוב $phrase" else phrase, phrase),
+                listOf("מנחת חינוך, יח, א, א" to "<b>$phrase.</b>פירוש"),
+                listOf(Triple(1L, 0, 0)),
+            )
+            val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+            assertEquals(if (repeated) 0 else 1, report.written)
+            assertEquals(if (repeated) 1 else 0, report.ambiguous)
+            assertEquals(0, report.relinked)
+        }
+    }
+
+    @Test
+    fun `a full quote anywhere takes priority over a typo in the linked paragraph`() {
+        val db = chinuch(
+            listOf("לא יעשה כמשפטם", "לא יעשה כמשפטכם"),
+            listOf("מנחת חינוך, יח, א, א" to "<b>לא יעשה כמשפטכם.</b>פירוש"),
+            listOf(Triple(1L, 0, 0)),
+        )
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(1, report.exact)
+        assertEquals(0, report.fuzzy)
+        assertEquals(listOf(listOf<Any?>(1, 11)), sourceLines(db))
+    }
+
+    @Test
+    fun `an exact quote outside its bounds cannot become a typo inside them`() {
+        val db = chinuch(
+            listOf("לא יעשה כמשפטכם", "משרשי המצוה", "לא יעשה כמשפטם"),
+            listOf("מנחת חינוך, יח, א, א" to "<b>משרשי המצוה.</b>פירוש", "מנחת חינוך, יח, ב, א" to "<b>לא יעשה כמשפטכם.</b>פירוש"),
+            listOf(Triple(1L, 1, 0), Triple(2L, 2, 1)),
+        )
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(1, report.written)
+        assertEquals(0, report.fuzzy)
+        assertEquals(listOf(listOf<Any?>(1)), query(db, "SELECT linkId FROM link_anchor"))
+    }
+
+    @Test
+    fun `source range on any duplicate prevents the pair from moving regardless of id order`() {
+        for (fixed in listOf(1, 2)) {
+            for (range in listOf(true, false)) {
+                val db = chinuch(listOf("פתיחה", "משרשי המצוה"), listOf("מנחת חינוך, יח, א, א" to "<b>משרשי המצוה.</b>פירוש"),
+                    listOf(Triple(1L, 0, 0), Triple(2L, 0, 0)))
+                connect(db).use { conn ->
+                    conn.createStatement().use { st ->
+                        if (range) st.execute("INSERT INTO link_range VALUES ($fixed, 0, 11, 1)")
+                        else st.execute("INSERT INTO link_coverage VALUES (11, $fixed, 0)")
+                    }
+                }
+                val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+                assertEquals(0, report.written)
+                assertEquals(listOf(listOf<Any?>(1, 10), listOf<Any?>(2, 10)), sourceLines(db))
+            }
+        }
+    }
+
+    @Test
+    fun `misnumbered mitzvah or supplement does not anchor in an unrelated base chapter`() {
+        val db = chinuch(
+            listOf("משרשי המצוה", "והעובר לוקה"),
+            listOf("מנחת חינוך, יט, א, א" to "<b>משרשי המצוה.</b>פירוש", "מנחת חינוך, קומץ מנחה, יח, א" to "<b>והעובר לוקה.</b>פירוש"),
+            listOf(Triple(1L, 0, 0), Triple(2L, 0, 1)),
+        )
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(0, report.written)
+        assertEquals(0, report.relinked)
+    }
+
+    @Test
+    fun `two abbreviation ends from one start are distinct possible marker positions`() {
+        val db = chinuch(listOf("אב בית בית"), listOf("מנחת חינוך, יח, א, א" to "<b>אב״ב.</b>פירוש"),
+            listOf(Triple(1L, 0, 0)))
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+        assertEquals(0, report.written)
+        assertEquals(1, report.ambiguous)
     }
 
     private fun db(
