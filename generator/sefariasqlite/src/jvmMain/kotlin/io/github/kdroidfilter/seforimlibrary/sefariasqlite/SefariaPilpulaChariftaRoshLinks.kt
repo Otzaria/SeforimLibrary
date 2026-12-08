@@ -3,26 +3,53 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 import co.touchlab.kermit.Logger
 
 /**
- * Pilpula Charifta segments linked to the Rosh paragraph that their dibbur hamatchil quotes
+ * Pilpula Charifta segments linked to the Rosh paragraph they comment on
  * (Otzaria/otzaria#6170). Sefaria links them by number: in Bava Metzia by an older addressing
  * that no longer matches the text (96 of 128 rows name missing segments, the rest wrong ones),
  * in the other tractates by a siman count that drifts from the Rosh's halakhot.
  *
- * [RESOURCE] lists each segment whose target was verified by its dibbur hamatchil. Sefaria's
- * Pilpula Charifta–Rosh rows for a listed segment, and all of them in [WHOLE_TRACTATES], are
- * dropped; the listed links are written only while both texts still carry the dibbur.
+ * [RESOURCE] lists each segment with its [Evidence]. Sefaria's Pilpula Charifta–Rosh rows for a
+ * listed segment, and all of them in [WHOLE_TRACTATES], are dropped. A listed link is written
+ * only while the segment still opens with its recorded words and the Rosh paragraph still
+ * contains its guard words; the build fails when too many of them stop matching.
  */
 internal object SefariaPilpulaChariftaRoshLinks {
 
     const val RESOURCE = "pilpula_charifta_rosh_links.tsv"
+
+    /** Below this share of written links the source has changed under the resource. */
+    internal const val MIN_WRITTEN_SHARE = 0.9
 
     /** Tractates whose Sefaria rows all use the older addressing. */
     private val WHOLE_TRACTATES = setOf("bava metzia")
 
     private const val COMMENTARY_PREFIX = "pilpula charifta on "
     private const val BASE_PREFIX = "rosh on "
+    private const val NONE = "-"
 
-    internal data class Entry(val commentaryRef: String, val baseRef: String, val dibbur: String)
+    /** Why a row names its target. */
+    internal enum class Evidence(val key: String) {
+        /** The dibbur hamatchil is quoted in the Rosh paragraph, unique in its proven range. */
+        DIBBUR("dibbur"),
+
+        /** Between two proven neighbours; its first words occur once in the range between them. */
+        RANGE_TEXT("range-text"),
+
+        /** Both proven neighbours comment on the same Rosh halakha. */
+        RANGE_HALAKHA("range-halakha"),
+
+        /** Sefaria's link falls outside the range its proven neighbours allow; dropped, nothing written. */
+        OUT_OF_RANGE("out-of-range"),
+    }
+
+    /** [baseRef], [opening] and [baseGuard] are null for an [Evidence.OUT_OF_RANGE] row. */
+    internal data class Entry(
+        val commentaryRef: String,
+        val baseRef: String?,
+        val opening: String?,
+        val baseGuard: String?,
+        val evidence: Evidence,
+    )
 
     internal data class Resolved(
         val entry: Entry,
@@ -39,6 +66,7 @@ internal object SefariaPilpulaChariftaRoshLinks {
     private val QUOTES = Regex("[\"'׳״]")
     private val NON_WORD = Regex("[^א-ת0-9 ]")
     private val SPACES = Regex(" +")
+    private val ADDRESS = Regex(""" [0-9][0-9:ab-]*$""")
 
     // Editorial words printed before a dibbur: ה"ג, בא"ד, גמ', שם.
     private val LEADING_WORDS = setOf("הג", "באד", "גמ", "שם")
@@ -55,25 +83,30 @@ internal object SefariaPilpulaChariftaRoshLinks {
     internal fun parse(lines: Sequence<String>): List<Entry> {
         val entries = lines.filter { it.isNotBlank() && !it.startsWith("#") }.map { row ->
             val cols = row.split('\t')
-            require(cols.size == 3 && cols.none { it.isBlank() }) { "$RESOURCE: expected 3 columns in '$row'" }
+            require(cols.size == 5 && cols.none { it.isBlank() }) { "$RESOURCE: expected 5 columns in '$row'" }
+            val evidence = Evidence.values().firstOrNull { it.key == cols[4] }
+                ?: throw IllegalArgumentException("$RESOURCE: unknown evidence in '$row'")
             val commentary = canonicalCitation(cols[0])
-            val base = canonicalCitation(cols[1])
-            require(commentary.startsWith(COMMENTARY_PREFIX) && base.startsWith(BASE_PREFIX)) {
-                "$RESOURCE: expected a Pilpula Charifta segment and a Rosh segment in '$row'"
+            require(commentary.startsWith(COMMENTARY_PREFIX)) { "$RESOURCE: expected a Pilpula Charifta segment in '$row'" }
+            if (evidence == Evidence.OUT_OF_RANGE) {
+                require(cols[1] == NONE && cols[2] == NONE && cols[3] == NONE) { "$RESOURCE: a dropped row names no target in '$row'" }
+                return@map Entry(cols[0], null, null, null, evidence)
             }
+            val base = canonicalCitation(cols[1])
+            require(base.startsWith(BASE_PREFIX)) { "$RESOURCE: expected a Rosh segment in '$row'" }
             require(tractate(commentary, COMMENTARY_PREFIX) == tractate(base, BASE_PREFIX)) {
                 "$RESOURCE: different tractates in '$row'"
             }
-            require(normalize(cols[2]) == cols[2]) { "$RESOURCE: dibbur must be normalized in '$row'" }
-            Entry(cols[0], cols[1], cols[2])
+            require(normalize(cols[2]) == cols[2] && normalize(cols[3]) == cols[3]) {
+                "$RESOURCE: opening and guard must be normalized in '$row'"
+            }
+            Entry(cols[0], cols[1], cols[2], cols[3], evidence)
         }.toList()
         require(entries.map { canonicalCitation(it.commentaryRef) }.distinct().size == entries.size) {
             "$RESOURCE: duplicate segment"
         }
         return entries
     }
-
-    private val ADDRESS = Regex(""" [0-9][0-9:ab-]*$""")
 
     private fun tractate(canonical: String, prefix: String): String =
         ADDRESS.replace(canonical.removePrefix(prefix), "")
@@ -105,18 +138,18 @@ internal object SefariaPilpulaChariftaRoshLinks {
         return SPACES.replace(s, " ").trim()
     }
 
-    /** The segment opens with [dibbur], after any editorial lead word. */
-    internal fun commentaryOpensWith(content: String, dibbur: String): Boolean {
+    /** The segment opens with [opening], after any editorial lead word. */
+    internal fun commentaryOpensWith(content: String, opening: String): Boolean {
         val words = normalize(content).split(' ').dropWhile { it in LEADING_WORDS }
-        val expected = dibbur.split(' ')
+        val expected = opening.split(' ')
         return words.take(expected.size) == expected
     }
 
-    /** The Rosh paragraph quotes [dibbur] as whole words. */
-    internal fun baseQuotes(content: String, dibbur: String): Boolean =
-        " ${normalize(content)} ".contains(" $dibbur ")
+    /** The Rosh paragraph contains [words] as whole words. */
+    internal fun baseQuotes(content: String, words: String): Boolean =
+        " ${normalize(content)} ".contains(" $words ")
 
-    /** Resolves each entry's lines; entries whose refs do not name exactly one line are logged and dropped. */
+    /** Resolves each linking entry's lines; entries whose refs do not name exactly one line are logged and dropped. */
     fun resolve(
         entries: List<Entry> = this.entries,
         refsByCanonical: Map<String, List<RefEntry>>,
@@ -131,27 +164,28 @@ internal object SefariaPilpulaChariftaRoshLinks {
             return Triple(bookId, lineId, entry.lineIndex - 1)
         }
         return entries.mapNotNull { entry ->
+            val baseRef = entry.baseRef ?: return@mapNotNull null
             val commentary = line(entry.commentaryRef)
-            val base = line(entry.baseRef)
+            val base = line(baseRef)
             if (commentary == null || base == null) {
-                logger.w { "Pilpula Charifta link skipped, ref not found once: ${entry.commentaryRef} -> ${entry.baseRef}" }
+                logger.w { "Pilpula Charifta link skipped, ref not found once: ${entry.commentaryRef} -> $baseRef" }
                 return@mapNotNull null
             }
             Resolved(entry, commentary.first, commentary.second, commentary.third, base.first, base.second)
         }
     }
 
-    /** The links to write: entries whose dibbur still opens the segment and appears in the Rosh paragraph. */
+    /** The links to write: entries whose segment still opens with its words and whose Rosh paragraph keeps its guard. */
     suspend fun linksToWrite(
         resolved: List<Resolved>,
         contentOf: suspend (Long) -> String?,
         logger: Logger,
     ): List<DerivedCommentaryLink> = resolved.mapNotNull { r ->
-        if (!commentaryOpensWith(contentOf(r.commentaryLineId).orEmpty(), r.entry.dibbur)) {
+        if (!commentaryOpensWith(contentOf(r.commentaryLineId).orEmpty(), r.entry.opening!!)) {
             logger.w { "Pilpula Charifta link skipped, segment text changed: ${r.entry.commentaryRef}" }
             return@mapNotNull null
         }
-        if (!baseQuotes(contentOf(r.baseLineId).orEmpty(), r.entry.dibbur)) {
+        if (!baseQuotes(contentOf(r.baseLineId).orEmpty(), r.entry.baseGuard!!)) {
             logger.w { "Pilpula Charifta link skipped, Rosh text changed: ${r.entry.baseRef}" }
             return@mapNotNull null
         }
@@ -163,5 +197,23 @@ internal object SefariaPilpulaChariftaRoshLinks {
             commentaryLineId = r.commentaryLineId,
             commentaryLineIndex = r.commentaryLineIndex,
         )
+    }
+
+    /**
+     * Fails the build when fewer than [MIN_WRITTEN_SHARE] of the listed links of the imported
+     * Pilpula Charifta tractates survive their refs and guards. Imports without the book check nothing.
+     */
+    fun requireMostWritten(
+        written: Int,
+        refsByCanonical: Map<String, List<RefEntry>>,
+        entries: List<Entry> = this.entries,
+    ) {
+        fun tractateOf(entry: Entry) = tractate(canonicalCitation(entry.commentaryRef), COMMENTARY_PREFIX)
+        // A tractate any of whose segments is imported owes all of its links, even if refs moved.
+        val imported = entries.filter { canonicalCitation(it.commentaryRef) in refsByCanonical }.mapTo(HashSet(), ::tractateOf)
+        val expected = entries.count { it.baseRef != null && tractateOf(it) in imported }
+        check(expected == 0 || written >= expected * MIN_WRITTEN_SHARE) {
+            "$RESOURCE: only $written of $expected Pilpula Charifta links matched the source; regenerate the resource"
+        }
     }
 }

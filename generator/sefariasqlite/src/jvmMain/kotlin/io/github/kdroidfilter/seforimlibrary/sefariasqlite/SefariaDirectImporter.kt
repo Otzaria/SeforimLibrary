@@ -726,11 +726,11 @@ class SefariaDirectImporter(
                 lineIdToBookId = lineIdToBookId,
                 logger = logger,
             )
-            val pilpula = linksImporter.insertDerivedCommentaryLinks(
-                SefariaPilpulaChariftaRoshLinks.linksToWrite(pilpulaLinks, { repository.getLine(it)?.content }, logger),
-                bookMetaById,
-            )
-            logger.i { "Wrote $pilpula of ${pilpulaLinks.size} Pilpula Charifta links verified by dibbur hamatchil" }
+            val pilpulaToWrite =
+                SefariaPilpulaChariftaRoshLinks.linksToWrite(pilpulaLinks, { repository.getLine(it)?.content }, logger)
+            SefariaPilpulaChariftaRoshLinks.requireMostWritten(pilpulaToWrite.size, refsByCanonical)
+            val pilpula = linksImporter.insertDerivedCommentaryLinks(pilpulaToWrite, bookMetaById)
+            logger.i { "Wrote $pilpula of ${pilpulaLinks.size} Pilpula Charifta links to the Rosh" }
             val parallelSections = linksImporter.insertParallelSectionLinks(
                 PARALLEL_SECTION_BOOKS.flatMap { parallelSectionLinks(it, refsByPath) } +
                     beitYosefShulchanArukhSimanLinks(refsByPath),

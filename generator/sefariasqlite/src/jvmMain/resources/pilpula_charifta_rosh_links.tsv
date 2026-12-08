@@ -1,745 +1,749 @@
-# Pilpula Charifta segments and the Rosh paragraph their dibbur hamatchil quotes (Otzaria/otzaria#6170).
+# Pilpula Charifta segments and the Rosh paragraph they comment on (Otzaria/otzaria#6170).
 # Input: SefariaExport 2026-11-26_17-15-45846886986-1 (library v41), links/*.csv and the merged texts.
-# Columns: commentaryRef, baseRef, dibbur (tab-separated, English Sefaria refs).
-# The dibbur is normalized: no markup, vocalization, bracketed glosses, abbreviation quotes or punctuation.
-# A row was kept only when the dibbur opens the segment and is found word for word in that Rosh paragraph:
-#   - unique in the whole Rosh tractate (at least 3 words), in reading order with the other such rows; or
-#   - unique between the two nearest such rows, both in the same Rosh chapter, matching
-#     the whole dibbur (at least 3 words) or its first 4 words or more.
-# Bava Metzia: every verified segment. Sefaria's rows there use an older addressing and are all dropped.
-# Other tractates: only segments Sefaria links to another Rosh halakhah, or does not link to the Rosh.
+# Columns (tab-separated, English Sefaria refs): commentaryRef, baseRef, opening, baseGuard, evidence.
+# opening: the segment's first words after any lead word (ה"ג, בא"ד, גמ', שם); baseGuard: words the
+# Rosh paragraph must contain. Both normalized: no markup, vocalization, bracketed glosses, quotes or
+# punctuation. An abbreviation in the dibbur may stand for the Rosh's full words (ת"ר = תנו רבנן).
+# evidence:
+#   dibbur        - the dibbur hamatchil is in that Rosh paragraph and nowhere else in its range: unique in
+#                   the whole Rosh tractate (at least 3 words) and in reading order, or unique between the
+#                   two nearest such rows in one Rosh chapter (the whole dibbur of 3+ words, or 4+ words of it).
+#   range-text    - between two proven neighbours (in Bava Metzia, within the same perek), and its first
+#                   two words occur in exactly one Rosh paragraph of that range.
+#   range-halakha - both proven neighbours point to the same Rosh halakha; linked to the earlier one's
+#                   paragraph unless its first two words single out another. baseGuard is that paragraph's
+#                   opening, to catch renumbering.
+#   out-of-range  - an unproven segment whose Sefaria link lies outside the range of its proven neighbours;
+#                   Sefaria's row is dropped and nothing is written.
+# Bava Metzia: every row Sefaria gives is dropped (older addressing). "הדרן עלך" lines are not linked.
+# Other tractates: only segments Sefaria links to another Rosh halakha, or does not link to the Rosh.
 # Bava Metzia
-Pilpula Charifta on Bava Metzia 1:1	Rosh on Bava Metzia 1:1:1	ועוד שמי שהדין עמו
-Pilpula Charifta on Bava Metzia 1:2	Rosh on Bava Metzia 1:1:1	אפה אמרינן יחלוקו
-Pilpula Charifta on Bava Metzia 1:3	Rosh on Bava Metzia 1:1:1	ולא הזכיר טעמא דרמאי
-Pilpula Charifta on Bava Metzia 1:4	Rosh on Bava Metzia 1:1:1	דאיכא למימר דתרוייהו הוא
-Pilpula Charifta on Bava Metzia 1:7	Rosh on Bava Metzia 1:2:1	והלא אין מקחו בידו
-Pilpula Charifta on Bava Metzia 1:9	Rosh on Bava Metzia 1:2:1	ולכל הפחות תועיל
-Pilpula Charifta on Bava Metzia 1:10	Rosh on Bava Metzia 1:2:1	שיטול בלא שבועה
-Pilpula Charifta on Bava Metzia 1:11	Rosh on Bava Metzia 1:3:1	ומדברי רת יש ללמוד
-Pilpula Charifta on Bava Metzia 1:13	Rosh on Bava Metzia 1:3:1	והלא השואל מעיד
-Pilpula Charifta on Bava Metzia 1:14	Rosh on Bava Metzia 1:3:1	דלפעמים דאין השואל יודע
-Pilpula Charifta on Bava Metzia 1:17	Rosh on Bava Metzia 1:3:1	נקט נמי התם בעדים
-Pilpula Charifta on Bava Metzia 1:18	Rosh on Bava Metzia 1:4:1	אלמא בד פוסקין
-Pilpula Charifta on Bava Metzia 1:19	Rosh on Bava Metzia 1:4:1	דומיא דהעדאת עדים
-Pilpula Charifta on Bava Metzia 1:21	Rosh on Bava Metzia 1:4:1	אבל מדאורייתא מודה
-Pilpula Charifta on Bava Metzia 1:22	Rosh on Bava Metzia 1:4:1	אכ בכל מקום דפיו מחייבו שבועה
-Pilpula Charifta on Bava Metzia 1:23	Rosh on Bava Metzia 1:5:1	קרקע אמאי איצטריך
-Pilpula Charifta on Bava Metzia 1:27	Rosh on Bava Metzia 1:7:1	אלמא פשיטא ליה דכן הלכה
-Pilpula Charifta on Bava Metzia 1:29	Rosh on Bava Metzia 1:7:1	ורב אלפס זל פסק כלישנא קמא
-Pilpula Charifta on Bava Metzia 1:31	Rosh on Bava Metzia 1:9:1	ומיהו אין נפקותא בזה
-Pilpula Charifta on Bava Metzia 1:34	Rosh on Bava Metzia 1:11:1	כיון דעד הנה היו נידונים עליה
-Pilpula Charifta on Bava Metzia 1:36	Rosh on Bava Metzia 1:12:1	וקאמר התם דהוו הקדש
-Pilpula Charifta on Bava Metzia 1:37	Rosh on Bava Metzia 1:13:1	דתפיסה לא מהניא
-Pilpula Charifta on Bava Metzia 1:38	Rosh on Bava Metzia 1:13:1	בפ בית כור
-Pilpula Charifta on Bava Metzia 1:39	Rosh on Bava Metzia 1:13:1	ודאי אודויי אודי ליה
-Pilpula Charifta on Bava Metzia 1:41	Rosh on Bava Metzia 1:16:2	ומוקי לה בגמ
-Pilpula Charifta on Bava Metzia 1:42	Rosh on Bava Metzia 1:16:2	דהיינו מנהיג גמור
-Pilpula Charifta on Bava Metzia 1:47	Rosh on Bava Metzia 1:18:1	וכן במקח וממכר
-Pilpula Charifta on Bava Metzia 1:49	Rosh on Bava Metzia 1:20:1	וראש השני היה מוגבה מן הקרקע ג טפחים
-Pilpula Charifta on Bava Metzia 1:50	Rosh on Bava Metzia 1:23:1	משוך קופה זו לקנות
-Pilpula Charifta on Bava Metzia 1:51	Rosh on Bava Metzia 1:24:1	לקנותה ואת הכלים
-Pilpula Charifta on Bava Metzia 1:53	Rosh on Bava Metzia 1:27:1	ועל אותן אחרים לא כתב לו הרשאה
-Pilpula Charifta on Bava Metzia 1:55	Rosh on Bava Metzia 1:27:1	לימא ליה לאו בעל דברים דידי את
-Pilpula Charifta on Bava Metzia 1:57	Rosh on Bava Metzia 1:27:1	ולא נהירא לי
-Pilpula Charifta on Bava Metzia 1:64	Rosh on Bava Metzia 1:29:1	ורב אלפס זל
-Pilpula Charifta on Bava Metzia 1:65	Rosh on Bava Metzia 1:29:1	דמר אמר חדא
-Pilpula Charifta on Bava Metzia 1:68	Rosh on Bava Metzia 1:31:2	שלא היה משתמר אותו מקום לדעתם
-Pilpula Charifta on Bava Metzia 1:70	Rosh on Bava Metzia 1:31:2	הלכך מטעם יד קנה
-Pilpula Charifta on Bava Metzia 1:72	Rosh on Bava Metzia 1:32:1	אבל בהפקר הואיל ונסתלקו
-Pilpula Charifta on Bava Metzia 1:78	Rosh on Bava Metzia 1:36:1	בין ילוה בין לא ילוה
-Pilpula Charifta on Bava Metzia 1:79	Rosh on Bava Metzia 1:38:1	אם עשה אפותיקי
-Pilpula Charifta on Bava Metzia 1:82	Rosh on Bava Metzia 1:38:1	והקנין לפי המנהג
-Pilpula Charifta on Bava Metzia 1:84	Rosh on Bava Metzia 1:38:1	כיון דאין מחזיר לו מעות
-Pilpula Charifta on Bava Metzia 1:85	Rosh on Bava Metzia 1:38:1	בין שבח דמכר
-Pilpula Charifta on Bava Metzia 1:87	Rosh on Bava Metzia 1:39:1	וחל שעבוד המלוה והלוקח כאחד עליו
-Pilpula Charifta on Bava Metzia 1:90	Rosh on Bava Metzia 1:39:1	ולא כתב ללוקח דאקני
-Pilpula Charifta on Bava Metzia 1:92	Rosh on Bava Metzia 1:39:1	והשתא לא צריכנא למימר דמסיק ביה שיעור ארעא
-Pilpula Charifta on Bava Metzia 1:93	Rosh on Bava Metzia 1:39:1	כיון דעשאה אפותיקי
-Pilpula Charifta on Bava Metzia 1:94	Rosh on Bava Metzia 1:39:1	ושבח מבני חרי
-Pilpula Charifta on Bava Metzia 1:96	Rosh on Bava Metzia 1:39:1	אלא יהיב ליה דמי
-Pilpula Charifta on Bava Metzia 1:98	Rosh on Bava Metzia 1:39:1	ומותר השבח שקיל מגזלן
-Pilpula Charifta on Bava Metzia 1:99	Rosh on Bava Metzia 1:39:1	וטעמא דבנות במזונותיהן
-Pilpula Charifta on Bava Metzia 1:100	Rosh on Bava Metzia 1:39:1	ואל אם לא אפרע לך עד זמן פלוני תהא
-Pilpula Charifta on Bava Metzia 1:101	Rosh on Bava Metzia 1:39:1	והשתא דעשאה אפותיקי גרע כח בעח
-Pilpula Charifta on Bava Metzia 1:102	Rosh on Bava Metzia 1:39:1	ולא הוחלט ואי בעי
-Pilpula Charifta on Bava Metzia 1:103	Rosh on Bava Metzia 1:39:1	ויפו כח היתומים
-Pilpula Charifta on Bava Metzia 1:108	Rosh on Bava Metzia 1:39:1	שיזכה במה שהוקרה
-Pilpula Charifta on Bava Metzia 1:109	Rosh on Bava Metzia 1:39:1	אבל שבח דאתי מחמת הוצאה
-Pilpula Charifta on Bava Metzia 1:113	Rosh on Bava Metzia 1:40:1	והלכתא כרבינא לקולא
-Pilpula Charifta on Bava Metzia 1:114	Rosh on Bava Metzia 1:40:1	דלית הלכתא כרב
-Pilpula Charifta on Bava Metzia 1:117	Rosh on Bava Metzia 1:41:1	ומכר מה שאירש
-Pilpula Charifta on Bava Metzia 1:119	Rosh on Bava Metzia 1:42:1	ואפה חייב אתה ליתן לו לא הוחזק כפרן כיון שאנו יכולין למצוא
-Pilpula Charifta on Bava Metzia 1:120	Rosh on Bava Metzia 1:42:1	אבל הכא שבתביעה זו הוחזק כפרן
-Pilpula Charifta on Bava Metzia 1:121	Rosh on Bava Metzia 1:43:1	והוא שחייב מודה דליכא למיחש
-Pilpula Charifta on Bava Metzia 1:126	Rosh on Bava Metzia 1:45:2	או בחד מהני
-Pilpula Charifta on Bava Metzia 1:127	Rosh on Bava Metzia 1:45:2	או שליח או בעל קודם שראוהו
-Pilpula Charifta on Bava Metzia 1:129	Rosh on Bava Metzia 1:46:1	ואסיקנא דכי אתי למיטרף
-Pilpula Charifta on Bava Metzia 1:132	Rosh on Bava Metzia 1:47:1	וכן נמי מתנת בריא
-Pilpula Charifta on Bava Metzia 1:136	Rosh on Bava Metzia 1:48:1	ואת וניחוש שמא מכרה כתובה במעמד שלשתן
-Pilpula Charifta on Bava Metzia 1:137	Rosh on Bava Metzia 1:48:1	ועוד מדלא קאמר
-Pilpula Charifta on Bava Metzia 1:138	Rosh on Bava Metzia 1:48:1	והנותן או המוכר שטר במעמד שלשתן
-Pilpula Charifta on Bava Metzia 1:139	Rosh on Bava Metzia 1:48:1	כתובתה מאי בעיא גבה
-Pilpula Charifta on Bava Metzia 1:140	Rosh on Bava Metzia 1:48:1	דלא סמכי דעתייהו דלקוחות אם לא שתמסור
-Pilpula Charifta on Bava Metzia 1:141	Rosh on Bava Metzia 1:49:1	ועוד שובר בזמנו טורף
-Pilpula Charifta on Bava Metzia 1:142	Rosh on Bava Metzia 1:49:1	מתוך דברי רב אלפס
-Pilpula Charifta on Bava Metzia 1:143	Rosh on Bava Metzia 1:49:1	ורשי לא פי כן
-Pilpula Charifta on Bava Metzia 1:144	Rosh on Bava Metzia 1:49:1	וקיל מאביי ורבא ואילך
-Pilpula Charifta on Bava Metzia 1:145	Rosh on Bava Metzia 1:49:1	לא מתוקמא כאביי
-Pilpula Charifta on Bava Metzia 1:147	Rosh on Bava Metzia 1:50:1	אבל לענין ממון
-Pilpula Charifta on Bava Metzia 1:148	Rosh on Bava Metzia 1:50:1	ממ יכולין לתקן
-Pilpula Charifta on Bava Metzia 1:149	Rosh on Bava Metzia 1:50:1	מדלא אייתי ביבמות מתני דמצא פירות בכלי
-Pilpula Charifta on Bava Metzia 1:150	Rosh on Bava Metzia 1:52:1	ולשמא כתב ללות
-Pilpula Charifta on Bava Metzia 1:152	Rosh on Bava Metzia 1:52:2	בעוד שלא התחילו לטעון
-Pilpula Charifta on Bava Metzia 1:153	Rosh on Bava Metzia 1:52:2	ותכריך ואגודה היינו כדי שיוכל ליתן סימן במנין
-Pilpula Charifta on Bava Metzia 1:154	Rosh on Bava Metzia 1:52:2	ודלמא לקיומינהו אזול
-Pilpula Charifta on Bava Metzia 1:155	Rosh on Bava Metzia 1:52:2	לוה לא מקיים שטרא
-Pilpula Charifta on Bava Metzia 1:156	Rosh on Bava Metzia 1:53:1	פירוש אם ישנו עם שטרותיו של אדם
-Pilpula Charifta on Bava Metzia 1:157	Rosh on Bava Metzia 1:54:1	ואם אין עליו אשראתא
-Pilpula Charifta on Bava Metzia 1:158	Rosh on Bava Metzia 1:54:1	דהא הימניה לשליש
-Pilpula Charifta on Bava Metzia 2:3	Rosh on Bava Metzia 2:2:1	והא חדא מינייהו
-Pilpula Charifta on Bava Metzia 2:4	Rosh on Bava Metzia 2:2:1	כיון דמידי דמיכל נינהו
-Pilpula Charifta on Bava Metzia 2:5	Rosh on Bava Metzia 2:3:1	כיון שמן השותפות קודם
-Pilpula Charifta on Bava Metzia 2:7	Rosh on Bava Metzia 2:3:1	אבל במקום הפקר נוטל
-Pilpula Charifta on Bava Metzia 2:8	Rosh on Bava Metzia 2:3:1	מנין הוי סימן
-Pilpula Charifta on Bava Metzia 2:9	Rosh on Bava Metzia 2:3:1	ומדמשקל הוי סימן
-Pilpula Charifta on Bava Metzia 2:11	Rosh on Bava Metzia 2:3:1	דהתם בישראל חשוד איירי וגרע מכותי
-Pilpula Charifta on Bava Metzia 2:12	Rosh on Bava Metzia 2:4:1	משום דרבא כשמעתא דנפשיה פסק
-Pilpula Charifta on Bava Metzia 2:15	Rosh on Bava Metzia 2:5:1	אלא בהני תלת
-Pilpula Charifta on Bava Metzia 2:17	Rosh on Bava Metzia 2:5:1	לא מודה להו
-Pilpula Charifta on Bava Metzia 2:18	Rosh on Bava Metzia 2:5:1	ולא חשדינן ליה דמשקר
-Pilpula Charifta on Bava Metzia 2:19	Rosh on Bava Metzia 2:5:1	שמצאן אחד אחד
-Pilpula Charifta on Bava Metzia 2:20	Rosh on Bava Metzia 2:5:1	והלה אומר בדין היו ושנים היו
-Pilpula Charifta on Bava Metzia 2:21	Rosh on Bava Metzia 2:6:1	המציל מן הארי
-Pilpula Charifta on Bava Metzia 2:23	Rosh on Bava Metzia 2:6:1	האי מתייאשין אסרטיא ופלטיא
-Pilpula Charifta on Bava Metzia 2:24	Rosh on Bava Metzia 2:6:1	אפי עומד וצווח
-Pilpula Charifta on Bava Metzia 2:27	Rosh on Bava Metzia 2:7:1	ופליג עליה בחדא
-Pilpula Charifta on Bava Metzia 2:31	Rosh on Bava Metzia 2:7:1	והא אמר רב בשר שנתעלם מן העין אסור
-Pilpula Charifta on Bava Metzia 2:32	Rosh on Bava Metzia 2:7:1	אלא משום דלא חיישינן לעורב
-Pilpula Charifta on Bava Metzia 2:33	Rosh on Bava Metzia 2:7:1	ובלבד שיהו רוב גנבי העיר ישראל
-Pilpula Charifta on Bava Metzia 2:35	Rosh on Bava Metzia 2:8:2	דרב פפא לא פליג
-Pilpula Charifta on Bava Metzia 2:36	Rosh on Bava Metzia 2:8:2	ומאיניש אחרינא נפל
-Pilpula Charifta on Bava Metzia 2:37	Rosh on Bava Metzia 2:8:3	כגון קורדום בצד גדר
-Pilpula Charifta on Bava Metzia 2:39	Rosh on Bava Metzia 2:9:2	וכן מוכח לקמן גבי הלוקח מן התגר
-Pilpula Charifta on Bava Metzia 2:40	Rosh on Bava Metzia 2:9:2	וכיון דהראשון לא קנאה הה בנו
-Pilpula Charifta on Bava Metzia 2:42	Rosh on Bava Metzia 2:9:2	מחציו ולחוץ שלו
-Pilpula Charifta on Bava Metzia 2:43	Rosh on Bava Metzia 2:9:2	אין עתיד לימצא לבעל
-Pilpula Charifta on Bava Metzia 2:44	Rosh on Bava Metzia 2:9:2	כי הוא טוען עליו ברי ויכול להשביעו
-Pilpula Charifta on Bava Metzia 2:46	Rosh on Bava Metzia 2:9:2	וקיים עשה דוהשיב את הגזילה
-Pilpula Charifta on Bava Metzia 2:47	Rosh on Bava Metzia 2:10:1	ולא מצינא לאוקמינהו בדינא
-Pilpula Charifta on Bava Metzia 2:48	Rosh on Bava Metzia 2:10:1	כיון דרבים נכנסין ויוצאין
-Pilpula Charifta on Bava Metzia 2:49	Rosh on Bava Metzia 2:11:2	משום דמייאש בעל המעות
-Pilpula Charifta on Bava Metzia 2:52	Rosh on Bava Metzia 2:13:2	איבעיא להו סימנים דאורייתא
-Pilpula Charifta on Bava Metzia 2:53	Rosh on Bava Metzia 2:13:2	דלא הוי סימנא
-Pilpula Charifta on Bava Metzia 2:55	Rosh on Bava Metzia 2:14:1	כיון שבא לידה קודם נפילה
-Pilpula Charifta on Bava Metzia 2:56	Rosh on Bava Metzia 2:14:1	דדרך להניח חפצים בכלים
-Pilpula Charifta on Bava Metzia 2:57	Rosh on Bava Metzia 2:14:4	עד שתדרוש את אחיך אם רמאי
-Pilpula Charifta on Bava Metzia 2:58	Rosh on Bava Metzia 2:14:5	אבל בסימן מובהק יראה שמחזירין לכל אדם ולא איירי
-Pilpula Charifta on Bava Metzia 2:59	Rosh on Bava Metzia 2:16:2	תדע דלא בעינן
-Pilpula Charifta on Bava Metzia 2:60	Rosh on Bava Metzia 2:16:2	ולא ידענא טעמא מאי
-Pilpula Charifta on Bava Metzia 2:62	Rosh on Bava Metzia 2:17:1	בר משדה ענין ומחצה
-Pilpula Charifta on Bava Metzia 2:65	Rosh on Bava Metzia 2:17:1	והלכה כרב יוסף בזוזי
-Pilpula Charifta on Bava Metzia 2:77	Rosh on Bava Metzia 2:21:1	ושהיתה שלו מרובה משל חבירו
-Pilpula Charifta on Bava Metzia 2:80	Rosh on Bava Metzia 2:22:1	כגון דאפה לגבי דברא
-Pilpula Charifta on Bava Metzia 2:85	Rosh on Bava Metzia 2:23:2	דאי אהדרה לדוכתא דמינטרא
-Pilpula Charifta on Bava Metzia 2:87	Rosh on Bava Metzia 2:24:1	נותן לו שני זוזים
-Pilpula Charifta on Bava Metzia 2:89	Rosh on Bava Metzia 2:24:1	שמין נמי בכמה יניח
-Pilpula Charifta on Bava Metzia 2:92	Rosh on Bava Metzia 2:28:2	עד כדי דמי אבידה
-Pilpula Charifta on Bava Metzia 2:93	Rosh on Bava Metzia 2:28:2	אבל אין מחויב
-Pilpula Charifta on Bava Metzia 2:94	Rosh on Bava Metzia 2:28:2	וכיון שיש לו קצת הפסד
-Pilpula Charifta on Bava Metzia 2:95	Rosh on Bava Metzia 2:28:2	אלא נוטל כמו ששמין
-Pilpula Charifta on Bava Metzia 2:96	Rosh on Bava Metzia 2:28:2	צריך ליתן לו דמי חמורו
-Pilpula Charifta on Bava Metzia 2:97	Rosh on Bava Metzia 2:29:1	ויטול החלב לעצמו
-Pilpula Charifta on Bava Metzia 3:2	Rosh on Bava Metzia 3:1:2	כדי שלא יחזור בו
-Pilpula Charifta on Bava Metzia 3:4	Rosh on Bava Metzia 3:2:1	דודאי חזקה איכא
-Pilpula Charifta on Bava Metzia 3:6	Rosh on Bava Metzia 3:3:1	אלא ודאי חייב
-Pilpula Charifta on Bava Metzia 3:7	Rosh on Bava Metzia 3:4:1	ולא מהדרינן ליה
-Pilpula Charifta on Bava Metzia 3:10	Rosh on Bava Metzia 3:4:1	אבל במטלטלי לא
-Pilpula Charifta on Bava Metzia 3:11	Rosh on Bava Metzia 3:4:1	הלכך מרישא הוא דקזבין
-Pilpula Charifta on Bava Metzia 3:14	Rosh on Bava Metzia 3:6:1	אי איכא עדים שנאנסה
-Pilpula Charifta on Bava Metzia 3:18	Rosh on Bava Metzia 3:8:2	דאכתי צריכנא לשנויא דלעיל
-Pilpula Charifta on Bava Metzia 3:20	Rosh on Bava Metzia 3:8:2	ובשתי כריכות חייב בפקדון אי תבעי ליה
-Pilpula Charifta on Bava Metzia 3:21	Rosh on Bava Metzia 3:8:2	ולא דמי למנה לי בידך
-Pilpula Charifta on Bava Metzia 3:22	Rosh on Bava Metzia 3:8:2	והכא ברי וברי
-Pilpula Charifta on Bava Metzia 3:30	Rosh on Bava Metzia 3:8:2	אי תבעי ליה פטור
-Pilpula Charifta on Bava Metzia 3:31	Rosh on Bava Metzia 3:8:2	ובשתי כריכות אי לא תבעי ליה חייב
-Pilpula Charifta on Bava Metzia 3:32	Rosh on Bava Metzia 3:10:2	ולא ידענא למה
-Pilpula Charifta on Bava Metzia 3:34	Rosh on Bava Metzia 3:10:2	ואי משום דרבא בתראה הוא
-Pilpula Charifta on Bava Metzia 3:35	Rosh on Bava Metzia 3:10:2	ולא כנגד רבותיו
-Pilpula Charifta on Bava Metzia 3:38	Rosh on Bava Metzia 3:13:1	אחר שחלקו ירושתן
-Pilpula Charifta on Bava Metzia 3:39	Rosh on Bava Metzia 3:13:1	דלמא אתי לאחזוקי בהו
-Pilpula Charifta on Bava Metzia 3:40	Rosh on Bava Metzia 3:13:1	שהוא אחיו מאב
-Pilpula Charifta on Bava Metzia 3:42	Rosh on Bava Metzia 3:14:1	ואין מורידין קרוב לנכסי קטן
-Pilpula Charifta on Bava Metzia 3:45	Rosh on Bava Metzia 3:14:1	מי ידע שיבא אחיו
-Pilpula Charifta on Bava Metzia 3:47	Rosh on Bava Metzia 3:15:2	בדא שמדד לו בימות הגורן
-Pilpula Charifta on Bava Metzia 3:49	Rosh on Bava Metzia 3:16:1	ופשיטא שאם היה רוצה
-Pilpula Charifta on Bava Metzia 3:50	Rosh on Bava Metzia 3:17:1	וסד דאיירי בחנוני אלמא אפילו
-Pilpula Charifta on Bava Metzia 3:55	Rosh on Bava Metzia 3:20:1	והלכתא שואל שלא מדעת
-Pilpula Charifta on Bava Metzia 3:58	Rosh on Bava Metzia 3:21:1	וגם אינו מתקלקל בקרקע
-Pilpula Charifta on Bava Metzia 3:60	Rosh on Bava Metzia 3:21:1	אלא אומרים אילו היה שם היה יכול להציל
-Pilpula Charifta on Bava Metzia 3:61	Rosh on Bava Metzia 3:21:1	וכי ידוע היה לו
-Pilpula Charifta on Bava Metzia 3:63	Rosh on Bava Metzia 3:21:1	ולא בין השמשות ממש
-Pilpula Charifta on Bava Metzia 3:66	Rosh on Bava Metzia 3:22:1	אתו לקמיה דרבא אמר כל לא ידענא
-Pilpula Charifta on Bava Metzia 3:69	Rosh on Bava Metzia 3:23:1	וגם בנה אמר כן
-Pilpula Charifta on Bava Metzia 3:70	Rosh on Bava Metzia 3:24:1	ניחא דלא הוי פשרה
-Pilpula Charifta on Bava Metzia 3:71	Rosh on Bava Metzia 3:24:1	והם לא יפרעו לו אלא דמי שור לשחיטה
-Pilpula Charifta on Bava Metzia 3:72	Rosh on Bava Metzia 3:27:2	כגון רחל ונטענה אצלו
-Pilpula Charifta on Bava Metzia 3:74	Rosh on Bava Metzia 3:27:2	האי מאן דגזל חביתא דחמרא
-Pilpula Charifta on Bava Metzia 3:75	Rosh on Bava Metzia 3:28:3	ונשברה אינו משלם אלא רביעית
-Pilpula Charifta on Bava Metzia 3:76	Rosh on Bava Metzia 3:28:4	הדרן עלך המפקיד
-Pilpula Charifta on Bava Metzia 4:3	Rosh on Bava Metzia 4:1:2	וגם אינו נעשה חליפין
-Pilpula Charifta on Bava Metzia 4:4	Rosh on Bava Metzia 4:1:2	דמטבע דלא סגי הוי פירא
-Pilpula Charifta on Bava Metzia 4:5	Rosh on Bava Metzia 4:1:2	אבל מטבע דסגי
-Pilpula Charifta on Bava Metzia 4:7	Rosh on Bava Metzia 4:1:2	ממעות הרעות שנסדקו
-Pilpula Charifta on Bava Metzia 4:8	Rosh on Bava Metzia 4:2:1	דהא מטבע לאו פירא הוא
-Pilpula Charifta on Bava Metzia 4:12	Rosh on Bava Metzia 4:3:1	ואין בודקין אחריו
-Pilpula Charifta on Bava Metzia 4:13	Rosh on Bava Metzia 4:5:1	והאי דהחליף דמי שור
-Pilpula Charifta on Bava Metzia 4:14	Rosh on Bava Metzia 4:6:1	דהלכה כרבא דבתראה הוא
-Pilpula Charifta on Bava Metzia 4:17	Rosh on Bava Metzia 4:8:2	מדלא קאמר אם חזר
-Pilpula Charifta on Bava Metzia 4:18	Rosh on Bava Metzia 4:8:2	ואי נפלה דליקה באונס
-Pilpula Charifta on Bava Metzia 4:21	Rosh on Bava Metzia 4:11:1	אם פרע קצת המעות
-Pilpula Charifta on Bava Metzia 4:22	Rosh on Bava Metzia 4:12:1	אלא בשעה שאומר צריך לומר מדעת גמורה
-Pilpula Charifta on Bava Metzia 4:24	Rosh on Bava Metzia 4:13:1	אלים כוחיה טפי
-Pilpula Charifta on Bava Metzia 4:29	Rosh on Bava Metzia 4:19:2	וכבר פסק רבא בטלית
-Pilpula Charifta on Bava Metzia 4:30	Rosh on Bava Metzia 4:19:2	אכ הלכה כאביי דבתראה הוא
-Pilpula Charifta on Bava Metzia 4:36	Rosh on Bava Metzia 4:20:5	זהו שתי מעות
-Pilpula Charifta on Bava Metzia 4:37	Rosh on Bava Metzia 4:20:5	וכתב רב אלפס זל דלית הלכתא כוותיה
-Pilpula Charifta on Bava Metzia 4:39	Rosh on Bava Metzia 4:21:2	אר אבין הדא מסייע
-Pilpula Charifta on Bava Metzia 4:41	Rosh on Bava Metzia 4:21:2	וכן הא דקיל הלכה כרב נחמן
-Pilpula Charifta on Bava Metzia 4:46	Rosh on Bava Metzia 4:23:1	לפי שזה שקונה חדשים הוא רוצה לישנן
-Pilpula Charifta on Bava Metzia 4:49	Rosh on Bava Metzia 4:24:2	הדרן עלך הזהב
-Pilpula Charifta on Bava Metzia 5:3	Rosh on Bava Metzia 5:1:2	אבל עבדים ושטרות ליכא למעוטי
-Pilpula Charifta on Bava Metzia 5:4	Rosh on Bava Metzia 5:1:2	דבר שניתן להוצאה ולפרוע אחר במקומן
-Pilpula Charifta on Bava Metzia 5:5	Rosh on Bava Metzia 5:2:1	וכן גזל הא דמייאש
-Pilpula Charifta on Bava Metzia 5:8	Rosh on Bava Metzia 5:4:1	הקפידה עליו תורה
-Pilpula Charifta on Bava Metzia 5:11	Rosh on Bava Metzia 5:6:1	הך דרשא שמעינן מעמך דמשמע
-Pilpula Charifta on Bava Metzia 5:12	Rosh on Bava Metzia 5:7:1	פירוש אין לו לא מעות ולא חטין אסור
-Pilpula Charifta on Bava Metzia 5:13	Rosh on Bava Metzia 5:7:1	ומאי לקח דקתני במתני לקח בהלואה
-Pilpula Charifta on Bava Metzia 5:14	Rosh on Bava Metzia 5:7:1	דפוסקין על שוק של עיירות
-Pilpula Charifta on Bava Metzia 5:15	Rosh on Bava Metzia 5:7:1	לפרוע לו דמים
-Pilpula Charifta on Bava Metzia 5:17	Rosh on Bava Metzia 5:8:1	ומאחר שעבר על דברי חכמים
-Pilpula Charifta on Bava Metzia 5:20	Rosh on Bava Metzia 5:16:2	בחצר דקיימא לאגרא דחסריה ממונא
-Pilpula Charifta on Bava Metzia 5:21	Rosh on Bava Metzia 5:16:2	דאין תרבית בלא נשך
-Pilpula Charifta on Bava Metzia 5:22	Rosh on Bava Metzia 5:16:2	ולא מנכינן אגר ביתא
-Pilpula Charifta on Bava Metzia 5:23	Rosh on Bava Metzia 5:16:2	דאף אבק רבית אין כאן
-Pilpula Charifta on Bava Metzia 5:25	Rosh on Bava Metzia 5:16:2	בשביל מלוה שלו
-Pilpula Charifta on Bava Metzia 5:28	Rosh on Bava Metzia 5:22:1	רב אלפס זל לא הביא טרשא
-Pilpula Charifta on Bava Metzia 5:30	Rosh on Bava Metzia 5:27:1	אבל אם בתחלת הדברים
-Pilpula Charifta on Bava Metzia 5:31	Rosh on Bava Metzia 5:27:1	וכן גבי גיטא
-Pilpula Charifta on Bava Metzia 5:35	Rosh on Bava Metzia 5:32:1	אבל בפירות דקל ידע ומחיל
-Pilpula Charifta on Bava Metzia 5:36	Rosh on Bava Metzia 5:34:1	דהויא מחילה בטעות והוי כמניח את חבירו ליטול
-Pilpula Charifta on Bava Metzia 5:40	Rosh on Bava Metzia 5:34:2	האי משכנתא באתרא דמסלקי
-Pilpula Charifta on Bava Metzia 5:41	Rosh on Bava Metzia 5:34:2	אעג דלפרשי מצי למיכל בלא סילוק אפי בלא נכייתא
-Pilpula Charifta on Bava Metzia 5:43	Rosh on Bava Metzia 5:34:2	אין לפרש משום דמלוה קאמר
-Pilpula Charifta on Bava Metzia 5:44	Rosh on Bava Metzia 5:34:2	לא היה רוצה ליטול את השם
-Pilpula Charifta on Bava Metzia 5:45	Rosh on Bava Metzia 5:34:2	אלא שרשי אסרה בבתים
-Pilpula Charifta on Bava Metzia 5:52	Rosh on Bava Metzia 5:39:2	קטרחת טפי פורתא
-Pilpula Charifta on Bava Metzia 5:54	Rosh on Bava Metzia 5:41:1	לא יהא לוקח בשלו חטין
-Pilpula Charifta on Bava Metzia 5:56	Rosh on Bava Metzia 5:41:1	ובהמה טמאה תמיה לי
-Pilpula Charifta on Bava Metzia 5:57	Rosh on Bava Metzia 5:41:1	רשאי הלוקח ליקח מאותו המין
-Pilpula Charifta on Bava Metzia 5:58	Rosh on Bava Metzia 5:41:1	שכר כתף למעות מעלין לבהמה מעלין
-Pilpula Charifta on Bava Metzia 5:60	Rosh on Bava Metzia 5:41:1	ואפילו במקום שנהגו להעלות שכר כתף למעות
-Pilpula Charifta on Bava Metzia 5:61	Rosh on Bava Metzia 5:42:1	אלא משום לפני עור
-Pilpula Charifta on Bava Metzia 5:63	Rosh on Bava Metzia 5:47:1	אבל פלוני יתן לך לאהבתי
-Pilpula Charifta on Bava Metzia 5:65	Rosh on Bava Metzia 5:47:1	דבנו קטן כגופו דמי
-Pilpula Charifta on Bava Metzia 5:66	Rosh on Bava Metzia 5:49:1	כדאמר לקמן גבי דודא
-Pilpula Charifta on Bava Metzia 5:68	Rosh on Bava Metzia 5:50:1	קרוב לזה ולזה או רחוק לזה ולזה
-Pilpula Charifta on Bava Metzia 5:69	Rosh on Bava Metzia 5:50:1	ואי חיישינן דלמא מודה
-Pilpula Charifta on Bava Metzia 5:70	Rosh on Bava Metzia 5:50:1	כלי שיש בו סימן
-Pilpula Charifta on Bava Metzia 5:71	Rosh on Bava Metzia 5:51:1	אבל ליתמי לא טענינן מלתא דלא
-Pilpula Charifta on Bava Metzia 5:72	Rosh on Bava Metzia 5:51:1	אימור מציאה אשכח
-Pilpula Charifta on Bava Metzia 5:74	Rosh on Bava Metzia 5:51:1	ומהימן ולא מקבל
-Pilpula Charifta on Bava Metzia 5:76	Rosh on Bava Metzia 5:52:1	כיון שמותר להלוותן ברבית
-Pilpula Charifta on Bava Metzia 5:78	Rosh on Bava Metzia 5:54:1	כגון שנשא ונתן ביד
-Pilpula Charifta on Bava Metzia 5:81	Rosh on Bava Metzia 5:56:1	ובלבד שיהא אחריות המשכון והמעות
-Pilpula Charifta on Bava Metzia 5:83	Rosh on Bava Metzia 5:56:1	ישראל שאמר לנכרי
-Pilpula Charifta on Bava Metzia 5:84	Rosh on Bava Metzia 5:56:1	מעותיו של נכרי
-Pilpula Charifta on Bava Metzia 5:85	Rosh on Bava Metzia 5:56:1	באחריות נכרי מותר
-Pilpula Charifta on Bava Metzia 5:93	Rosh on Bava Metzia 5:61:1	ולא בהלואה אחריתי
-Pilpula Charifta on Bava Metzia 5:94	Rosh on Bava Metzia 5:62:1	שכר עמלו ומזונו
-Pilpula Charifta on Bava Metzia 5:95	Rosh on Bava Metzia 5:62:1	וקמל דלא חיישינן דלמא אתי לזלזולי
-Pilpula Charifta on Bava Metzia 5:97	Rosh on Bava Metzia 5:64:1	ולמעלה פירשתי מש פרדיסא ממשכנתא דסורא
-Pilpula Charifta on Bava Metzia 5:103	Rosh on Bava Metzia 5:69:1	הא קיל המבטל כיסו
-Pilpula Charifta on Bava Metzia 5:105	Rosh on Bava Metzia 5:74:1	נוטל מהן כשער הזול
-Pilpula Charifta on Bava Metzia 5:106	Rosh on Bava Metzia 5:74:2	הק אם לא קצץ
-Pilpula Charifta on Bava Metzia 5:108	Rosh on Bava Metzia 5:75:2	אבל חכמים אומרים לוין סתם ופורעין סתם
-Pilpula Charifta on Bava Metzia 5:110	Rosh on Bava Metzia 5:76:1	אומר אדם לחבירו תן לי כ אגוזים
-Pilpula Charifta on Bava Metzia 5:114	Rosh on Bava Metzia 5:80:2	מי שיש לו מעות
-Pilpula Charifta on Bava Metzia 5:115	Rosh on Bava Metzia 5:81:1	הדרן עלך איזהו נשך
-Pilpula Charifta on Bava Metzia 6:1	Rosh on Bava Metzia 6:1:2	דשקלי כמנהג המדינה
-Pilpula Charifta on Bava Metzia 6:4	Rosh on Bava Metzia 6:2:1	דקיל כרמ דדאין דינא דגרמי
-Pilpula Charifta on Bava Metzia 6:7	Rosh on Bava Metzia 6:2:1	דלית להו לרבנן יד פועל על התחתונה
-Pilpula Charifta on Bava Metzia 6:12	Rosh on Bava Metzia 6:4:1	ואתא מיטרא פסידא דפועלים
-Pilpula Charifta on Bava Metzia 6:14	Rosh on Bava Metzia 6:5:1	או יגמרו מלאכתן
-Pilpula Charifta on Bava Metzia 6:16	Rosh on Bava Metzia 6:5:1	אמר רב הונא בר נתן לא צריכא
-Pilpula Charifta on Bava Metzia 6:19	Rosh on Bava Metzia 6:6:1	ושמין לו מה שעשה
-Pilpula Charifta on Bava Metzia 6:20	Rosh on Bava Metzia 6:6:1	אבל בדבר האבד
-Pilpula Charifta on Bava Metzia 6:21	Rosh on Bava Metzia 6:6:1	אינו נותן לו אלא שכרו שלפני האונס
-Pilpula Charifta on Bava Metzia 6:22	Rosh on Bava Metzia 6:6:1	בלאו הכי משני התם
-Pilpula Charifta on Bava Metzia 6:24	Rosh on Bava Metzia 6:6:1	כדאמרינן במקח טעות עד כדי דמיהן
-Pilpula Charifta on Bava Metzia 6:26	Rosh on Bava Metzia 6:6:1	כשבאת חבילה לידו
-Pilpula Charifta on Bava Metzia 6:27	Rosh on Bava Metzia 6:7:1	השוכר את האומנין
-Pilpula Charifta on Bava Metzia 6:29	Rosh on Bava Metzia 6:7:2	ואין המקח קיים לחצאין
-Pilpula Charifta on Bava Metzia 6:30	Rosh on Bava Metzia 6:7:2	והמוכר אין רוצה
-Pilpula Charifta on Bava Metzia 6:35	Rosh on Bava Metzia 6:8:1	ממ הוא ירא
-Pilpula Charifta on Bava Metzia 6:38	Rosh on Bava Metzia 6:9:2	ודוקא שהיה האויר משונה שם בו ביום
-Pilpula Charifta on Bava Metzia 6:40	Rosh on Bava Metzia 6:10:1	לא יאמר לו הריני לפניך
-Pilpula Charifta on Bava Metzia 6:42	Rosh on Bava Metzia 6:10:1	תרוייהו אית להו דלא מכלינא קרנא
-Pilpula Charifta on Bava Metzia 6:44	Rosh on Bava Metzia 6:11:1	וצריך לקנות חבלים ביוקר
-Pilpula Charifta on Bava Metzia 6:46	Rosh on Bava Metzia 6:14:1	ולהשביח דעתי אומר כך
-Pilpula Charifta on Bava Metzia 6:47	Rosh on Bava Metzia 6:14:1	היו בה כל המומין הללו
-Pilpula Charifta on Bava Metzia 6:49	Rosh on Bava Metzia 6:15:2	דלא בעי למיתב ליה אגרא יתירא
-Pilpula Charifta on Bava Metzia 6:50	Rosh on Bava Metzia 6:16:1	ואעפ שלא משכו השומר
-Pilpula Charifta on Bava Metzia 6:55	Rosh on Bava Metzia 6:18:2	דרא שמותי הוא
-Pilpula Charifta on Bava Metzia 6:64	Rosh on Bava Metzia 6:19:2	הדרן עלך האומנין
-Pilpula Charifta on Bava Metzia 7:2	Rosh on Bava Metzia 7:2:2	רעך ולא הקדש
-Pilpula Charifta on Bava Metzia 7:4	Rosh on Bava Metzia 7:2:2	שלא נגמר מלאכתו למעשר ולחלה פועל אוכל בו
-Pilpula Charifta on Bava Metzia 7:5	Rosh on Bava Metzia 7:2:2	ומהנך ברייתות דלקמן ליכא
-Pilpula Charifta on Bava Metzia 7:6	Rosh on Bava Metzia 7:3:1	תניא אין הפועל
-Pilpula Charifta on Bava Metzia 7:9	Rosh on Bava Metzia 7:6:1	וקנה בשבת כך וכך
-Pilpula Charifta on Bava Metzia 7:13	Rosh on Bava Metzia 7:10:2	כדאמר לעיל גבי משכנתא
-Pilpula Charifta on Bava Metzia 7:14	Rosh on Bava Metzia 7:13:2	ושמואל אמר לש אלא שומרי
-Pilpula Charifta on Bava Metzia 7:15	Rosh on Bava Metzia 7:14:1	והא דלא אמר איפכא
-Pilpula Charifta on Bava Metzia 7:17	Rosh on Bava Metzia 7:15:2	ואם לאו פטור
-Pilpula Charifta on Bava Metzia 7:19	Rosh on Bava Metzia 7:16:1	ואליביה מסיק שתקפתו ועלתה
-Pilpula Charifta on Bava Metzia 7:20	Rosh on Bava Metzia 7:17:2	כגון שקנו מידו
-Pilpula Charifta on Bava Metzia 7:21	Rosh on Bava Metzia 7:18:1	וכל תנאי שאפשר
-Pilpula Charifta on Bava Metzia 8:7	Rosh on Bava Metzia 8:4:1	אפילו לא מתה מיד
-Pilpula Charifta on Bava Metzia 8:10	Rosh on Bava Metzia 8:6:1	נימא ליה משוך
-Pilpula Charifta on Bava Metzia 8:11	Rosh on Bava Metzia 8:6:1	בזמן הראוי למלאכה
-Pilpula Charifta on Bava Metzia 8:12	Rosh on Bava Metzia 8:6:1	מידי דהוה אשותפין
-Pilpula Charifta on Bava Metzia 8:17	Rosh on Bava Metzia 8:10:2	לא טענו כתב הראבד זל
-Pilpula Charifta on Bava Metzia 8:20	Rosh on Bava Metzia 8:10:2	יפטר לגמרי ולא בעי לאשתבועי דכדרכה מתה
-Pilpula Charifta on Bava Metzia 8:21	Rosh on Bava Metzia 8:10:2	דלהאי נמי דמיא
-Pilpula Charifta on Bava Metzia 8:24	Rosh on Bava Metzia 8:10:2	ומיהו עיקר הדין שאמר הרב במלוה ופקדון
-Pilpula Charifta on Bava Metzia 8:25	Rosh on Bava Metzia 8:10:2	לרבה בר נתן
-Pilpula Charifta on Bava Metzia 8:28	Rosh on Bava Metzia 8:10:2	וכן שאלה ושכירות תרוייהו פקדון נינהו
-Pilpula Charifta on Bava Metzia 8:29	Rosh on Bava Metzia 8:10:2	מחל לו השעורין וכן
-Pilpula Charifta on Bava Metzia 8:30	Rosh on Bava Metzia 8:10:2	הודה שלא הזיק הקטן
-Pilpula Charifta on Bava Metzia 8:31	Rosh on Bava Metzia 8:10:2	אבל עיקר הדין של הרב זל בטענו מלוה ופקדון והודה לו
-Pilpula Charifta on Bava Metzia 8:33	Rosh on Bava Metzia 8:11:1	זו הגירסא היא עיקר
-Pilpula Charifta on Bava Metzia 8:34	Rosh on Bava Metzia 8:11:1	דכל אתל פשיטות
-Pilpula Charifta on Bava Metzia 8:38	Rosh on Bava Metzia 8:12:2	מדלא פליג שמואל
-Pilpula Charifta on Bava Metzia 8:40	Rosh on Bava Metzia 8:14:1	למכור מיד באותן דמים
-Pilpula Charifta on Bava Metzia 8:43	Rosh on Bava Metzia 8:17:1	ולא ידעתי לפרשה
-Pilpula Charifta on Bava Metzia 8:44	Rosh on Bava Metzia 8:18:1	זה אומר עד שלא מכרתי ילדה
-Pilpula Charifta on Bava Metzia 8:45	Rosh on Bava Metzia 8:18:1	והלה אומר איני יודע זכה בגדול
-Pilpula Charifta on Bava Metzia 8:49	Rosh on Bava Metzia 8:22:1	ורב האי גאון זל כתב
-Pilpula Charifta on Bava Metzia 8:51	Rosh on Bava Metzia 8:22:1	אכ מאי הדר תו
-Pilpula Charifta on Bava Metzia 8:52	Rosh on Bava Metzia 8:22:1	לא הוה אמר דידו על העליונה
-Pilpula Charifta on Bava Metzia 8:55	Rosh on Bava Metzia 8:23:1	היכא שלא היה משתמש בחורבה ויש לו
-Pilpula Charifta on Bava Metzia 8:56	Rosh on Bava Metzia 8:25:1	אבל אם אין לו מה יאכל יכול למוכרו
-Pilpula Charifta on Bava Metzia 8:60	Rosh on Bava Metzia 8:25:1	אינו יכול להוציאו עד שיכלה זמן כל השכירות
-Pilpula Charifta on Bava Metzia 8:61	Rosh on Bava Metzia 8:25:1	אבל הקדים לו שכרו
-Pilpula Charifta on Bava Metzia 8:63	Rosh on Bava Metzia 8:29:1	זאת אומרת המשכיר חצירו סתם לא השכיר רפת שבה
-Pilpula Charifta on Bava Metzia 8:68	Rosh on Bava Metzia 8:33:1	ועוד למה צריך קנייה
-Pilpula Charifta on Bava Metzia 8:69	Rosh on Bava Metzia 8:34:1	אזלינן בתר מאן דתפיס
-Pilpula Charifta on Bava Metzia 8:70	Rosh on Bava Metzia 8:35:2	כדפירש טעמא לעיל
-Pilpula Charifta on Bava Metzia 8:71	Rosh on Bava Metzia 8:35:2	הדרן עלך פרק השואל
-Pilpula Charifta on Bava Metzia 9:4	Rosh on Bava Metzia 9:5:1	וכן האשה כשתבא לגבות
-Pilpula Charifta on Bava Metzia 9:5	Rosh on Bava Metzia 9:6:1	ואי אמר כתובו לה בכתובתה
-Pilpula Charifta on Bava Metzia 9:9	Rosh on Bava Metzia 9:9:1	ואי אל הב לי פלגא
-Pilpula Charifta on Bava Metzia 9:10	Rosh on Bava Metzia 9:9:1	מזלא דבי תרי עדיף
-Pilpula Charifta on Bava Metzia 9:13	Rosh on Bava Metzia 9:11:2	אר יוסי בר חנינא
-Pilpula Charifta on Bava Metzia 9:14	Rosh on Bava Metzia 9:12:1	היה נושא משוי בראשו
-Pilpula Charifta on Bava Metzia 9:19	Rosh on Bava Metzia 9:23:1	אם לא סייע אותו
-Pilpula Charifta on Bava Metzia 9:20	Rosh on Bava Metzia 9:23:1	ולא מסתבר כלל שיוכל לסלקו לעולם
-Pilpula Charifta on Bava Metzia 9:22	Rosh on Bava Metzia 9:23:1	דקנין המצרן אינו אלא סילוק ומחילה
-Pilpula Charifta on Bava Metzia 9:23	Rosh on Bava Metzia 9:24:1	יהיב המצרן זוזי ללוקח לאלתר
-Pilpula Charifta on Bava Metzia 9:24	Rosh on Bava Metzia 9:25:1	אין אונאה לקרקעות
-Pilpula Charifta on Bava Metzia 9:27	Rosh on Bava Metzia 9:25:1	ויש לו דין מצרן
-Pilpula Charifta on Bava Metzia 9:29	Rosh on Bava Metzia 9:27:1	אין לו להודיע למצרן שמא בתוך כך ימלך הלוקח
-Pilpula Charifta on Bava Metzia 9:30	Rosh on Bava Metzia 9:28:1	והוא שיוכל למכור לישראל באותן דמים
-Pilpula Charifta on Bava Metzia 9:31	Rosh on Bava Metzia 9:30:1	כיון שיש לו חלק בכל השדה
-Pilpula Charifta on Bava Metzia 9:32	Rosh on Bava Metzia 9:32:1	שכך ניתנו לו ואין רשאי
-Pilpula Charifta on Bava Metzia 9:33	Rosh on Bava Metzia 9:32:2	כמו יומו או קרוב
-Pilpula Charifta on Bava Metzia 9:35	Rosh on Bava Metzia 9:36:1	אין לך אלא דמי עצים
-Pilpula Charifta on Bava Metzia 9:38	Rosh on Bava Metzia 9:38:1	ואין חולק אלא בפירות
-Pilpula Charifta on Bava Metzia 9:41	Rosh on Bava Metzia 9:40:1	אל איבעי ליה למחויי
-Pilpula Charifta on Bava Metzia 9:42	Rosh on Bava Metzia 9:42:1	אפילו השביחו יתומין בעח גובה את השבח
-Pilpula Charifta on Bava Metzia 9:43	Rosh on Bava Metzia 9:42:1	כשיעור שבחייהו אי בעו
-Pilpula Charifta on Bava Metzia 9:44	Rosh on Bava Metzia 9:42:1	לית ליה הוצאה אלא כנגד
-Pilpula Charifta on Bava Metzia 9:48	Rosh on Bava Metzia 9:43:4	ולא משמע דאיירי בקנין אלא בדבור בעלמא
-Pilpula Charifta on Bava Metzia 9:49	Rosh on Bava Metzia 9:43:4	משום שלא יסרבו מלקיים הפשרה
-Pilpula Charifta on Bava Metzia 9:52	Rosh on Bava Metzia 9:44:2	נאמן לומר נתתי לך שכרך
-Pilpula Charifta on Bava Metzia 9:61	Rosh on Bava Metzia 9:47:2	לא קאי אשליח בד
-Pilpula Charifta on Bava Metzia 9:63	Rosh on Bava Metzia 9:47:2	משום דרוב ארונות יש בהן פותח טפח ויש מקומות שלא גזרו
-Pilpula Charifta on Bava Metzia 10:2	Rosh on Bava Metzia 10:2:2	כדפרישית טעמא לעיל
-Pilpula Charifta on Bava Metzia 10:6	Rosh on Bava Metzia 10:3:3	וקסבר כמה מפסיד
-Pilpula Charifta on Bava Metzia 10:7	Rosh on Bava Metzia 10:5:4	עד דמפני ליה באפיה
-Pilpula Charifta on Bava Metzia 10:9	Rosh on Bava Metzia 10:7:2	ולית הלכתא כחד מינייהו
+Pilpula Charifta on Bava Metzia 1:1	Rosh on Bava Metzia 1:1:1	ועוד שמי שהדין עמו	ועוד שמי שהדין עמו	dibbur
+Pilpula Charifta on Bava Metzia 1:2	Rosh on Bava Metzia 1:1:1	אפה אמרינן יחלוקו	אפה אמרינן יחלוקו	dibbur
+Pilpula Charifta on Bava Metzia 1:3	Rosh on Bava Metzia 1:1:1	ולא הזכיר טעמא דרמאי	ולא הזכיר טעמא דרמאי	dibbur
+Pilpula Charifta on Bava Metzia 1:4	Rosh on Bava Metzia 1:1:1	דאיכא למימר דתרוייהו הוא	דאיכא למימר דתרוייהו הוא	dibbur
+Pilpula Charifta on Bava Metzia 1:7	Rosh on Bava Metzia 1:2:1	והלא אין מקחו בידו	והלא אין מקחו בידו	dibbur
+Pilpula Charifta on Bava Metzia 1:9	Rosh on Bava Metzia 1:2:1	ולכל הפחות תועיל	ולכל הפחות תועיל	dibbur
+Pilpula Charifta on Bava Metzia 1:10	Rosh on Bava Metzia 1:2:1	שיטול בלא שבועה	שיטול בלא שבועה	dibbur
+Pilpula Charifta on Bava Metzia 1:11	Rosh on Bava Metzia 1:3:1	ומדברי רת יש ללמוד	ומדברי רת יש ללמוד	dibbur
+Pilpula Charifta on Bava Metzia 1:13	Rosh on Bava Metzia 1:3:1	והלא השואל מעיד	והלא השואל מעיד	dibbur
+Pilpula Charifta on Bava Metzia 1:14	Rosh on Bava Metzia 1:3:1	דלפעמים דאין השואל יודע	דלפעמים דאין השואל יודע	dibbur
+Pilpula Charifta on Bava Metzia 1:17	Rosh on Bava Metzia 1:3:1	נקט נמי התם בעדים	נקט נמי התם בעדים	dibbur
+Pilpula Charifta on Bava Metzia 1:18	Rosh on Bava Metzia 1:4:1	אלמא בד פוסקין	אלמא בד פוסקין	dibbur
+Pilpula Charifta on Bava Metzia 1:19	Rosh on Bava Metzia 1:4:1	דומיא דהעדאת עדים	דומיא דהעדאת עדים	dibbur
+Pilpula Charifta on Bava Metzia 1:21	Rosh on Bava Metzia 1:4:1	אבל מדאורייתא מודה	אבל מדאורייתא מודה	dibbur
+Pilpula Charifta on Bava Metzia 1:22	Rosh on Bava Metzia 1:4:1	אכ בכל מקום דפיו מחייבו שבועה	אכ בכל מקום דפיו מחייבו שבועה	dibbur
+Pilpula Charifta on Bava Metzia 1:23	Rosh on Bava Metzia 1:5:1	קרקע אמאי איצטריך	קרקע אמאי איצטריך	dibbur
+Pilpula Charifta on Bava Metzia 1:27	Rosh on Bava Metzia 1:7:1	אלמא פשיטא ליה דכן הלכה	אלמא פשיטא ליה דכן הלכה	dibbur
+Pilpula Charifta on Bava Metzia 1:29	Rosh on Bava Metzia 1:7:1	ורב אלפס זל פסק כלישנא קמא	ורב אלפס זל פסק כלישנא קמא	dibbur
+Pilpula Charifta on Bava Metzia 1:31	Rosh on Bava Metzia 1:9:1	ומיהו אין נפקותא בזה	ומיהו אין נפקותא בזה	dibbur
+Pilpula Charifta on Bava Metzia 1:34	Rosh on Bava Metzia 1:11:1	כיון דעד הנה היו נידונים עליה	כיון דעד הנה היו נידונים עליה	dibbur
+Pilpula Charifta on Bava Metzia 1:36	Rosh on Bava Metzia 1:12:1	וקאמר התם דהוו הקדש	וקאמר התם דהוו הקדש	dibbur
+Pilpula Charifta on Bava Metzia 1:37	Rosh on Bava Metzia 1:13:1	דתפיסה לא מהניא	דתפיסה לא מהניא	dibbur
+Pilpula Charifta on Bava Metzia 1:38	Rosh on Bava Metzia 1:13:1	בפ בית כור	בפ בית כור	dibbur
+Pilpula Charifta on Bava Metzia 1:39	Rosh on Bava Metzia 1:13:1	ודאי אודויי אודי ליה	ודאי אודויי אודי ליה	dibbur
+Pilpula Charifta on Bava Metzia 1:41	Rosh on Bava Metzia 1:16:2	ומוקי לה בגמ	ומוקי לה בגמ	dibbur
+Pilpula Charifta on Bava Metzia 1:42	Rosh on Bava Metzia 1:16:2	דהיינו מנהיג גמור	דהיינו מנהיג גמור	dibbur
+Pilpula Charifta on Bava Metzia 1:47	Rosh on Bava Metzia 1:18:1	וכן במקח וממכר	וכן במקח וממכר	dibbur
+Pilpula Charifta on Bava Metzia 1:49	Rosh on Bava Metzia 1:20:1	וראש השני היה מוגבה מן הקרקע ג טפחים	וראש השני היה מוגבה מן הקרקע ג טפחים	dibbur
+Pilpula Charifta on Bava Metzia 1:50	Rosh on Bava Metzia 1:23:1	משוך קופה זו לקנות	משוך קופה זו לקנות	dibbur
+Pilpula Charifta on Bava Metzia 1:51	Rosh on Bava Metzia 1:24:1	לקנותה ואת הכלים	לקנותה ואת הכלים	dibbur
+Pilpula Charifta on Bava Metzia 1:53	Rosh on Bava Metzia 1:27:1	ועל אותן אחרים לא כתב לו הרשאה	ועל אותן אחרים לא כתב לו הרשאה	dibbur
+Pilpula Charifta on Bava Metzia 1:55	Rosh on Bava Metzia 1:27:1	לימא ליה לאו בעל דברים דידי את	לימא ליה לאו בעל דברים דידי את	dibbur
+Pilpula Charifta on Bava Metzia 1:57	Rosh on Bava Metzia 1:27:1	ולא נהירא לי	ולא נהירא לי	dibbur
+Pilpula Charifta on Bava Metzia 1:64	Rosh on Bava Metzia 1:29:1	ורב אלפס זל	ורב אלפס זל	dibbur
+Pilpula Charifta on Bava Metzia 1:65	Rosh on Bava Metzia 1:29:1	דמר אמר חדא	דמר אמר חדא	dibbur
+Pilpula Charifta on Bava Metzia 1:68	Rosh on Bava Metzia 1:31:2	שלא היה משתמר אותו מקום לדעתם	שלא היה משתמר אותו מקום לדעתם	dibbur
+Pilpula Charifta on Bava Metzia 1:70	Rosh on Bava Metzia 1:31:2	הלכך מטעם יד קנה	הלכך מטעם יד קנה	dibbur
+Pilpula Charifta on Bava Metzia 1:72	Rosh on Bava Metzia 1:32:1	אבל בהפקר הואיל ונסתלקו	אבל בהפקר הואיל ונסתלקו	dibbur
+Pilpula Charifta on Bava Metzia 1:78	Rosh on Bava Metzia 1:36:1	בין ילוה בין לא ילוה	בין ילוה בין לא ילוה	dibbur
+Pilpula Charifta on Bava Metzia 1:79	Rosh on Bava Metzia 1:38:1	אם עשה אפותיקי	אם עשה אפותיקי	dibbur
+Pilpula Charifta on Bava Metzia 1:82	Rosh on Bava Metzia 1:38:1	והקנין לפי המנהג	והקנין לפי המנהג	dibbur
+Pilpula Charifta on Bava Metzia 1:84	Rosh on Bava Metzia 1:38:1	כיון דאין מחזיר לו מעות	כיון דאין מחזיר לו מעות	dibbur
+Pilpula Charifta on Bava Metzia 1:85	Rosh on Bava Metzia 1:38:1	בין שבח דמכר	בין שבח דמכר	dibbur
+Pilpula Charifta on Bava Metzia 1:87	Rosh on Bava Metzia 1:39:1	וחל שעבוד המלוה והלוקח כאחד עליו	וחל שעבוד המלוה והלוקח כאחד עליו	dibbur
+Pilpula Charifta on Bava Metzia 1:90	Rosh on Bava Metzia 1:39:1	ולא כתב ללוקח דאקני	ולא כתב ללוקח דאקני	dibbur
+Pilpula Charifta on Bava Metzia 1:92	Rosh on Bava Metzia 1:39:1	והשתא לא צריכנא למימר דמסיק ביה שיעור ארעא	והשתא לא צריכנא למימר דמסיק ביה שיעור ארעא	dibbur
+Pilpula Charifta on Bava Metzia 1:93	Rosh on Bava Metzia 1:39:1	כיון דעשאה אפותיקי	כיון דעשאה אפותיקי	dibbur
+Pilpula Charifta on Bava Metzia 1:94	Rosh on Bava Metzia 1:39:1	ושבח מבני חרי	ושבח מבני חרי	dibbur
+Pilpula Charifta on Bava Metzia 1:96	Rosh on Bava Metzia 1:39:1	אלא יהיב ליה דמי	אלא יהיב ליה דמי	dibbur
+Pilpula Charifta on Bava Metzia 1:98	Rosh on Bava Metzia 1:39:1	ומותר השבח שקיל מגזלן	ומותר השבח שקיל מגזלן	dibbur
+Pilpula Charifta on Bava Metzia 1:99	Rosh on Bava Metzia 1:39:1	וטעמא דבנות במזונותיהן	וטעמא דבנות במזונותיהן	dibbur
+Pilpula Charifta on Bava Metzia 1:100	Rosh on Bava Metzia 1:39:1	ואל אם לא אפרע לך עד זמן פלוני תהא	ואל אם לא אפרע לך עד זמן פלוני תהא	dibbur
+Pilpula Charifta on Bava Metzia 1:101	Rosh on Bava Metzia 1:39:1	והשתא דעשאה אפותיקי גרע כח בעח	והשתא דעשאה אפותיקי גרע כח בעח	dibbur
+Pilpula Charifta on Bava Metzia 1:102	Rosh on Bava Metzia 1:39:1	ולא הוחלט ואי בעי	ולא הוחלט ואי בעי	dibbur
+Pilpula Charifta on Bava Metzia 1:103	Rosh on Bava Metzia 1:39:1	ויפו כח היתומים	ויפו כח היתומים	dibbur
+Pilpula Charifta on Bava Metzia 1:108	Rosh on Bava Metzia 1:39:1	שיזכה במה שהוקרה	שיזכה במה שהוקרה	dibbur
+Pilpula Charifta on Bava Metzia 1:109	Rosh on Bava Metzia 1:39:1	אבל שבח דאתי מחמת הוצאה	אבל שבח דאתי מחמת הוצאה	dibbur
+Pilpula Charifta on Bava Metzia 1:113	Rosh on Bava Metzia 1:40:1	והלכתא כרבינא לקולא	והלכתא כרבינא לקולא	dibbur
+Pilpula Charifta on Bava Metzia 1:114	Rosh on Bava Metzia 1:40:1	דלית הלכתא כרב	דלית הלכתא כרב	dibbur
+Pilpula Charifta on Bava Metzia 1:117	Rosh on Bava Metzia 1:41:1	ומכר מה שאירש	ומכר מה שאירש	dibbur
+Pilpula Charifta on Bava Metzia 1:119	Rosh on Bava Metzia 1:42:1	ואפה חייב אתה ליתן לו לא הוחזק כפרן כיון שאנו יכולין למצוא	ואפה חייב אתה ליתן לו לא הוחזק כפרן כיון שאנו יכולין למצוא	dibbur
+Pilpula Charifta on Bava Metzia 1:120	Rosh on Bava Metzia 1:42:1	אבל הכא שבתביעה זו הוחזק כפרן	אבל הכא שבתביעה זו הוחזק כפרן	dibbur
+Pilpula Charifta on Bava Metzia 1:121	Rosh on Bava Metzia 1:43:1	והוא שחייב מודה דליכא למיחש	והוא שחייב מודה דליכא למיחש	dibbur
+Pilpula Charifta on Bava Metzia 1:126	Rosh on Bava Metzia 1:45:2	או בחד מהני	או בחד מהני	dibbur
+Pilpula Charifta on Bava Metzia 1:127	Rosh on Bava Metzia 1:45:2	או שליח או בעל קודם שראוהו	או שליח או בעל קודם שראוהו	dibbur
+Pilpula Charifta on Bava Metzia 1:129	Rosh on Bava Metzia 1:46:1	ואסיקנא דכי אתי למיטרף	ואסיקנא דכי אתי למיטרף	dibbur
+Pilpula Charifta on Bava Metzia 1:132	Rosh on Bava Metzia 1:47:1	וכן נמי מתנת בריא	וכן נמי מתנת בריא	dibbur
+Pilpula Charifta on Bava Metzia 1:136	Rosh on Bava Metzia 1:48:1	ואת וניחוש שמא מכרה כתובה במעמד שלשתן	ואת וניחוש שמא מכרה כתובה במעמד שלשתן	dibbur
+Pilpula Charifta on Bava Metzia 1:137	Rosh on Bava Metzia 1:48:1	ועוד מדלא קאמר	ועוד מדלא קאמר	dibbur
+Pilpula Charifta on Bava Metzia 1:138	Rosh on Bava Metzia 1:48:1	והנותן או המוכר שטר במעמד שלשתן	והנותן או המוכר שטר במעמד שלשתן	dibbur
+Pilpula Charifta on Bava Metzia 1:139	Rosh on Bava Metzia 1:48:1	כתובתה מאי בעיא גבה	כתובתה מאי בעיא גבה	dibbur
+Pilpula Charifta on Bava Metzia 1:140	Rosh on Bava Metzia 1:48:1	דלא סמכי דעתייהו דלקוחות אם לא שתמסור	דלא סמכי דעתייהו דלקוחות אם לא שתמסור	dibbur
+Pilpula Charifta on Bava Metzia 1:141	Rosh on Bava Metzia 1:49:1	ועוד שובר בזמנו טורף	ועוד שובר בזמנו טורף	dibbur
+Pilpula Charifta on Bava Metzia 1:142	Rosh on Bava Metzia 1:49:1	מתוך דברי רב אלפס	מתוך דברי רב אלפס	dibbur
+Pilpula Charifta on Bava Metzia 1:143	Rosh on Bava Metzia 1:49:1	ורשי לא פי כן	ורשי לא פי כן	dibbur
+Pilpula Charifta on Bava Metzia 1:144	Rosh on Bava Metzia 1:49:1	וקיל מאביי ורבא ואילך	וקיל מאביי ורבא ואילך	dibbur
+Pilpula Charifta on Bava Metzia 1:145	Rosh on Bava Metzia 1:49:1	לא מתוקמא כאביי	לא מתוקמא כאביי	dibbur
+Pilpula Charifta on Bava Metzia 1:147	Rosh on Bava Metzia 1:50:1	אבל לענין ממון	אבל לענין ממון	dibbur
+Pilpula Charifta on Bava Metzia 1:148	Rosh on Bava Metzia 1:50:1	ממ יכולין לתקן	ממ יכולין לתקן	dibbur
+Pilpula Charifta on Bava Metzia 1:149	Rosh on Bava Metzia 1:50:1	מדלא אייתי ביבמות מתני דמצא פירות בכלי	מדלא אייתי ביבמות מתני דמצא פירות בכלי	dibbur
+Pilpula Charifta on Bava Metzia 1:150	Rosh on Bava Metzia 1:52:1	ולשמא כתב ללות	ולשמא כתב ללות	dibbur
+Pilpula Charifta on Bava Metzia 1:152	Rosh on Bava Metzia 1:52:2	בעוד שלא התחילו לטעון	בעוד שלא התחילו לטעון	dibbur
+Pilpula Charifta on Bava Metzia 1:153	Rosh on Bava Metzia 1:52:2	ותכריך ואגודה היינו כדי שיוכל ליתן סימן במנין	ותכריך ואגודה היינו כדי שיוכל ליתן סימן במנין	dibbur
+Pilpula Charifta on Bava Metzia 1:154	Rosh on Bava Metzia 1:52:2	ודלמא לקיומינהו אזול	ודלמא לקיומינהו אזול	dibbur
+Pilpula Charifta on Bava Metzia 1:155	Rosh on Bava Metzia 1:52:2	לוה לא מקיים שטרא	לוה לא מקיים שטרא	dibbur
+Pilpula Charifta on Bava Metzia 1:156	Rosh on Bava Metzia 1:53:1	פירוש אם ישנו עם שטרותיו של אדם	פירוש אם ישנו עם שטרותיו של אדם	dibbur
+Pilpula Charifta on Bava Metzia 1:157	Rosh on Bava Metzia 1:54:1	ואם אין עליו אשראתא	ואם אין עליו אשראתא	dibbur
+Pilpula Charifta on Bava Metzia 1:158	Rosh on Bava Metzia 1:54:1	דהא הימניה לשליש	דהא הימניה לשליש	dibbur
+Pilpula Charifta on Bava Metzia 2:3	Rosh on Bava Metzia 2:2:1	והא חדא מינייהו	והא חדא מינייהו	dibbur
+Pilpula Charifta on Bava Metzia 2:4	Rosh on Bava Metzia 2:2:1	כיון דמידי דמיכל נינהו	כיון דמידי דמיכל נינהו	dibbur
+Pilpula Charifta on Bava Metzia 2:5	Rosh on Bava Metzia 2:3:1	כיון שמן השותפות קודם	כיון שמן השותפות קודם	dibbur
+Pilpula Charifta on Bava Metzia 2:7	Rosh on Bava Metzia 2:3:1	אבל במקום הפקר נוטל	אבל במקום הפקר נוטל	dibbur
+Pilpula Charifta on Bava Metzia 2:8	Rosh on Bava Metzia 2:3:1	מנין הוי סימן	מנין הוי סימן	dibbur
+Pilpula Charifta on Bava Metzia 2:9	Rosh on Bava Metzia 2:3:1	ומדמשקל הוי סימן	ומדמשקל הוי סימן	dibbur
+Pilpula Charifta on Bava Metzia 2:11	Rosh on Bava Metzia 2:3:1	דהתם בישראל חשוד איירי וגרע מכותי	דהתם בישראל חשוד איירי וגרע מכותי	dibbur
+Pilpula Charifta on Bava Metzia 2:12	Rosh on Bava Metzia 2:4:1	משום דרבא כשמעתא דנפשיה פסק	משום דרבא כשמעתא דנפשיה פסק	dibbur
+Pilpula Charifta on Bava Metzia 2:15	Rosh on Bava Metzia 2:5:1	אלא בהני תלת	אלא בהני תלת	dibbur
+Pilpula Charifta on Bava Metzia 2:17	Rosh on Bava Metzia 2:5:1	לא מודה להו	לא מודה להו	dibbur
+Pilpula Charifta on Bava Metzia 2:18	Rosh on Bava Metzia 2:5:1	ולא חשדינן ליה דמשקר	ולא חשדינן ליה דמשקר	dibbur
+Pilpula Charifta on Bava Metzia 2:19	Rosh on Bava Metzia 2:5:1	שמצאן אחד אחד	שמצאן אחד אחד	dibbur
+Pilpula Charifta on Bava Metzia 2:20	Rosh on Bava Metzia 2:5:1	והלה אומר בדין היו ושנים היו	והלה אומר בדין היו ושנים היו	dibbur
+Pilpula Charifta on Bava Metzia 2:21	Rosh on Bava Metzia 2:6:1	המציל מן הארי	המציל מן הארי	dibbur
+Pilpula Charifta on Bava Metzia 2:23	Rosh on Bava Metzia 2:6:1	האי מתייאשין אסרטיא ופלטיא	האי מתייאשין אסרטיא ופלטיא	dibbur
+Pilpula Charifta on Bava Metzia 2:24	Rosh on Bava Metzia 2:6:1	אפי עומד וצווח	אפי עומד וצווח	dibbur
+Pilpula Charifta on Bava Metzia 2:27	Rosh on Bava Metzia 2:7:1	ופליג עליה בחדא	ופליג עליה בחדא	dibbur
+Pilpula Charifta on Bava Metzia 2:31	Rosh on Bava Metzia 2:7:1	והא אמר רב בשר שנתעלם מן העין אסור	והא אמר רב בשר שנתעלם מן העין אסור	dibbur
+Pilpula Charifta on Bava Metzia 2:32	Rosh on Bava Metzia 2:7:1	אלא משום דלא חיישינן לעורב	אלא משום דלא חיישינן לעורב	dibbur
+Pilpula Charifta on Bava Metzia 2:33	Rosh on Bava Metzia 2:7:1	ובלבד שיהו רוב גנבי העיר ישראל	ובלבד שיהו רוב גנבי העיר ישראל	dibbur
+Pilpula Charifta on Bava Metzia 2:35	Rosh on Bava Metzia 2:8:2	דרב פפא לא פליג	דרב פפא לא פליג	dibbur
+Pilpula Charifta on Bava Metzia 2:36	Rosh on Bava Metzia 2:8:2	ומאיניש אחרינא נפל	ומאיניש אחרינא נפל	dibbur
+Pilpula Charifta on Bava Metzia 2:37	Rosh on Bava Metzia 2:8:3	כגון קורדום בצד גדר	כגון קורדום בצד גדר	dibbur
+Pilpula Charifta on Bava Metzia 2:39	Rosh on Bava Metzia 2:9:2	וכן מוכח לקמן גבי הלוקח מן התגר	וכן מוכח לקמן גבי הלוקח מן התגר	dibbur
+Pilpula Charifta on Bava Metzia 2:40	Rosh on Bava Metzia 2:9:2	וכיון דהראשון לא קנאה הה בנו	וכיון דהראשון לא קנאה הה בנו	dibbur
+Pilpula Charifta on Bava Metzia 2:42	Rosh on Bava Metzia 2:9:2	מחציו ולחוץ שלו	מחציו ולחוץ שלו	dibbur
+Pilpula Charifta on Bava Metzia 2:43	Rosh on Bava Metzia 2:9:2	אין עתיד לימצא לבעל	אין עתיד לימצא לבעל	dibbur
+Pilpula Charifta on Bava Metzia 2:44	Rosh on Bava Metzia 2:9:2	כי הוא טוען עליו ברי ויכול להשביעו	כי הוא טוען עליו ברי ויכול להשביעו	dibbur
+Pilpula Charifta on Bava Metzia 2:46	Rosh on Bava Metzia 2:9:2	וקיים עשה דוהשיב את הגזילה	וקיים עשה דוהשיב את הגזילה	dibbur
+Pilpula Charifta on Bava Metzia 2:47	Rosh on Bava Metzia 2:10:1	ולא מצינא לאוקמינהו בדינא	ולא מצינא לאוקמינהו בדינא	dibbur
+Pilpula Charifta on Bava Metzia 2:48	Rosh on Bava Metzia 2:10:1	כיון דרבים נכנסין ויוצאין	כיון דרבים נכנסין ויוצאין	dibbur
+Pilpula Charifta on Bava Metzia 2:49	Rosh on Bava Metzia 2:11:2	משום דמייאש בעל המעות	משום דמייאש בעל המעות	dibbur
+Pilpula Charifta on Bava Metzia 2:52	Rosh on Bava Metzia 2:13:2	איבעיא להו סימנים דאורייתא	איבעיא להו סימנים דאורייתא	dibbur
+Pilpula Charifta on Bava Metzia 2:53	Rosh on Bava Metzia 2:13:2	דלא הוי סימנא	דלא הוי סימנא	dibbur
+Pilpula Charifta on Bava Metzia 2:55	Rosh on Bava Metzia 2:14:1	כיון שבא לידה קודם נפילה	כיון שבא לידה קודם נפילה	dibbur
+Pilpula Charifta on Bava Metzia 2:56	Rosh on Bava Metzia 2:14:1	דדרך להניח חפצים בכלים	דדרך להניח חפצים בכלים	dibbur
+Pilpula Charifta on Bava Metzia 2:57	Rosh on Bava Metzia 2:14:4	עד שתדרוש את אחיך אם רמאי	עד שתדרוש את אחיך אם רמאי	dibbur
+Pilpula Charifta on Bava Metzia 2:58	Rosh on Bava Metzia 2:14:5	אבל בסימן מובהק יראה שמחזירין לכל אדם ולא איירי	אבל בסימן מובהק יראה שמחזירין לכל אדם ולא איירי	dibbur
+Pilpula Charifta on Bava Metzia 2:59	Rosh on Bava Metzia 2:16:2	תדע דלא בעינן	תדע דלא בעינן	dibbur
+Pilpula Charifta on Bava Metzia 2:60	Rosh on Bava Metzia 2:16:2	ולא ידענא טעמא מאי	ולא ידענא טעמא מאי	dibbur
+Pilpula Charifta on Bava Metzia 2:62	Rosh on Bava Metzia 2:17:1	בר משדה ענין ומחצה	בר משדה ענין ומחצה	dibbur
+Pilpula Charifta on Bava Metzia 2:65	Rosh on Bava Metzia 2:17:1	והלכה כרב יוסף בזוזי	והלכה כרב יוסף בזוזי	dibbur
+Pilpula Charifta on Bava Metzia 2:77	Rosh on Bava Metzia 2:21:1	ושהיתה שלו מרובה משל חבירו	ושהיתה שלו מרובה משל חבירו	dibbur
+Pilpula Charifta on Bava Metzia 2:80	Rosh on Bava Metzia 2:22:1	כגון דאפה לגבי דברא	כגון דאפה לגבי דברא	dibbur
+Pilpula Charifta on Bava Metzia 2:85	Rosh on Bava Metzia 2:23:2	דאי אהדרה לדוכתא דמינטרא	דאי אהדרה לדוכתא דמינטרא	dibbur
+Pilpula Charifta on Bava Metzia 2:87	Rosh on Bava Metzia 2:24:1	נותן לו שני זוזים	נותן לו שני זוזים	dibbur
+Pilpula Charifta on Bava Metzia 2:89	Rosh on Bava Metzia 2:24:1	שמין נמי בכמה יניח	שמין נמי בכמה יניח	dibbur
+Pilpula Charifta on Bava Metzia 2:92	Rosh on Bava Metzia 2:28:2	עד כדי דמי אבידה	עד כדי דמי אבידה	dibbur
+Pilpula Charifta on Bava Metzia 2:93	Rosh on Bava Metzia 2:28:2	אבל אין מחויב	אבל אין מחויב	dibbur
+Pilpula Charifta on Bava Metzia 2:94	Rosh on Bava Metzia 2:28:2	וכיון שיש לו קצת הפסד	וכיון שיש לו קצת הפסד	dibbur
+Pilpula Charifta on Bava Metzia 2:95	Rosh on Bava Metzia 2:28:2	אלא נוטל כמו ששמין	אלא נוטל כמו ששמין	dibbur
+Pilpula Charifta on Bava Metzia 2:96	Rosh on Bava Metzia 2:28:2	צריך ליתן לו דמי חמורו	צריך ליתן לו דמי חמורו	dibbur
+Pilpula Charifta on Bava Metzia 2:97	Rosh on Bava Metzia 2:29:1	ויטול החלב לעצמו	ויטול החלב לעצמו	dibbur
+Pilpula Charifta on Bava Metzia 3:2	Rosh on Bava Metzia 3:1:2	כדי שלא יחזור בו	כדי שלא יחזור בו	dibbur
+Pilpula Charifta on Bava Metzia 3:4	Rosh on Bava Metzia 3:2:1	דודאי חזקה איכא	דודאי חזקה איכא	dibbur
+Pilpula Charifta on Bava Metzia 3:6	Rosh on Bava Metzia 3:3:1	אלא ודאי חייב	אלא ודאי חייב	dibbur
+Pilpula Charifta on Bava Metzia 3:7	Rosh on Bava Metzia 3:4:1	ולא מהדרינן ליה	ולא מהדרינן ליה	dibbur
+Pilpula Charifta on Bava Metzia 3:10	Rosh on Bava Metzia 3:4:1	אבל במטלטלי לא	אבל במטלטלי לא	dibbur
+Pilpula Charifta on Bava Metzia 3:11	Rosh on Bava Metzia 3:4:1	הלכך מרישא הוא דקזבין	הלכך מרישא הוא דקזבין	dibbur
+Pilpula Charifta on Bava Metzia 3:14	Rosh on Bava Metzia 3:6:1	אי איכא עדים שנאנסה	אי איכא עדים שנאנסה	dibbur
+Pilpula Charifta on Bava Metzia 3:18	Rosh on Bava Metzia 3:8:2	דאכתי צריכנא לשנויא דלעיל	דאכתי צריכנא לשנויא דלעיל	dibbur
+Pilpula Charifta on Bava Metzia 3:20	Rosh on Bava Metzia 3:8:2	ובשתי כריכות חייב בפקדון אי תבעי ליה	ובשתי כריכות חייב בפקדון אי תבעי ליה	dibbur
+Pilpula Charifta on Bava Metzia 3:21	Rosh on Bava Metzia 3:8:2	ולא דמי למנה לי בידך	ולא דמי למנה לי בידך	dibbur
+Pilpula Charifta on Bava Metzia 3:22	Rosh on Bava Metzia 3:8:2	והכא ברי וברי	והכא ברי וברי	dibbur
+Pilpula Charifta on Bava Metzia 3:30	Rosh on Bava Metzia 3:8:2	אי תבעי ליה פטור	אי תבעי ליה פטור	dibbur
+Pilpula Charifta on Bava Metzia 3:31	Rosh on Bava Metzia 3:8:2	ובשתי כריכות אי לא תבעי ליה חייב	ובשתי כריכות אי לא תבעי ליה חייב	dibbur
+Pilpula Charifta on Bava Metzia 3:32	Rosh on Bava Metzia 3:10:2	ולא ידענא למה	ולא ידענא למה	dibbur
+Pilpula Charifta on Bava Metzia 3:34	Rosh on Bava Metzia 3:10:2	ואי משום דרבא בתראה הוא	ואי משום דרבא בתראה הוא	dibbur
+Pilpula Charifta on Bava Metzia 3:35	Rosh on Bava Metzia 3:10:2	ולא כנגד רבותיו	ולא כנגד רבותיו	dibbur
+Pilpula Charifta on Bava Metzia 3:38	Rosh on Bava Metzia 3:13:1	אחר שחלקו ירושתן	אחר שחלקו ירושתן	dibbur
+Pilpula Charifta on Bava Metzia 3:39	Rosh on Bava Metzia 3:13:1	דלמא אתי לאחזוקי בהו	דלמא אתי לאחזוקי בהו	dibbur
+Pilpula Charifta on Bava Metzia 3:40	Rosh on Bava Metzia 3:13:1	שהוא אחיו מאב	שהוא אחיו מאב	dibbur
+Pilpula Charifta on Bava Metzia 3:42	Rosh on Bava Metzia 3:14:1	ואין מורידין קרוב לנכסי קטן	ואין מורידין קרוב לנכסי קטן	dibbur
+Pilpula Charifta on Bava Metzia 3:45	Rosh on Bava Metzia 3:14:1	מי ידע שיבא אחיו	מי ידע שיבא אחיו	dibbur
+Pilpula Charifta on Bava Metzia 3:47	Rosh on Bava Metzia 3:15:2	בדא שמדד לו בימות הגורן	בדא שמדד לו בימות הגורן	dibbur
+Pilpula Charifta on Bava Metzia 3:49	Rosh on Bava Metzia 3:16:1	ופשיטא שאם היה רוצה	ופשיטא שאם היה רוצה	dibbur
+Pilpula Charifta on Bava Metzia 3:50	Rosh on Bava Metzia 3:17:1	וסד דאיירי בחנוני אלמא אפילו	וסד דאיירי בחנוני אלמא אפילו	dibbur
+Pilpula Charifta on Bava Metzia 3:55	Rosh on Bava Metzia 3:20:1	והלכתא שואל שלא מדעת	והלכתא שואל שלא מדעת	dibbur
+Pilpula Charifta on Bava Metzia 3:58	Rosh on Bava Metzia 3:21:1	וגם אינו מתקלקל בקרקע	וגם אינו מתקלקל בקרקע	dibbur
+Pilpula Charifta on Bava Metzia 3:60	Rosh on Bava Metzia 3:21:1	אלא אומרים אילו היה שם היה יכול להציל	אלא אומרים אילו היה שם היה יכול להציל	dibbur
+Pilpula Charifta on Bava Metzia 3:61	Rosh on Bava Metzia 3:21:1	וכי ידוע היה לו	וכי ידוע היה לו	dibbur
+Pilpula Charifta on Bava Metzia 3:63	Rosh on Bava Metzia 3:21:1	ולא בין השמשות ממש	ולא בין השמשות ממש	dibbur
+Pilpula Charifta on Bava Metzia 3:66	Rosh on Bava Metzia 3:22:1	אתו לקמיה דרבא אמר כל לא ידענא	אתו לקמיה דרבא אמר כל לא ידענא	dibbur
+Pilpula Charifta on Bava Metzia 3:69	Rosh on Bava Metzia 3:23:1	וגם בנה אמר כן	וגם בנה אמר כן	dibbur
+Pilpula Charifta on Bava Metzia 3:70	Rosh on Bava Metzia 3:24:1	ניחא דלא הוי פשרה	ניחא דלא הוי פשרה	dibbur
+Pilpula Charifta on Bava Metzia 3:71	Rosh on Bava Metzia 3:24:1	והם לא יפרעו לו אלא דמי שור לשחיטה	והם לא יפרעו לו אלא דמי שור לשחיטה	dibbur
+Pilpula Charifta on Bava Metzia 3:72	Rosh on Bava Metzia 3:27:2	כגון רחל ונטענה אצלו	כגון רחל ונטענה אצלו	dibbur
+Pilpula Charifta on Bava Metzia 3:74	Rosh on Bava Metzia 3:27:2	האי מאן דגזל חביתא דחמרא	האי מאן דגזל חביתא דחמרא	dibbur
+Pilpula Charifta on Bava Metzia 3:75	Rosh on Bava Metzia 3:28:3	ונשברה אינו משלם אלא רביעית	ונשברה אינו משלם אלא רביעית	dibbur
+Pilpula Charifta on Bava Metzia 4:3	Rosh on Bava Metzia 4:1:2	וגם אינו נעשה חליפין	וגם אינו נעשה חליפין	dibbur
+Pilpula Charifta on Bava Metzia 4:4	Rosh on Bava Metzia 4:1:2	דמטבע דלא סגי הוי פירא	דמטבע דלא סגי הוי פירא	dibbur
+Pilpula Charifta on Bava Metzia 4:5	Rosh on Bava Metzia 4:1:2	אבל מטבע דסגי	אבל מטבע דסגי	dibbur
+Pilpula Charifta on Bava Metzia 4:7	Rosh on Bava Metzia 4:1:2	ממעות הרעות שנסדקו	ממעות הרעות שנסדקו	dibbur
+Pilpula Charifta on Bava Metzia 4:8	Rosh on Bava Metzia 4:2:1	דהא מטבע לאו פירא הוא	דהא מטבע לאו פירא הוא	dibbur
+Pilpula Charifta on Bava Metzia 4:12	Rosh on Bava Metzia 4:3:1	ואין בודקין אחריו	ואין בודקין אחריו	dibbur
+Pilpula Charifta on Bava Metzia 4:13	Rosh on Bava Metzia 4:5:1	והאי דהחליף דמי שור	והאי דהחליף דמי שור	dibbur
+Pilpula Charifta on Bava Metzia 4:14	Rosh on Bava Metzia 4:6:1	דהלכה כרבא דבתראה הוא	דהלכה כרבא דבתראה הוא	dibbur
+Pilpula Charifta on Bava Metzia 4:17	Rosh on Bava Metzia 4:8:2	מדלא קאמר אם חזר	מדלא קאמר אם חזר	dibbur
+Pilpula Charifta on Bava Metzia 4:18	Rosh on Bava Metzia 4:8:2	ואי נפלה דליקה באונס	ואי נפלה דליקה באונס	dibbur
+Pilpula Charifta on Bava Metzia 4:21	Rosh on Bava Metzia 4:11:1	אם פרע קצת המעות	אם פרע קצת המעות	dibbur
+Pilpula Charifta on Bava Metzia 4:22	Rosh on Bava Metzia 4:12:1	אלא בשעה שאומר צריך לומר מדעת גמורה	אלא בשעה שאומר צריך לומר מדעת גמורה	dibbur
+Pilpula Charifta on Bava Metzia 4:24	Rosh on Bava Metzia 4:13:1	אלים כוחיה טפי	אלים כוחיה טפי	dibbur
+Pilpula Charifta on Bava Metzia 4:29	Rosh on Bava Metzia 4:19:2	וכבר פסק רבא בטלית	וכבר פסק רבא בטלית	dibbur
+Pilpula Charifta on Bava Metzia 4:30	Rosh on Bava Metzia 4:19:2	אכ הלכה כאביי דבתראה הוא	אכ הלכה כאביי דבתראה הוא	dibbur
+Pilpula Charifta on Bava Metzia 4:36	Rosh on Bava Metzia 4:20:5	זהו שתי מעות	זהו שתי מעות	dibbur
+Pilpula Charifta on Bava Metzia 4:37	Rosh on Bava Metzia 4:20:5	וכתב רב אלפס זל דלית הלכתא כוותיה	וכתב רב אלפס זל דלית הלכתא כוותיה	dibbur
+Pilpula Charifta on Bava Metzia 4:39	Rosh on Bava Metzia 4:21:2	אר אבין הדא מסייע	אר אבין הדא מסייע	dibbur
+Pilpula Charifta on Bava Metzia 4:41	Rosh on Bava Metzia 4:21:2	וכן הא דקיל הלכה כרב נחמן	וכן הא דקיל הלכה כרב נחמן	dibbur
+Pilpula Charifta on Bava Metzia 4:46	Rosh on Bava Metzia 4:23:1	לפי שזה שקונה חדשים הוא רוצה לישנן	לפי שזה שקונה חדשים הוא רוצה לישנן	dibbur
+Pilpula Charifta on Bava Metzia 5:3	Rosh on Bava Metzia 5:1:2	אבל עבדים ושטרות ליכא למעוטי	אבל עבדים ושטרות ליכא למעוטי	dibbur
+Pilpula Charifta on Bava Metzia 5:4	Rosh on Bava Metzia 5:1:2	דבר שניתן להוצאה ולפרוע אחר במקומן	דבר שניתן להוצאה ולפרוע אחר במקומן	dibbur
+Pilpula Charifta on Bava Metzia 5:5	Rosh on Bava Metzia 5:2:1	וכן גזל הא דמייאש	וכן גזל הא דמייאש	dibbur
+Pilpula Charifta on Bava Metzia 5:8	Rosh on Bava Metzia 5:4:1	הקפידה עליו תורה	הקפידה עליו תורה	dibbur
+Pilpula Charifta on Bava Metzia 5:11	Rosh on Bava Metzia 5:6:1	הך דרשא שמעינן מעמך דמשמע	הך דרשא שמעינן מעמך דמשמע	dibbur
+Pilpula Charifta on Bava Metzia 5:12	Rosh on Bava Metzia 5:7:1	פירוש אין לו לא מעות ולא חטין אסור	פירוש אין לו לא מעות ולא חטין אסור	dibbur
+Pilpula Charifta on Bava Metzia 5:13	Rosh on Bava Metzia 5:7:1	ומאי לקח דקתני במתני לקח בהלואה	ומאי לקח דקתני במתני לקח בהלואה	dibbur
+Pilpula Charifta on Bava Metzia 5:14	Rosh on Bava Metzia 5:7:1	דפוסקין על שוק של עיירות	דפוסקין על שוק של עיירות	dibbur
+Pilpula Charifta on Bava Metzia 5:15	Rosh on Bava Metzia 5:7:1	לפרוע לו דמים	לפרוע לו דמים	dibbur
+Pilpula Charifta on Bava Metzia 5:17	Rosh on Bava Metzia 5:8:1	ומאחר שעבר על דברי חכמים	ומאחר שעבר על דברי חכמים	dibbur
+Pilpula Charifta on Bava Metzia 5:20	Rosh on Bava Metzia 5:16:2	בחצר דקיימא לאגרא דחסריה ממונא	בחצר דקיימא לאגרא דחסריה ממונא	dibbur
+Pilpula Charifta on Bava Metzia 5:21	Rosh on Bava Metzia 5:16:2	דאין תרבית בלא נשך	דאין תרבית בלא נשך	dibbur
+Pilpula Charifta on Bava Metzia 5:22	Rosh on Bava Metzia 5:16:2	ולא מנכינן אגר ביתא	ולא מנכינן אגר ביתא	dibbur
+Pilpula Charifta on Bava Metzia 5:23	Rosh on Bava Metzia 5:16:2	דאף אבק רבית אין כאן	דאף אבק רבית אין כאן	dibbur
+Pilpula Charifta on Bava Metzia 5:25	Rosh on Bava Metzia 5:16:2	בשביל מלוה שלו	בשביל מלוה שלו	dibbur
+Pilpula Charifta on Bava Metzia 5:28	Rosh on Bava Metzia 5:22:1	רב אלפס זל לא הביא טרשא	רב אלפס זל לא הביא טרשא	dibbur
+Pilpula Charifta on Bava Metzia 5:30	Rosh on Bava Metzia 5:27:1	אבל אם בתחלת הדברים	אבל אם בתחלת הדברים	dibbur
+Pilpula Charifta on Bava Metzia 5:31	Rosh on Bava Metzia 5:27:1	וכן גבי גיטא	וכן גבי גיטא	dibbur
+Pilpula Charifta on Bava Metzia 5:35	Rosh on Bava Metzia 5:32:1	אבל בפירות דקל ידע ומחיל	אבל בפירות דקל ידע ומחיל	dibbur
+Pilpula Charifta on Bava Metzia 5:36	Rosh on Bava Metzia 5:34:1	דהויא מחילה בטעות והוי כמניח את חבירו ליטול	דהויא מחילה בטעות והוי כמניח את חבירו ליטול	dibbur
+Pilpula Charifta on Bava Metzia 5:40	Rosh on Bava Metzia 5:34:2	האי משכנתא באתרא דמסלקי	האי משכנתא באתרא דמסלקי	dibbur
+Pilpula Charifta on Bava Metzia 5:41	Rosh on Bava Metzia 5:34:2	אעג דלפרשי מצי למיכל בלא סילוק אפי בלא נכייתא	אעג דלפרשי מצי למיכל בלא סילוק אפי בלא נכייתא	dibbur
+Pilpula Charifta on Bava Metzia 5:43	Rosh on Bava Metzia 5:34:2	אין לפרש משום דמלוה קאמר	אין לפרש משום דמלוה קאמר	dibbur
+Pilpula Charifta on Bava Metzia 5:44	Rosh on Bava Metzia 5:34:2	לא היה רוצה ליטול את השם	לא היה רוצה ליטול את השם	dibbur
+Pilpula Charifta on Bava Metzia 5:45	Rosh on Bava Metzia 5:34:2	אלא שרשי אסרה בבתים	אלא שרשי אסרה בבתים	dibbur
+Pilpula Charifta on Bava Metzia 5:52	Rosh on Bava Metzia 5:39:2	קטרחת טפי פורתא	קטרחת טפי פורתא	dibbur
+Pilpula Charifta on Bava Metzia 5:54	Rosh on Bava Metzia 5:41:1	לא יהא לוקח בשלו חטין	לא יהא לוקח בשלו חטין	dibbur
+Pilpula Charifta on Bava Metzia 5:56	Rosh on Bava Metzia 5:41:1	ובהמה טמאה תמיה לי	ובהמה טמאה תמיה לי	dibbur
+Pilpula Charifta on Bava Metzia 5:57	Rosh on Bava Metzia 5:41:1	רשאי הלוקח ליקח מאותו המין	רשאי הלוקח ליקח מאותו המין	dibbur
+Pilpula Charifta on Bava Metzia 5:58	Rosh on Bava Metzia 5:41:1	שכר כתף למעות מעלין לבהמה מעלין	שכר כתף למעות מעלין לבהמה מעלין	dibbur
+Pilpula Charifta on Bava Metzia 5:60	Rosh on Bava Metzia 5:41:1	ואפילו במקום שנהגו להעלות שכר כתף למעות	ואפילו במקום שנהגו להעלות שכר כתף למעות	dibbur
+Pilpula Charifta on Bava Metzia 5:61	Rosh on Bava Metzia 5:42:1	אלא משום לפני עור	אלא משום לפני עור	dibbur
+Pilpula Charifta on Bava Metzia 5:63	Rosh on Bava Metzia 5:47:1	אבל פלוני יתן לך לאהבתי	אבל פלוני יתן לך לאהבתי	dibbur
+Pilpula Charifta on Bava Metzia 5:65	Rosh on Bava Metzia 5:47:1	דבנו קטן כגופו דמי	דבנו קטן כגופו דמי	dibbur
+Pilpula Charifta on Bava Metzia 5:66	Rosh on Bava Metzia 5:49:1	כדאמר לקמן גבי דודא	כדאמר לקמן גבי דודא	dibbur
+Pilpula Charifta on Bava Metzia 5:68	Rosh on Bava Metzia 5:50:1	קרוב לזה ולזה או רחוק לזה ולזה	קרוב לזה ולזה או רחוק לזה ולזה	dibbur
+Pilpula Charifta on Bava Metzia 5:69	Rosh on Bava Metzia 5:50:1	ואי חיישינן דלמא מודה	ואי חיישינן דלמא מודה	dibbur
+Pilpula Charifta on Bava Metzia 5:70	Rosh on Bava Metzia 5:50:1	כלי שיש בו סימן	כלי שיש בו סימן	dibbur
+Pilpula Charifta on Bava Metzia 5:71	Rosh on Bava Metzia 5:51:1	אבל ליתמי לא טענינן מלתא דלא	אבל ליתמי לא טענינן מלתא דלא	dibbur
+Pilpula Charifta on Bava Metzia 5:72	Rosh on Bava Metzia 5:51:1	אימור מציאה אשכח	אימור מציאה אשכח	dibbur
+Pilpula Charifta on Bava Metzia 5:74	Rosh on Bava Metzia 5:51:1	ומהימן ולא מקבל	ומהימן ולא מקבל	dibbur
+Pilpula Charifta on Bava Metzia 5:76	Rosh on Bava Metzia 5:52:1	כיון שמותר להלוותן ברבית	כיון שמותר להלוותן ברבית	dibbur
+Pilpula Charifta on Bava Metzia 5:78	Rosh on Bava Metzia 5:54:1	כגון שנשא ונתן ביד	כגון שנשא ונתן ביד	dibbur
+Pilpula Charifta on Bava Metzia 5:81	Rosh on Bava Metzia 5:56:1	ובלבד שיהא אחריות המשכון והמעות	ובלבד שיהא אחריות המשכון והמעות	dibbur
+Pilpula Charifta on Bava Metzia 5:83	Rosh on Bava Metzia 5:56:1	ישראל שאמר לנכרי	ישראל שאמר לנכרי	dibbur
+Pilpula Charifta on Bava Metzia 5:84	Rosh on Bava Metzia 5:56:1	מעותיו של נכרי	מעותיו של נכרי	dibbur
+Pilpula Charifta on Bava Metzia 5:85	Rosh on Bava Metzia 5:56:1	באחריות נכרי מותר	באחריות נכרי מותר	dibbur
+Pilpula Charifta on Bava Metzia 5:93	Rosh on Bava Metzia 5:61:1	ולא בהלואה אחריתי	ולא בהלואה אחריתי	dibbur
+Pilpula Charifta on Bava Metzia 5:94	Rosh on Bava Metzia 5:62:1	שכר עמלו ומזונו	שכר עמלו ומזונו	dibbur
+Pilpula Charifta on Bava Metzia 5:95	Rosh on Bava Metzia 5:62:1	וקמל דלא חיישינן דלמא אתי לזלזולי	וקמל דלא חיישינן דלמא אתי לזלזולי	dibbur
+Pilpula Charifta on Bava Metzia 5:97	Rosh on Bava Metzia 5:64:1	ולמעלה פירשתי מש פרדיסא ממשכנתא דסורא	ולמעלה פירשתי מש פרדיסא ממשכנתא דסורא	dibbur
+Pilpula Charifta on Bava Metzia 5:103	Rosh on Bava Metzia 5:69:1	הא קיל המבטל כיסו	הא קיל המבטל כיסו	dibbur
+Pilpula Charifta on Bava Metzia 5:105	Rosh on Bava Metzia 5:74:1	נוטל מהן כשער הזול	נוטל מהן כשער הזול	dibbur
+Pilpula Charifta on Bava Metzia 5:106	Rosh on Bava Metzia 5:74:2	הק אם לא קצץ	הק אם לא קצץ	dibbur
+Pilpula Charifta on Bava Metzia 5:108	Rosh on Bava Metzia 5:75:2	אבל חכמים אומרים לוין סתם ופורעין סתם	אבל חכמים אומרים לוין סתם ופורעין סתם	dibbur
+Pilpula Charifta on Bava Metzia 5:110	Rosh on Bava Metzia 5:76:1	אומר אדם לחבירו תן לי כ אגוזים	אומר אדם לחבירו תן לי כ אגוזים	dibbur
+Pilpula Charifta on Bava Metzia 5:114	Rosh on Bava Metzia 5:80:2	מי שיש לו מעות	מי שיש לו מעות	dibbur
+Pilpula Charifta on Bava Metzia 6:1	Rosh on Bava Metzia 6:1:2	דשקלי כמנהג המדינה	דשקלי כמנהג המדינה	dibbur
+Pilpula Charifta on Bava Metzia 6:4	Rosh on Bava Metzia 6:2:1	דקיל כרמ דדאין דינא דגרמי	דקיל כרמ דדאין דינא דגרמי	dibbur
+Pilpula Charifta on Bava Metzia 6:7	Rosh on Bava Metzia 6:2:1	דלית להו לרבנן יד פועל על התחתונה	דלית להו לרבנן יד פועל על התחתונה	dibbur
+Pilpula Charifta on Bava Metzia 6:12	Rosh on Bava Metzia 6:4:1	ואתא מיטרא פסידא דפועלים	ואתא מיטרא פסידא דפועלים	dibbur
+Pilpula Charifta on Bava Metzia 6:14	Rosh on Bava Metzia 6:5:1	או יגמרו מלאכתן	או יגמרו מלאכתן	dibbur
+Pilpula Charifta on Bava Metzia 6:16	Rosh on Bava Metzia 6:5:1	אמר רב הונא בר נתן לא צריכא	אמר רב הונא בר נתן לא צריכא	dibbur
+Pilpula Charifta on Bava Metzia 6:19	Rosh on Bava Metzia 6:6:1	ושמין לו מה שעשה	ושמין לו מה שעשה	dibbur
+Pilpula Charifta on Bava Metzia 6:20	Rosh on Bava Metzia 6:6:1	אבל בדבר האבד	אבל בדבר האבד	dibbur
+Pilpula Charifta on Bava Metzia 6:21	Rosh on Bava Metzia 6:6:1	אינו נותן לו אלא שכרו שלפני האונס	אינו נותן לו אלא שכרו שלפני האונס	dibbur
+Pilpula Charifta on Bava Metzia 6:22	Rosh on Bava Metzia 6:6:1	בלאו הכי משני התם	בלאו הכי משני התם	dibbur
+Pilpula Charifta on Bava Metzia 6:24	Rosh on Bava Metzia 6:6:1	כדאמרינן במקח טעות עד כדי דמיהן	כדאמרינן במקח טעות עד כדי דמיהן	dibbur
+Pilpula Charifta on Bava Metzia 6:26	Rosh on Bava Metzia 6:6:1	כשבאת חבילה לידו	כשבאת חבילה לידו	dibbur
+Pilpula Charifta on Bava Metzia 6:27	Rosh on Bava Metzia 6:7:1	השוכר את האומנין	השוכר את האומנין	dibbur
+Pilpula Charifta on Bava Metzia 6:29	Rosh on Bava Metzia 6:7:2	ואין המקח קיים לחצאין	ואין המקח קיים לחצאין	dibbur
+Pilpula Charifta on Bava Metzia 6:30	Rosh on Bava Metzia 6:7:2	והמוכר אין רוצה	והמוכר אין רוצה	dibbur
+Pilpula Charifta on Bava Metzia 6:35	Rosh on Bava Metzia 6:8:1	ממ הוא ירא	ממ הוא ירא	dibbur
+Pilpula Charifta on Bava Metzia 6:38	Rosh on Bava Metzia 6:9:2	ודוקא שהיה האויר משונה שם בו ביום	ודוקא שהיה האויר משונה שם בו ביום	dibbur
+Pilpula Charifta on Bava Metzia 6:40	Rosh on Bava Metzia 6:10:1	לא יאמר לו הריני לפניך	לא יאמר לו הריני לפניך	dibbur
+Pilpula Charifta on Bava Metzia 6:42	Rosh on Bava Metzia 6:10:1	תרוייהו אית להו דלא מכלינא קרנא	תרוייהו אית להו דלא מכלינא קרנא	dibbur
+Pilpula Charifta on Bava Metzia 6:44	Rosh on Bava Metzia 6:11:1	וצריך לקנות חבלים ביוקר	וצריך לקנות חבלים ביוקר	dibbur
+Pilpula Charifta on Bava Metzia 6:46	Rosh on Bava Metzia 6:14:1	ולהשביח דעתי אומר כך	ולהשביח דעתי אומר כך	dibbur
+Pilpula Charifta on Bava Metzia 6:47	Rosh on Bava Metzia 6:14:1	היו בה כל המומין הללו	היו בה כל המומין הללו	dibbur
+Pilpula Charifta on Bava Metzia 6:49	Rosh on Bava Metzia 6:15:2	דלא בעי למיתב ליה אגרא יתירא	דלא בעי למיתב ליה אגרא יתירא	dibbur
+Pilpula Charifta on Bava Metzia 6:50	Rosh on Bava Metzia 6:16:1	ואעפ שלא משכו השומר	ואעפ שלא משכו השומר	dibbur
+Pilpula Charifta on Bava Metzia 6:55	Rosh on Bava Metzia 6:18:2	דרא שמותי הוא	דרא שמותי הוא	dibbur
+Pilpula Charifta on Bava Metzia 7:2	Rosh on Bava Metzia 7:2:2	רעך ולא הקדש	רעך ולא הקדש	dibbur
+Pilpula Charifta on Bava Metzia 7:4	Rosh on Bava Metzia 7:2:2	שלא נגמר מלאכתו למעשר ולחלה פועל אוכל בו	שלא נגמר מלאכתו למעשר ולחלה פועל אוכל בו	dibbur
+Pilpula Charifta on Bava Metzia 7:5	Rosh on Bava Metzia 7:2:2	ומהנך ברייתות דלקמן ליכא	ומהנך ברייתות דלקמן ליכא	dibbur
+Pilpula Charifta on Bava Metzia 7:6	Rosh on Bava Metzia 7:3:1	תניא אין הפועל	תניא אין הפועל	dibbur
+Pilpula Charifta on Bava Metzia 7:9	Rosh on Bava Metzia 7:6:1	וקנה בשבת כך וכך	וקנה בשבת כך וכך	dibbur
+Pilpula Charifta on Bava Metzia 7:13	Rosh on Bava Metzia 7:10:2	כדאמר לעיל גבי משכנתא	כדאמר לעיל גבי משכנתא	dibbur
+Pilpula Charifta on Bava Metzia 7:14	Rosh on Bava Metzia 7:13:2	ושמואל אמר לש אלא שומרי	ושמואל אמר לש אלא שומרי	dibbur
+Pilpula Charifta on Bava Metzia 7:15	Rosh on Bava Metzia 7:14:1	והא דלא אמר איפכא	והא דלא אמר איפכא	dibbur
+Pilpula Charifta on Bava Metzia 7:17	Rosh on Bava Metzia 7:15:2	ואם לאו פטור	ואם לאו פטור	dibbur
+Pilpula Charifta on Bava Metzia 7:19	Rosh on Bava Metzia 7:16:1	ואליביה מסיק שתקפתו ועלתה	ואליביה מסיק שתקפתו ועלתה	dibbur
+Pilpula Charifta on Bava Metzia 7:20	Rosh on Bava Metzia 7:17:2	כגון שקנו מידו	כגון שקנו מידו	dibbur
+Pilpula Charifta on Bava Metzia 7:21	Rosh on Bava Metzia 7:18:1	וכל תנאי שאפשר	וכל תנאי שאפשר	dibbur
+Pilpula Charifta on Bava Metzia 8:7	Rosh on Bava Metzia 8:4:1	אפילו לא מתה מיד	אפילו לא מתה מיד	dibbur
+Pilpula Charifta on Bava Metzia 8:10	Rosh on Bava Metzia 8:6:1	נימא ליה משוך	נימא ליה משוך	dibbur
+Pilpula Charifta on Bava Metzia 8:11	Rosh on Bava Metzia 8:6:1	בזמן הראוי למלאכה	בזמן הראוי למלאכה	dibbur
+Pilpula Charifta on Bava Metzia 8:12	Rosh on Bava Metzia 8:6:1	מידי דהוה אשותפין	מידי דהוה אשותפין	dibbur
+Pilpula Charifta on Bava Metzia 8:17	Rosh on Bava Metzia 8:10:2	לא טענו כתב הראבד זל	לא טענו כתב הראבד זל	dibbur
+Pilpula Charifta on Bava Metzia 8:20	Rosh on Bava Metzia 8:10:2	יפטר לגמרי ולא בעי לאשתבועי דכדרכה מתה	יפטר לגמרי ולא בעי לאשתבועי דכדרכה מתה	dibbur
+Pilpula Charifta on Bava Metzia 8:21	Rosh on Bava Metzia 8:10:2	דלהאי נמי דמיא	דלהאי נמי דמיא	dibbur
+Pilpula Charifta on Bava Metzia 8:24	Rosh on Bava Metzia 8:10:2	ומיהו עיקר הדין שאמר הרב במלוה ופקדון	ומיהו עיקר הדין שאמר הרב במלוה ופקדון	dibbur
+Pilpula Charifta on Bava Metzia 8:25	Rosh on Bava Metzia 8:10:2	לרבה בר נתן	לרבה בר נתן	dibbur
+Pilpula Charifta on Bava Metzia 8:28	Rosh on Bava Metzia 8:10:2	וכן שאלה ושכירות תרוייהו פקדון נינהו	וכן שאלה ושכירות תרוייהו פקדון נינהו	dibbur
+Pilpula Charifta on Bava Metzia 8:29	Rosh on Bava Metzia 8:10:2	מחל לו השעורין וכן	מחל לו השעורין וכן	dibbur
+Pilpula Charifta on Bava Metzia 8:30	Rosh on Bava Metzia 8:10:2	הודה שלא הזיק הקטן	הודה שלא הזיק הקטן	dibbur
+Pilpula Charifta on Bava Metzia 8:31	Rosh on Bava Metzia 8:10:2	אבל עיקר הדין של הרב זל בטענו מלוה ופקדון והודה לו	אבל עיקר הדין של הרב זל בטענו מלוה ופקדון והודה לו	dibbur
+Pilpula Charifta on Bava Metzia 8:33	Rosh on Bava Metzia 8:11:1	זו הגירסא היא עיקר	זו הגירסא היא עיקר	dibbur
+Pilpula Charifta on Bava Metzia 8:34	Rosh on Bava Metzia 8:11:1	דכל אתל פשיטות	דכל אתל פשיטות	dibbur
+Pilpula Charifta on Bava Metzia 8:38	Rosh on Bava Metzia 8:12:2	מדלא פליג שמואל	מדלא פליג שמואל	dibbur
+Pilpula Charifta on Bava Metzia 8:40	Rosh on Bava Metzia 8:14:1	למכור מיד באותן דמים	למכור מיד באותן דמים	dibbur
+Pilpula Charifta on Bava Metzia 8:43	Rosh on Bava Metzia 8:17:1	ולא ידעתי לפרשה	ולא ידעתי לפרשה	dibbur
+Pilpula Charifta on Bava Metzia 8:44	Rosh on Bava Metzia 8:18:1	זה אומר עד שלא מכרתי ילדה	זה אומר עד שלא מכרתי ילדה	dibbur
+Pilpula Charifta on Bava Metzia 8:45	Rosh on Bava Metzia 8:18:1	והלה אומר איני יודע זכה בגדול	והלה אומר איני יודע זכה בגדול	dibbur
+Pilpula Charifta on Bava Metzia 8:49	Rosh on Bava Metzia 8:22:1	ורב האי גאון זל כתב	ורב האי גאון זל כתב	dibbur
+Pilpula Charifta on Bava Metzia 8:51	Rosh on Bava Metzia 8:22:1	אכ מאי הדר תו	אכ מאי הדר תו	dibbur
+Pilpula Charifta on Bava Metzia 8:52	Rosh on Bava Metzia 8:22:1	לא הוה אמר דידו על העליונה	לא הוה אמר דידו על העליונה	dibbur
+Pilpula Charifta on Bava Metzia 8:55	Rosh on Bava Metzia 8:23:1	היכא שלא היה משתמש בחורבה ויש לו	היכא שלא היה משתמש בחורבה ויש לו	dibbur
+Pilpula Charifta on Bava Metzia 8:56	Rosh on Bava Metzia 8:25:1	אבל אם אין לו מה יאכל יכול למוכרו	אבל אם אין לו מה יאכל יכול למוכרו	dibbur
+Pilpula Charifta on Bava Metzia 8:60	Rosh on Bava Metzia 8:25:1	אינו יכול להוציאו עד שיכלה זמן כל השכירות	אינו יכול להוציאו עד שיכלה זמן כל השכירות	dibbur
+Pilpula Charifta on Bava Metzia 8:61	Rosh on Bava Metzia 8:25:1	אבל הקדים לו שכרו	אבל הקדים לו שכרו	dibbur
+Pilpula Charifta on Bava Metzia 8:63	Rosh on Bava Metzia 8:29:1	זאת אומרת המשכיר חצירו סתם לא השכיר רפת שבה	זאת אומרת המשכיר חצירו סתם לא השכיר רפת שבה	dibbur
+Pilpula Charifta on Bava Metzia 8:68	Rosh on Bava Metzia 8:33:1	ועוד למה צריך קנייה	ועוד למה צריך קנייה	dibbur
+Pilpula Charifta on Bava Metzia 8:69	Rosh on Bava Metzia 8:34:1	אזלינן בתר מאן דתפיס	אזלינן בתר מאן דתפיס	dibbur
+Pilpula Charifta on Bava Metzia 8:70	Rosh on Bava Metzia 8:35:2	כדפירש טעמא לעיל	כדפירש טעמא לעיל	dibbur
+Pilpula Charifta on Bava Metzia 9:4	Rosh on Bava Metzia 9:5:1	וכן האשה כשתבא לגבות	וכן האשה כשתבא לגבות	dibbur
+Pilpula Charifta on Bava Metzia 9:5	Rosh on Bava Metzia 9:6:1	ואי אמר כתובו לה בכתובתה	ואי אמר כתובו לה בכתובתה	dibbur
+Pilpula Charifta on Bava Metzia 9:9	Rosh on Bava Metzia 9:9:1	ואי אל הב לי פלגא	ואי אל הב לי פלגא	dibbur
+Pilpula Charifta on Bava Metzia 9:10	Rosh on Bava Metzia 9:9:1	מזלא דבי תרי עדיף	מזלא דבי תרי עדיף	dibbur
+Pilpula Charifta on Bava Metzia 9:13	Rosh on Bava Metzia 9:11:2	אר יוסי בר חנינא	אר יוסי בר חנינא	dibbur
+Pilpula Charifta on Bava Metzia 9:14	Rosh on Bava Metzia 9:12:1	היה נושא משוי בראשו	היה נושא משוי בראשו	dibbur
+Pilpula Charifta on Bava Metzia 9:19	Rosh on Bava Metzia 9:23:1	אם לא סייע אותו	אם לא סייע אותו	dibbur
+Pilpula Charifta on Bava Metzia 9:20	Rosh on Bava Metzia 9:23:1	ולא מסתבר כלל שיוכל לסלקו לעולם	ולא מסתבר כלל שיוכל לסלקו לעולם	dibbur
+Pilpula Charifta on Bava Metzia 9:22	Rosh on Bava Metzia 9:23:1	דקנין המצרן אינו אלא סילוק ומחילה	דקנין המצרן אינו אלא סילוק ומחילה	dibbur
+Pilpula Charifta on Bava Metzia 9:23	Rosh on Bava Metzia 9:24:1	יהיב המצרן זוזי ללוקח לאלתר	יהיב המצרן זוזי ללוקח לאלתר	dibbur
+Pilpula Charifta on Bava Metzia 9:24	Rosh on Bava Metzia 9:25:1	אין אונאה לקרקעות	אין אונאה לקרקעות	dibbur
+Pilpula Charifta on Bava Metzia 9:27	Rosh on Bava Metzia 9:25:1	ויש לו דין מצרן	ויש לו דין מצרן	dibbur
+Pilpula Charifta on Bava Metzia 9:29	Rosh on Bava Metzia 9:27:1	אין לו להודיע למצרן שמא בתוך כך ימלך הלוקח	אין לו להודיע למצרן שמא בתוך כך ימלך הלוקח	dibbur
+Pilpula Charifta on Bava Metzia 9:30	Rosh on Bava Metzia 9:28:1	והוא שיוכל למכור לישראל באותן דמים	והוא שיוכל למכור לישראל באותן דמים	dibbur
+Pilpula Charifta on Bava Metzia 9:31	Rosh on Bava Metzia 9:30:1	כיון שיש לו חלק בכל השדה	כיון שיש לו חלק בכל השדה	dibbur
+Pilpula Charifta on Bava Metzia 9:32	Rosh on Bava Metzia 9:32:1	שכך ניתנו לו ואין רשאי	שכך ניתנו לו ואין רשאי	dibbur
+Pilpula Charifta on Bava Metzia 9:33	Rosh on Bava Metzia 9:32:2	כמו יומו או קרוב	כמו יומו או קרוב	dibbur
+Pilpula Charifta on Bava Metzia 9:35	Rosh on Bava Metzia 9:36:1	אין לך אלא דמי עצים	אין לך אלא דמי עצים	dibbur
+Pilpula Charifta on Bava Metzia 9:38	Rosh on Bava Metzia 9:38:1	ואין חולק אלא בפירות	ואין חולק אלא בפירות	dibbur
+Pilpula Charifta on Bava Metzia 9:41	Rosh on Bava Metzia 9:40:1	אל איבעי ליה למחויי	אל איבעי ליה למחויי	dibbur
+Pilpula Charifta on Bava Metzia 9:42	Rosh on Bava Metzia 9:42:1	אפילו השביחו יתומין בעח גובה את השבח	אפילו השביחו יתומין בעח גובה את השבח	dibbur
+Pilpula Charifta on Bava Metzia 9:43	Rosh on Bava Metzia 9:42:1	כשיעור שבחייהו אי בעו	כשיעור שבחייהו אי בעו	dibbur
+Pilpula Charifta on Bava Metzia 9:44	Rosh on Bava Metzia 9:42:1	לית ליה הוצאה אלא כנגד	לית ליה הוצאה אלא כנגד	dibbur
+Pilpula Charifta on Bava Metzia 9:48	Rosh on Bava Metzia 9:43:4	ולא משמע דאיירי בקנין אלא בדבור בעלמא	ולא משמע דאיירי בקנין אלא בדבור בעלמא	dibbur
+Pilpula Charifta on Bava Metzia 9:49	Rosh on Bava Metzia 9:43:4	משום שלא יסרבו מלקיים הפשרה	משום שלא יסרבו מלקיים הפשרה	dibbur
+Pilpula Charifta on Bava Metzia 9:52	Rosh on Bava Metzia 9:44:2	נאמן לומר נתתי לך שכרך	נאמן לומר נתתי לך שכרך	dibbur
+Pilpula Charifta on Bava Metzia 9:61	Rosh on Bava Metzia 9:47:2	לא קאי אשליח בד	לא קאי אשליח בד	dibbur
+Pilpula Charifta on Bava Metzia 9:63	Rosh on Bava Metzia 9:47:2	משום דרוב ארונות יש בהן פותח טפח ויש מקומות שלא גזרו	משום דרוב ארונות יש בהן פותח טפח ויש מקומות שלא גזרו	dibbur
+Pilpula Charifta on Bava Metzia 10:2	Rosh on Bava Metzia 10:2:2	כדפרישית טעמא לעיל	כדפרישית טעמא לעיל	dibbur
+Pilpula Charifta on Bava Metzia 10:6	Rosh on Bava Metzia 10:3:3	וקסבר כמה מפסיד	וקסבר כמה מפסיד	dibbur
+Pilpula Charifta on Bava Metzia 10:7	Rosh on Bava Metzia 10:5:4	עד דמפני ליה באפיה	עד דמפני ליה באפיה	dibbur
+Pilpula Charifta on Bava Metzia 10:9	Rosh on Bava Metzia 10:7:2	ולית הלכתא כחד מינייהו	ולית הלכתא כחד מינייהו	dibbur
 # Avodah Zarah
-Pilpula Charifta on Avodah Zarah 12:1	Rosh on Avodah Zarah 1:11:2	לא תקרובת עבודת כוכבים ולא נוי עבודת כוכבים
-Pilpula Charifta on Avodah Zarah 12:5	Rosh on Avodah Zarah 1:13:1	דחזו לכהן בנפילת מום
-Pilpula Charifta on Avodah Zarah 12:6	Rosh on Avodah Zarah 1:13:1	משום בזיון קדשים
-Pilpula Charifta on Avodah Zarah 14:3	Rosh on Avodah Zarah 1:15:1	ספרי תפלתם של עובדי כוכבים
-Pilpula Charifta on Avodah Zarah 15:2	Rosh on Avodah Zarah 1:16:2	אין מוכרין להן בהמה גסה
-Pilpula Charifta on Avodah Zarah 15:6	Rosh on Avodah Zarah 1:16:2	רבי סימון הל כרמין
-Pilpula Charifta on Avodah Zarah 15:9	Rosh on Avodah Zarah 1:16:2	שאם נראה לו
-Pilpula Charifta on Avodah Zarah 17:3	Rosh on Avodah Zarah 1:18:2	לעולם ישלש אדם
-Pilpula Charifta on Avodah Zarah 17:4	Rosh on Avodah Zarah 1:18:2	אם פריו יתן בעתו
-Pilpula Charifta on Avodah Zarah 18:5	Rosh on Avodah Zarah 1:19:3	עובד כוכבים זה
-Pilpula Charifta on Avodah Zarah 20:2	Rosh on Avodah Zarah 1:21:1	בהמה על מנת לשחוט
-Pilpula Charifta on Avodah Zarah 21:3	Rosh on Avodah Zarah 1:22:3	דלדידן שכירות לא קניא
-Pilpula Charifta on Avodah Zarah 25:1	Rosh on Avodah Zarah 1:25:1	הלכך מותר בהבלעה
-Pilpula Charifta on Avodah Zarah 26:1	Rosh on Avodah Zarah 2:1:1	ועוד דבשל סופרים
-Pilpula Charifta on Avodah Zarah 28:1	Rosh on Avodah Zarah 2:2:1	שאינה תחת יד העובד כוכבים
-Pilpula Charifta on Avodah Zarah 30:1	Rosh on Avodah Zarah 2:4:1	והאיש אינו יכול להטמין עצמו
-Pilpula Charifta on Avodah Zarah 31:1	Rosh on Avodah Zarah 2:6:2	היינו ברשות ישראל
-Pilpula Charifta on Avodah Zarah 32:1	Rosh on Avodah Zarah 2:7:1	פליגי בה רב אחא ורבינא
-Pilpula Charifta on Avodah Zarah 34:1	Rosh on Avodah Zarah 2:9:1	ביד אבל לא בסם
-Pilpula Charifta on Avodah Zarah 35:1	Rosh on Avodah Zarah 2:10:1	אבל באיסור דרבנן מחללין
-Pilpula Charifta on Avodah Zarah 45:1	Rosh on Avodah Zarah 2:20:1	דרבנן לא הודו לו
-Pilpula Charifta on Avodah Zarah 46:1	Rosh on Avodah Zarah 2:21:1	כי טעמו ניכר במלח
-Pilpula Charifta on Avodah Zarah 50:1	Rosh on Avodah Zarah 2:25:2	אמר רב חביבא הני
-Pilpula Charifta on Avodah Zarah 51:1	Rosh on Avodah Zarah 2:26:1	ואין ישראל רואהו
-Pilpula Charifta on Avodah Zarah 55:1	Rosh on Avodah Zarah 2:30:1	מכאן יש ללמוד
-Pilpula Charifta on Avodah Zarah 57:1	Rosh on Avodah Zarah 2:32:1	ואין ללמוד קו
-Pilpula Charifta on Avodah Zarah 58:1	Rosh on Avodah Zarah 2:33:1	ורב אלפס זל גריס
-Pilpula Charifta on Avodah Zarah 60:1	Rosh on Avodah Zarah 2:35:1	והוה לן למיזל לקולא
-Pilpula Charifta on Avodah Zarah 61:1	Rosh on Avodah Zarah 2:36:1	אין הלכה כתלמיד
-Pilpula Charifta on Avodah Zarah 77:1	Rosh on Avodah Zarah 3:8:2	ולא בימות הגשמים
-Pilpula Charifta on Avodah Zarah 93:1	Rosh on Avodah Zarah 4:18:3	ברגלו בכוונת מגע
-Pilpula Charifta on Avodah Zarah 97:9	Rosh on Avodah Zarah 5:1:2	שכרו לסתם יינו
-Pilpula Charifta on Avodah Zarah 101:2	Rosh on Avodah Zarah 5:5:1	ולחלופי בשעה מועטת לא חיישינן
-Pilpula Charifta on Avodah Zarah 102:7	Rosh on Avodah Zarah 5:8:1	בר ממיפך שבועה דאורייתא
-Pilpula Charifta on Avodah Zarah 104:1	Rosh on Avodah Zarah 5:8:1	אסור לכע כריש לקיש
-Pilpula Charifta on Avodah Zarah 107:1	Rosh on Avodah Zarah 5:11:1	והלא העיד הרשע
-Pilpula Charifta on Avodah Zarah 107:5	Rosh on Avodah Zarah 5:11:1	אינו חשוב כשרץ אלא עפר בעלמא
-Pilpula Charifta on Avodah Zarah 108:4	Rosh on Avodah Zarah 5:12:1	אבל במעביר חבית לא
-Pilpula Charifta on Avodah Zarah 108:8	Rosh on Avodah Zarah 5:12:1	והודיעו שהוא מפליג
-Pilpula Charifta on Avodah Zarah 108:10	Rosh on Avodah Zarah 5:13:1	שעל השלחן אסור
-Pilpula Charifta on Avodah Zarah 113:2	Rosh on Avodah Zarah 5:19:1	דקטנה היתה ולא ידעה בטיב ניסוך
-Pilpula Charifta on Avodah Zarah 116:2	Rosh on Avodah Zarah 5:20:1	לההיא דמניח יינו
-Pilpula Charifta on Avodah Zarah 118:1	Rosh on Avodah Zarah 5:22:1	מדד עד שלא פסק דמיו אסורין
-Pilpula Charifta on Avodah Zarah 120:1	Rosh on Avodah Zarah 5:24:1	ואם לאו מותר
-Pilpula Charifta on Avodah Zarah 121:1	Rosh on Avodah Zarah 5:25:1	ומוקי לה בעובד כוכבים המערה
-Pilpula Charifta on Avodah Zarah 122:1	Rosh on Avodah Zarah 5:26:1	דעכ הדקדוק אין אמת
-Pilpula Charifta on Avodah Zarah 122:2	Rosh on Avodah Zarah 5:26:1	דהיינו טופח להטפיח
-Pilpula Charifta on Avodah Zarah 122:4	Rosh on Avodah Zarah 5:26:1	ומסיים בברייתא שלו
-Pilpula Charifta on Avodah Zarah 124:2	Rosh on Avodah Zarah 5:28:1	ונגע עובד כוכבים
-Pilpula Charifta on Avodah Zarah 124:9	Rosh on Avodah Zarah 5:28:2	ואין דבריו מובנים דבעיקר דינא דרב דימי
-Pilpula Charifta on Avodah Zarah 124:10	Rosh on Avodah Zarah 5:28:2	והלכתא כלישנא בתרא דבשל סופרים הוא
-Pilpula Charifta on Avodah Zarah 124:12	Rosh on Avodah Zarah 5:28:2	אסרה חתיכה נבילה
-Pilpula Charifta on Avodah Zarah 126:2	Rosh on Avodah Zarah 5:30:2	הה נמי אסור בהנאה
-Pilpula Charifta on Avodah Zarah 126:4	Rosh on Avodah Zarah 5:30:2	דפריך התם מש לענין
-Pilpula Charifta on Avodah Zarah 126:7	Rosh on Avodah Zarah 5:30:2	גם לענין חמץ בפסח
-Pilpula Charifta on Avodah Zarah 126:9	Rosh on Avodah Zarah 5:30:2	כיון שאין דבר שבמנין בטל ברוב
-Pilpula Charifta on Avodah Zarah 128:3	Rosh on Avodah Zarah 5:33:1	יעמיד בשל חרס
-Pilpula Charifta on Avodah Zarah 128:6	Rosh on Avodah Zarah 5:33:1	כמים לים מכסים
-Pilpula Charifta on Avodah Zarah 129:3	Rosh on Avodah Zarah 5:34:1	ויראה שיספיק אם ילבן
-Pilpula Charifta on Avodah Zarah 129:4	Rosh on Avodah Zarah 5:34:1	כיון שאין הישראל משתמש בסכין
-Pilpula Charifta on Avodah Zarah 131:3	Rosh on Avodah Zarah 5:36:1	ויש לחוש מפני החסרון
-Pilpula Charifta on Avodah Zarah 131:5	Rosh on Avodah Zarah 5:36:1	היו מבשלין גם בלילה
-Pilpula Charifta on Avodah Zarah 131:6	Rosh on Avodah Zarah 5:36:1	אפילו אותם שבשלו
-Pilpula Charifta on Avodah Zarah 131:7	Rosh on Avodah Zarah 5:36:1	הלילה והה ביום שעבר
-Pilpula Charifta on Avodah Zarah 131:8	Rosh on Avodah Zarah 5:36:1	בעמוד השחר דלמחר יהיו בלועים
-Pilpula Charifta on Avodah Zarah 131:9	Rosh on Avodah Zarah 5:36:1	דמריקה ושטיפה ודאי לנקות הכלי מן האיסור
-Pilpula Charifta on Avodah Zarah 131:12	Rosh on Avodah Zarah 5:36:1	אבל אם נתבשל בה צריך
-Pilpula Charifta on Avodah Zarah 131:13	Rosh on Avodah Zarah 5:36:1	כנגד כל הכלי
-Pilpula Charifta on Avodah Zarah 131:19	Rosh on Avodah Zarah 5:36:1	כי הכל מתערב עם המים
-Pilpula Charifta on Avodah Zarah 131:22	Rosh on Avodah Zarah 5:36:1	ולהכי בעינן שיהיו המים
-Pilpula Charifta on Avodah Zarah 131:25	Rosh on Avodah Zarah 5:36:1	עד שתשיר קליפתן
+Pilpula Charifta on Avodah Zarah 12:1	Rosh on Avodah Zarah 1:11:2	לא תקרובת עבודת כוכבים ולא נוי עבודת כוכבים	לא תקרובת עבודת כוכבים ולא נוי עבודת כוכבים	dibbur
+Pilpula Charifta on Avodah Zarah 12:5	Rosh on Avodah Zarah 1:13:1	דחזו לכהן בנפילת מום	דחזו לכהן בנפילת מום	dibbur
+Pilpula Charifta on Avodah Zarah 12:6	Rosh on Avodah Zarah 1:13:1	משום בזיון קדשים	משום בזיון קדשים	dibbur
+Pilpula Charifta on Avodah Zarah 14:3	Rosh on Avodah Zarah 1:15:1	ספרי תפלתם של עובדי כוכבים	ספרי תפלתם של עובדי כוכבים	dibbur
+Pilpula Charifta on Avodah Zarah 15:2	Rosh on Avodah Zarah 1:16:2	אין מוכרין להן בהמה גסה	אין מוכרין להן בהמה גסה	dibbur
+Pilpula Charifta on Avodah Zarah 15:6	Rosh on Avodah Zarah 1:16:2	רבי סימון הל כרמין	רבי סימון הל כרמין	dibbur
+Pilpula Charifta on Avodah Zarah 15:9	Rosh on Avodah Zarah 1:16:2	שאם נראה לו	שאם נראה לו	dibbur
+Pilpula Charifta on Avodah Zarah 17:3	Rosh on Avodah Zarah 1:18:2	לעולם ישלש אדם	לעולם ישלש אדם	dibbur
+Pilpula Charifta on Avodah Zarah 17:4	Rosh on Avodah Zarah 1:18:2	אם פריו יתן בעתו	אם פריו יתן בעתו	dibbur
+Pilpula Charifta on Avodah Zarah 18:5	Rosh on Avodah Zarah 1:19:3	עובד כוכבים זה	עובד כוכבים זה	dibbur
+Pilpula Charifta on Avodah Zarah 20:2	Rosh on Avodah Zarah 1:21:1	בהמה על מנת לשחוט	בהמה על מנת לשחוט	dibbur
+Pilpula Charifta on Avodah Zarah 21:3	Rosh on Avodah Zarah 1:22:3	דלדידן שכירות לא קניא	דלדידן שכירות לא קניא	dibbur
+Pilpula Charifta on Avodah Zarah 25:1	Rosh on Avodah Zarah 1:25:1	הלכך מותר בהבלעה	הלכך מותר בהבלעה	dibbur
+Pilpula Charifta on Avodah Zarah 26:1	Rosh on Avodah Zarah 2:1:1	ועוד דבשל סופרים	ועוד דבשל סופרים	dibbur
+Pilpula Charifta on Avodah Zarah 28:1	Rosh on Avodah Zarah 2:2:1	שאינה תחת יד העובד כוכבים	שאינה תחת יד העובד כוכבים	dibbur
+Pilpula Charifta on Avodah Zarah 30:1	Rosh on Avodah Zarah 2:4:1	והאיש אינו יכול להטמין עצמו	והאיש אינו יכול להטמין עצמו	dibbur
+Pilpula Charifta on Avodah Zarah 31:1	Rosh on Avodah Zarah 2:6:2	היינו ברשות ישראל	היינו ברשות ישראל	dibbur
+Pilpula Charifta on Avodah Zarah 32:1	Rosh on Avodah Zarah 2:7:1	פליגי בה רב אחא ורבינא	פליגי בה רב אחא ורבינא	dibbur
+Pilpula Charifta on Avodah Zarah 34:1	Rosh on Avodah Zarah 2:9:1	ביד אבל לא בסם	ביד אבל לא בסם	dibbur
+Pilpula Charifta on Avodah Zarah 35:1	Rosh on Avodah Zarah 2:10:1	אבל באיסור דרבנן מחללין	אבל באיסור דרבנן מחללין	dibbur
+Pilpula Charifta on Avodah Zarah 45:1	Rosh on Avodah Zarah 2:20:1	דרבנן לא הודו לו	דרבנן לא הודו לו	dibbur
+Pilpula Charifta on Avodah Zarah 46:1	Rosh on Avodah Zarah 2:21:1	כי טעמו ניכר במלח	כי טעמו ניכר במלח	dibbur
+Pilpula Charifta on Avodah Zarah 50:1	Rosh on Avodah Zarah 2:25:2	אמר רב חביבא הני	אמר רב חביבא הני	dibbur
+Pilpula Charifta on Avodah Zarah 51:1	Rosh on Avodah Zarah 2:26:1	ואין ישראל רואהו	ואין ישראל רואהו	dibbur
+Pilpula Charifta on Avodah Zarah 55:1	Rosh on Avodah Zarah 2:30:1	מכאן יש ללמוד	מכאן יש ללמוד	dibbur
+Pilpula Charifta on Avodah Zarah 57:1	Rosh on Avodah Zarah 2:32:1	ואין ללמוד קו	ואין ללמוד קו	dibbur
+Pilpula Charifta on Avodah Zarah 58:1	Rosh on Avodah Zarah 2:33:1	ורב אלפס זל גריס	ורב אלפס זל גריס	dibbur
+Pilpula Charifta on Avodah Zarah 60:1	Rosh on Avodah Zarah 2:35:1	והוה לן למיזל לקולא	והוה לן למיזל לקולא	dibbur
+Pilpula Charifta on Avodah Zarah 61:1	Rosh on Avodah Zarah 2:36:1	אין הלכה כתלמיד	אין הלכה כתלמיד	dibbur
+Pilpula Charifta on Avodah Zarah 77:1	Rosh on Avodah Zarah 3:8:2	ולא בימות הגשמים	ולא בימות הגשמים	dibbur
+Pilpula Charifta on Avodah Zarah 93:1	Rosh on Avodah Zarah 4:18:3	ברגלו בכוונת מגע	ברגלו בכוונת מגע	dibbur
+Pilpula Charifta on Avodah Zarah 97:9	Rosh on Avodah Zarah 5:1:2	שכרו לסתם יינו	שכרו לסתם יינו	dibbur
+Pilpula Charifta on Avodah Zarah 101:2	Rosh on Avodah Zarah 5:5:1	ולחלופי בשעה מועטת לא חיישינן	ולחלופי בשעה מועטת לא חיישינן	dibbur
+Pilpula Charifta on Avodah Zarah 102:7	Rosh on Avodah Zarah 5:8:1	בר ממיפך שבועה דאורייתא	בר ממיפך שבועה דאורייתא	dibbur
+Pilpula Charifta on Avodah Zarah 104:1	Rosh on Avodah Zarah 5:8:1	אסור לכע כריש לקיש	אסור לכע כריש לקיש	dibbur
+Pilpula Charifta on Avodah Zarah 107:1	Rosh on Avodah Zarah 5:11:1	והלא העיד הרשע	והלא העיד הרשע	dibbur
+Pilpula Charifta on Avodah Zarah 107:5	Rosh on Avodah Zarah 5:11:1	אינו חשוב כשרץ אלא עפר בעלמא	אינו חשוב כשרץ אלא עפר בעלמא	dibbur
+Pilpula Charifta on Avodah Zarah 108:4	Rosh on Avodah Zarah 5:12:1	אבל במעביר חבית לא	אבל במעביר חבית לא	dibbur
+Pilpula Charifta on Avodah Zarah 108:8	Rosh on Avodah Zarah 5:12:1	והודיעו שהוא מפליג	והודיעו שהוא מפליג	dibbur
+Pilpula Charifta on Avodah Zarah 108:10	Rosh on Avodah Zarah 5:13:1	שעל השלחן אסור	שעל השלחן אסור	dibbur
+Pilpula Charifta on Avodah Zarah 113:2	Rosh on Avodah Zarah 5:19:1	דקטנה היתה ולא ידעה בטיב ניסוך	דקטנה היתה ולא ידעה בטיב ניסוך	dibbur
+Pilpula Charifta on Avodah Zarah 116:2	Rosh on Avodah Zarah 5:20:1	לההיא דמניח יינו	לההיא דמניח יינו	dibbur
+Pilpula Charifta on Avodah Zarah 118:1	Rosh on Avodah Zarah 5:22:1	מדד עד שלא פסק דמיו אסורין	מדד עד שלא פסק דמיו אסורין	dibbur
+Pilpula Charifta on Avodah Zarah 120:1	Rosh on Avodah Zarah 5:24:1	ואם לאו מותר	ואם לאו מותר	dibbur
+Pilpula Charifta on Avodah Zarah 121:1	Rosh on Avodah Zarah 5:25:1	ומוקי לה בעובד כוכבים המערה	ומוקי לה בעובד כוכבים המערה	dibbur
+Pilpula Charifta on Avodah Zarah 122:1	Rosh on Avodah Zarah 5:26:1	דעכ הדקדוק אין אמת	דעכ הדקדוק אין אמת	dibbur
+Pilpula Charifta on Avodah Zarah 122:2	Rosh on Avodah Zarah 5:26:1	דהיינו טופח להטפיח	דהיינו טופח להטפיח	dibbur
+Pilpula Charifta on Avodah Zarah 122:4	Rosh on Avodah Zarah 5:26:1	ומסיים בברייתא שלו	ומסיים בברייתא שלו	dibbur
+Pilpula Charifta on Avodah Zarah 124:2	Rosh on Avodah Zarah 5:28:1	ונגע עובד כוכבים	ונגע עובד כוכבים	dibbur
+Pilpula Charifta on Avodah Zarah 124:9	Rosh on Avodah Zarah 5:28:2	ואין דבריו מובנים דבעיקר דינא דרב דימי	ואין דבריו מובנים דבעיקר דינא דרב דימי	dibbur
+Pilpula Charifta on Avodah Zarah 124:10	Rosh on Avodah Zarah 5:28:2	והלכתא כלישנא בתרא דבשל סופרים הוא	והלכתא כלישנא בתרא דבשל סופרים הוא	dibbur
+Pilpula Charifta on Avodah Zarah 124:12	Rosh on Avodah Zarah 5:28:2	אסרה חתיכה נבילה	אסרה חתיכה נבילה	dibbur
+Pilpula Charifta on Avodah Zarah 126:2	Rosh on Avodah Zarah 5:30:2	הה נמי אסור בהנאה	הה נמי אסור בהנאה	dibbur
+Pilpula Charifta on Avodah Zarah 126:4	Rosh on Avodah Zarah 5:30:2	דפריך התם מש לענין	דפריך התם מש לענין	dibbur
+Pilpula Charifta on Avodah Zarah 126:7	Rosh on Avodah Zarah 5:30:2	גם לענין חמץ בפסח	גם לענין חמץ בפסח	dibbur
+Pilpula Charifta on Avodah Zarah 126:9	Rosh on Avodah Zarah 5:30:2	כיון שאין דבר שבמנין בטל ברוב	כיון שאין דבר שבמנין בטל ברוב	dibbur
+Pilpula Charifta on Avodah Zarah 128:3	Rosh on Avodah Zarah 5:33:1	יעמיד בשל חרס	יעמיד בשל חרס	dibbur
+Pilpula Charifta on Avodah Zarah 128:6	Rosh on Avodah Zarah 5:33:1	כמים לים מכסים	כמים לים מכסים	dibbur
+Pilpula Charifta on Avodah Zarah 129:3	Rosh on Avodah Zarah 5:34:1	ויראה שיספיק אם ילבן	ויראה שיספיק אם ילבן	dibbur
+Pilpula Charifta on Avodah Zarah 129:4	Rosh on Avodah Zarah 5:34:1	כיון שאין הישראל משתמש בסכין	כיון שאין הישראל משתמש בסכין	dibbur
+Pilpula Charifta on Avodah Zarah 131:3	Rosh on Avodah Zarah 5:36:1	ויש לחוש מפני החסרון	ויש לחוש מפני החסרון	dibbur
+Pilpula Charifta on Avodah Zarah 131:5	Rosh on Avodah Zarah 5:36:1	היו מבשלין גם בלילה	היו מבשלין גם בלילה	dibbur
+Pilpula Charifta on Avodah Zarah 131:6	Rosh on Avodah Zarah 5:36:1	אפילו אותם שבשלו	אפילו אותם שבשלו	dibbur
+Pilpula Charifta on Avodah Zarah 131:7	Rosh on Avodah Zarah 5:36:1	הלילה והה ביום שעבר	הלילה והה ביום שעבר	dibbur
+Pilpula Charifta on Avodah Zarah 131:8	Rosh on Avodah Zarah 5:36:1	בעמוד השחר דלמחר יהיו בלועים	בעמוד השחר דלמחר יהיו בלועים	dibbur
+Pilpula Charifta on Avodah Zarah 131:9	Rosh on Avodah Zarah 5:36:1	דמריקה ושטיפה ודאי לנקות הכלי מן האיסור	דמריקה ושטיפה ודאי לנקות הכלי מן האיסור	dibbur
+Pilpula Charifta on Avodah Zarah 131:12	Rosh on Avodah Zarah 5:36:1	אבל אם נתבשל בה צריך	אבל אם נתבשל בה צריך	dibbur
+Pilpula Charifta on Avodah Zarah 131:13	Rosh on Avodah Zarah 5:36:1	כנגד כל הכלי	כנגד כל הכלי	dibbur
+Pilpula Charifta on Avodah Zarah 131:19	Rosh on Avodah Zarah 5:36:1	כי הכל מתערב עם המים	כי הכל מתערב עם המים	dibbur
+Pilpula Charifta on Avodah Zarah 131:22	Rosh on Avodah Zarah 5:36:1	ולהכי בעינן שיהיו המים	ולהכי בעינן שיהיו המים	dibbur
+Pilpula Charifta on Avodah Zarah 131:25	Rosh on Avodah Zarah 5:36:1	עד שתשיר קליפתן	עד שתשיר קליפתן	dibbur
 # Bava Batra
-Pilpula Charifta on Bava Batra 13:3	Rosh on Bava Batra 1:14:1	עד שבעה יומי
-Pilpula Charifta on Bava Batra 14:1	Rosh on Bava Batra 1:15:1	דכיון דלא סמיכי אהדדי
-Pilpula Charifta on Bava Batra 16:1	Rosh on Bava Batra 1:17:1	ועליון בונה מכנגדו
-Pilpula Charifta on Bava Batra 16:2	Rosh on Bava Batra 1:17:1	דבלאו הכי בני רהר
-Pilpula Charifta on Bava Batra 16:3	Rosh on Bava Batra 1:17:1	שלא יהא נתפס כנגב
-Pilpula Charifta on Bava Batra 16:4	Rosh on Bava Batra 1:17:1	הוצאת שני טפחים
-Pilpula Charifta on Bava Batra 19:1	Rosh on Bava Batra 1:20:1	ועוד דאיכא למיחש
-Pilpula Charifta on Bava Batra 21:1	Rosh on Bava Batra 1:22:2	הלכך אין גובין אלא לפי שבח ממון
-Pilpula Charifta on Bava Batra 22:1	Rosh on Bava Batra 1:23:1	אין בני מבוי כופין אותו לעשות דלת
-Pilpula Charifta on Bava Batra 28:3	Rosh on Bava Batra 1:29:1	שאין עושין שררה על הצבור בממון
-Pilpula Charifta on Bava Batra 28:5	Rosh on Bava Batra 1:29:1	וציפי דבי כנישתא
-Pilpula Charifta on Bava Batra 28:8	Rosh on Bava Batra 1:29:1	אבל בני העיר שעשו קופה בסתם
-Pilpula Charifta on Bava Batra 29:1	Rosh on Bava Batra 1:30:1	כי הא דרבא אכפייה
-Pilpula Charifta on Bava Batra 30:1	Rosh on Bava Batra 1:31:1	שנקנו מן הקופה
-Pilpula Charifta on Bava Batra 33:1	Rosh on Bava Batra 1:34:1	ואעג שאין ראיה לדבר
-Pilpula Charifta on Bava Batra 35:1	Rosh on Bava Batra 1:36:1	גדול המעשה יותר מן העושה
-Pilpula Charifta on Bava Batra 37:1	Rosh on Bava Batra 1:38:1	שמא יחזיק זה
-Pilpula Charifta on Bava Batra 37:2	Rosh on Bava Batra 1:38:1	מסתמא לא היו לגמרי שוין
-Pilpula Charifta on Bava Batra 38:1	Rosh on Bava Batra 1:39:1	אין לשמעון חלונות על לוי
-Pilpula Charifta on Bava Batra 38:2	Rosh on Bava Batra 1:39:1	דמוכר בעין יפה מוכר
-Pilpula Charifta on Bava Batra 43:1	Rosh on Bava Batra 1:42:1	וקיל הלכה כר מחבירו
-Pilpula Charifta on Bava Batra 43:2	Rosh on Bava Batra 1:44:1	התם במבוי הפתוח לכרמלית
-Pilpula Charifta on Bava Batra 45:2	Rosh on Bava Batra 1:46:1	אבל יש להן בינונית
-Pilpula Charifta on Bava Batra 49:1	Rosh on Bava Batra 1:48:1	אעפ שלא יטול הבכור חלקו כאחת
-Pilpula Charifta on Bava Batra 49:4	Rosh on Bava Batra 1:50:1	או אטול את הכל בדמים
-Pilpula Charifta on Bava Batra 49:5	Rosh on Bava Batra 1:50:1	אבל בכל אחת מן השפחות יאמר
-Pilpula Charifta on Bava Batra 51:1	Rosh on Bava Batra 1:50:1	ואני נוטל מן העידית
-Pilpula Charifta on Bava Batra 53:1	Rosh on Bava Batra 1:52:1	דעמודים המונחים בארון
-Pilpula Charifta on Bava Batra 54:1	Rosh on Bava Batra 2:1:2	דכל מקום שאין יכול למחות אין חזקה
-Pilpula Charifta on Bava Batra 54:2	Rosh on Bava Batra 2:1:2	דכל מקום שאין יכול למחות
-Pilpula Charifta on Bava Batra 54:3	Rosh on Bava Batra 2:3:1	ואני לא אוכל למצוא עדים
-Pilpula Charifta on Bava Batra 57:1	Rosh on Bava Batra 2:4:1	אלא לאו שמ
-Pilpula Charifta on Bava Batra 57:2	Rosh on Bava Batra 2:5:1	ולא הוצרך לראיה זו
-Pilpula Charifta on Bava Batra 62:1	Rosh on Bava Batra 2:6:2	אפילו קוטרא דשרגא קשי ליה
-Pilpula Charifta on Bava Batra 65:2	Rosh on Bava Batra 2:12:1	אבל אם מוכר יותר בזול אין מעכבין עליו
-Pilpula Charifta on Bava Batra 65:3	Rosh on Bava Batra 2:14:2	היה מקום צר
-Pilpula Charifta on Bava Batra 65:5	Rosh on Bava Batra 2:14:2	טעמא דאיכא חלונות
-Pilpula Charifta on Bava Batra 68:1	Rosh on Bava Batra 2:14:2	מלבד רחב החלון
-Pilpula Charifta on Bava Batra 68:2	Rosh on Bava Batra 2:14:2	דפשטא דמתני הכי משמע אלא
-Pilpula Charifta on Bava Batra 68:3	Rosh on Bava Batra 2:17:1	וכמאן דקלייה דמי
-Pilpula Charifta on Bava Batra 68:4	Rosh on Bava Batra 2:17:1	וכן פורץ גדר ממילא היא יוצאה
-Pilpula Charifta on Bava Batra 68:5	Rosh on Bava Batra 2:17:1	ועוד יש לחלק
-Pilpula Charifta on Bava Batra 72:1	Rosh on Bava Batra 2:17:1	וההיא דהעושה מלאכה במי חטאת חייב
-Pilpula Charifta on Bava Batra 73:4	Rosh on Bava Batra 2:22:1	מר סבר אם איתא דמההיא דקירא
-Pilpula Charifta on Bava Batra 76:1	Rosh on Bava Batra 2:22:1	דאזלינן בתר רובא
-Pilpula Charifta on Bava Batra 76:2	Rosh on Bava Batra 2:22:1	משום דרובא דגנבי ישראל נינהו כדאיתא
-Pilpula Charifta on Bava Batra 79:4	Rosh on Bava Batra 2:28:2	דכשרואה בעל האילן עופות
-Pilpula Charifta on Bava Batra 81:1	Rosh on Bava Batra 2:28:2	וכיון דבשלו אמר
-Pilpula Charifta on Bava Batra 81:2	Rosh on Bava Batra 3:1:1	ואי דלא אכלה שני חזקה פשיטא דלא מהימן
-Pilpula Charifta on Bava Batra 82:1	Rosh on Bava Batra 3:2:1	דאטו בכפא תלו ליה
-Pilpula Charifta on Bava Batra 83:1	Rosh on Bava Batra 3:3:1	אבל כתבי עיטרא קלא אית ליה
-Pilpula Charifta on Bava Batra 85:1	Rosh on Bava Batra 3:4:1	כתב רב אלפס זל
-Pilpula Charifta on Bava Batra 85:4	Rosh on Bava Batra 3:7:1	דדר ביה המוכר חד יומא
-Pilpula Charifta on Bava Batra 86:4	Rosh on Bava Batra 3:8:1	הלוקח מן הלוקח
-Pilpula Charifta on Bava Batra 86:5	Rosh on Bava Batra 3:8:1	דעיקר המחאה מאי היא למחר תבענא
-Pilpula Charifta on Bava Batra 96:2	Rosh on Bava Batra 3:18:1	וכלו השנים ההם אחר מיתת אביהן
-Pilpula Charifta on Bava Batra 96:4	Rosh on Bava Batra 3:18:1	וגם אין ידוע
-Pilpula Charifta on Bava Batra 98:2	Rosh on Bava Batra 3:20:1	האי אייתי סהדי דאבהתיה היא
-Pilpula Charifta on Bava Batra 104:2	Rosh on Bava Batra 3:25:1	אמר רב יהודה האי מאן דאחזיק
-Pilpula Charifta on Bava Batra 108:2	Rosh on Bava Batra 3:27:1	בשילהי המוכר פירות
-Pilpula Charifta on Bava Batra 108:4	Rosh on Bava Batra 3:30:1	ומיהו יכול לחזור בו
-Pilpula Charifta on Bava Batra 114:1	Rosh on Bava Batra 3:32:1	מודה רבא היכא דאניס
-Pilpula Charifta on Bava Batra 115:1	Rosh on Bava Batra 3:32:1	אלא שצריך שיכירו העדים האונס
-Pilpula Charifta on Bava Batra 117:1	Rosh on Bava Batra 3:33:1	מאי בינייהו סתמא
-Pilpula Charifta on Bava Batra 118:1	Rosh on Bava Batra 3:37:1	תו לא מהימן
-Pilpula Charifta on Bava Batra 118:3	Rosh on Bava Batra 3:40:1	וליסלקו נפשייהו בי תרי מינייהו
-Pilpula Charifta on Bava Batra 118:4	Rosh on Bava Batra 3:41:1	לא ליזיל שמעון לאסהודי
-Pilpula Charifta on Bava Batra 118:5	Rosh on Bava Batra 3:41:1	השני נוח לי והראשון קשה ממנו
-Pilpula Charifta on Bava Batra 127:1	Rosh on Bava Batra 3:46:1	והגאונים פסקו כאשר כתבתי למעלה
-Pilpula Charifta on Bava Batra 127:2	Rosh on Bava Batra 3:47:1	והלא אם לא יאות הלוקח בטליתו של ראובן
-Pilpula Charifta on Bava Batra 130:3	Rosh on Bava Batra 3:52:1	אין נאמנים מודעא
-Pilpula Charifta on Bava Batra 130:5	Rosh on Bava Batra 3:53:1	אחת שכתב לה בכתובתה
-Pilpula Charifta on Bava Batra 130:7	Rosh on Bava Batra 3:53:1	ולא מכר גמור
-Pilpula Charifta on Bava Batra 131:1	Rosh on Bava Batra 3:53:1	אפילו מכרו שניהם לפרנסה
-Pilpula Charifta on Bava Batra 131:2	Rosh on Bava Batra 3:53:1	ואפילו לאלתר מכרו בטל
-Pilpula Charifta on Bava Batra 131:3	Rosh on Bava Batra 3:53:1	משום דעיקר חידוש דברי אמימר
-Pilpula Charifta on Bava Batra 132:2	Rosh on Bava Batra 3:54:1	וילקח בהן קרקע
-Pilpula Charifta on Bava Batra 132:3	Rosh on Bava Batra 3:54:1	שהרי חצר שאולה ושכורה קני לה
-Pilpula Charifta on Bava Batra 132:5	Rosh on Bava Batra 3:55:1	ואם תקף הבעל
-Pilpula Charifta on Bava Batra 135:2	Rosh on Bava Batra 3:55:1	ולפי מה שהגאונים פוסקים
-Pilpula Charifta on Bava Batra 135:3	Rosh on Bava Batra 3:55:1	כי כך היה שגור
-Pilpula Charifta on Bava Batra 136:2	Rosh on Bava Batra 3:58:1	והראיה היא בעדים כרבה
-Pilpula Charifta on Bava Batra 136:6	Rosh on Bava Batra 3:59:1	כשנתן התרנגולין לבית נעל הדלת
-Pilpula Charifta on Bava Batra 137:2	Rosh on Bava Batra 3:59:1	תני רב שרביא בקדושין
-Pilpula Charifta on Bava Batra 137:3	Rosh on Bava Batra 3:59:1	אבל מסיימי מחיצתא
-Pilpula Charifta on Bava Batra 137:4	Rosh on Bava Batra 3:60:1	ולא מחזקינן ליה ברשות קמא מספק
-Pilpula Charifta on Bava Batra 137:5	Rosh on Bava Batra 3:60:1	אפילו בעשר מדינות
-Pilpula Charifta on Bava Batra 137:6	Rosh on Bava Batra 3:60:1	בחזקתו של זה
-Pilpula Charifta on Bava Batra 138:1	Rosh on Bava Batra 3:60:1	ולקח מקצת והחזיק בין בלקוחה בין בשכורה הרי
-Pilpula Charifta on Bava Batra 141:2	Rosh on Bava Batra 3:63:1	חד אפיק וחד מעייל
-Pilpula Charifta on Bava Batra 142:1	Rosh on Bava Batra 3:64:1	מאתים אמה על מאה
-Pilpula Charifta on Bava Batra 145:1	Rosh on Bava Batra 3:65:1	ורשע נמי לא הוי
-Pilpula Charifta on Bava Batra 147:1	Rosh on Bava Batra 3:65:1	ואם נתן המעות
-Pilpula Charifta on Bava Batra 148:1	Rosh on Bava Batra 3:67:1	ומיהו פירוש קמא עיקר
-Pilpula Charifta on Bava Batra 149:1	Rosh on Bava Batra 3:68:1	כמה פירות אכל
-Pilpula Charifta on Bava Batra 150:1	Rosh on Bava Batra 3:72:2	אך יכול לבנות תחתיו
-Pilpula Charifta on Bava Batra 150:3	Rosh on Bava Batra 3:72:2	כופין על מדת סדום רק שיקלחו מימיו יפה
-Pilpula Charifta on Bava Batra 150:4	Rosh on Bava Batra 3:73:1	משום דאז הוה משמע
-Pilpula Charifta on Bava Batra 151:1	Rosh on Bava Batra 3:73:1	אלא מתניתין דחלון המצרי
-Pilpula Charifta on Bava Batra 151:2	Rosh on Bava Batra 3:73:1	אבל אין יכול לכופו
-Pilpula Charifta on Bava Batra 156:3	Rosh on Bava Batra 4:1:2	וסוגיין כרב יוסף
-Pilpula Charifta on Bava Batra 157:1	Rosh on Bava Batra 4:2:1	ובלבד שיהיו לו ט קבין באלו הרצועות
-Pilpula Charifta on Bava Batra 161:3	Rosh on Bava Batra 4:6:1	ומשני אמוראי נינהו
-Pilpula Charifta on Bava Batra 162:1	Rosh on Bava Batra 4:7:1	כמו שמקנה קרקע לפירותיו
-Pilpula Charifta on Bava Batra 165:1	Rosh on Bava Batra 4:7:1	אמר במשייר דיוטא
-Pilpula Charifta on Bava Batra 166:3	Rosh on Bava Batra 4:11:5	ואת בית היקבים
-Pilpula Charifta on Bava Batra 171:2	Rosh on Bava Batra 4:14:1	שנפרעים מן היתומים בשבועה
-Pilpula Charifta on Bava Batra 174:3	Rosh on Bava Batra 5:2:1	הלכך הלכה כשמואל
-Pilpula Charifta on Bava Batra 176:3	Rosh on Bava Batra 5:4:1	אבל בשטר שכותב
-Pilpula Charifta on Bava Batra 177:1	Rosh on Bava Batra 5:5:1	דאית ליה טענה לנותן
-Pilpula Charifta on Bava Batra 177:2	Rosh on Bava Batra 5:5:1	דבשטר מתנה דוקא איירי דלא ניחא ליה
-Pilpula Charifta on Bava Batra 179:2	Rosh on Bava Batra 5:5:1	האי מסתמא לא עדיף מתנאי גמור
-Pilpula Charifta on Bava Batra 180:1	Rosh on Bava Batra 5:6:1	בלא מסירה לקנות שעבוד
-Pilpula Charifta on Bava Batra 180:2	Rosh on Bava Batra 5:6:1	דקנין חשוב הוא
-Pilpula Charifta on Bava Batra 180:3	Rosh on Bava Batra 5:8:2	או דלמא בין בזו
-Pilpula Charifta on Bava Batra 181:1	Rosh on Bava Batra 5:9:1	לא מכר את הולד
-Pilpula Charifta on Bava Batra 182:1	Rosh on Bava Batra 5:9:1	אלא שפחה סתם
-Pilpula Charifta on Bava Batra 182:2	Rosh on Bava Batra 5:9:1	ולא מסתבר כלל
-Pilpula Charifta on Bava Batra 185:2	Rosh on Bava Batra 5:10:1	מן הפקק ולמעלה
-Pilpula Charifta on Bava Batra 185:3	Rosh on Bava Batra 5:11:2	מד אמות ועד שמונה
-Pilpula Charifta on Bava Batra 185:4	Rosh on Bava Batra 5:11:2	ואחד על המצר
-Pilpula Charifta on Bava Batra 186:2	Rosh on Bava Batra 5:14:1	דבשתות ידו על התחתונה
-Pilpula Charifta on Bava Batra 186:3	Rosh on Bava Batra 5:14:1	ואם אין הלוקח רוצה לחזור בו
-Pilpula Charifta on Bava Batra 186:4	Rosh on Bava Batra 5:14:1	דכיון שהיה יכול לחזור בו
-Pilpula Charifta on Bava Batra 187:2	Rosh on Bava Batra 5:15:2	קנה אף ברשות מוכר
-Pilpula Charifta on Bava Batra 187:3	Rosh on Bava Batra 5:15:2	ומקומו מושכר לו
-Pilpula Charifta on Bava Batra 187:4	Rosh on Bava Batra 5:15:2	שיביא בגמרא תש
-Pilpula Charifta on Bava Batra 192:1	Rosh on Bava Batra 5:16:1	משום דמוכר לא מצי
-Pilpula Charifta on Bava Batra 193:1	Rosh on Bava Batra 5:16:1	אינו יכול לזכות רשותו
-Pilpula Charifta on Bava Batra 193:3	Rosh on Bava Batra 5:20:2	צלוחית אבידה מדעת היא
-Pilpula Charifta on Bava Batra 193:4	Rosh on Bava Batra 5:21:1	הלכך נראה דלוקח הוי
-Pilpula Charifta on Bava Batra 195:1	Rosh on Bava Batra 5:22:2	הני אפשר בתשובה
-Pilpula Charifta on Bava Batra 202:1	Rosh on Bava Batra 5:22:4	דאין לו רשות לשנות
-Pilpula Charifta on Bava Batra 202:3	Rosh on Bava Batra 5:24:1	וקנה ומיתנא שלה יב
-Pilpula Charifta on Bava Batra 203:1	Rosh on Bava Batra 5:28:1	ובלבד שלא הוקר השער
-Pilpula Charifta on Bava Batra 203:2	Rosh on Bava Batra 6:1:2	והמ דלא צמחו
-Pilpula Charifta on Bava Batra 203:3	Rosh on Bava Batra 6:1:2	דכל היכא שאין הלקוי ידוע
-Pilpula Charifta on Bava Batra 210:2	Rosh on Bava Batra 6:2:1	כיון דאין הדמים
-Pilpula Charifta on Bava Batra 210:3	Rosh on Bava Batra 6:3:1	נמצא עליה קורט דם
-Pilpula Charifta on Bava Batra 211:2	Rosh on Bava Batra 6:9:1	הא בדרווקא והא בדפורצני
-Pilpula Charifta on Bava Batra 211:3	Rosh on Bava Batra 6:9:1	ולא נעצרו בגלגל וקורה
-Pilpula Charifta on Bava Batra 213:2	Rosh on Bava Batra 6:10:1	ואעג דאמר גבי שלקות
-Pilpula Charifta on Bava Batra 214:1	Rosh on Bava Batra 6:11:1	הלכך מקבל עליו עשרה לעולם
-Pilpula Charifta on Bava Batra 218:1	Rosh on Bava Batra 6:12:2	דלישנא בתרא עיקר
-Pilpula Charifta on Bava Batra 218:3	Rosh on Bava Batra 6:14:1	נותן לו שתי אמות לתוכה אמה מכאן
-Pilpula Charifta on Bava Batra 219:3	Rosh on Bava Batra 7:1:6	דהיינו כל דהו
-Pilpula Charifta on Bava Batra 222:3	Rosh on Bava Batra 7:2:1	משום דחשיב ליה ויתור
-Pilpula Charifta on Bava Batra 223:2	Rosh on Bava Batra 8:1:2	דתר שארו זו אשתו
-Pilpula Charifta on Bava Batra 223:3	Rosh on Bava Batra 8:1:2	ותניא אידך לא תסוב
-Pilpula Charifta on Bava Batra 224:3	Rosh on Bava Batra 8:2:1	יכולין נמי לדון עפ ראייתם
-Pilpula Charifta on Bava Batra 227:1	Rosh on Bava Batra 8:2:1	שלא תהא שמיעה
-Pilpula Charifta on Bava Batra 232:1	Rosh on Bava Batra 8:3:1	דגמרא דידן פליגא
-Pilpula Charifta on Bava Batra 232:2	Rosh on Bava Batra 8:3:1	דקבלת עדות כתחלת דין
-Pilpula Charifta on Bava Batra 232:3	Rosh on Bava Batra 8:6:1	אין הבעל יורש את אשתו בקבר להנחיל
-Pilpula Charifta on Bava Batra 235:1	Rosh on Bava Batra 8:11:1	והא דלא עריב
-Pilpula Charifta on Bava Batra 237:1	Rosh on Bava Batra 8:11:1	אבל אי לאו הכי
-Pilpula Charifta on Bava Batra 242:3	Rosh on Bava Batra 8:14:1	קסבר יש לו לבכור
-Pilpula Charifta on Bava Batra 243:1	Rosh on Bava Batra 8:21:1	הא אם יש עדות לעובד כוכבים נאמן
-Pilpula Charifta on Bava Batra 246:1	Rosh on Bava Batra 8:21:1	האומר על תינוק בין הבנים
-Pilpula Charifta on Bava Batra 247:2	Rosh on Bava Batra 8:22:1	ורב נחמן אמר אין גובין
-Pilpula Charifta on Bava Batra 247:3	Rosh on Bava Batra 8:24:1	דבעינן שיהא ראוי
-Pilpula Charifta on Bava Batra 248:1	Rosh on Bava Batra 8:25:1	ואינו רוצה לפחות
-Pilpula Charifta on Bava Batra 250:1	Rosh on Bava Batra 8:26:1	אבל מנכסים משועבדים לא
-Pilpula Charifta on Bava Batra 252:2	Rosh on Bava Batra 8:27:2	לבד מעבודת כוכבים
-Pilpula Charifta on Bava Batra 252:4	Rosh on Bava Batra 8:29:1	עד דאמינא לכו הלכה למעשה
-Pilpula Charifta on Bava Batra 253:2	Rosh on Bava Batra 8:31:1	הוי כל נכסיו
-Pilpula Charifta on Bava Batra 258:2	Rosh on Bava Batra 8:32:1	הלכך לא קנתה
-Pilpula Charifta on Bava Batra 260:1	Rosh on Bava Batra 8:34:1	ולא מפקינן מיתמי
-Pilpula Charifta on Bava Batra 260:3	Rosh on Bava Batra 8:37:2	עליו הכתוב אומר ותהי עונותם על עצמותם
-Pilpula Charifta on Bava Batra 260:4	Rosh on Bava Batra 8:38:1	ושלא יעשה בו דבר כי אם דבר אחד
-Pilpula Charifta on Bava Batra 267:3	Rosh on Bava Batra 8:43:1	דכל העומד ליתלש כתלוש דמי
-Pilpula Charifta on Bava Batra 269:1	Rosh on Bava Batra 8:43:2	עד שיאמר פלוני ופלוני
-Pilpula Charifta on Bava Batra 269:2	Rosh on Bava Batra 8:46:1	אאכ היה הגוף שלו
-Pilpula Charifta on Bava Batra 270:1	Rosh on Bava Batra 8:48:1	כגון שתויי יין ופרועי ראש
-Pilpula Charifta on Bava Batra 272:1	Rosh on Bava Batra 8:48:1	והכא אית ליה
-Pilpula Charifta on Bava Batra 273:1	Rosh on Bava Batra 8:48:1	והספר לא חש להאריך
-Pilpula Charifta on Bava Batra 274:1	Rosh on Bava Batra 8:48:1	כגון שטר מברחת
-Pilpula Charifta on Bava Batra 275:1	Rosh on Bava Batra 8:51:1	אלמא הא דרל איירי נמי אחר
-Pilpula Charifta on Bava Batra 275:2	Rosh on Bava Batra 8:52:1	היינו לפי הממון
-Pilpula Charifta on Bava Batra 276:1	Rosh on Bava Batra 8:53:1	בחובו ידו על העליונה
-Pilpula Charifta on Bava Batra 279:3	Rosh on Bava Batra 8:54:1	שמין את המחוברים ללוקח
-Pilpula Charifta on Bava Batra 279:4	Rosh on Bava Batra 8:55:2	משמע דלכתחלה קאמר רב נחמן דשרי
-Pilpula Charifta on Bava Batra 280:3	Rosh on Bava Batra 9:1:2	ורב האי זל כתב
-Pilpula Charifta on Bava Batra 281:1	Rosh on Bava Batra 9:2:1	אכ מה הועילו
-Pilpula Charifta on Bava Batra 281:3	Rosh on Bava Batra 9:2:1	שברשות היתומים נתרבו
-Pilpula Charifta on Bava Batra 281:4	Rosh on Bava Batra 9:2:1	משום דמימרא מפורשת היא
-Pilpula Charifta on Bava Batra 283:1	Rosh on Bava Batra 9:3:1	כיון שראויה להתפרנס מכתובתה
-Pilpula Charifta on Bava Batra 283:3	Rosh on Bava Batra 9:3:1	חוץ ממלוה בשטר חוץ
-Pilpula Charifta on Bava Batra 286:2	Rosh on Bava Batra 9:5:1	וגם לא בחזקה
-Pilpula Charifta on Bava Batra 287:1	Rosh on Bava Batra 9:6:1	וקיימא לן הלכתא כרב נחמן
-Pilpula Charifta on Bava Batra 287:3	Rosh on Bava Batra 9:8:1	אמר אביי ובני דן חושים
-Pilpula Charifta on Bava Batra 287:4	Rosh on Bava Batra 9:8:1	ובני איתן עזריה
-Pilpula Charifta on Bava Batra 288:3	Rosh on Bava Batra 9:9:1	דזוזי כמאן דפליגי
-Pilpula Charifta on Bava Batra 294:3	Rosh on Bava Batra 9:12:2	מתרפא מן האמצע
-Pilpula Charifta on Bava Batra 295:1	Rosh on Bava Batra 9:15:2	מהו שישלם שבח סבלונות
-Pilpula Charifta on Bava Batra 296:3	Rosh on Bava Batra 9:16:1	אבל ירושה דאורייתא
-Pilpula Charifta on Bava Batra 297:1	Rosh on Bava Batra 9:18:1	ורב אלפס זל כתב
-Pilpula Charifta on Bava Batra 298:1	Rosh on Bava Batra 9:18:1	כמצוה מחמת מיתה
-Pilpula Charifta on Bava Batra 298:3	Rosh on Bava Batra 9:19:1	שאין היורש יכול למחול
-Pilpula Charifta on Bava Batra 300:2	Rosh on Bava Batra 9:21:1	באומר כל נכסי
-Pilpula Charifta on Bava Batra 302:1	Rosh on Bava Batra 9:21:1	כל נכסי אלו הן
-Pilpula Charifta on Bava Batra 302:4	Rosh on Bava Batra 9:23:1	אלא היכא דבריר לן אומדנא
-Pilpula Charifta on Bava Batra 304:1	Rosh on Bava Batra 9:25:1	ליתיה במתנה במתנת יורש
-Pilpula Charifta on Bava Batra 309:2	Rosh on Bava Batra 9:30:1	לא נצטרך לומר כן
-Pilpula Charifta on Bava Batra 309:4	Rosh on Bava Batra 9:31:1	אין לאחר קנין כלום
-Pilpula Charifta on Bava Batra 311:1	Rosh on Bava Batra 9:32:3	ולית הלכתא כוותיה
-Pilpula Charifta on Bava Batra 314:2	Rosh on Bava Batra 9:33:1	כשהוא בן שלש עשרה שנה
-Pilpula Charifta on Bava Batra 320:4	Rosh on Bava Batra 10:1:2	בין קשר לקשר מבחוץ
-Pilpula Charifta on Bava Batra 321:4	Rosh on Bava Batra 10:2:1	אם שני עדים בשני שטרות מצטרפין
-Pilpula Charifta on Bava Batra 323:1	Rosh on Bava Batra 10:3:1	משום דאיכא למיחש שמא התחילו העדים לחתום באמצע השיטה
-Pilpula Charifta on Bava Batra 325:1	Rosh on Bava Batra 10:3:1	שהרי אויר פוסל
-Pilpula Charifta on Bava Batra 325:2	Rosh on Bava Batra 10:3:1	והא דקאמר בגיטין
-Pilpula Charifta on Bava Batra 325:4	Rosh on Bava Batra 10:4:1	בין עדים לשטר
-Pilpula Charifta on Bava Batra 335:1	Rosh on Bava Batra 10:7:2	אעפ שאין אנו יודעים שנמסר בפניהם
-Pilpula Charifta on Bava Batra 335:2	Rosh on Bava Batra 10:7:2	אבל תרי שטרי וכל חד מינייהו נמסר באפי חד סהדא
-Pilpula Charifta on Bava Batra 337:1	Rosh on Bava Batra 10:7:2	ולא מצאו לקיים כתב ידו של שני
-Pilpula Charifta on Bava Batra 338:1	Rosh on Bava Batra 10:7:2	גלי ביה קרא דכשר
-Pilpula Charifta on Bava Batra 348:1	Rosh on Bava Batra 10:17:1	כי היכי דלא נשהייה
-Pilpula Charifta on Bava Batra 349:1	Rosh on Bava Batra 10:19:2	אני מה אעשה
-Pilpula Charifta on Bava Batra 351:1	Rosh on Bava Batra 10:20:1	פלוני ופלוני עדיו
-Pilpula Charifta on Bava Batra 355:1	Rosh on Bava Batra 10:23:1	ובמסירת שטר חוב קונה את שעבוד הנכסים
-Pilpula Charifta on Bava Batra 358:1	Rosh on Bava Batra 10:31:1	ומוקדם לא הוי
-Pilpula Charifta on Bava Batra 359:1	Rosh on Bava Batra 10:36:1	ואביי ורבא אית להו
-Pilpula Charifta on Bava Batra 361:1	Rosh on Bava Batra 10:37:1	אלא ודאי רבא סבר אין אותיות
-Pilpula Charifta on Bava Batra 364:2	Rosh on Bava Batra 10:40:2	דנכסי דאיניש אינון ערבין ביה
-Pilpula Charifta on Bava Batra 364:3	Rosh on Bava Batra 10:40:2	והדין כללא לאו דוקא
-Pilpula Charifta on Bava Batra 365:1	Rosh on Bava Batra 10:41:1	ונכנס הערב עמו בדברים
-Pilpula Charifta on Bava Batra 367:1	Rosh on Bava Batra 10:46:1	אין אדם עושה קנוניא על ההקדש
+Pilpula Charifta on Bava Batra 13:3	Rosh on Bava Batra 1:14:1	עד שבעה יומי	עד שבעה יומי	dibbur
+Pilpula Charifta on Bava Batra 14:1	Rosh on Bava Batra 1:15:1	דכיון דלא סמיכי אהדדי	דכיון דלא סמיכי אהדדי	dibbur
+Pilpula Charifta on Bava Batra 16:1	Rosh on Bava Batra 1:17:1	ועליון בונה מכנגדו	ועליון בונה מכנגדו	dibbur
+Pilpula Charifta on Bava Batra 16:2	Rosh on Bava Batra 1:17:1	דבלאו הכי בני רהר	דבלאו הכי בני רהר	dibbur
+Pilpula Charifta on Bava Batra 16:3	Rosh on Bava Batra 1:17:1	שלא יהא נתפס כנגב	שלא יהא נתפס כנגב	dibbur
+Pilpula Charifta on Bava Batra 16:4	Rosh on Bava Batra 1:17:1	הוצאת שני טפחים	הוצאת שני טפחים	dibbur
+Pilpula Charifta on Bava Batra 19:1	Rosh on Bava Batra 1:20:1	ועוד דאיכא למיחש	ועוד דאיכא למיחש	dibbur
+Pilpula Charifta on Bava Batra 21:1	Rosh on Bava Batra 1:22:2	הלכך אין גובין אלא לפי שבח ממון	הלכך אין גובין אלא לפי שבח ממון	dibbur
+Pilpula Charifta on Bava Batra 22:1	Rosh on Bava Batra 1:23:1	אין בני מבוי כופין אותו לעשות דלת	אין בני מבוי כופין אותו לעשות דלת	dibbur
+Pilpula Charifta on Bava Batra 28:3	Rosh on Bava Batra 1:29:1	שאין עושין שררה על הצבור בממון	שאין עושין שררה על הצבור בממון	dibbur
+Pilpula Charifta on Bava Batra 28:5	Rosh on Bava Batra 1:29:1	וציפי דבי כנישתא	וציפי דבי כנישתא	dibbur
+Pilpula Charifta on Bava Batra 28:8	Rosh on Bava Batra 1:29:1	אבל בני העיר שעשו קופה בסתם	אבל בני העיר שעשו קופה בסתם	dibbur
+Pilpula Charifta on Bava Batra 29:1	Rosh on Bava Batra 1:30:1	כי הא דרבא אכפייה	כי הא דרבא אכפייה	dibbur
+Pilpula Charifta on Bava Batra 30:1	Rosh on Bava Batra 1:31:1	שנקנו מן הקופה	שנקנו מן הקופה	dibbur
+Pilpula Charifta on Bava Batra 33:1	Rosh on Bava Batra 1:34:1	ואעג שאין ראיה לדבר	ואעג שאין ראיה לדבר	dibbur
+Pilpula Charifta on Bava Batra 35:1	Rosh on Bava Batra 1:36:1	גדול המעשה יותר מן העושה	גדול המעשה יותר מן העושה	dibbur
+Pilpula Charifta on Bava Batra 37:1	Rosh on Bava Batra 1:38:1	שמא יחזיק זה	שמא יחזיק זה	dibbur
+Pilpula Charifta on Bava Batra 37:2	Rosh on Bava Batra 1:38:1	מסתמא לא היו לגמרי שוין	מסתמא לא היו לגמרי שוין	dibbur
+Pilpula Charifta on Bava Batra 38:1	Rosh on Bava Batra 1:39:1	אין לשמעון חלונות על לוי	אין לשמעון חלונות על לוי	dibbur
+Pilpula Charifta on Bava Batra 38:2	Rosh on Bava Batra 1:39:1	דמוכר בעין יפה מוכר	דמוכר בעין יפה מוכר	dibbur
+Pilpula Charifta on Bava Batra 43:1	Rosh on Bava Batra 1:42:1	וקיל הלכה כר מחבירו	וקיל הלכה כר מחבירו	dibbur
+Pilpula Charifta on Bava Batra 43:2	Rosh on Bava Batra 1:44:1	התם במבוי הפתוח לכרמלית	התם במבוי הפתוח לכרמלית	dibbur
+Pilpula Charifta on Bava Batra 45:2	Rosh on Bava Batra 1:46:1	אבל יש להן בינונית	אבל יש להן בינונית	dibbur
+Pilpula Charifta on Bava Batra 49:1	Rosh on Bava Batra 1:48:1	אעפ שלא יטול הבכור חלקו כאחת	אעפ שלא יטול הבכור חלקו כאחת	dibbur
+Pilpula Charifta on Bava Batra 49:4	Rosh on Bava Batra 1:50:1	או אטול את הכל בדמים	או אטול את הכל בדמים	dibbur
+Pilpula Charifta on Bava Batra 49:5	Rosh on Bava Batra 1:50:1	אבל בכל אחת מן השפחות יאמר	אבל בכל אחת מן השפחות יאמר	dibbur
+Pilpula Charifta on Bava Batra 51:1	Rosh on Bava Batra 1:50:1	ואני נוטל מן העידית	ואני נוטל מן העידית	dibbur
+Pilpula Charifta on Bava Batra 53:1	Rosh on Bava Batra 1:52:1	דעמודים המונחים בארון	דעמודים המונחים בארון	dibbur
+Pilpula Charifta on Bava Batra 54:1	Rosh on Bava Batra 2:1:2	דכל מקום שאין יכול למחות אין חזקה	דכל מקום שאין יכול למחות אין חזקה	dibbur
+Pilpula Charifta on Bava Batra 54:2	Rosh on Bava Batra 2:1:2	דכל מקום שאין יכול למחות	דכל מקום שאין יכול למחות	dibbur
+Pilpula Charifta on Bava Batra 54:3	Rosh on Bava Batra 2:3:1	ואני לא אוכל למצוא עדים	ואני לא אוכל למצוא עדים	dibbur
+Pilpula Charifta on Bava Batra 57:1	Rosh on Bava Batra 2:4:1	אלא לאו שמ	אלא לאו שמ	dibbur
+Pilpula Charifta on Bava Batra 57:2	Rosh on Bava Batra 2:5:1	ולא הוצרך לראיה זו	ולא הוצרך לראיה זו	dibbur
+Pilpula Charifta on Bava Batra 62:1	Rosh on Bava Batra 2:6:2	אפילו קוטרא דשרגא קשי ליה	אפילו קוטרא דשרגא קשי ליה	dibbur
+Pilpula Charifta on Bava Batra 65:2	Rosh on Bava Batra 2:12:1	אבל אם מוכר יותר בזול אין מעכבין עליו	אבל אם מוכר יותר בזול אין מעכבין עליו	dibbur
+Pilpula Charifta on Bava Batra 65:3	Rosh on Bava Batra 2:14:2	היה מקום צר	היה מקום צר	dibbur
+Pilpula Charifta on Bava Batra 65:5	Rosh on Bava Batra 2:14:2	טעמא דאיכא חלונות	טעמא דאיכא חלונות	dibbur
+Pilpula Charifta on Bava Batra 68:1	Rosh on Bava Batra 2:14:2	מלבד רחב החלון	מלבד רחב החלון	dibbur
+Pilpula Charifta on Bava Batra 68:2	Rosh on Bava Batra 2:14:2	דפשטא דמתני הכי משמע אלא	דפשטא דמתני הכי משמע אלא	dibbur
+Pilpula Charifta on Bava Batra 68:3	Rosh on Bava Batra 2:17:1	וכמאן דקלייה דמי	וכמאן דקלייה דמי	dibbur
+Pilpula Charifta on Bava Batra 68:4	Rosh on Bava Batra 2:17:1	וכן פורץ גדר ממילא היא יוצאה	וכן פורץ גדר ממילא היא יוצאה	dibbur
+Pilpula Charifta on Bava Batra 68:5	Rosh on Bava Batra 2:17:1	ועוד יש לחלק	ועוד יש לחלק	dibbur
+Pilpula Charifta on Bava Batra 72:1	Rosh on Bava Batra 2:17:1	וההיא דהעושה מלאכה במי חטאת חייב	וההיא דהעושה מלאכה במי חטאת חייב	dibbur
+Pilpula Charifta on Bava Batra 73:4	Rosh on Bava Batra 2:22:1	מר סבר אם איתא דמההיא דקירא	מר סבר אם איתא דמההיא דקירא	dibbur
+Pilpula Charifta on Bava Batra 76:1	Rosh on Bava Batra 2:22:1	דאזלינן בתר רובא	דאזלינן בתר רובא	dibbur
+Pilpula Charifta on Bava Batra 76:2	Rosh on Bava Batra 2:22:1	משום דרובא דגנבי ישראל נינהו כדאיתא	משום דרובא דגנבי ישראל נינהו כדאיתא	dibbur
+Pilpula Charifta on Bava Batra 79:4	Rosh on Bava Batra 2:28:2	דכשרואה בעל האילן עופות	דכשרואה בעל האילן עופות	dibbur
+Pilpula Charifta on Bava Batra 81:1	Rosh on Bava Batra 2:28:2	וכיון דבשלו אמר	וכיון דבשלו אמר	dibbur
+Pilpula Charifta on Bava Batra 81:2	Rosh on Bava Batra 3:1:1	ואי דלא אכלה שני חזקה פשיטא דלא מהימן	ואי דלא אכלה שני חזקה פשיטא דלא מהימן	dibbur
+Pilpula Charifta on Bava Batra 82:1	Rosh on Bava Batra 3:2:1	דאטו בכפא תלו ליה	דאטו בכפא תלו ליה	dibbur
+Pilpula Charifta on Bava Batra 83:1	Rosh on Bava Batra 3:3:1	אבל כתבי עיטרא קלא אית ליה	אבל כתבי עיטרא קלא אית ליה	dibbur
+Pilpula Charifta on Bava Batra 85:1	Rosh on Bava Batra 3:4:1	כתב רב אלפס זל	כתב רב אלפס זל	dibbur
+Pilpula Charifta on Bava Batra 85:4	Rosh on Bava Batra 3:7:1	דדר ביה המוכר חד יומא	דדר ביה המוכר חד יומא	dibbur
+Pilpula Charifta on Bava Batra 86:4	Rosh on Bava Batra 3:8:1	הלוקח מן הלוקח	הלוקח מן הלוקח	dibbur
+Pilpula Charifta on Bava Batra 86:5	Rosh on Bava Batra 3:8:1	דעיקר המחאה מאי היא למחר תבענא	דעיקר המחאה מאי היא למחר תבענא	dibbur
+Pilpula Charifta on Bava Batra 96:2	Rosh on Bava Batra 3:18:1	וכלו השנים ההם אחר מיתת אביהן	וכלו השנים ההם אחר מיתת אביהן	dibbur
+Pilpula Charifta on Bava Batra 96:4	Rosh on Bava Batra 3:18:1	וגם אין ידוע	וגם אין ידוע	dibbur
+Pilpula Charifta on Bava Batra 98:2	Rosh on Bava Batra 3:20:1	האי אייתי סהדי דאבהתיה היא	האי אייתי סהדי דאבהתיה היא	dibbur
+Pilpula Charifta on Bava Batra 104:2	Rosh on Bava Batra 3:25:1	אמר רב יהודה האי מאן דאחזיק	אמר רב יהודה האי מאן דאחזיק	dibbur
+Pilpula Charifta on Bava Batra 108:2	Rosh on Bava Batra 3:27:1	בשילהי המוכר פירות	בשילהי המוכר פירות	dibbur
+Pilpula Charifta on Bava Batra 108:4	Rosh on Bava Batra 3:30:1	ומיהו יכול לחזור בו	ומיהו יכול לחזור בו	dibbur
+Pilpula Charifta on Bava Batra 114:1	Rosh on Bava Batra 3:32:1	מודה רבא היכא דאניס	מודה רבא היכא דאניס	dibbur
+Pilpula Charifta on Bava Batra 115:1	Rosh on Bava Batra 3:32:1	אלא שצריך שיכירו העדים האונס	אלא שצריך שיכירו העדים האונס	dibbur
+Pilpula Charifta on Bava Batra 117:1	Rosh on Bava Batra 3:33:1	מאי בינייהו סתמא	מאי בינייהו סתמא	dibbur
+Pilpula Charifta on Bava Batra 118:1	Rosh on Bava Batra 3:37:1	תו לא מהימן	תו לא מהימן	dibbur
+Pilpula Charifta on Bava Batra 118:3	Rosh on Bava Batra 3:40:1	וליסלקו נפשייהו בי תרי מינייהו	וליסלקו נפשייהו בי תרי מינייהו	dibbur
+Pilpula Charifta on Bava Batra 118:4	Rosh on Bava Batra 3:41:1	לא ליזיל שמעון לאסהודי	לא ליזיל שמעון לאסהודי	dibbur
+Pilpula Charifta on Bava Batra 118:5	Rosh on Bava Batra 3:41:1	השני נוח לי והראשון קשה ממנו	השני נוח לי והראשון קשה ממנו	dibbur
+Pilpula Charifta on Bava Batra 127:1	Rosh on Bava Batra 3:46:1	והגאונים פסקו כאשר כתבתי למעלה	והגאונים פסקו כאשר כתבתי למעלה	dibbur
+Pilpula Charifta on Bava Batra 127:2	Rosh on Bava Batra 3:47:1	והלא אם לא יאות הלוקח בטליתו של ראובן	והלא אם לא יאות הלוקח בטליתו של ראובן	dibbur
+Pilpula Charifta on Bava Batra 130:3	Rosh on Bava Batra 3:52:1	אין נאמנים מודעא	אין נאמנים מודעא	dibbur
+Pilpula Charifta on Bava Batra 130:5	Rosh on Bava Batra 3:53:1	אחת שכתב לה בכתובתה	אחת שכתב לה בכתובתה	dibbur
+Pilpula Charifta on Bava Batra 130:7	Rosh on Bava Batra 3:53:1	ולא מכר גמור	ולא מכר גמור	dibbur
+Pilpula Charifta on Bava Batra 131:1	Rosh on Bava Batra 3:53:1	אפילו מכרו שניהם לפרנסה	אפילו מכרו שניהם לפרנסה	dibbur
+Pilpula Charifta on Bava Batra 131:2	Rosh on Bava Batra 3:53:1	ואפילו לאלתר מכרו בטל	ואפילו לאלתר מכרו בטל	dibbur
+Pilpula Charifta on Bava Batra 131:3	Rosh on Bava Batra 3:53:1	משום דעיקר חידוש דברי אמימר	משום דעיקר חידוש דברי אמימר	dibbur
+Pilpula Charifta on Bava Batra 132:2	Rosh on Bava Batra 3:54:1	וילקח בהן קרקע	וילקח בהן קרקע	dibbur
+Pilpula Charifta on Bava Batra 132:3	Rosh on Bava Batra 3:54:1	שהרי חצר שאולה ושכורה קני לה	שהרי חצר שאולה ושכורה קני לה	dibbur
+Pilpula Charifta on Bava Batra 132:5	Rosh on Bava Batra 3:55:1	ואם תקף הבעל	ואם תקף הבעל	dibbur
+Pilpula Charifta on Bava Batra 135:2	Rosh on Bava Batra 3:55:1	ולפי מה שהגאונים פוסקים	ולפי מה שהגאונים פוסקים	dibbur
+Pilpula Charifta on Bava Batra 135:3	Rosh on Bava Batra 3:55:1	כי כך היה שגור	כי כך היה שגור	dibbur
+Pilpula Charifta on Bava Batra 136:2	Rosh on Bava Batra 3:58:1	והראיה היא בעדים כרבה	והראיה היא בעדים כרבה	dibbur
+Pilpula Charifta on Bava Batra 136:6	Rosh on Bava Batra 3:59:1	כשנתן התרנגולין לבית נעל הדלת	כשנתן התרנגולין לבית נעל הדלת	dibbur
+Pilpula Charifta on Bava Batra 137:2	Rosh on Bava Batra 3:59:1	תני רב שרביא בקדושין	תני רב שרביא בקדושין	dibbur
+Pilpula Charifta on Bava Batra 137:3	Rosh on Bava Batra 3:59:1	אבל מסיימי מחיצתא	אבל מסיימי מחיצתא	dibbur
+Pilpula Charifta on Bava Batra 137:4	Rosh on Bava Batra 3:60:1	ולא מחזקינן ליה ברשות קמא מספק	ולא מחזקינן ליה ברשות קמא מספק	dibbur
+Pilpula Charifta on Bava Batra 137:5	Rosh on Bava Batra 3:60:1	אפילו בעשר מדינות	אפילו בעשר מדינות	dibbur
+Pilpula Charifta on Bava Batra 137:6	Rosh on Bava Batra 3:60:1	בחזקתו של זה	בחזקתו של זה	dibbur
+Pilpula Charifta on Bava Batra 138:1	Rosh on Bava Batra 3:60:1	ולקח מקצת והחזיק בין בלקוחה בין בשכורה הרי	ולקח מקצת והחזיק בין בלקוחה בין בשכורה הרי	dibbur
+Pilpula Charifta on Bava Batra 141:2	Rosh on Bava Batra 3:63:1	חד אפיק וחד מעייל	חד אפיק וחד מעייל	dibbur
+Pilpula Charifta on Bava Batra 142:1	Rosh on Bava Batra 3:64:1	מאתים אמה על מאה	מאתים אמה על מאה	dibbur
+Pilpula Charifta on Bava Batra 145:1	Rosh on Bava Batra 3:65:1	ורשע נמי לא הוי	ורשע נמי לא הוי	dibbur
+Pilpula Charifta on Bava Batra 147:1	Rosh on Bava Batra 3:65:1	ואם נתן המעות	ואם נתן המעות	dibbur
+Pilpula Charifta on Bava Batra 148:1	Rosh on Bava Batra 3:67:1	ומיהו פירוש קמא עיקר	ומיהו פירוש קמא עיקר	dibbur
+Pilpula Charifta on Bava Batra 149:1	Rosh on Bava Batra 3:68:1	כמה פירות אכל	כמה פירות אכל	dibbur
+Pilpula Charifta on Bava Batra 150:1	Rosh on Bava Batra 3:72:2	אך יכול לבנות תחתיו	אך יכול לבנות תחתיו	dibbur
+Pilpula Charifta on Bava Batra 150:3	Rosh on Bava Batra 3:72:2	כופין על מדת סדום רק שיקלחו מימיו יפה	כופין על מדת סדום רק שיקלחו מימיו יפה	dibbur
+Pilpula Charifta on Bava Batra 150:4	Rosh on Bava Batra 3:73:1	משום דאז הוה משמע	משום דאז הוה משמע	dibbur
+Pilpula Charifta on Bava Batra 151:1	Rosh on Bava Batra 3:73:1	אלא מתניתין דחלון המצרי	אלא מתניתין דחלון המצרי	dibbur
+Pilpula Charifta on Bava Batra 151:2	Rosh on Bava Batra 3:73:1	אבל אין יכול לכופו	אבל אין יכול לכופו	dibbur
+Pilpula Charifta on Bava Batra 156:3	Rosh on Bava Batra 4:1:2	וסוגיין כרב יוסף	וסוגיין כרב יוסף	dibbur
+Pilpula Charifta on Bava Batra 157:1	Rosh on Bava Batra 4:2:1	ובלבד שיהיו לו ט קבין באלו הרצועות	ובלבד שיהיו לו ט קבין באלו הרצועות	dibbur
+Pilpula Charifta on Bava Batra 161:3	Rosh on Bava Batra 4:6:1	ומשני אמוראי נינהו	ומשני אמוראי נינהו	dibbur
+Pilpula Charifta on Bava Batra 162:1	Rosh on Bava Batra 4:7:1	כמו שמקנה קרקע לפירותיו	כמו שמקנה קרקע לפירותיו	dibbur
+Pilpula Charifta on Bava Batra 165:1	Rosh on Bava Batra 4:7:1	אמר במשייר דיוטא	אמר במשייר דיוטא	dibbur
+Pilpula Charifta on Bava Batra 166:3	Rosh on Bava Batra 4:11:5	ואת בית היקבים	ואת בית היקבים	dibbur
+Pilpula Charifta on Bava Batra 171:2	Rosh on Bava Batra 4:14:1	שנפרעים מן היתומים בשבועה	שנפרעים מן היתומים בשבועה	dibbur
+Pilpula Charifta on Bava Batra 174:3	Rosh on Bava Batra 5:2:1	הלכך הלכה כשמואל	הלכך הלכה כשמואל	dibbur
+Pilpula Charifta on Bava Batra 176:3	Rosh on Bava Batra 5:4:1	אבל בשטר שכותב	אבל בשטר שכותב	dibbur
+Pilpula Charifta on Bava Batra 177:1	Rosh on Bava Batra 5:5:1	דאית ליה טענה לנותן	דאית ליה טענה לנותן	dibbur
+Pilpula Charifta on Bava Batra 177:2	Rosh on Bava Batra 5:5:1	דבשטר מתנה דוקא איירי דלא ניחא ליה	דבשטר מתנה דוקא איירי דלא ניחא ליה	dibbur
+Pilpula Charifta on Bava Batra 179:2	Rosh on Bava Batra 5:5:1	האי מסתמא לא עדיף מתנאי גמור	האי מסתמא לא עדיף מתנאי גמור	dibbur
+Pilpula Charifta on Bava Batra 180:1	Rosh on Bava Batra 5:6:1	בלא מסירה לקנות שעבוד	בלא מסירה לקנות שעבוד	dibbur
+Pilpula Charifta on Bava Batra 180:2	Rosh on Bava Batra 5:6:1	דקנין חשוב הוא	דקנין חשוב הוא	dibbur
+Pilpula Charifta on Bava Batra 180:3	Rosh on Bava Batra 5:8:2	או דלמא בין בזו	או דלמא בין בזו	dibbur
+Pilpula Charifta on Bava Batra 181:1	Rosh on Bava Batra 5:9:1	לא מכר את הולד	לא מכר את הולד	dibbur
+Pilpula Charifta on Bava Batra 182:1	Rosh on Bava Batra 5:9:1	אלא שפחה סתם	אלא שפחה סתם	dibbur
+Pilpula Charifta on Bava Batra 182:2	Rosh on Bava Batra 5:9:1	ולא מסתבר כלל	ולא מסתבר כלל	dibbur
+Pilpula Charifta on Bava Batra 185:2	Rosh on Bava Batra 5:10:1	מן הפקק ולמעלה	מן הפקק ולמעלה	dibbur
+Pilpula Charifta on Bava Batra 185:3	Rosh on Bava Batra 5:11:2	מד אמות ועד שמונה	מד אמות ועד שמונה	dibbur
+Pilpula Charifta on Bava Batra 185:4	Rosh on Bava Batra 5:11:2	ואחד על המצר	ואחד על המצר	dibbur
+Pilpula Charifta on Bava Batra 186:2	Rosh on Bava Batra 5:14:1	דבשתות ידו על התחתונה	דבשתות ידו על התחתונה	dibbur
+Pilpula Charifta on Bava Batra 186:3	Rosh on Bava Batra 5:14:1	ואם אין הלוקח רוצה לחזור בו	ואם אין הלוקח רוצה לחזור בו	dibbur
+Pilpula Charifta on Bava Batra 186:4	Rosh on Bava Batra 5:14:1	דכיון שהיה יכול לחזור בו	דכיון שהיה יכול לחזור בו	dibbur
+Pilpula Charifta on Bava Batra 187:2	Rosh on Bava Batra 5:15:2	קנה אף ברשות מוכר	קנה אף ברשות מוכר	dibbur
+Pilpula Charifta on Bava Batra 187:3	Rosh on Bava Batra 5:15:2	ומקומו מושכר לו	ומקומו מושכר לו	dibbur
+Pilpula Charifta on Bava Batra 187:4	Rosh on Bava Batra 5:15:2	שיביא בגמרא תש	שיביא בגמרא תש	dibbur
+Pilpula Charifta on Bava Batra 192:1	Rosh on Bava Batra 5:16:1	משום דמוכר לא מצי	משום דמוכר לא מצי	dibbur
+Pilpula Charifta on Bava Batra 193:1	Rosh on Bava Batra 5:16:1	אינו יכול לזכות רשותו	אינו יכול לזכות רשותו	dibbur
+Pilpula Charifta on Bava Batra 193:3	Rosh on Bava Batra 5:20:2	צלוחית אבידה מדעת היא	צלוחית אבידה מדעת היא	dibbur
+Pilpula Charifta on Bava Batra 193:4	Rosh on Bava Batra 5:21:1	הלכך נראה דלוקח הוי	הלכך נראה דלוקח הוי	dibbur
+Pilpula Charifta on Bava Batra 195:1	Rosh on Bava Batra 5:22:2	הני אפשר בתשובה	הני אפשר בתשובה	dibbur
+Pilpula Charifta on Bava Batra 202:1	Rosh on Bava Batra 5:22:4	דאין לו רשות לשנות	דאין לו רשות לשנות	dibbur
+Pilpula Charifta on Bava Batra 202:3	Rosh on Bava Batra 5:24:1	וקנה ומיתנא שלה יב	וקנה ומיתנא שלה יב	dibbur
+Pilpula Charifta on Bava Batra 203:1	Rosh on Bava Batra 5:28:1	ובלבד שלא הוקר השער	ובלבד שלא הוקר השער	dibbur
+Pilpula Charifta on Bava Batra 203:2	Rosh on Bava Batra 6:1:2	והמ דלא צמחו	והמ דלא צמחו	dibbur
+Pilpula Charifta on Bava Batra 203:3	Rosh on Bava Batra 6:1:2	דכל היכא שאין הלקוי ידוע	דכל היכא שאין הלקוי ידוע	dibbur
+Pilpula Charifta on Bava Batra 210:2	Rosh on Bava Batra 6:2:1	כיון דאין הדמים	כיון דאין הדמים	dibbur
+Pilpula Charifta on Bava Batra 210:3	Rosh on Bava Batra 6:3:1	נמצא עליה קורט דם	נמצא עליה קורט דם	dibbur
+Pilpula Charifta on Bava Batra 211:2	Rosh on Bava Batra 6:9:1	הא בדרווקא והא בדפורצני	הא בדרווקא והא בדפורצני	dibbur
+Pilpula Charifta on Bava Batra 211:3	Rosh on Bava Batra 6:9:1	ולא נעצרו בגלגל וקורה	ולא נעצרו בגלגל וקורה	dibbur
+Pilpula Charifta on Bava Batra 213:2	Rosh on Bava Batra 6:10:1	ואעג דאמר גבי שלקות	ואעג דאמר גבי שלקות	dibbur
+Pilpula Charifta on Bava Batra 214:1	Rosh on Bava Batra 6:11:1	הלכך מקבל עליו עשרה לעולם	הלכך מקבל עליו עשרה לעולם	dibbur
+Pilpula Charifta on Bava Batra 218:1	Rosh on Bava Batra 6:12:2	דלישנא בתרא עיקר	דלישנא בתרא עיקר	dibbur
+Pilpula Charifta on Bava Batra 218:3	Rosh on Bava Batra 6:14:1	נותן לו שתי אמות לתוכה אמה מכאן	נותן לו שתי אמות לתוכה אמה מכאן	dibbur
+Pilpula Charifta on Bava Batra 219:3	Rosh on Bava Batra 7:1:6	דהיינו כל דהו	דהיינו כל דהו	dibbur
+Pilpula Charifta on Bava Batra 222:3	Rosh on Bava Batra 7:2:1	משום דחשיב ליה ויתור	משום דחשיב ליה ויתור	dibbur
+Pilpula Charifta on Bava Batra 223:2	Rosh on Bava Batra 8:1:2	דתר שארו זו אשתו	דתר שארו זו אשתו	dibbur
+Pilpula Charifta on Bava Batra 223:3	Rosh on Bava Batra 8:1:2	ותניא אידך לא תסוב	ותניא אידך לא תסוב	dibbur
+Pilpula Charifta on Bava Batra 224:3	Rosh on Bava Batra 8:2:1	יכולין נמי לדון עפ ראייתם	יכולין נמי לדון עפ ראייתם	dibbur
+Pilpula Charifta on Bava Batra 227:1	Rosh on Bava Batra 8:2:1	שלא תהא שמיעה	שלא תהא שמיעה	dibbur
+Pilpula Charifta on Bava Batra 232:1	Rosh on Bava Batra 8:3:1	דגמרא דידן פליגא	דגמרא דידן פליגא	dibbur
+Pilpula Charifta on Bava Batra 232:2	Rosh on Bava Batra 8:3:1	דקבלת עדות כתחלת דין	דקבלת עדות כתחלת דין	dibbur
+Pilpula Charifta on Bava Batra 232:3	Rosh on Bava Batra 8:6:1	אין הבעל יורש את אשתו בקבר להנחיל	אין הבעל יורש את אשתו בקבר להנחיל	dibbur
+Pilpula Charifta on Bava Batra 235:1	Rosh on Bava Batra 8:11:1	והא דלא עריב	והא דלא עריב	dibbur
+Pilpula Charifta on Bava Batra 237:1	Rosh on Bava Batra 8:11:1	אבל אי לאו הכי	אבל אי לאו הכי	dibbur
+Pilpula Charifta on Bava Batra 242:3	Rosh on Bava Batra 8:14:1	קסבר יש לו לבכור	קסבר יש לו לבכור	dibbur
+Pilpula Charifta on Bava Batra 243:1	Rosh on Bava Batra 8:21:1	הא אם יש עדות לעובד כוכבים נאמן	הא אם יש עדות לעובד כוכבים נאמן	dibbur
+Pilpula Charifta on Bava Batra 246:1	Rosh on Bava Batra 8:21:1	האומר על תינוק בין הבנים	האומר על תינוק בין הבנים	dibbur
+Pilpula Charifta on Bava Batra 247:2	Rosh on Bava Batra 8:22:1	ורב נחמן אמר אין גובין	ורב נחמן אמר אין גובין	dibbur
+Pilpula Charifta on Bava Batra 247:3	Rosh on Bava Batra 8:24:1	דבעינן שיהא ראוי	דבעינן שיהא ראוי	dibbur
+Pilpula Charifta on Bava Batra 248:1	Rosh on Bava Batra 8:25:1	ואינו רוצה לפחות	ואינו רוצה לפחות	dibbur
+Pilpula Charifta on Bava Batra 250:1	Rosh on Bava Batra 8:26:1	אבל מנכסים משועבדים לא	אבל מנכסים משועבדים לא	dibbur
+Pilpula Charifta on Bava Batra 252:2	Rosh on Bava Batra 8:27:2	לבד מעבודת כוכבים	לבד מעבודת כוכבים	dibbur
+Pilpula Charifta on Bava Batra 252:4	Rosh on Bava Batra 8:29:1	עד דאמינא לכו הלכה למעשה	עד דאמינא לכו הלכה למעשה	dibbur
+Pilpula Charifta on Bava Batra 253:2	Rosh on Bava Batra 8:31:1	הוי כל נכסיו	הוי כל נכסיו	dibbur
+Pilpula Charifta on Bava Batra 258:2	Rosh on Bava Batra 8:32:1	הלכך לא קנתה	הלכך לא קנתה	dibbur
+Pilpula Charifta on Bava Batra 260:1	Rosh on Bava Batra 8:34:1	ולא מפקינן מיתמי	ולא מפקינן מיתמי	dibbur
+Pilpula Charifta on Bava Batra 260:3	Rosh on Bava Batra 8:37:2	עליו הכתוב אומר ותהי עונותם על עצמותם	עליו הכתוב אומר ותהי עונותם על עצמותם	dibbur
+Pilpula Charifta on Bava Batra 260:4	Rosh on Bava Batra 8:38:1	ושלא יעשה בו דבר כי אם דבר אחד	ושלא יעשה בו דבר כי אם דבר אחד	dibbur
+Pilpula Charifta on Bava Batra 267:3	Rosh on Bava Batra 8:43:1	דכל העומד ליתלש כתלוש דמי	דכל העומד ליתלש כתלוש דמי	dibbur
+Pilpula Charifta on Bava Batra 269:1	Rosh on Bava Batra 8:43:2	עד שיאמר פלוני ופלוני	עד שיאמר פלוני ופלוני	dibbur
+Pilpula Charifta on Bava Batra 269:2	Rosh on Bava Batra 8:46:1	אאכ היה הגוף שלו	אאכ היה הגוף שלו	dibbur
+Pilpula Charifta on Bava Batra 270:1	Rosh on Bava Batra 8:48:1	כגון שתויי יין ופרועי ראש	כגון שתויי יין ופרועי ראש	dibbur
+Pilpula Charifta on Bava Batra 272:1	Rosh on Bava Batra 8:48:1	והכא אית ליה	והכא אית ליה	dibbur
+Pilpula Charifta on Bava Batra 273:1	Rosh on Bava Batra 8:48:1	והספר לא חש להאריך	והספר לא חש להאריך	dibbur
+Pilpula Charifta on Bava Batra 274:1	Rosh on Bava Batra 8:48:1	כגון שטר מברחת	כגון שטר מברחת	dibbur
+Pilpula Charifta on Bava Batra 275:1	Rosh on Bava Batra 8:51:1	אלמא הא דרל איירי נמי אחר	אלמא הא דרל איירי נמי אחר	dibbur
+Pilpula Charifta on Bava Batra 275:2	Rosh on Bava Batra 8:52:1	היינו לפי הממון	היינו לפי הממון	dibbur
+Pilpula Charifta on Bava Batra 276:1	Rosh on Bava Batra 8:53:1	בחובו ידו על העליונה	בחובו ידו על העליונה	dibbur
+Pilpula Charifta on Bava Batra 279:3	Rosh on Bava Batra 8:54:1	שמין את המחוברים ללוקח	שמין את המחוברים ללוקח	dibbur
+Pilpula Charifta on Bava Batra 279:4	Rosh on Bava Batra 8:55:2	משמע דלכתחלה קאמר רב נחמן דשרי	משמע דלכתחלה קאמר רב נחמן דשרי	dibbur
+Pilpula Charifta on Bava Batra 280:3	Rosh on Bava Batra 9:1:2	ורב האי זל כתב	ורב האי זל כתב	dibbur
+Pilpula Charifta on Bava Batra 281:1	Rosh on Bava Batra 9:2:1	אכ מה הועילו	אכ מה הועילו	dibbur
+Pilpula Charifta on Bava Batra 281:3	Rosh on Bava Batra 9:2:1	שברשות היתומים נתרבו	שברשות היתומים נתרבו	dibbur
+Pilpula Charifta on Bava Batra 281:4	Rosh on Bava Batra 9:2:1	משום דמימרא מפורשת היא	משום דמימרא מפורשת היא	dibbur
+Pilpula Charifta on Bava Batra 283:1	Rosh on Bava Batra 9:3:1	כיון שראויה להתפרנס מכתובתה	כיון שראויה להתפרנס מכתובתה	dibbur
+Pilpula Charifta on Bava Batra 283:3	Rosh on Bava Batra 9:3:1	חוץ ממלוה בשטר חוץ	חוץ ממלוה בשטר חוץ	dibbur
+Pilpula Charifta on Bava Batra 286:2	Rosh on Bava Batra 9:5:1	וגם לא בחזקה	וגם לא בחזקה	dibbur
+Pilpula Charifta on Bava Batra 287:1	Rosh on Bava Batra 9:6:1	וקיימא לן הלכתא כרב נחמן	וקיימא לן הלכתא כרב נחמן	dibbur
+Pilpula Charifta on Bava Batra 287:3	Rosh on Bava Batra 9:8:1	אמר אביי ובני דן חושים	אמר אביי ובני דן חושים	dibbur
+Pilpula Charifta on Bava Batra 287:4	Rosh on Bava Batra 9:8:1	ובני איתן עזריה	ובני איתן עזריה	dibbur
+Pilpula Charifta on Bava Batra 288:3	Rosh on Bava Batra 9:9:1	דזוזי כמאן דפליגי	דזוזי כמאן דפליגי	dibbur
+Pilpula Charifta on Bava Batra 294:3	Rosh on Bava Batra 9:12:2	מתרפא מן האמצע	מתרפא מן האמצע	dibbur
+Pilpula Charifta on Bava Batra 295:1	Rosh on Bava Batra 9:15:2	מהו שישלם שבח סבלונות	מהו שישלם שבח סבלונות	dibbur
+Pilpula Charifta on Bava Batra 296:3	Rosh on Bava Batra 9:16:1	אבל ירושה דאורייתא	אבל ירושה דאורייתא	dibbur
+Pilpula Charifta on Bava Batra 297:1	Rosh on Bava Batra 9:18:1	ורב אלפס זל כתב	ורב אלפס זל כתב	dibbur
+Pilpula Charifta on Bava Batra 298:1	Rosh on Bava Batra 9:18:1	כמצוה מחמת מיתה	כמצוה מחמת מיתה	dibbur
+Pilpula Charifta on Bava Batra 298:3	Rosh on Bava Batra 9:19:1	שאין היורש יכול למחול	שאין היורש יכול למחול	dibbur
+Pilpula Charifta on Bava Batra 300:2	Rosh on Bava Batra 9:21:1	באומר כל נכסי	באומר כל נכסי	dibbur
+Pilpula Charifta on Bava Batra 302:1	Rosh on Bava Batra 9:21:1	כל נכסי אלו הן	כל נכסי אלו הן	dibbur
+Pilpula Charifta on Bava Batra 302:4	Rosh on Bava Batra 9:23:1	אלא היכא דבריר לן אומדנא	אלא היכא דבריר לן אומדנא	dibbur
+Pilpula Charifta on Bava Batra 304:1	Rosh on Bava Batra 9:25:1	ליתיה במתנה במתנת יורש	ליתיה במתנה במתנת יורש	dibbur
+Pilpula Charifta on Bava Batra 309:2	Rosh on Bava Batra 9:30:1	לא נצטרך לומר כן	לא נצטרך לומר כן	dibbur
+Pilpula Charifta on Bava Batra 309:4	Rosh on Bava Batra 9:31:1	אין לאחר קנין כלום	אין לאחר קנין כלום	dibbur
+Pilpula Charifta on Bava Batra 311:1	Rosh on Bava Batra 9:32:3	ולית הלכתא כוותיה	ולית הלכתא כוותיה	dibbur
+Pilpula Charifta on Bava Batra 314:2	Rosh on Bava Batra 9:33:1	כשהוא בן שלש עשרה שנה	כשהוא בן שלש עשרה שנה	dibbur
+Pilpula Charifta on Bava Batra 320:4	Rosh on Bava Batra 10:1:2	בין קשר לקשר מבחוץ	בין קשר לקשר מבחוץ	dibbur
+Pilpula Charifta on Bava Batra 321:4	Rosh on Bava Batra 10:2:1	אם שני עדים בשני שטרות מצטרפין	אם שני עדים בשני שטרות מצטרפין	dibbur
+Pilpula Charifta on Bava Batra 323:1	Rosh on Bava Batra 10:3:1	משום דאיכא למיחש שמא התחילו העדים לחתום באמצע השיטה	משום דאיכא למיחש שמא התחילו העדים לחתום באמצע השיטה	dibbur
+Pilpula Charifta on Bava Batra 325:1	Rosh on Bava Batra 10:3:1	שהרי אויר פוסל	שהרי אויר פוסל	dibbur
+Pilpula Charifta on Bava Batra 325:2	Rosh on Bava Batra 10:3:1	והא דקאמר בגיטין	והא דקאמר בגיטין	dibbur
+Pilpula Charifta on Bava Batra 325:4	Rosh on Bava Batra 10:4:1	בין עדים לשטר	בין עדים לשטר	dibbur
+Pilpula Charifta on Bava Batra 335:1	Rosh on Bava Batra 10:7:2	אעפ שאין אנו יודעים שנמסר בפניהם	אעפ שאין אנו יודעים שנמסר בפניהם	dibbur
+Pilpula Charifta on Bava Batra 335:2	Rosh on Bava Batra 10:7:2	אבל תרי שטרי וכל חד מינייהו נמסר באפי חד סהדא	אבל תרי שטרי וכל חד מינייהו נמסר באפי חד סהדא	dibbur
+Pilpula Charifta on Bava Batra 337:1	Rosh on Bava Batra 10:7:2	ולא מצאו לקיים כתב ידו של שני	ולא מצאו לקיים כתב ידו של שני	dibbur
+Pilpula Charifta on Bava Batra 338:1	Rosh on Bava Batra 10:7:2	גלי ביה קרא דכשר	גלי ביה קרא דכשר	dibbur
+Pilpula Charifta on Bava Batra 348:1	Rosh on Bava Batra 10:17:1	כי היכי דלא נשהייה	כי היכי דלא נשהייה	dibbur
+Pilpula Charifta on Bava Batra 349:1	Rosh on Bava Batra 10:19:2	אני מה אעשה	אני מה אעשה	dibbur
+Pilpula Charifta on Bava Batra 351:1	Rosh on Bava Batra 10:20:1	פלוני ופלוני עדיו	פלוני ופלוני עדיו	dibbur
+Pilpula Charifta on Bava Batra 355:1	Rosh on Bava Batra 10:23:1	ובמסירת שטר חוב קונה את שעבוד הנכסים	ובמסירת שטר חוב קונה את שעבוד הנכסים	dibbur
+Pilpula Charifta on Bava Batra 358:1	Rosh on Bava Batra 10:31:1	ומוקדם לא הוי	ומוקדם לא הוי	dibbur
+Pilpula Charifta on Bava Batra 359:1	Rosh on Bava Batra 10:36:1	ואביי ורבא אית להו	ואביי ורבא אית להו	dibbur
+Pilpula Charifta on Bava Batra 361:1	Rosh on Bava Batra 10:37:1	אלא ודאי רבא סבר אין אותיות	אלא ודאי רבא סבר אין אותיות	dibbur
+Pilpula Charifta on Bava Batra 364:2	Rosh on Bava Batra 10:40:2	דנכסי דאיניש אינון ערבין ביה	דנכסי דאיניש אינון ערבין ביה	dibbur
+Pilpula Charifta on Bava Batra 364:3	Rosh on Bava Batra 10:40:2	והדין כללא לאו דוקא	והדין כללא לאו דוקא	dibbur
+Pilpula Charifta on Bava Batra 365:1	Rosh on Bava Batra 10:41:1	ונכנס הערב עמו בדברים	ונכנס הערב עמו בדברים	dibbur
+Pilpula Charifta on Bava Batra 367:1	Rosh on Bava Batra 10:46:1	אין אדם עושה קנוניא על ההקדש	אין אדם עושה קנוניא על ההקדש	dibbur
 # Makkot
-Pilpula Charifta on Makkot 4:1	Rosh on Makkot 1:3:1	ופלוגתא דרב ושמואל באונאה
-Pilpula Charifta on Makkot 17:1	Rosh on Makkot 3:4:1	אלמא שאר אברים
-Pilpula Charifta on Makkot 20:1	Rosh on Makkot 3:7:2	לא פושט ולובש ממש
+Pilpula Charifta on Makkot 4:1	Rosh on Makkot 1:3:1	ופלוגתא דרב ושמואל באונאה	ופלוגתא דרב ושמואל באונאה	dibbur
+Pilpula Charifta on Makkot 17:1	Rosh on Makkot 3:4:1	אלמא שאר אברים	אלמא שאר אברים	dibbur
+Pilpula Charifta on Makkot 20:1	Rosh on Makkot 3:7:2	לא פושט ולובש ממש	לא פושט ולובש ממש	dibbur
 # Sanhedrin
-Pilpula Charifta on Sanhedrin 6:2	Rosh on Sanhedrin 1:3:1	בפרק אחד דיני ממונות
-Pilpula Charifta on Sanhedrin 16:2	Rosh on Sanhedrin 1:11:1	קרי ביה שמע
-Pilpula Charifta on Sanhedrin 21:2	Rosh on Sanhedrin 3:8:1	אעפ שגם הוא עשה עבירה
-Pilpula Charifta on Sanhedrin 22:1	Rosh on Sanhedrin 3:9:1	ילבש שחורים ויכסה שחורים
-Pilpula Charifta on Sanhedrin 22:2	Rosh on Sanhedrin 3:10:1	אם רוצה לעשות תשובה מעלייתא
-Pilpula Charifta on Sanhedrin 26:1	Rosh on Sanhedrin 3:13:1	אלא על לא טובה
-Pilpula Charifta on Sanhedrin 27:1	Rosh on Sanhedrin 3:14:1	ובדבר שנגמרה מלאכתו
-Pilpula Charifta on Sanhedrin 28:1	Rosh on Sanhedrin 3:14:1	כהא דאכירי דרב זביד חד גנב כיפא
-Pilpula Charifta on Sanhedrin 29:2	Rosh on Sanhedrin 3:17:1	הלכך לא הוי כשוחד מאוחר
-Pilpula Charifta on Sanhedrin 29:4	Rosh on Sanhedrin 3:18:2	דשלישי בראשון פסול
-Pilpula Charifta on Sanhedrin 30:2	Rosh on Sanhedrin 3:20:1	משום איקרובי דעתא הוא
-Pilpula Charifta on Sanhedrin 35:3	Rosh on Sanhedrin 3:25:1	פרעו פלגא אתו לקמיה
-Pilpula Charifta on Sanhedrin 35:4	Rosh on Sanhedrin 3:25:1	שאמרת בפני פלוני ופלוני שאתה חייב לי
-Pilpula Charifta on Sanhedrin 37:2	Rosh on Sanhedrin 3:27:1	והיה אומר רת זל
-Pilpula Charifta on Sanhedrin 42:1	Rosh on Sanhedrin 3:29:1	כל כהג חיישינן לבד טועין
-Pilpula Charifta on Sanhedrin 42:2	Rosh on Sanhedrin 3:32:1	רבא כד הוה חמי
-Pilpula Charifta on Sanhedrin 43:1	Rosh on Sanhedrin 3:32:1	נמצא נהרג על פיו
-Pilpula Charifta on Sanhedrin 44:1	Rosh on Sanhedrin 3:33:1	משלמין שני חלקים
-Pilpula Charifta on Sanhedrin 48:1	Rosh on Sanhedrin 3:34:1	וטעו בעיבורא דירחא
-Pilpula Charifta on Sanhedrin 51:1	Rosh on Sanhedrin 3:38:1	ויוצא מתחת ידי שליש
-Pilpula Charifta on Sanhedrin 54:2	Rosh on Sanhedrin 4:4:1	אינן רשאין לעבור עליו
-Pilpula Charifta on Sanhedrin 54:3	Rosh on Sanhedrin 4:4:1	היה אחד מהן טעון
-Pilpula Charifta on Sanhedrin 55:4	Rosh on Sanhedrin 4:5:3	טעה בדבר משנה חוזר
-Pilpula Charifta on Sanhedrin 55:6	Rosh on Sanhedrin 4:5:3	וסוגיא דעלמא אזלא כחד מינייהו
-Pilpula Charifta on Sanhedrin 55:9	Rosh on Sanhedrin 4:5:3	אלמא דקם דינא
-Pilpula Charifta on Sanhedrin 55:12	Rosh on Sanhedrin 4:5:3	דאין בד יכול לבטל
-Pilpula Charifta on Sanhedrin 55:13	Rosh on Sanhedrin 4:5:3	אלא דמזליה דההוא גברא גרם
-Pilpula Charifta on Sanhedrin 55:16	Rosh on Sanhedrin 4:5:3	ואפילו קבלו עליהם
-Pilpula Charifta on Sanhedrin 55:17	Rosh on Sanhedrin 4:5:3	ואפילו לא נשאו ונתנו ביד
-Pilpula Charifta on Sanhedrin 55:18	Rosh on Sanhedrin 4:5:3	ואפילו נשא ונתן ביד
-Pilpula Charifta on Sanhedrin 55:22	Rosh on Sanhedrin 4:5:3	והתם לא נקיט רשותא
-Pilpula Charifta on Sanhedrin 55:23	Rosh on Sanhedrin 4:5:3	דלרב ששת אין חילוק
-Pilpula Charifta on Sanhedrin 55:25	Rosh on Sanhedrin 4:5:3	משלם הדיין מביתו
-Pilpula Charifta on Sanhedrin 55:27	Rosh on Sanhedrin 4:5:3	השתא נמי לאו כלום עבד
-Pilpula Charifta on Sanhedrin 55:32	Rosh on Sanhedrin 4:5:3	דסוגיא דהתם אליבא דרב חסדא
-Pilpula Charifta on Sanhedrin 55:34	Rosh on Sanhedrin 4:6:1	מצינו אין למדין
-Pilpula Charifta on Sanhedrin 56:1	Rosh on Sanhedrin 4:6:1	לא יוציא ממון מספק
-Pilpula Charifta on Sanhedrin 56:2	Rosh on Sanhedrin 4:7:2	וקבלת עדות כתחלת דין
-Pilpula Charifta on Sanhedrin 57:2	Rosh on Sanhedrin 4:8:1	אפילו כוונו להעיד
-Pilpula Charifta on Sanhedrin 58:2	Rosh on Sanhedrin 4:9:1	בפרק שור שנגח
-Pilpula Charifta on Sanhedrin 58:3	Rosh on Sanhedrin 4:9:2	כאן לדברי תורה
-Pilpula Charifta on Sanhedrin 59:2	Rosh on Sanhedrin 4:10:2	תרי ישראל כתיבי
-Pilpula Charifta on Sanhedrin 59:4	Rosh on Sanhedrin 5:1:1	כאילו מקבל פני שכינה
-Pilpula Charifta on Sanhedrin 59:5	Rosh on Sanhedrin 5:1:1	פועל אמת שפעולתו אמת
-Pilpula Charifta on Sanhedrin 60:2	Rosh on Sanhedrin 6:2:2	ותניא על רגליו
-Pilpula Charifta on Sanhedrin 62:2	Rosh on Sanhedrin 7:3:1	דלא הוזהרו בני נח על כך
-Pilpula Charifta on Sanhedrin 63:1	Rosh on Sanhedrin 7:4:1	כמו שמותר להורגו
-Pilpula Charifta on Sanhedrin 70:2	Rosh on Sanhedrin 8:3:1	כיון דלא עבדה מעשה
-Pilpula Charifta on Sanhedrin 70:3	Rosh on Sanhedrin 8:3:1	רבא אמר להנאת עצמן שאני
-Pilpula Charifta on Sanhedrin 71:1	Rosh on Sanhedrin 9:2:1	לאו היינו רבינא
-Pilpula Charifta on Sanhedrin 81:1	Rosh on Sanhedrin 11:3:1	כל שאינו משייר פת
-Pilpula Charifta on Sanhedrin 81:4	Rosh on Sanhedrin 11:3:1	דכתיב ויאמר גיחזי
-Pilpula Charifta on Sanhedrin 81:5	Rosh on Sanhedrin 11:3:1	שנאמר ירויון מדשן ביתך
-Pilpula Charifta on Sanhedrin 81:6	Rosh on Sanhedrin 11:3:1	לפי שיש בהן דברים של הבל
-Pilpula Charifta on Sanhedrin 85:1	Rosh on Sanhedrin 11:3:1	ועושה אותו כמין זמר
-Pilpula Charifta on Sanhedrin 85:2	Rosh on Sanhedrin 11:3:1	והקורא פסוק בבית המשתאות בלא זמנו
+Pilpula Charifta on Sanhedrin 6:2	Rosh on Sanhedrin 1:3:1	בפרק אחד דיני ממונות	בפרק אחד דיני ממונות	dibbur
+Pilpula Charifta on Sanhedrin 16:2	Rosh on Sanhedrin 1:11:1	קרי ביה שמע	קרי ביה שמע	dibbur
+Pilpula Charifta on Sanhedrin 21:2	Rosh on Sanhedrin 3:8:1	אעפ שגם הוא עשה עבירה	אעפ שגם הוא עשה עבירה	dibbur
+Pilpula Charifta on Sanhedrin 22:1	Rosh on Sanhedrin 3:9:1	ילבש שחורים ויכסה שחורים	ילבש שחורים ויכסה שחורים	dibbur
+Pilpula Charifta on Sanhedrin 22:2	Rosh on Sanhedrin 3:10:1	אם רוצה לעשות תשובה מעלייתא	אם רוצה לעשות תשובה מעלייתא	dibbur
+Pilpula Charifta on Sanhedrin 26:1	Rosh on Sanhedrin 3:13:1	אלא על לא טובה	אלא על לא טובה	dibbur
+Pilpula Charifta on Sanhedrin 27:1	Rosh on Sanhedrin 3:14:1	ובדבר שנגמרה מלאכתו	ובדבר שנגמרה מלאכתו	dibbur
+Pilpula Charifta on Sanhedrin 28:1	Rosh on Sanhedrin 3:14:1	כהא דאכירי דרב זביד חד גנב כיפא	כהא דאכירי דרב זביד חד גנב כיפא	dibbur
+Pilpula Charifta on Sanhedrin 29:2	Rosh on Sanhedrin 3:17:1	הלכך לא הוי כשוחד מאוחר	הלכך לא הוי כשוחד מאוחר	dibbur
+Pilpula Charifta on Sanhedrin 29:4	Rosh on Sanhedrin 3:18:2	דשלישי בראשון פסול	דשלישי בראשון פסול	dibbur
+Pilpula Charifta on Sanhedrin 30:2	Rosh on Sanhedrin 3:20:1	משום איקרובי דעתא הוא	משום איקרובי דעתא הוא	dibbur
+Pilpula Charifta on Sanhedrin 35:3	Rosh on Sanhedrin 3:25:1	פרעו פלגא אתו לקמיה	פרעו פלגא אתו לקמיה	dibbur
+Pilpula Charifta on Sanhedrin 35:4	Rosh on Sanhedrin 3:25:1	שאמרת בפני פלוני ופלוני שאתה חייב לי	שאמרת בפני פלוני ופלוני שאתה חייב לי	dibbur
+Pilpula Charifta on Sanhedrin 37:2	Rosh on Sanhedrin 3:27:1	והיה אומר רת זל	והיה אומר רת זל	dibbur
+Pilpula Charifta on Sanhedrin 42:1	Rosh on Sanhedrin 3:29:1	כל כהג חיישינן לבד טועין	כל כהג חיישינן לבד טועין	dibbur
+Pilpula Charifta on Sanhedrin 42:2	Rosh on Sanhedrin 3:32:1	רבא כד הוה חמי	רבא כד הוה חמי	dibbur
+Pilpula Charifta on Sanhedrin 43:1	Rosh on Sanhedrin 3:32:1	נמצא נהרג על פיו	נמצא נהרג על פיו	dibbur
+Pilpula Charifta on Sanhedrin 44:1	Rosh on Sanhedrin 3:33:1	משלמין שני חלקים	משלמין שני חלקים	dibbur
+Pilpula Charifta on Sanhedrin 48:1	Rosh on Sanhedrin 3:34:1	וטעו בעיבורא דירחא	וטעו בעיבורא דירחא	dibbur
+Pilpula Charifta on Sanhedrin 51:1	Rosh on Sanhedrin 3:38:1	ויוצא מתחת ידי שליש	ויוצא מתחת ידי שליש	dibbur
+Pilpula Charifta on Sanhedrin 54:2	Rosh on Sanhedrin 4:4:1	אינן רשאין לעבור עליו	אינן רשאין לעבור עליו	dibbur
+Pilpula Charifta on Sanhedrin 54:3	Rosh on Sanhedrin 4:4:1	היה אחד מהן טעון	היה אחד מהן טעון	dibbur
+Pilpula Charifta on Sanhedrin 55:4	Rosh on Sanhedrin 4:5:3	טעה בדבר משנה חוזר	טעה בדבר משנה חוזר	dibbur
+Pilpula Charifta on Sanhedrin 55:6	Rosh on Sanhedrin 4:5:3	וסוגיא דעלמא אזלא כחד מינייהו	וסוגיא דעלמא אזלא כחד מינייהו	dibbur
+Pilpula Charifta on Sanhedrin 55:9	Rosh on Sanhedrin 4:5:3	אלמא דקם דינא	אלמא דקם דינא	dibbur
+Pilpula Charifta on Sanhedrin 55:12	Rosh on Sanhedrin 4:5:3	דאין בד יכול לבטל	דאין בד יכול לבטל	dibbur
+Pilpula Charifta on Sanhedrin 55:13	Rosh on Sanhedrin 4:5:3	אלא דמזליה דההוא גברא גרם	אלא דמזליה דההוא גברא גרם	dibbur
+Pilpula Charifta on Sanhedrin 55:16	Rosh on Sanhedrin 4:5:3	ואפילו קבלו עליהם	ואפילו קבלו עליהם	dibbur
+Pilpula Charifta on Sanhedrin 55:17	Rosh on Sanhedrin 4:5:3	ואפילו לא נשאו ונתנו ביד	ואפילו לא נשאו ונתנו ביד	dibbur
+Pilpula Charifta on Sanhedrin 55:18	Rosh on Sanhedrin 4:5:3	ואפילו נשא ונתן ביד	ואפילו נשא ונתן ביד	dibbur
+Pilpula Charifta on Sanhedrin 55:22	Rosh on Sanhedrin 4:5:3	והתם לא נקיט רשותא	והתם לא נקיט רשותא	dibbur
+Pilpula Charifta on Sanhedrin 55:23	Rosh on Sanhedrin 4:5:3	דלרב ששת אין חילוק	דלרב ששת אין חילוק	dibbur
+Pilpula Charifta on Sanhedrin 55:25	Rosh on Sanhedrin 4:5:3	משלם הדיין מביתו	משלם הדיין מביתו	dibbur
+Pilpula Charifta on Sanhedrin 55:27	Rosh on Sanhedrin 4:5:3	השתא נמי לאו כלום עבד	השתא נמי לאו כלום עבד	dibbur
+Pilpula Charifta on Sanhedrin 55:32	Rosh on Sanhedrin 4:5:3	דסוגיא דהתם אליבא דרב חסדא	דסוגיא דהתם אליבא דרב חסדא	dibbur
+Pilpula Charifta on Sanhedrin 55:34	Rosh on Sanhedrin 4:6:1	מצינו אין למדין	מצינו אין למדין	dibbur
+Pilpula Charifta on Sanhedrin 56:1	Rosh on Sanhedrin 4:6:1	לא יוציא ממון מספק	לא יוציא ממון מספק	dibbur
+Pilpula Charifta on Sanhedrin 56:2	Rosh on Sanhedrin 4:7:2	וקבלת עדות כתחלת דין	וקבלת עדות כתחלת דין	dibbur
+Pilpula Charifta on Sanhedrin 57:2	Rosh on Sanhedrin 4:8:1	אפילו כוונו להעיד	אפילו כוונו להעיד	dibbur
+Pilpula Charifta on Sanhedrin 58:2	Rosh on Sanhedrin 4:9:1	בפרק שור שנגח	בפרק שור שנגח	dibbur
+Pilpula Charifta on Sanhedrin 58:3	Rosh on Sanhedrin 4:9:2	כאן לדברי תורה	כאן לדברי תורה	dibbur
+Pilpula Charifta on Sanhedrin 59:2	Rosh on Sanhedrin 4:10:2	תרי ישראל כתיבי	תרי ישראל כתיבי	dibbur
+Pilpula Charifta on Sanhedrin 59:4	Rosh on Sanhedrin 5:1:1	כאילו מקבל פני שכינה	כאילו מקבל פני שכינה	dibbur
+Pilpula Charifta on Sanhedrin 59:5	Rosh on Sanhedrin 5:1:1	פועל אמת שפעולתו אמת	פועל אמת שפעולתו אמת	dibbur
+Pilpula Charifta on Sanhedrin 60:2	Rosh on Sanhedrin 6:2:2	ותניא על רגליו	ותניא על רגליו	dibbur
+Pilpula Charifta on Sanhedrin 62:2	Rosh on Sanhedrin 7:3:1	דלא הוזהרו בני נח על כך	דלא הוזהרו בני נח על כך	dibbur
+Pilpula Charifta on Sanhedrin 63:1	Rosh on Sanhedrin 7:4:1	כמו שמותר להורגו	כמו שמותר להורגו	dibbur
+Pilpula Charifta on Sanhedrin 70:2	Rosh on Sanhedrin 8:3:1	כיון דלא עבדה מעשה	כיון דלא עבדה מעשה	dibbur
+Pilpula Charifta on Sanhedrin 70:3	Rosh on Sanhedrin 8:3:1	רבא אמר להנאת עצמן שאני	רבא אמר להנאת עצמן שאני	dibbur
+Pilpula Charifta on Sanhedrin 71:1	Rosh on Sanhedrin 9:2:1	לאו היינו רבינא	לאו היינו רבינא	dibbur
+Pilpula Charifta on Sanhedrin 81:1	Rosh on Sanhedrin 11:3:1	כל שאינו משייר פת	כל שאינו משייר פת	dibbur
+Pilpula Charifta on Sanhedrin 81:4	Rosh on Sanhedrin 11:3:1	דכתיב ויאמר גיחזי	דכתיב ויאמר גיחזי	dibbur
+Pilpula Charifta on Sanhedrin 81:5	Rosh on Sanhedrin 11:3:1	שנאמר ירויון מדשן ביתך	שנאמר ירויון מדשן ביתך	dibbur
+Pilpula Charifta on Sanhedrin 81:6	Rosh on Sanhedrin 11:3:1	לפי שיש בהן דברים של הבל	לפי שיש בהן דברים של הבל	dibbur
+Pilpula Charifta on Sanhedrin 85:1	Rosh on Sanhedrin 11:3:1	ועושה אותו כמין זמר	ועושה אותו כמין זמר	dibbur
+Pilpula Charifta on Sanhedrin 85:2	Rosh on Sanhedrin 11:3:1	והקורא פסוק בבית המשתאות בלא זמנו	והקורא פסוק בבית המשתאות בלא זמנו	dibbur
 # Shevuot
-Pilpula Charifta on Shevuot 72:1	Rosh on Shevuot 6:16:1	דעל פיו לא הוחזק כפרן
-Pilpula Charifta on Shevuot 75:3	Rosh on Shevuot 6:19:1	שטר אמנה ושטר פסים
-Pilpula Charifta on Shevuot 75:8	Rosh on Shevuot 6:19:1	דחזקה לא שביק
-Pilpula Charifta on Shevuot 78:2	Rosh on Shevuot 6:22:1	שדייה אכי הוא זה דעירוב פרשיות כתוב כאן
-Pilpula Charifta on Shevuot 78:6	Rosh on Shevuot 6:22:1	וכן בטענת שמא
-Pilpula Charifta on Shevuot 79:3	Rosh on Shevuot 6:24:1	ורבנן סברי לאו כבצורות דמיין
-Pilpula Charifta on Shevuot 81:1	Rosh on Shevuot 6:26:1	וזה אומר עד החלון חייב
-Pilpula Charifta on Shevuot 82:1	Rosh on Shevuot 6:27:1	שהוא אומר שאין יודע כמה
-Pilpula Charifta on Shevuot 83:1	Rosh on Shevuot 6:28:1	היו שוין שתי כסף
-Pilpula Charifta on Shevuot 84:3	Rosh on Shevuot 6:29:1	אין חילוק בשומר שכר
-Pilpula Charifta on Shevuot 84:7	Rosh on Shevuot 6:29:1	כי כל דבריו דברי קבלה
-Pilpula Charifta on Shevuot 84:10	Rosh on Shevuot 6:29:1	והיה המשכון כנגד
+Pilpula Charifta on Shevuot 72:1	Rosh on Shevuot 6:16:1	דעל פיו לא הוחזק כפרן	דעל פיו לא הוחזק כפרן	dibbur
+Pilpula Charifta on Shevuot 75:3	Rosh on Shevuot 6:19:1	שטר אמנה ושטר פסים	שטר אמנה ושטר פסים	dibbur
+Pilpula Charifta on Shevuot 75:8	Rosh on Shevuot 6:19:1	דחזקה לא שביק	דחזקה לא שביק	dibbur
+Pilpula Charifta on Shevuot 78:2	Rosh on Shevuot 6:22:1	שדייה אכי הוא זה דעירוב פרשיות כתוב כאן	שדייה אכי הוא זה דעירוב פרשיות כתוב כאן	dibbur
+Pilpula Charifta on Shevuot 78:6	Rosh on Shevuot 6:22:1	וכן בטענת שמא	וכן בטענת שמא	dibbur
+Pilpula Charifta on Shevuot 79:3	Rosh on Shevuot 6:24:1	ורבנן סברי לאו כבצורות דמיין	ורבנן סברי לאו כבצורות דמיין	dibbur
+Pilpula Charifta on Shevuot 81:1	Rosh on Shevuot 6:26:1	וזה אומר עד החלון חייב	וזה אומר עד החלון חייב	dibbur
+Pilpula Charifta on Shevuot 82:1	Rosh on Shevuot 6:27:1	שהוא אומר שאין יודע כמה	שהוא אומר שאין יודע כמה	dibbur
+Pilpula Charifta on Shevuot 83:1	Rosh on Shevuot 6:28:1	היו שוין שתי כסף	היו שוין שתי כסף	dibbur
+Pilpula Charifta on Shevuot 84:3	Rosh on Shevuot 6:29:1	אין חילוק בשומר שכר	אין חילוק בשומר שכר	dibbur
+Pilpula Charifta on Shevuot 84:7	Rosh on Shevuot 6:29:1	כי כל דבריו דברי קבלה	כי כל דבריו דברי קבלה	dibbur
+Pilpula Charifta on Shevuot 84:10	Rosh on Shevuot 6:29:1	והיה המשכון כנגד	והיה המשכון כנגד	dibbur
