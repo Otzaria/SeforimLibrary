@@ -505,13 +505,14 @@ internal class SefariaLinksImporter(
                 // Validate the type BEFORE the empty-citation skip: an unmapped type
                 // must fail the build even on rows whose citations are blank/unresolved.
                 val csvConnectionType = mapCsvConnectionType(conn, "$fileName:$lineNumber")
+                val connIsBlank = conn.isBlank() || conn.equals("none", ignoreCase = true)
                 // rowsRead counts EVERY parsed data row, before any skip —
                 // empty-citation rows are read AND dropped.
                 rowsReadByType.bump(csvConnectionType)
                 val originalC1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
                 val originalC2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
                 val correction = correctKnownSefariaLinkCitations(
-                    csvConnectionType, originalC1, originalC2,
+                    csvConnectionType, originalC1, originalC2, blankType = connIsBlank,
                 )
                 val c1 = correction?.citation1 ?: originalC1
                 val c2 = correction?.citation2 ?: originalC2
@@ -526,8 +527,6 @@ internal class SefariaLinksImporter(
                 // recover those via schema metadata inside the inner loop —
                 // the inference is per-pair because the bookId depends on the
                 // resolved line.
-                val connIsBlank = conn.isBlank() ||
-                    conn.equals("none", ignoreCase = true)
                 val cld1 = if (charLevelPending != null && idxCld1 >= 0 &&
                     correction?.discardCharLevelData1 != true
                 ) {
@@ -598,7 +597,7 @@ internal class SefariaLinksImporter(
                         // by a structural-home check (see [inferBlankConnectionType])
                         // so blank-typed cross-references don't masquerade as
                         // commentary in the reader's מפרשים panel.
-                        val baseConnectionType = if (connIsBlank) {
+                        val baseConnectionType = correction?.connectionType ?: if (connIsBlank) {
                             inferBlankConnectionType(
                                 srcBookId = srcBookId,
                                 tgtBookId = tgtBookId,
