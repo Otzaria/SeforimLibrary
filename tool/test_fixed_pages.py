@@ -1,6 +1,8 @@
 """Independent synthetic contract tests for fixed-page publication."""
+import contextlib
 import copy
 import hashlib
+import io
 import importlib.util
 import json
 from pathlib import Path
@@ -419,22 +421,26 @@ class FixedPagesTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     fp.input_state(self.db, spec, {})
 
-    def test_contract3_artifact_survives_a_link_only_rebuild(self):
+    def test_contract3_edition_stays_ready_after_a_link_change(self):
         for contract in (2, 3):
             with self.subTest(contract=contract):
                 self.db.execute("DELETE FROM fixed_page_edition")
-                self.db.execute("UPDATE book SET contentHash=11 WHERE id=101")
                 self.db.execute("UPDATE link_anchor SET charEnd=4 WHERE linkId=1")
                 self.spec["recipe"]["contract"] = contract
                 self.artifact()
                 self.assertFalse(self.sync()[0]["needsBuild"])
-                # A new link set re-stamps the book; the reviewed artifact is unchanged.
                 self.db.execute("UPDATE link_anchor SET charEnd=5 WHERE linkId=1")
-                self.db.execute("UPDATE book SET contentHash=12 WHERE id=101")
-                report = self.sync()[0]
-                self.assertEqual(report["needsBuild"], contract == 2)
-                dependency = self.db.execute("SELECT contentHash FROM fixed_page_dependency WHERE bookId=101").fetchone()
-                self.assertEqual(dependency, ("12",) if contract == 3 else ("11",))
+                self.assertEqual(self.sync()[0]["needsBuild"], contract == 2)
+
+    def test_contract3_artifact_refreshes_a_changed_dependency_hash(self):
+        self.spec["recipe"]["contract"] = 3
+        self.artifact()
+        self.assertFalse(self.sync()[0]["needsBuild"])
+        # contentHash is not a contract 3 input. When it changes, the unchanged
+        # artifact still matches and its import records the new dependency hash.
+        self.db.execute("UPDATE book SET contentHash=12 WHERE id=101")
+        self.assertFalse(self.sync()[0]["needsBuild"])
+        self.assertEqual(self.db.execute("SELECT contentHash FROM fixed_page_dependency WHERE bookId=101").fetchone(), ("12",))
 
     # ── declared empty pages ──────────────────────────────────────────────────
     def empty_record(self, page="ב", volume="הלכות תשובה"):
@@ -477,6 +483,15 @@ class FixedPagesTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.sync()
 
+    def test_malformed_page_identity_is_a_value_error_with_declared_empty_pages(self):
+        declared = frozenset({("הלכות תשובה", "ב")})
+        for identity in ({"tract": ["הלכות תשובה"]}, {"page": {"x": 1}}, {"tract": 7}):
+            for record in (self.record(), self.empty_record()):
+                with self.subTest(identity=identity, empty=not record["payload"]["els"]):
+                    record["payload"].update(identity)
+                    with self.assertRaises(ValueError):
+                        fp.verify_page(self.db, record, {101, 102}, empty_pages=declared)
+
     def test_withdrawn_declaration_reverifies_an_unchanged_artifact(self):
         self.spec["emptyPages"] = [{"tract": "הלכות תשובה", "page": "ב"}]
         self.artifact([self.record(), self.empty_record()])
@@ -486,8 +501,8 @@ class FixedPagesTest(unittest.TestCase):
             self.sync()
         self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 2)
 
-    # ── build-time artifact directory ─────────────────────────────────────────
-    def built_artifact(self, state=None, editions_dir="built"):
+    # ── pinned artifact directory ─────────────────────────────────────────────
+    def directory_artifact(self, state=None, editions_dir="built"):
         directory = self.base / editions_dir
         directory.mkdir(exist_ok=True)
         artifact = {"editionId": self.spec["id"], "inputHash": state or self.state(), "pages": [self.record()]}
@@ -498,46 +513,52 @@ class FixedPagesTest(unittest.TestCase):
         with self.db:
             return fp.sync(self.db, registry or self.registry, self.base, artifact_dir=directory)
 
-    def test_build_time_artifact_is_imported_from_the_directory(self):
+    def test_directory_artifact_is_imported(self):
         self.spec.pop("artifact")
-        directory = self.built_artifact()
+        directory = self.directory_artifact()
         self.assertTrue(self.sync()[0]["needsBuild"])
         self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
         self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 1)
 
-    def test_build_time_artifact_takes_precedence_over_the_registry_artifact(self):
+    def test_directory_artifact_takes_precedence_over_the_registry_artifact(self):
         self.artifact(state="0" * 64)
-        directory = self.built_artifact()
+        directory = self.directory_artifact()
         self.assertTrue(self.sync()[0]["needsBuild"])
         self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
 
-    def test_registry_artifact_is_used_when_the_directory_has_none(self):
-        self.artifact()
-        directory = self.base / "built"
-        directory.mkdir()
-        self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
-
-    def test_mismatched_build_time_artifact_fails_instead_of_being_ignored(self):
-        directory = self.built_artifact(state="0" * 64)
+    def test_mismatched_directory_artifact_fails_instead_of_being_ignored(self):
+        directory = self.directory_artifact(state="0" * 64)
         with self.assertRaisesRegex(ValueError, "does not match its input state"):
             self.sync_dir(directory)
         self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_edition").fetchone()[0], 0)
 
-    def test_build_time_artifact_requires_a_file_name_id_and_a_directory(self):
+    def test_artifact_directory_must_exist(self):
         with self.assertRaisesRegex(ValueError, "does not exist"):
             self.sync_dir(self.base / "absent")
-        directory = self.base / "built"
-        directory.mkdir()
-        for edition_id in ("../escape", "a/b", ".hidden", ""):
+
+    def test_every_registry_edition_id_is_a_plain_file_name(self):
+        for edition_id in ("../escape", "a/b", ".hidden", "-option", "with space", "x" * 129, "מהדורה"):
             with self.subTest(edition_id=edition_id):
                 spec = copy.deepcopy(self.spec)
                 spec["id"] = edition_id
-                with self.assertRaises(ValueError):
-                    self.sync_dir(directory, {"editions": [spec]})
+                with self.assertRaisesRegex(ValueError, "must match"):
+                    self.sync({"editions": [spec]})
+        for edition_id in ("a", "A.b_c-1", "x" * 128):
+            with self.subTest(edition_id=edition_id):
+                self.assertEqual(list(fp.registry_editions({"editions": [{"id": edition_id}]})), [edition_id])
+
+    def test_registry_artifact_is_used_and_announced_when_the_directory_has_none(self):
+        self.artifact()
+        directory = self.base / "built"
+        directory.mkdir()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
+        self.assertIn("::notice::artifact directory has no rambam-teshuva.json", output.getvalue())
 
     def test_cli_accepts_an_artifact_directory(self):
         self.spec.pop("artifact")
-        directory = self.built_artifact()
+        directory = self.directory_artifact()
         registry = self.base / "editions.json"; registry.write_text(json.dumps(self.registry), encoding="utf-8")
         report = self.base / "report.json"
         result = subprocess.run([sys.executable, str(Path(fp.__file__)), "--db", str(self.path), "--registry", str(registry),
