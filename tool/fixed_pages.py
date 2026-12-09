@@ -17,7 +17,7 @@ SCHEMA = json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"
 # signs only the book identity and line content a layout consumes; a recipe opts in.
 DEFAULT_CONTRACT = 2
 CONTRACTS = (2, 3)
-# Edition IDs name build-time artifact files, so they must be plain file names.
+# Edition IDs name artifact files in an artifact directory, so they must be plain file names.
 FILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
@@ -344,8 +344,11 @@ def verify_page(db, record, source_ids, verified_sources=None, inputs=None, empt
     if not isinstance(record.get("coverage"), list):
         raise ValueError("Expected an array of covered runs")
     payload = record["payload"]
-    # Only a page the edition declares may carry no elements.
-    remaining = page_run_hashes(payload, (payload.get("tract"), payload.get("page")) in empty_pages)
+    # Only a page the edition declares may carry no elements. A malformed identity
+    # is never looked up; page_run_hashes rejects it with a ValueError.
+    key = (payload.get("tract"), payload.get("page"))
+    declared = all(isinstance(part, str) for part in key) and key in empty_pages
+    remaining = page_run_hashes(payload, declared)
     for run in record["coverage"]:
         if not isinstance(run, dict):
             raise ValueError("Invalid coverage run")
@@ -383,17 +386,20 @@ def declared_empty_pages(spec):
     return frozenset(pages)
 
 
-def build_artifact_path(artifact_dir, edition_id):
-    """A build-time artifact is <artifact-dir>/<edition id>.json."""
+def directory_artifact_path(artifact_dir, edition_id):
+    """An artifact directory holds <edition id>.json."""
     if not FILE_ID.fullmatch(edition_id):
-        raise ValueError(f"Edition id {edition_id!r} cannot name a build-time artifact")
+        raise ValueError(f"Edition id {edition_id!r} cannot name an artifact file")
     root = artifact_dir.resolve()
     path = (root / f"{edition_id}.json").resolve()
     if not path.is_relative_to(root):
-        raise ValueError("Build-time artifact leaves the artifact directory")
+        raise ValueError("Artifact leaves the artifact directory")
     if path.exists() and not path.is_file():
-        raise ValueError(f"Build-time artifact for {edition_id!r} is not a file")
-    return path if path.exists() else None
+        raise ValueError(f"Artifact for {edition_id!r} in the artifact directory is not a file")
+    if not path.exists():
+        print(f"::notice::artifact directory has no {edition_id}.json; using the registry artifact, if any")
+        return None
+    return path
 
 
 def registry_editions(registry):
@@ -406,6 +412,8 @@ def registry_editions(registry):
         edition_id = spec.get("id") if isinstance(spec, dict) else None
         if not isinstance(edition_id, str) or not edition_id or edition_id in editions:
             raise ValueError("Duplicate or empty edition identity")
+        if not FILE_ID.fullmatch(edition_id):
+            raise ValueError(f"Edition id {edition_id!r} must match {FILE_ID.pattern}")
         editions[edition_id] = spec
     return editions
 
@@ -492,8 +500,8 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
     recipe = json.loads(validate_recipe(spec))
     empty_pages = declared_empty_pages(spec)
     empty_receipt = sorted([tract, page] for tract, page in empty_pages)
-    # An artifact produced during this build must match it; a registry artifact may be stale.
-    built_artifact = build_artifact_path(artifact_dir, edition_id) if artifact_dir is not None else None
+    # An artifact from the pinned artifact directory must match; a registry artifact may be stale.
+    directory_artifact = directory_artifact_path(artifact_dir, edition_id) if artifact_dir is not None else None
     previous = db.execute("SELECT builtInputHash,recipeJson FROM fixed_page_edition WHERE id=?",
                           (edition_id,)).fetchone()
     built, old_recipe = (previous[0], json.loads(previous[1])) if previous else (None, {})
@@ -509,8 +517,8 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         known = set(previous_books) | set(old_recipe.get("books", []))
         if not set(missing).issubset(known):
             raise ValueError(f"Missing source book(s) for edition {edition_id}: {sorted(set(missing) - known)}")
-        if built_artifact is not None:
-            raise ValueError(f"Build-time artifact for edition {edition_id} with missing source books")
+        if directory_artifact is not None:
+            raise ValueError(f"Artifact directory provides edition {edition_id}, whose source books are missing")
         state = digest(canonical({"missing": missing, "recipe": recipe}))
         store_edition(db, edition_id, title, recipe, state, None)
         return {"editionId": edition_id, "inputHash": state, "needsBuild": True, "missingBooks": missing}
@@ -531,7 +539,7 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         receipt = None
         built = None
     artifact = None
-    path = built_artifact
+    path = directory_artifact
     if path is None and spec.get("artifact"):
         path = (base / spec["artifact"]).resolve()
         if not path.is_relative_to(base.resolve()):
@@ -545,8 +553,8 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
             if artifact.get("editionId") != edition_id:
                 raise ValueError("Mismatched edition artifact")
             if artifact.get("inputHash") != state:
-                if path == built_artifact:
-                    raise ValueError(f"Build-time artifact for edition {edition_id} does not match its input state")
+                if path == directory_artifact:
+                    raise ValueError(f"Artifact directory copy of edition {edition_id} does not match its input state")
                 artifact = None
             elif not isinstance(artifact.get("pages"), list) or not artifact["pages"]:
                 raise ValueError("Empty or malformed edition artifact")
@@ -621,7 +629,7 @@ def main():
     parser.add_argument("--previous-registry", type=Path,
                         help="Registry from the previous published release, to identify retired source books")
     parser.add_argument("--artifact-dir", type=Path,
-                        help="Directory of artifacts produced during this build, named <edition id>.json")
+                        help="Pinned artifact directory holding <edition id>.json; takes precedence over the registry")
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
