@@ -115,6 +115,21 @@ class FixedPageGateTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("did not regress", output)
 
+    def test_a_regression_against_any_previous_release_fails(self):
+        # The latest release lost "two"; the latest stable release still served it.
+        stable = self.base / "stable.db"
+        shutil.copy(self.previous, stable)
+        self.execute(self.previous, "PRAGMA foreign_keys=ON", "DELETE FROM fixed_page_edition WHERE id='two'")
+        self.execute(self.current, "PRAGMA foreign_keys=ON", "DELETE FROM fixed_page_edition WHERE id='two'")
+        self.assertEqual(self.run_gate()[0], 0)
+        code, output = self.run_gate("--previous-db", str(stable))
+        self.assertEqual(code, 1)
+        self.assertIn("fixed-page edition two was ready", output)
+        self.assertEqual(self.run_gate("--previous-db", str(stable), "--allow-regression=two")[0], 0)
+        verdict = gate.evaluate([self.previous, stable], self.current, set())
+        self.assertEqual(verdict["previousReadyByDatabase"], {str(self.previous): ["one"], str(stable): ["one", "two"]})
+        self.assertEqual(verdict["unapproved"], ["two"])
+
     def test_previous_release_without_fixed_pages_passes(self):
         self.execute(self.previous, "DROP TABLE fixed_page_page", "DROP TABLE fixed_page_dependency",
                      "DROP TABLE fixed_page_edition")

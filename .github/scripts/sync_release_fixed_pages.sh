@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run on the release payload checkout, after the last writer of layout inputs.
-# FIXED_PAGE_ARTIFACT_DIR, when set, holds artifacts produced during this build.
+# FIXED_PAGE_ARTIFACT_DIR, when set, is the checkout of a pinned artifact repository.
 set -euo pipefail
 db=build/seforim.db
 report=build/fixed-page-build-plan.json
@@ -10,6 +10,10 @@ artifact_dir=${FIXED_PAGE_ARTIFACT_DIR-}
 rm -f -- "$report"
 
 if [[ ! -f tool/fixed_pages.py ]]; then
+  if [[ -n "$artifact_dir" ]]; then
+    echo "::error::FIXED_PAGE_ARTIFACT_DIR is set, but this payload has no fixed-page importer"
+    exit 1
+  fi
   python3 - "$db" <<'PY'
 from pathlib import Path
 import sqlite3

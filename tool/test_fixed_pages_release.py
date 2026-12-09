@@ -14,7 +14,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / ".github/scripts/sync_release_fixed_pages.sh"
 GATE_SCRIPT = ROOT / ".github/scripts/gate_release_fixed_pages.sh"
-# Answers only the two release reads the gate makes; any other call exits 90.
+# Answers only the two release reads the gate makes, per tag; any other call exits 90.
 GH_STUB = textwrap.dedent("""\
     #!/usr/bin/env python3
     import os, shutil, sys
@@ -23,11 +23,14 @@ GH_STUB = textwrap.dedent("""\
     args = sys.argv[1:]
     with open(fixtures / "calls.log", "a", encoding="utf-8") as log:
         log.write(" ".join(args) + "\\n")
-    if args[:1] == ["api"] and args[1].endswith("/releases/tags/" + os.environ["GH_TAG"]):
-        sys.stdout.write((fixtures / "release.json").read_text(encoding="utf-8"))
+    if args[:1] == ["api"] and "/releases/tags/" in args[1]:
+        release = fixtures / "releases" / (args[1].rsplit("/", 1)[1] + ".json")
+        if not release.is_file():
+            sys.exit(1)
+        sys.stdout.write(release.read_text(encoding="utf-8"))
         sys.exit(0)
     if args[:2] == ["release", "download"] and "--pattern" in args and "--dir" in args:
-        source = fixtures / "assets" / args[args.index("--pattern") + 1]
+        source = fixtures / "assets" / args[2] / args[args.index("--pattern") + 1]
         if not source.is_file():
             sys.exit(1)
         shutil.copy(source, Path(args[args.index("--dir") + 1]) / source.name)
@@ -119,6 +122,16 @@ class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
         result = self.release("v1-before", {"FIXED_PAGE_ARTIFACT_DIR": str(self.root / "built")})
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_artifact_directory_without_an_importer_fails(self):
+        (self.root / "tool/fixed_pages.py").unlink()
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE schema_meta SET value='7'")
+        (self.root / "built").mkdir()
+        self.assertEqual(self.release("").returncode, 0)
+        result = self.release("", {"FIXED_PAGE_ARTIFACT_DIR": str(self.root / "built")})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("payload has no fixed-page importer", result.stdout)
+
     def test_historical_payload_requires_a_readable_pre8_stamp(self):
         (self.root / "tool/fixed_pages.py").unlink()
         self.assertNotEqual(self.release("").returncode, 0)
@@ -138,41 +151,51 @@ class FixedPageReleaseGateTest(ReleaseCheckout, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.fixtures = self.root / "gh-fixtures"
-        (self.fixtures / "assets").mkdir(parents=True)
+        (self.fixtures / "releases").mkdir(parents=True)
+        # A later prerelease at the same commit; v2-edition stays the latest stable release.
+        self.git("tag", "v3-latest")
         bin_dir = self.root / "stub-bin"
         bin_dir.mkdir()
         (bin_dir / "gh").write_text(GH_STUB.replace("python3", sys.executable, 1), encoding="utf-8")
         (bin_dir / "gh").chmod(0o755)
         self.path = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
-        # The previous release served "edition" as ready.
-        previous = self.root / "runner-temp-previous.db"
-        with sqlite3.connect(previous) as db:
+        # v2-edition served "edition" as ready; v3-latest had already lost it.
+        self.archive = self.release_db("v2-edition", ready=True)
+        self.release_db("v3-latest", ready=False)
+        with sqlite3.connect(self.db_path) as db:
+            for table in json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))["tables"]:
+                db.execute(table["ddl"])
+
+    def release_db(self, tag, ready):
+        database = self.root / "runner-temp-previous.db"
+        with sqlite3.connect(database) as db:
             db.executescript("""
                 CREATE TABLE book(id INTEGER PRIMARY KEY,title TEXT,contentHash INTEGER);
                 INSERT INTO book VALUES(102,'book',5);
             """)
             for table in json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))["tables"]:
                 db.execute(table["ddl"])
-            db.execute("""INSERT INTO fixed_page_edition VALUES('edition','t',1,'{"books":[102]}','h','h')""")
-            db.execute("INSERT INTO fixed_page_dependency VALUES('edition',102,'5')")
-        self.archive = self.fixtures / "assets/seforim-schema8.db.zst"
-        subprocess.run(["zstd", "-q", str(previous), "-o", str(self.archive)], check=True)
-        previous.unlink()
-        self.publish(self.archive.read_bytes())
-        with sqlite3.connect(self.db_path) as db:
-            for table in json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))["tables"]:
-                db.execute(table["ddl"])
+            if ready:
+                db.execute("""INSERT INTO fixed_page_edition VALUES('edition','t',1,'{"books":[102]}','h','h')""")
+                db.execute("INSERT INTO fixed_page_dependency VALUES('edition',102,'5')")
+        (self.fixtures / "assets" / tag).mkdir(parents=True)
+        archive = self.fixtures / "assets" / tag / "seforim-schema8.db.zst"
+        subprocess.run(["zstd", "-q", str(database), "-o", str(archive)], check=True)
+        database.unlink()
+        self.publish(tag, archive.read_bytes())
+        return archive
 
-    def publish(self, payload):
+    def publish(self, tag, payload):
         digest = "sha256:" + hashlib.sha256(payload).hexdigest()
         release = {"assets": [{"name": "seforim-schema8.db.zst", "size": len(payload), "digest": digest}]}
-        (self.fixtures / "release.json").write_text(json.dumps(release), encoding="utf-8")
+        (self.fixtures / "releases" / f"{tag}.json").write_text(json.dumps(release), encoding="utf-8")
 
-    def gate(self, tag, allow=""):
+    def gate(self, tag, allow="", stable="", has_prev=None):
         (self.fixtures / "calls.log").unlink(missing_ok=True)
-        result = subprocess.run(["bash", str(GATE_SCRIPT), tag], cwd=self.root, text=True, capture_output=True, env={
+        has_prev = has_prev if has_prev is not None else ("true" if tag else "false")
+        result = subprocess.run(["bash", str(GATE_SCRIPT), tag, stable], cwd=self.root, text=True, capture_output=True, env={
             **os.environ, "PATH": self.path, "RUNNER_TEMP": str(self.root / "runner-temp"),
-            "GITHUB_REPOSITORY": "owner/library", "GH_FIXTURES": str(self.fixtures), "GH_TAG": tag,
+            "GITHUB_REPOSITORY": "owner/library", "GH_FIXTURES": str(self.fixtures), "HAS_PREV": has_prev,
             "FIXED_PAGE_ALLOW_REGRESSION": allow})
         self.assertEqual(list((self.root / "runner-temp").iterdir()), [])
         log = self.fixtures / "calls.log"
@@ -208,10 +231,32 @@ class FixedPageReleaseGateTest(ReleaseCheckout, unittest.TestCase):
         self.assertIn("release download v2-edition", " | ".join(calls))
 
     def test_download_that_does_not_match_the_release_digest_fails(self):
-        self.publish(b"other bytes")
+        self.publish("v2-edition", b"other bytes")
         result, _ = self.gate("v2-edition", allow="edition")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match its published size and SHA-256", result.stdout)
+
+
+    def test_discovery_result_must_agree_with_the_previous_tag(self):
+        for tag, has_prev in (("", "true"), ("v2-edition", "false"), ("v2-edition", ""), ("", "maybe")):
+            with self.subTest(tag=tag, has_prev=has_prev):
+                result, calls = self.gate(tag, has_prev=has_prev)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(calls, [])
+
+    def test_latest_stable_release_is_compared_as_well(self):
+        self.prefetch()
+        # Against the latest release alone, nothing regressed.
+        self.assertEqual(self.gate("v3-latest")[0].returncode, 0)
+        result, calls = self.gate("v3-latest", stable="v2-edition")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("edition edition was ready", result.stderr)
+        self.assertEqual(sorted(c for c in calls if c.startswith("api")),
+                         ["api repos/owner/library/releases/tags/v2-edition", "api repos/owner/library/releases/tags/v3-latest"])
+        self.assertEqual(self.gate("v3-latest", stable="v2-edition", allow="edition")[0].returncode, 0)
+        # The same tag twice is read once.
+        _, calls = self.gate("v2-edition", stable="v2-edition", allow="edition")
+        self.assertEqual(len([c for c in calls if c.startswith("api")]), 1)
 
 
 if __name__ == "__main__":
