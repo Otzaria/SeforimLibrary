@@ -19,6 +19,21 @@ DEFAULT_CONTRACT = 2
 CONTRACTS = (2, 3)
 # Edition IDs name artifact files in an artifact directory, so they must be plain file names.
 FILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# Format 1 stores the page JSON as text with one coverage record per run. Format 2
+# stores one Zstd frame per page and a per-page source list; each run classifies itself.
+DEFAULT_FORMAT = 1
+FORMATS = (1, 2)
+# Format 2 frames use the library's frozen line dictionary and one pinned encoder,
+# so an unchanged page always encodes to the same bytes and the delta stays empty.
+PAYLOAD_ZSTANDARD_VERSION = "0.25.0"
+PAYLOAD_LEVEL = 19
+# The reader's cap for one decoded frame (LineContentCodec.maxLineBytes).
+MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+# Must equal LineContentCompression.DICT_SHA256; a test keeps the two in step.
+LINE_DICTIONARY_SHA256 = "7b08b7c3534c9f9cd0e8f18414b4326aeeb64cfd574cc0f12d83b6f92bd6a396"
+# A format 2 run of only U+0020 spaces (or no text) carries no source classification.
+SPACE_RUN = re.compile(" *")
+INT64 = 1 << 63
 
 
 def canonical(value):
@@ -241,6 +256,21 @@ def validate_recipe(spec):
     return canonical({"recipe": recipe, "books": ids})
 
 
+def edition_format(spec):
+    value = spec.get("formatVersion", DEFAULT_FORMAT)
+    if type(value) is not int or value not in FORMATS:
+        raise ValueError(f"formatVersion must be one of {list(FORMATS)}")
+    return value
+
+
+def format_state(value, spec):
+    """Format 1 keeps its historical signature; any later format is signed too."""
+    version = edition_format(spec)
+    if version != DEFAULT_FORMAT:
+        value["formatVersion"] = version
+    return value
+
+
 def input_state(db, spec, cache, inputs=None):
     encoded_recipe = validate_recipe(spec)
     contract = recipe_contract(spec["recipe"])
@@ -252,7 +282,8 @@ def input_state(db, spec, cache, inputs=None):
         if key not in cache:
             cache[key] = book_fingerprint(db, book_id, inputs)
         sources.append([book_id, cache[key]])
-    return digest(canonical({"contract": contract, "recipe": spec["recipe"], "inputs": sources})), encoded_recipe
+    state = format_state({"contract": contract, "recipe": spec["recipe"], "inputs": sources}, spec)
+    return digest(canonical(state)), encoded_recipe
 
 
 def finite_number(value):
@@ -260,6 +291,16 @@ def finite_number(value):
 
 
 def page_run_hashes(payload, allow_empty=False):
+    """Format 1: the SHA-256 of every non-empty run, by (element, run)."""
+    expected = {}
+    for element_index, run_index, run in page_runs(payload, allow_empty):
+        if run[0]:
+            expected[element_index, run_index] = digest(run[0])
+    return expected
+
+
+def page_runs(payload, allow_empty=False):
+    """Validate a DafPage payload and return (element, run, run) for every run."""
     if type(payload.get("v")) is not int or payload["v"] != 1:
         raise ValueError("Unsupported page format")
     for key in ("tract", "page"):
@@ -277,7 +318,7 @@ def page_run_hashes(payload, allow_empty=False):
     if not isinstance(elements, list) or not (elements or allow_empty):
         raise ValueError("Empty or malformed page")
 
-    expected = {}
+    runs_out = []
     for element_index, element in enumerate(elements):
         if not isinstance(element, dict):
             raise ValueError("Invalid page element")
@@ -306,9 +347,8 @@ def page_run_hashes(payload, allow_empty=False):
             text, flags = run[:2]
             if not isinstance(text, str) or not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
                 raise ValueError("Invalid text run text or flags")
-            if text:
-                expected[element_index, run_index] = digest(text)
-    return expected
+            runs_out.append((element_index, run_index, run))
+    return runs_out
 
 
 def verify_source(db, source, source_ids, verified_sources, inputs):
@@ -369,6 +409,136 @@ def verify_page(db, record, source_ids, verified_sources=None, inputs=None, empt
     return canonical(payload)
 
 
+def page_sources(payload):
+    """Format 2: the payload's `srcs`, each an object with a string `ref`."""
+    sources = payload.get("srcs", [])
+    if not isinstance(sources, list):
+        raise ValueError("Page srcs must be an array")
+    for source in sources:
+        if not isinstance(source, dict) or not isinstance(source.get("ref"), str):
+            raise ValueError("Each page source needs a string ref")
+        if "title" in source and (not isinstance(source["title"], str) or not source["title"]):
+            raise ValueError("Invalid page source title")
+        if "lineIndex" in source and (type(source["lineIndex"]) is not int
+                                      or not 0 <= source["lineIndex"] < INT64):
+            raise ValueError("Invalid page source line index")
+    return sources
+
+
+def run_classification(run, sources):
+    """Format 2: None for a run without source text, "unrestricted", or (title, line) of its anchor."""
+    text = run[0]
+    if SPACE_RUN.fullmatch(text):
+        if len(run) == 3:
+            raise ValueError("An empty or space-only run carries no source classification")
+        return None
+    if len(run) != 3:
+        raise ValueError("Every run with text requires exactly one reviewed source classification")
+    anchor = run[2]
+    if anchor is None:
+        return "unrestricted"
+    if (not isinstance(anchor, list) or len(anchor) != 3
+            or any(type(value) is not int or not 0 <= value < INT64 for value in anchor) or anchor[2] < 1):
+        raise ValueError("A run anchor is [srcIndex, firstWord, nWords] with nWords of at least 1")
+    if anchor[0] >= len(sources):
+        raise ValueError("A run anchor names a missing page source")
+    source = sources[anchor[0]]
+    if "title" not in source or "lineIndex" not in source:
+        raise ValueError("An anchored page source needs a title and a lineIndex")
+    return source["title"], source["lineIndex"]
+
+
+def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, empty_pages=frozenset()):
+    """Format 2: runs carry [srcIndex, firstWord, nWords] or an explicit null; coverage lists the page's sources."""
+    if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+        raise ValueError("Expected an object with a page payload")
+    coverage = record.get("coverage")
+    if not isinstance(coverage, list):
+        raise ValueError("Expected an array of covered sources")
+    payload = record["payload"]
+    key = (payload.get("tract"), payload.get("page"))
+    declared = all(isinstance(part, str) for part in key) and key in empty_pages
+    runs = page_runs(payload, declared)
+    sources = page_sources(payload)
+    books, ranges = {}, []
+    for source in coverage:
+        if not isinstance(source, dict) or set(source) != {"bookId", "title", "firstLine", "lastLine", "contentSha256"}:
+            raise ValueError("A covered source has exactly bookId, title, firstLine, lastLine and contentSha256")
+        verify_source(db, source, source_ids, verified_sources, inputs)
+        if books.setdefault(source["title"], source["bookId"]) != source["bookId"]:
+            raise ValueError("Two covered sources on one page share a title")
+        for other in ranges:
+            if (other["bookId"] == source["bookId"] and other["firstLine"] <= source["lastLine"]
+                    and source["firstLine"] <= other["lastLine"]):
+                raise ValueError("Duplicate or overlapping covered source ranges")
+        ranges.append(source)
+    used = set()
+    for _, _, run in runs:
+        anchor = run_classification(run, sources)
+        if anchor is None or anchor == "unrestricted":
+            continue
+        title, line = anchor
+        match = next((i for i, source in enumerate(ranges)
+                      if source["title"] == title and source["firstLine"] <= line <= source["lastLine"]), None)
+        if match is None:
+            raise ValueError("An anchored run lies outside the page's covered sources")
+        used.add(match)
+    if len(used) != len(ranges):
+        raise ValueError("Extraneous source coverage")
+    return canonical(payload)
+
+
+class PayloadEncoder:
+    """Format 2 page frames: the library's sole Zstd dictionary, content size and dictionary ID, no checksum."""
+
+    def __init__(self, db):
+        try:
+            import zstandard
+        except ImportError as error:
+            raise RuntimeError("Format 2 fixed pages require zstandard") from error
+        if zstandard.__version__ != PAYLOAD_ZSTANDARD_VERSION:
+            raise RuntimeError(f"Format 2 fixed pages require zstandard=={PAYLOAD_ZSTANDARD_VERSION}, "
+                               f"not {zstandard.__version__}")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='zstd_dict'").fetchone():
+            raise ValueError("Format 2 fixed pages require compressed line text (zstd_dict); "
+                             "compress the library before importing them")
+        rows = db.execute("SELECT id,dict FROM zstd_dict").fetchall()
+        if len(rows) != 1 or not isinstance(rows[0][1], bytes):
+            raise ValueError("Format 2 fixed pages require exactly one line dictionary in zstd_dict")
+        dict_id, data = rows[0]
+        if hashlib.sha256(data).hexdigest() != LINE_DICTIONARY_SHA256:
+            raise ValueError("zstd_dict does not hold the approved line dictionary")
+        dictionary = zstandard.ZstdCompressionDict(data)
+        if dictionary.dict_id() != dict_id:
+            raise ValueError(f"Incorrect Zstd dictionary {dict_id}")
+        self.dict_id = dict_id
+        self._zstd = zstandard
+        self._compressor = zstandard.ZstdCompressor(level=PAYLOAD_LEVEL, dict_data=dictionary, write_checksum=False,
+                                                    write_content_size=True, write_dict_id=True)
+        self._decompressor = zstandard.ZstdDecompressor(dict_data=dictionary)
+
+    def encode(self, text):
+        data = text.encode("utf-8")
+        if len(data) > MAX_PAYLOAD_BYTES:
+            raise ValueError(f"A page payload exceeds {MAX_PAYLOAD_BYTES} bytes")
+        frame = self._compressor.compress(data)
+        # Check the frame exactly as the reader will decode it before it is published.
+        parameters = self._zstd.get_frame_parameters(frame)
+        if (parameters.dict_id != self.dict_id or parameters.content_size != len(data)
+                or self._decompressor.decompress(frame, max_output_size=MAX_PAYLOAD_BYTES) != data):
+            raise ValueError("A page frame does not decode to its payload")
+        return frame
+
+
+def require_current_schema(db):
+    """A table created from an earlier draft DDL cannot hold format 2 rows."""
+    for table in SCHEMA["tables"]:
+        row = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table["name"],)).fetchone()
+        expected = table["ddl"].replace("CREATE TABLE IF NOT EXISTS ", "CREATE TABLE ", 1)
+        if row is None or row[0] != expected:
+            raise ValueError(f"Table {table['name']} predates fixed-page format 2; rebuild the database")
+
+
 def declared_empty_pages(spec):
     """The edition's explicit list of pages that may have no elements."""
     declared = spec.get("emptyPages", [])
@@ -418,15 +588,17 @@ def registry_editions(registry):
     return editions
 
 
-def store_edition(db, edition_id, title, recipe, state, built):
+def store_edition(db, edition_id, title, recipe, state, built, format_version=DEFAULT_FORMAT):
+    # formatVersion describes the stored pages; it changes only when an artifact replaces them.
     db.execute("""
         INSERT INTO fixed_page_edition(id,title,formatVersion,recipeJson,inputHash,builtInputHash)
-        VALUES (?,?,1,?,?,?)
-        ON CONFLICT(id) DO UPDATE SET title=excluded.title, recipeJson=excluded.recipeJson,
-            inputHash=excluded.inputHash, builtInputHash=excluded.builtInputHash
-        WHERE title IS NOT excluded.title OR recipeJson IS NOT excluded.recipeJson
+        VALUES (?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET title=excluded.title, formatVersion=excluded.formatVersion,
+            recipeJson=excluded.recipeJson, inputHash=excluded.inputHash, builtInputHash=excluded.builtInputHash
+        WHERE title IS NOT excluded.title OR formatVersion IS NOT excluded.formatVersion
+           OR recipeJson IS NOT excluded.recipeJson
            OR inputHash IS NOT excluded.inputHash OR builtInputHash IS NOT excluded.builtInputHash
-    """, (edition_id, title, canonical(recipe), state, built))
+    """, (edition_id, title, format_version, canonical(recipe), state, built))
 
 
 def read_artifact(path, previous_digest):
@@ -447,7 +619,7 @@ def read_artifact(path, previous_digest):
     return artifact, hashlib.sha256(content).hexdigest()
 
 
-def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=frozenset()):
+def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=frozenset(), encoder=None):
     if not isinstance(pages, list) or not pages:
         raise ValueError("Empty or malformed edition artifact")
     if not all(current_hashes.values()):
@@ -459,7 +631,8 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     verified_sources = set()
     empty_seen = set()
     for record in pages:
-        payload = verify_page(db, record, current_hashes, verified_sources, inputs, empty_pages)
+        verify = verify_page if encoder is None else verify_page_v2
+        payload = verify(db, record, current_hashes, verified_sources, inputs, empty_pages)
         key = (record["payload"]["tract"], record["payload"]["page"])
         if key in seen:
             raise sqlite3.IntegrityError(f"Duplicate page {key!r} in edition {edition_id!r}")
@@ -475,7 +648,8 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
                 payload=excluded.payload, payloadSha256=excluded.payloadSha256, coverageJson=excluded.coverageJson
             WHERE ordinal IS NOT excluded.ordinal OR payloadSha256 IS NOT excluded.payloadSha256
                OR coverageJson IS NOT excluded.coverageJson OR payload IS NOT excluded.payload
-        """, (edition_id, *key, ordinal, payload, digest(payload), canonical(record["coverage"])))
+        """, (edition_id, *key, ordinal, payload if encoder is None else encoder.encode(payload),
+              digest(payload), canonical(record["coverage"])))
     if empty_seen != empty_pages:
         # A stale declaration would silently permit a later empty page.
         raise ValueError(f"Declared empty pages of edition {edition_id!r} are absent or not empty")
@@ -492,19 +666,23 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     """, ((edition_id, book, str(value)) for book, value in current_hashes.items()))
 
 
-def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None):
+def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None, encoders=None):
     edition_id = spec["id"]
     title = spec.get("title")
     if not isinstance(title, str) or not title:
         raise ValueError(f"Missing title for edition {edition_id}")
     recipe = json.loads(validate_recipe(spec))
+    format_version = edition_format(spec)
     empty_pages = declared_empty_pages(spec)
     empty_receipt = sorted([tract, page] for tract, page in empty_pages)
     # An artifact from the pinned artifact directory must match; a registry artifact may be stale.
     directory_artifact = directory_artifact_path(artifact_dir, edition_id) if artifact_dir is not None else None
-    previous = db.execute("SELECT builtInputHash,recipeJson FROM fixed_page_edition WHERE id=?",
+    previous = db.execute("SELECT builtInputHash,recipeJson,formatVersion FROM fixed_page_edition WHERE id=?",
                           (edition_id,)).fetchone()
     built, old_recipe = (previous[0], json.loads(previous[1])) if previous else (None, {})
+    page_count = db.execute("SELECT COUNT(*) FROM fixed_page_page WHERE editionId=?", (edition_id,)).fetchone()[0]
+    # Until an artifact replaces them, the stored pages keep the format they were written in.
+    stored_format = previous[2] if previous and page_count else format_version
     current_hashes = {}
     missing = []
     for book_id in spec["books"]:
@@ -519,14 +697,13 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
             raise ValueError(f"Missing source book(s) for edition {edition_id}: {sorted(set(missing) - known)}")
         if directory_artifact is not None:
             raise ValueError(f"Artifact directory provides edition {edition_id}, whose source books are missing")
-        state = digest(canonical({"missing": missing, "recipe": recipe}))
-        store_edition(db, edition_id, title, recipe, state, None)
+        state = digest(canonical(format_state({"missing": missing, "recipe": recipe}, spec)))
+        store_edition(db, edition_id, title, recipe, state, None, stored_format)
         return {"editionId": edition_id, "inputHash": state, "needsBuild": True, "missingBooks": missing}
 
     state, _ = input_state(db, spec, cache, inputs)
     stored_hashes = dict(db.execute(
         "SELECT bookId,contentHash FROM fixed_page_dependency WHERE editionId=?", (edition_id,)))
-    page_count = db.execute("SELECT COUNT(*) FROM fixed_page_page WHERE editionId=?", (edition_id,)).fetchone()[0]
     # Match the reader: all declared books exist, have populated hashes, and exactly match the stored dependencies.
     ready = (state == built and page_count > 0 and all(current_hashes.values())
              and stored_hashes == {book: str(value) for book, value in current_hashes.items()})
@@ -558,15 +735,25 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
                 artifact = None
             elif not isinstance(artifact.get("pages"), list) or not artifact["pages"]:
                 raise ValueError("Empty or malformed edition artifact")
+            elif artifact.get("formatVersion", DEFAULT_FORMAT) != format_version:
+                raise ValueError(f"Artifact of edition {edition_id} is not in format {format_version}")
             else:
                 receipt = {"sha256": artifact_hash, "pageCount": len(artifact["pages"])}
                 if empty_receipt:
                     receipt["emptyPages"] = empty_receipt
     if receipt:
         recipe["reviewedArtifact"] = receipt
-    store_edition(db, edition_id, title, recipe, state, state if artifact is not None else built)
+    store_edition(db, edition_id, title, recipe, state, state if artifact is not None else built,
+                  format_version if artifact is not None else stored_format)
     if artifact is not None:
-        import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages)
+        encoder = None
+        if format_version == 2:
+            if encoders is None:
+                encoders = {}
+            if "payload" not in encoders:
+                encoders["payload"] = PayloadEncoder(db)
+            encoder = encoders["payload"]
+        import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages, encoder)
         ready = True
     return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
 
@@ -587,12 +774,14 @@ def sync_locked(db, registry, base, previous_registry, artifact_dir=None):
     db.execute("SELECT id,bookId,lineIndex FROM line LIMIT 0")
     ensure_schema(db)
     specs = registry_editions(registry)
+    if any(edition_format(spec) != DEFAULT_FORMAT for spec in specs.values()):
+        require_current_schema(db)
     previous = registry_editions(previous_registry) if previous_registry is not None else {}
-    cache, report = {}, []
+    cache, report, encoders = {}, [], {}
     inputs = SourceInputs(db) if specs else None
     for edition_id, spec in specs.items():
         report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs,
-                                   artifact_dir))
+                                   artifact_dir, encoders))
     old_ids = {row[0] for row in db.execute("SELECT id FROM fixed_page_edition")}
     db.executemany("DELETE FROM fixed_page_edition WHERE id=?", ((x,) for x in old_ids - specs.keys()))
     return report
