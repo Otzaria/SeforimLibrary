@@ -84,6 +84,41 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
         self.assertEqual(positions, sorted(positions))
 
+    def test_fixed_page_readiness_gate_follows_the_sync(self):
+        fixed = "Validate fixed-page editions and report required rebuilds"
+        gate = self.step("Gate fixed-page readiness against the previous release")
+        self.assertIn("if: steps.resume.outputs.resume != 'true'", gate)
+        self.assertIn("PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}", gate)
+        self.assertIn("FIXED_PAGE_ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}", gate)
+        self.assertIn('gate_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"', gate)
+        # The gate runs from the workflow revision, like every other control script.
+        self.assertIn("tool/fixed_page_gate.py", self.step("Checkout immutable pipeline control scripts"))
+        sequence = ["Align generation ids with the previous release", "Fetch pinned fixed-page artifacts", fixed,
+                    "Gate fixed-page readiness against the previous release",
+                    "Compact Seforim Database (VACUUM INTO)"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_fixed_page_artifact_repo_is_optional_pinned_and_part_of_reuse(self):
+        if yaml is not None:
+            inputs = yaml.safe_load(self.workflow)[True]["workflow_dispatch"]["inputs"]
+            for name in ("fixed_page_editions_repo", "fixed_page_editions_tag", "fixed_page_editions_sha",
+                         "fixed_page_allow_regression"):
+                self.assertEqual((inputs[name]["required"], inputs[name]["default"]), (False, ""), name)
+            # GitHub refuses a workflow_dispatch with more than 25 inputs.
+            self.assertLessEqual(len(inputs), 25)
+        fetch = self.step("Fetch pinned fixed-page artifacts")
+        self.assertIn("if: inputs.fixed_page_editions_repo != '' && steps.resume.outputs.resume != 'true'", fetch)
+        self.assertIn('[ "$FETCHED" = "$EDITIONS_SHA" ]', fetch)
+        self.assertIn('"refs/tags/$EDITIONS_TAG"', fetch)
+        self.assertIn("FIXED_PAGE_ARTIFACT_DIR: ${{ steps.fixed_page_editions.outputs.dir }}",
+                      self.step("Validate fixed-page editions and report required rebuilds"))
+        contract = self.step("Validate the complete immutable dispatch contract")
+        self.assertIn("fixed_page_editions_repo, fixed_page_editions_tag and fixed_page_editions_sha must be given together",
+                      contract)
+        self.assertIn("(.fixed_page_editions // null)==$editions", self.step("Find and verify exact provenance"))
+        self.assertIn('value["fixed_page_editions"]', self.step("Stage release assets"))
+
     # ── the one table the wait script derives both of its numbers from ────────
     # `wait_for_relink_run.sh` mirrors relink.yml's per-job `timeout-minutes:`
     # and its path→jobs mapping in a single `case`. Both readers below parse
