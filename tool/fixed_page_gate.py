@@ -12,9 +12,10 @@ from pathlib import Path
 import sqlite3
 import sys
 
-# Mirror of the reader's ready-edition predicate (integrated_page_database.dart).
+# Mirror of the reader's ready-edition predicate (integrated_page_database.dart), for a reader
+# that knows fixed-page formats 1 and 2; a format 1 reader hides format 2 editions.
 READY_EDITION = """
-  e.formatVersion=1 AND e.builtInputHash=e.inputHash
+  e.formatVersion IN (1,2) AND e.builtInputHash=e.inputHash
   AND EXISTS(SELECT 1 FROM fixed_page_dependency d WHERE d.editionId=e.id)
   AND (SELECT COUNT(*) FROM fixed_page_dependency d WHERE d.editionId=e.id)
     = json_array_length(e.recipeJson,'$.books')

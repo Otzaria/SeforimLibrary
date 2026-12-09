@@ -6,7 +6,7 @@
       "pk": [
         "id"
       ],
-      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion=1), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)"
+      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion IN (1,2)), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)"
     },
     {
       "name": "fixed_page_dependency",
@@ -23,7 +23,7 @@
         "volume",
         "page"
       ],
-      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload TEXT NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))"
+      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload BLOB NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))"
     }
   ],
   "indexes": [
