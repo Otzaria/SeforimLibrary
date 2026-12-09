@@ -180,6 +180,19 @@ class BuildProvenanceContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     contract.load(self.write(tmp, claimed))
 
+    def test_v7_records_an_allowed_fixed_page_regression_only_when_given(self):
+        acronymizer = {"tag": "20261203", "asset": "acronymizer.db", "sha256": "c" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            value = self.value()
+            value.update(schema_version=7, acronymizer=acronymizer, allocator_seed=None)
+            for allowed in ("edition", "a.b,c_d-1"):
+                contract.validate(contract.load(self.write(tmp, dict(value, fixed_page_allow_regression=allowed))))
+            for bad in ("", ",", "a,,b", "a b", 7, None, ["a"]):
+                with self.assertRaises(ValueError, msg=bad):
+                    contract.validate(contract.load(self.write(tmp, dict(value, fixed_page_allow_regression=bad))))
+            with self.assertRaises(ValueError):
+                contract.load(self.write(tmp, dict(value, schema_version=5, fixed_page_allow_regression="edition")))
+
     def test_published_v2_contract_remains_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             contract.validate(contract.load(self.write(tmp, self.downgrade(2))))

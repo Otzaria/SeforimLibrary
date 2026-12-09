@@ -116,7 +116,7 @@ on:
         required: false
         default: ''
       fixed_page_editions_repo:
-        description: 'Optional public fixed-page artifact repo (owner/name); empty = registry artifacts only'
+        description: 'Optional pinned public repo of fixed-page edition artifacts (owner/name); empty = registry artifacts only'
         type: string
         required: false
         default: ''
@@ -285,6 +285,17 @@ jobs:
             [[ "$EDITIONS_REPO" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "::error::invalid fixed_page_editions_repo"; exit 1; }
             [[ "$EDITIONS_TAG" =~ ^[A-Za-z0-9._-]{1,150}$ ]] || { echo "::error::invalid fixed_page_editions_tag"; exit 1; }
             [[ "$EDITIONS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid fixed_page_editions_sha"; exit 1; }
+            # Refuse a wrong pin here, before a runner is leased. An annotated tag
+            # is compared by the commit it peels to; the fetch step checks again.
+            REMOTE=$(git ls-remote "https://github.com/$EDITIONS_REPO.git" \
+              "refs/tags/$EDITIONS_TAG" "refs/tags/$EDITIONS_TAG^{}") || {
+              echo "::error::cannot list the tags of $EDITIONS_REPO"; exit 1; }
+            PEELED=$(awk -v ref="refs/tags/$EDITIONS_TAG^{}" '$2 == ref { print $1 }' <<<"$REMOTE")
+            DIRECT=$(awk -v ref="refs/tags/$EDITIONS_TAG" '$2 == ref { print $1 }' <<<"$REMOTE")
+            RESOLVED=${PEELED:-$DIRECT}
+            [ -n "$RESOLVED" ] || { echo "::error::$EDITIONS_REPO has no tag $EDITIONS_TAG"; exit 1; }
+            [ "$RESOLVED" = "$EDITIONS_SHA" ] || {
+              echo "::error::$EDITIONS_REPO tag $EDITIONS_TAG resolves to $RESOLVED, not the dispatched $EDITIONS_SHA"; exit 1; }
           fi
           [[ -z "$ALLOW_REGRESSION" || "$ALLOW_REGRESSION" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || {
             echo "::error::fixed_page_allow_regression must be comma-separated edition IDs"; exit 1; }
@@ -1160,6 +1171,12 @@ jobs:
             echo "db_version=$NEXT_VER" >> "$GITHUB_OUTPUT"
             echo "has_prev=true" >> "$GITHUB_OUTPUT"
             echo "seed_tag=$LAST_TAG" >> "$GITHUB_OUTPUT"
+            # The latest final (non-prerelease) release, for the fixed-page readiness gate.
+            STABLE_TAG=$(jq -r '[.[] | select(.isPrerelease | not) | select(.tagName | test("^v[0-9]+-"))
+              | {tag: .tagName, version: (.tagName | capture("^v(?<v>[0-9]+)-").v | tonumber)}]
+              | max_by(.version) | .tag // empty' all-releases.json)
+            echo "Latest stable release: ${STABLE_TAG:-none}"
+            echo "stable_tag=$STABLE_TAG" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Compute release tag (v<dbVersion>-<timestamp>)
@@ -2212,9 +2229,9 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --anchors "$RUNNER_TEMP/patch-fan-anchors.tsv" \
             --prefetch-dir prefetch --work-dir "$RUNNER_TEMP"
 
-      # Optional, pinned: only a dispatch that names the repo fetches it, and the
-      # tag must resolve to exactly the dispatched commit. Its top level holds
-      # <edition id>.json artifacts produced for this build's input state.
+      # Optional, pinned: only a dispatch that names the external edition artifact
+      # repo fetches it, and the tag must resolve to exactly the dispatched commit.
+      # Its top level holds reviewed <edition id>.json artifacts.
       - name: Fetch pinned fixed-page artifacts
         id: fixed_page_editions
         if: inputs.fixed_page_editions_repo != '' && steps.resume.outputs.resume != 'true'
@@ -2246,16 +2263,21 @@ jobs:
           FIXED_PAGE_ARTIFACT_DIR: ${{ steps.fixed_page_editions.outputs.dir }}
         run: bash .pipeline-control/.github/scripts/sync_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
 
-      # An edition the previous release served as ready must stay ready, unless
-      # this dispatch names it in fixed_page_allow_regression. The previous
-      # database is the verified anchor prefetch when complete, else a verified download.
+      # An edition that the previous release, or the latest stable release, served
+      # as ready must stay ready, unless this dispatch names it in
+      # fixed_page_allow_regression. Each earlier database is the verified anchor
+      # prefetch when complete, else a verified download.
       - name: Gate fixed-page readiness against the previous release
         if: steps.resume.outputs.resume != 'true'
         env:
+          HAS_PREV: ${{ steps.discover.outputs.has_prev }}
           PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}
+          STABLE_RELEASE_TAG: ${{ steps.discover.outputs.stable_tag }}
           FIXED_PAGE_ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}
           PREFETCH_DIR: prefetch
-        run: bash .pipeline-control/.github/scripts/gate_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
+        run: >-
+          bash .pipeline-control/.github/scripts/gate_release_fixed_pages.sh
+          "$PREVIOUS_RELEASE_TAG" "$STABLE_RELEASE_TAG"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist
@@ -2653,6 +2675,7 @@ jobs:
           EDITIONS_REPO: ${{ inputs.fixed_page_editions_repo }}
           EDITIONS_TAG: ${{ inputs.fixed_page_editions_tag }}
           EDITIONS_SHA: ${{ inputs.fixed_page_editions_sha }}
+          ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}
         run: |
           set -euo pipefail
           STAGE=release-staging
@@ -2785,6 +2808,9 @@ jobs:
                   "tag": os.environ["EDITIONS_TAG"],
                   "commit": os.environ["EDITIONS_SHA"],
               }
+          # Only a build that allowed a fixed-page readiness regression records it.
+          if os.environ.get("ALLOW_REGRESSION"):
+              value["fixed_page_allow_regression"] = os.environ["ALLOW_REGRESSION"]
           (stage / "build_provenance.json").write_text(
               json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
               encoding="utf-8",

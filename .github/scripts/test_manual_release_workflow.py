@@ -88,9 +88,14 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         fixed = "Validate fixed-page editions and report required rebuilds"
         gate = self.step("Gate fixed-page readiness against the previous release")
         self.assertIn("if: steps.resume.outputs.resume != 'true'", gate)
+        self.assertIn("HAS_PREV: ${{ steps.discover.outputs.has_prev }}", gate)
         self.assertIn("PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}", gate)
+        self.assertIn("STABLE_RELEASE_TAG: ${{ steps.discover.outputs.stable_tag }}", gate)
         self.assertIn("FIXED_PAGE_ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}", gate)
-        self.assertIn('gate_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"', gate)
+        self.assertIn('gate_release_fixed_pages.sh\n          "$PREVIOUS_RELEASE_TAG" "$STABLE_RELEASE_TAG"', gate)
+        discover = self.step("Auto-discover prior releases")
+        self.assertIn('echo "stable_tag=$STABLE_TAG" >> "$GITHUB_OUTPUT"', discover)
+        self.assertIn("select(.isPrerelease | not)", discover)
         # The gate runs from the workflow revision, like every other control script.
         self.assertIn("tool/fixed_page_gate.py", self.step("Checkout immutable pipeline control scripts"))
         sequence = ["Align generation ids with the previous release", "Fetch pinned fixed-page artifacts", fixed,
@@ -116,8 +121,15 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         contract = self.step("Validate the complete immutable dispatch contract")
         self.assertIn("fixed_page_editions_repo, fixed_page_editions_tag and fixed_page_editions_sha must be given together",
                       contract)
+        # The pin is checked before a runner is leased, by the peeled commit of an annotated tag.
+        self.assertIn('"refs/tags/$EDITIONS_TAG" "refs/tags/$EDITIONS_TAG^{}"', contract)
+        self.assertIn("RESOLVED=${PEELED:-$DIRECT}", contract)
+        self.assertIn('[ "$RESOLVED" = "$EDITIONS_SHA" ]', contract)
         self.assertIn("(.fixed_page_editions // null)==$editions", self.step("Find and verify exact provenance"))
-        self.assertIn('value["fixed_page_editions"]', self.step("Stage release assets"))
+        stage = self.step("Stage release assets")
+        self.assertIn('value["fixed_page_editions"]', stage)
+        self.assertIn("ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}", stage)
+        self.assertIn('value["fixed_page_allow_regression"] = os.environ["ALLOW_REGRESSION"]', stage)
 
     # ── the one table the wait script derives both of its numbers from ────────
     # `wait_for_relink_run.sh` mirrors relink.yml's per-job `timeout-minutes:`
