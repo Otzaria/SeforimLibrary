@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Run on the release payload checkout, after the last writer of layout inputs.
+# FIXED_PAGE_ARTIFACT_DIR, when set, holds artifacts produced during this build.
 set -euo pipefail
 db=build/seforim.db
 report=build/fixed-page-build-plan.json
 seed_tag=${1-}
+artifact_dir=${FIXED_PAGE_ARTIFACT_DIR-}
+# A report left by an earlier attempt must never stand in for this one.
+rm -f -- "$report"
 
 if [[ ! -f tool/fixed_pages.py ]]; then
   python3 - "$db" <<'PY'
@@ -23,6 +27,10 @@ fi
 work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/fixed-pages.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 args=(--db "$db" --report "$report")
+if [[ -n "$artifact_dir" ]]; then
+  [[ -d "$artifact_dir" ]] || { echo "::error::FIXED_PAGE_ARTIFACT_DIR $artifact_dir is not a directory"; exit 1; }
+  args+=(--artifact-dir "$artifact_dir")
+fi
 if [[ -n "$seed_tag" ]]; then
   # checkout uses fetch-depth: 0. A missing tag is an error; only a missing
   # registry on a known release commit signifies a pre-feature release.
@@ -41,5 +49,14 @@ if [[ "$count" != 0 ]] && ! python3 -c 'import zstandard; assert zstandard.__ver
   python3 -m pip install --disable-pip-version-check --no-deps --target "$work/python" zstandard==0.25.0
   export PYTHONPATH="$work/python${PYTHONPATH:+:$PYTHONPATH}"
 fi
-python3 tool/fixed_pages.py "${args[@]}"
+# Explicit status check: an importer failure always fails the release step,
+# whatever the caller's errexit context, and never leaves a report behind.
+status=0
+python3 tool/fixed_pages.py "${args[@]}" || status=$?
+if [[ "$status" != 0 ]]; then
+  rm -f -- "$report"
+  echo "::error::fixed-page import failed (exit $status)"
+  exit "$status"
+fi
+python3 -c 'import json, sys; assert isinstance(json.load(open(sys.argv[1], encoding="utf-8")), list)' "$report"
 cat "$report"
