@@ -1,8 +1,10 @@
-"""Fail a release when a fixed-page edition that was ready in the previous release is no longer ready.
+"""Fail a release when a fixed-page edition that was ready in a previous release is no longer ready.
 
-Readiness is the reader's own predicate, applied to both databases. An edition
-may stop being ready only when it is named in --allow-regression. Standard
-library only. Exit status: 0 pass, 1 unapproved regression, 2 invalid input.
+Readiness is the reader's own predicate, applied to every database. --previous-db
+may be repeated (for example the latest release and the latest stable release);
+an edition ready in any of them must be ready now, unless it is named in
+--allow-regression. Standard library only.
+Exit status: 0 pass, 1 unapproved regression, 2 invalid input.
 """
 import argparse
 import json
@@ -61,11 +63,15 @@ def parse_allowed(value):
     return set(allowed)
 
 
-def evaluate(previous_db, current_db, allowed):
-    previous = ready_editions(previous_db)
+def evaluate(previous_dbs, current_db, allowed):
+    if isinstance(previous_dbs, (str, Path)):
+        previous_dbs = [previous_dbs]
+    by_database = {str(path): ready_editions(path) for path in previous_dbs}
+    previous = set().union(*by_database.values())
     current = ready_editions(current_db)
     lost = previous - current
     return {
+        "previousReadyByDatabase": {path: sorted(ready) for path, ready in by_database.items()},
         "previousReady": sorted(previous),
         "currentReady": sorted(current),
         "regressed": sorted(lost),
@@ -77,7 +83,8 @@ def evaluate(previous_db, current_db, allowed):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--previous-db", required=True, type=Path, help="Database of the previous release")
+    parser.add_argument("--previous-db", required=True, type=Path, action="append",
+                        help="Database of a previous release; repeat to compare against several")
     parser.add_argument("--db", required=True, type=Path, help="Database of this release")
     parser.add_argument("--allow-regression", default="",
                         help="Comma-separated edition IDs that may stop being ready in this release")
