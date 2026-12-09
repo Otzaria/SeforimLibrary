@@ -342,5 +342,209 @@ class FixedPagesTest(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 1)
 
 
+    # ── input contract 3 ──────────────────────────────────────────────────────
+    def contract3(self):
+        spec = copy.deepcopy(self.spec)
+        spec["recipe"]["contract"] = 3
+        return spec
+
+    def assert_mutations(self, spec, statements, changes):
+        original = self.state(spec)
+        for statement in statements:
+            with self.subTest(statement=statement):
+                self.db.execute("SAVEPOINT mutation")
+                self.db.execute(statement)
+                if changes:
+                    self.assertNotEqual(original, self.state(spec))
+                else:
+                    self.assertEqual(original, self.state(spec))
+                self.db.execute("ROLLBACK TO mutation")
+                self.db.execute("RELEASE mutation")
+
+    def test_contract3_ignores_links_toc_notes_and_metadata(self):
+        self.assert_mutations(self.contract3(), [
+            "UPDATE link_anchor SET charEnd=5 WHERE linkId=1",
+            "INSERT INTO link VALUES(2,102,101)",
+            "DELETE FROM link",
+            "INSERT INTO line_note VALUES(1001,0,2,'note')",
+            "UPDATE tocText SET text='other heading' WHERE id=1",
+            "UPDATE tocEntry SET text='other heading' WHERE id=1",
+            "UPDATE line_toc SET tocEntryId=2 WHERE lineId=1001",
+            "UPDATE alt_toc_entry SET level=2 WHERE id=2",
+            "UPDATE alt_toc_structure SET title='other' WHERE id=1",
+            "UPDATE book SET contentHash=1234 WHERE id=101",
+        ], changes=False)
+
+    def test_contract3_tracks_title_line_index_reference_and_content(self):
+        self.assert_mutations(self.contract3(), [
+            "UPDATE line SET content='changed text' WHERE id=1001",
+            "UPDATE line SET heRef='other reference' WHERE id=1002",
+            "UPDATE line SET heRef=NULL WHERE id=2001",
+            "UPDATE line SET lineIndex=5 WHERE id=1002",
+            "UPDATE book SET title='other title' WHERE id=102",
+            "INSERT INTO line VALUES(1003,101,2,NULL,'added line')",
+            "DELETE FROM line WHERE id=1002",
+        ], changes=True)
+
+    def test_contract3_is_neutral_to_split_storage(self):
+        spec = self.contract3()
+        original = self.state(spec)
+        self.db.executescript("CREATE TABLE line_content(id INTEGER PRIMARY KEY,content TEXT NOT NULL); INSERT INTO line_content SELECT id,content FROM line; ALTER TABLE line DROP COLUMN content;")
+        self.assertEqual(original, self.state(spec))
+
+    @unittest.skipIf(zstandard is None, "Requires real zstandard decoder")
+    def test_contract3_hashes_decoded_content(self):
+        spec = self.contract3()
+        original = self.state(spec)
+        compressor = zstandard.ZstdCompressor()
+        for row in self.db.execute("SELECT id,content FROM line").fetchall():
+            self.db.execute("UPDATE line SET content=? WHERE id=?", (compressor.compress(row[1].encode()), row[0]))
+        self.assertEqual(original, self.state(spec))
+
+    def test_undeclared_and_contract2_recipes_keep_the_previous_signature(self):
+        sources = [[book, fp.fingerprint(self.db, book)] for book in self.spec["books"]]
+        expected = fp.digest(fp.canonical({"contract": 2, "recipe": self.spec["recipe"], "inputs": sources}))
+        self.assertEqual(expected, self.state())
+        explicit = copy.deepcopy(self.spec)
+        explicit["recipe"]["contract"] = 2
+        self.assert_mutations(explicit, ["UPDATE link_anchor SET charEnd=5 WHERE linkId=1"], changes=True)
+        self.assert_mutations(self.spec, ["UPDATE link_anchor SET charEnd=5 WHERE linkId=1"], changes=True)
+        self.assertNotEqual(self.state(self.contract3()), self.state(explicit))
+
+    def test_unknown_contract_is_rejected(self):
+        for value in (1, 4, "3", True, 3.0, None):
+            with self.subTest(value=value):
+                spec = copy.deepcopy(self.spec)
+                spec["recipe"]["contract"] = value
+                with self.assertRaises(ValueError):
+                    fp.input_state(self.db, spec, {})
+
+    def test_contract3_artifact_survives_a_link_only_rebuild(self):
+        for contract in (2, 3):
+            with self.subTest(contract=contract):
+                self.db.execute("DELETE FROM fixed_page_edition")
+                self.db.execute("UPDATE book SET contentHash=11 WHERE id=101")
+                self.db.execute("UPDATE link_anchor SET charEnd=4 WHERE linkId=1")
+                self.spec["recipe"]["contract"] = contract
+                self.artifact()
+                self.assertFalse(self.sync()[0]["needsBuild"])
+                # A new link set re-stamps the book; the reviewed artifact is unchanged.
+                self.db.execute("UPDATE link_anchor SET charEnd=5 WHERE linkId=1")
+                self.db.execute("UPDATE book SET contentHash=12 WHERE id=101")
+                report = self.sync()[0]
+                self.assertEqual(report["needsBuild"], contract == 2)
+                dependency = self.db.execute("SELECT contentHash FROM fixed_page_dependency WHERE bookId=101").fetchone()
+                self.assertEqual(dependency, ("12",) if contract == 3 else ("11",))
+
+    # ── declared empty pages ──────────────────────────────────────────────────
+    def empty_record(self, page="ב", volume="הלכות תשובה"):
+        record = self.record(page, volume)
+        record["payload"]["els"] = []
+        record["coverage"] = []
+        return record
+
+    def test_undeclared_empty_page_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Empty or malformed page"):
+            fp.verify_page(self.db, self.empty_record(), {101, 102})
+        self.artifact([self.record(), self.empty_record()])
+        with self.assertRaisesRegex(ValueError, "Empty or malformed page"):
+            self.sync()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 0)
+
+    def test_declared_empty_page_is_imported(self):
+        self.spec["emptyPages"] = [{"tract": "הלכות תשובה", "page": "ב"}]
+        self.artifact([self.record(), self.empty_record()])
+        self.assertFalse(self.sync()[0]["needsBuild"])
+        rows = self.db.execute("SELECT page,ordinal,coverageJson FROM fixed_page_page ORDER BY ordinal").fetchall()
+        self.assertEqual(rows, [("א", 0, rows[0][2]), ("ב", 1, "[]")])
+        self.assertFalse(self.sync()[0]["needsBuild"])
+
+    def test_empty_page_declaration_must_match_the_artifact(self):
+        for declared in ([{"tract": "הלכות תשובה", "page": "ג"}], [{"tract": "הלכות תשובה", "page": "א"}]):
+            with self.subTest(declared=declared):
+                self.spec["emptyPages"] = declared
+                self.artifact()
+                with self.assertRaisesRegex(ValueError, "absent or not empty"):
+                    self.sync()
+
+    def test_malformed_empty_page_declaration_is_rejected(self):
+        entry = {"tract": "הלכות תשובה", "page": "ב"}
+        for declared in ({}, [["הלכות תשובה", "ב"]], [{"tract": "הלכות תשובה"}], [{**entry, "x": 1}],
+                         [{"tract": "", "page": "ב"}], [entry, dict(entry)]):
+            with self.subTest(declared=declared):
+                self.spec["emptyPages"] = declared
+                self.artifact()
+                with self.assertRaises(ValueError):
+                    self.sync()
+
+    def test_withdrawn_declaration_reverifies_an_unchanged_artifact(self):
+        self.spec["emptyPages"] = [{"tract": "הלכות תשובה", "page": "ב"}]
+        self.artifact([self.record(), self.empty_record()])
+        self.sync()
+        del self.spec["emptyPages"]
+        with self.assertRaisesRegex(ValueError, "Empty or malformed page"):
+            self.sync()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 2)
+
+    # ── build-time artifact directory ─────────────────────────────────────────
+    def built_artifact(self, state=None, editions_dir="built"):
+        directory = self.base / editions_dir
+        directory.mkdir(exist_ok=True)
+        artifact = {"editionId": self.spec["id"], "inputHash": state or self.state(), "pages": [self.record()]}
+        (directory / f"{self.spec['id']}.json").write_text(json.dumps(artifact, ensure_ascii=False), encoding="utf-8")
+        return directory
+
+    def sync_dir(self, directory, registry=None):
+        with self.db:
+            return fp.sync(self.db, registry or self.registry, self.base, artifact_dir=directory)
+
+    def test_build_time_artifact_is_imported_from_the_directory(self):
+        self.spec.pop("artifact")
+        directory = self.built_artifact()
+        self.assertTrue(self.sync()[0]["needsBuild"])
+        self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 1)
+
+    def test_build_time_artifact_takes_precedence_over_the_registry_artifact(self):
+        self.artifact(state="0" * 64)
+        directory = self.built_artifact()
+        self.assertTrue(self.sync()[0]["needsBuild"])
+        self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
+
+    def test_registry_artifact_is_used_when_the_directory_has_none(self):
+        self.artifact()
+        directory = self.base / "built"
+        directory.mkdir()
+        self.assertFalse(self.sync_dir(directory)[0]["needsBuild"])
+
+    def test_mismatched_build_time_artifact_fails_instead_of_being_ignored(self):
+        directory = self.built_artifact(state="0" * 64)
+        with self.assertRaisesRegex(ValueError, "does not match its input state"):
+            self.sync_dir(directory)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_edition").fetchone()[0], 0)
+
+    def test_build_time_artifact_requires_a_file_name_id_and_a_directory(self):
+        with self.assertRaisesRegex(ValueError, "does not exist"):
+            self.sync_dir(self.base / "absent")
+        directory = self.base / "built"
+        directory.mkdir()
+        for edition_id in ("../escape", "a/b", ".hidden", ""):
+            with self.subTest(edition_id=edition_id):
+                spec = copy.deepcopy(self.spec)
+                spec["id"] = edition_id
+                with self.assertRaises(ValueError):
+                    self.sync_dir(directory, {"editions": [spec]})
+
+    def test_cli_accepts_an_artifact_directory(self):
+        self.spec.pop("artifact")
+        directory = self.built_artifact()
+        registry = self.base / "editions.json"; registry.write_text(json.dumps(self.registry), encoding="utf-8")
+        report = self.base / "report.json"
+        result = subprocess.run([sys.executable, str(Path(fp.__file__)), "--db", str(self.path), "--registry", str(registry),
+                                 "--artifact-dir", str(directory), "--report", str(report)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(json.loads(report.read_text(encoding="utf-8"))[0]["needsBuild"])
+
+
 if __name__ == "__main__":
     unittest.main()
