@@ -1198,17 +1198,19 @@ internal class SefariaBookPayloadReader(
                     } else {
                         originalStored
                     }
-                    // Only the main text: editions are joined to it by ref and keep their own wording.
-                    val stored = if (lineKeyHashOverrides != null) {
-                        SefariaStrayPercentMarkers.apply(
-                            bookEnTitle,
+                    // Tur seif markers only in the main text: editions are joined to it by ref and keep
+                    // their own wording. The stray '%' is dropped in editions too, so an edition with the
+                    // same wording stays identical to the base line (stored as NULL in version_line).
+                    val stored = SefariaStrayPercentMarkers.apply(
+                        bookEnTitle,
+                        if (lineKeyHashOverrides != null) {
                             SefariaTurSeifMarkers.apply(
                                 bookHeTitle, trimTrailingSeparators(heRefPrefix), unmarked, recordStats = !labels.repeatedWalk,
-                            ),
-                        )
-                    } else {
-                        unmarked
-                    }
+                            )
+                        } else {
+                            unmarked
+                        },
+                    )
                     // Reproduce the old pipeline BEFORE the dashless repair: keeping
                     // a break can either enable or suppress that repair. Collapsing
                     // the final rendered line cannot undo an already inserted dash.
