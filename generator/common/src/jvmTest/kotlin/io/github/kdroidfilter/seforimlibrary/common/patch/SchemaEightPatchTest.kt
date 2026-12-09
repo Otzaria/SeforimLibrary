@@ -49,7 +49,9 @@ class SchemaEightPatchTest {
         connection(changed).use { conn ->
             conn.createStatement().use { st ->
                 st.execute("DELETE FROM fixed_page_page WHERE page='ב'")
-                st.execute("UPDATE fixed_page_page SET payload='replacement',payloadSha256='replacement-hash' WHERE page='א'")
+                // A format 2 page replaces a format 1 page: its payload becomes a Zstd frame (BLOB).
+                st.execute("UPDATE fixed_page_page SET payload=X'28B52FFD00FF1F02',payloadSha256='replacement-hash' WHERE page='א'")
+                st.execute("UPDATE fixed_page_edition SET formatVersion=2 WHERE id='rambam'")
                 st.execute("UPDATE fixed_page_page SET ordinal=1 WHERE page='א'")
                 st.execute("INSERT INTO fixed_page_page VALUES ('rambam','תשובה','מבוא',0,'introduction','intro-hash','[]')")
                 st.execute("UPDATE fixed_page_edition SET inputHash='new-input',builtInputHash=NULL")
@@ -74,6 +76,11 @@ class SchemaEightPatchTest {
                 conn.createStatement().use { st ->
                     st.executeQuery("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_fixed_page_read_order'").use {
                         assertTrue(it.next(), "Missing page-order index after $name")
+                    }
+                    if (name == "8to8") {
+                        st.executeQuery("SELECT typeof(payload) FROM fixed_page_page WHERE page='א'").use {
+                            assertTrue(it.next() && it.getString(1) == "blob", "Format 2 payload is not a BLOB after $name")
+                        }
                     }
                 }
             }

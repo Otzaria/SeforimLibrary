@@ -261,15 +261,18 @@
     "INSERT INTO line_note VALUES (2,0,5,1,'הערה <i>פנימית</i> א'),(1,1,12,0,'נספח בסוף השורה'),(1,0,3,1,'גוף \"ב\"\nשורה שנייה'),(2,1,9,1,'<b>ב</b> &amp; ג')",
     "CREATE TABLE IF NOT EXISTS line_note_divine_name (lineId INTEGER NOT NULL, noteIndex INTEGER NOT NULL, charStart INTEGER NOT NULL, span INTEGER NOT NULL, PRIMARY KEY (lineId, noteIndex, charStart), FOREIGN KEY (lineId, noteIndex) REFERENCES line_note(lineId, noteIndex) ON DELETE CASCADE) WITHOUT ROWID",
     "INSERT INTO line_note_divine_name VALUES (2,0,0,529),(1,1,6,677),(1,0,3,439),(2,0,10,579)",
-    "CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion=1), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)",
+    "CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion IN (1,2)), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)",
     "CREATE TABLE IF NOT EXISTS fixed_page_dependency (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, bookId INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE, contentHash TEXT NOT NULL, PRIMARY KEY(editionId,bookId))",
-    "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload TEXT NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))",
+    "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload BLOB NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))",
     "INSERT INTO fixed_page_edition VALUES ('rambam','רמב״ם',1,'{\"books\":[10]}','input-a','input-a')",
     "INSERT INTO fixed_page_dependency VALUES ('rambam',10,'1234')",
     "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','א',0,'payload-a','hash-a','[]')",
-    "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','ב',1,'payload-b','hash-b','[]')"
+    "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','ב',1,'payload-b','hash-b','[]')",
+    "INSERT INTO fixed_page_edition VALUES ('bavli','בבלי',2,'{\"books\":[3]}','input-b','input-b')",
+    "INSERT INTO fixed_page_dependency VALUES ('bavli',3,'5678')",
+    "INSERT INTO fixed_page_page VALUES ('bavli','ברכות','ב.',0,X'28B52FFD00FF1F02','hash-c','[{\"bookId\":3,\"title\":\"שמות\",\"firstLine\":0,\"lastLine\":0,\"contentSha256\":\"sha-c\"}]')"
   ],
-  "wholeHash": "929fac61c948b92c1d471ba406dfc7008f0726e0bc9da1bed6fc3f1a1331de28",
+  "wholeHash": "58a764fc3583b8b66c2312a5531b9f644938b7744284d5a8be91a30934370a66",
   "tableHashes": {
     "source": "feae8f08d36404f2acc5777efbde1f0a91f8296474d3dc30fb7de6652934331f",
     "author": "b91e11e69a8aa4b551cc0aca7484cbae4a270dca18dfa2c8f8ea5ea56c7811ce",
@@ -315,9 +318,9 @@
     "line_divine_name": "5ed480458a0ab23dfaaa765fc98696a9d06300c5951085ebb8666925fce92840",
     "line_note": "8c5772a1b7560b4c29abafe619d7e3ba35882aed9d1e933eb8ce1f2c0ea00284",
     "line_note_divine_name": "6e85bbf63c7ad1dbcefdc54ff74edca27957d4310bf65e2f2e486a8effb64507",
-    "fixed_page_edition": "402f4c686bd8ef66d7dca316598bc8b5025db61ffacd870bbc211579c1091e77",
-    "fixed_page_dependency": "9f599dfb92e21f754178592786a2bbf502bb8da59e0f7f3c6095807aef067ff1",
-    "fixed_page_page": "a4806f7176920bad6422e096b164a116fe1b37a2c03617d73f1a31528d2a9442",
+    "fixed_page_edition": "93abe7a98a668b25e652123995a9722b7a2c2881dbb304e83dc83a6bf704c32b",
+    "fixed_page_dependency": "7401dd0d8d3a49d9d3fb4647c9bfe0ade03d35b0f72213e7ae5768ec54674386",
+    "fixed_page_page": "21f5108ef53adf9469c8799cfcb980a944accd84f9e39b18b46724d9cbaa2415",
     "schema_meta": "be56aa249a4c2f6f047148255a7b3d6051846e1117d188f7a5fda4f201a6fb6a"
   }
 }
