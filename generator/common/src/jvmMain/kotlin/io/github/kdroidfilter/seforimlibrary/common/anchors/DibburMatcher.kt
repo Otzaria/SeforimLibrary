@@ -25,7 +25,7 @@ internal object DibburMatcher {
         val followsOpening: Boolean = false,
     )
 
-    enum class Quality { EXACT, FUZZY, PRINTED }
+    enum class Quality { EXACT, FUZZY, PRINTED, PARTIAL }
 
     data class Match(val firstWord: Int, val lastWord: Int, val visEnd: Int, val quality: Quality)
 
@@ -413,6 +413,44 @@ internal object DibburMatcher {
      */
     fun find(tokens: List<Token>, words: List<Word>, fromWord: Int = 0, minEnd: Int = 0): Match? =
         findCandidate(tokens, words, fromWord, minEnd, requireUnique = false)
+
+    data class ChapterMatches(val exact: List<Match>, val openingLength: Int, val openings: List<Match>)
+
+    /** All full endpoints, and the longest opening of at least three tokens, in one pass. An
+     * abbreviation can expand in several ways from the same start; different endpoints matter
+     * because the printed marker goes after the quotation. */
+    fun chapterMatches(tokens: List<Token>, words: List<Word>): ChapterMatches {
+        val exact = ArrayList<Match>()
+        val openings = ArrayList<Match>()
+        var longest = 0
+        for (start in words.indices) {
+            var ends = consume(tokens.first(), words, start)
+            if (ends.isEmpty()) continue
+            var length = 1
+            while (length < tokens.size) {
+                val next = if (ends.size == 1) consume(tokens[length], words, ends.single())
+                    else ends.flatMap { consume(tokens[length], words, it) }.distinct()
+                if (next.isEmpty()) break
+                length++
+                ends = next
+            }
+            if (length == tokens.size) {
+                for (end in ends) exact += Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
+            } else if (length >= 3 && length >= longest) {
+                if (length > longest) openings.clear()
+                longest = length
+                for (end in ends) openings += Match(start, end - 1, words[end - 1].visEnd, Quality.PARTIAL)
+            }
+        }
+        return ChapterMatches(exact, longest, openings)
+    }
+
+    /** Called only after a chapter scan ruled out a full exact match anywhere in the mitzvah. */
+    fun chapterTypos(tokens: List<Token>, words: List<Word>): List<Match> = buildList {
+        for (start in words.indices) {
+            for (end in typoEnds(tokens, words, start)) add(Match(start, end - 1, words[end - 1].visEnd, Quality.FUZZY))
+        }
+    }
 
     private fun findCandidate(
         tokens: List<Token>, words: List<Word>, fromWord: Int, minEnd: Int, requireUnique: Boolean,
