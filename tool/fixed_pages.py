@@ -9,9 +9,16 @@ import json
 from pathlib import Path
 import sqlite3
 import math
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))
+# Contract 2 signs every library table reachable from a declared book. Contract 3
+# signs only the book identity and line content a layout consumes; a recipe opts in.
+DEFAULT_CONTRACT = 2
+CONTRACTS = (2, 3)
+# Edition IDs name build-time artifact files, so they must be plain file names.
+FILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 def canonical(value):
@@ -200,6 +207,28 @@ def fingerprint(db, book_id, inputs=None):
     return hasher.hexdigest()
 
 
+def consumed_fingerprint(db, book_id, inputs=None):
+    """Contract 3: the book identity and each decoded line, nothing derived from them."""
+    inputs = inputs or SourceInputs(db)
+    book = db.execute("SELECT id,title FROM book WHERE id=?", (book_id,)).fetchone()
+    if book is None:
+        raise ValueError(f"Missing source book {book_id}")
+    hasher = hashlib.sha256()
+    hasher.update(b"B" + canonical(list(book)).encode() + b"\n")
+    rows = db.execute(f"SELECT l.lineIndex,l.heRef,{inputs.line_text} FROM line l {inputs.line_join} "
+                      "WHERE l.bookId=? ORDER BY l.lineIndex,l.id", (book_id,))
+    for index, reference, text in rows:
+        hasher.update(b"L" + canonical([index, reference, inputs.decode(text)]).encode() + b"\n")
+    return hasher.hexdigest()
+
+
+def recipe_contract(recipe):
+    contract = recipe.get("contract", DEFAULT_CONTRACT)
+    if type(contract) is not int or contract not in CONTRACTS:
+        raise ValueError(f"Recipe contract must be one of {list(CONTRACTS)}")
+    return contract
+
+
 def validate_recipe(spec):
     ids = spec["books"]
     if (not isinstance(ids, list) or not ids or any(type(v) is not int or v <= 0 for v in ids)
@@ -208,25 +237,29 @@ def validate_recipe(spec):
     recipe = spec["recipe"]
     if not isinstance(recipe, dict) or not all(recipe.get(k) for k in ("generator", "rules", "renderer", "fonts")):
         raise ValueError("Recipe must pin generator, rules, renderer and fonts")
+    recipe_contract(recipe)
     return canonical({"recipe": recipe, "books": ids})
 
 
 def input_state(db, spec, cache, inputs=None):
     encoded_recipe = validate_recipe(spec)
+    contract = recipe_contract(spec["recipe"])
+    book_fingerprint = consumed_fingerprint if contract == 3 else fingerprint
     inputs = inputs or SourceInputs(db)
     sources = []
     for book_id in spec["books"]:
-        if book_id not in cache:
-            cache[book_id] = fingerprint(db, book_id, inputs)
-        sources.append([book_id, cache[book_id]])
-    return digest(canonical({"contract": 2, "recipe": spec["recipe"], "inputs": sources})), encoded_recipe
+        key = (contract, book_id)
+        if key not in cache:
+            cache[key] = book_fingerprint(db, book_id, inputs)
+        sources.append([book_id, cache[key]])
+    return digest(canonical({"contract": contract, "recipe": spec["recipe"], "inputs": sources})), encoded_recipe
 
 
 def finite_number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
-def page_run_hashes(payload):
+def page_run_hashes(payload, allow_empty=False):
     if type(payload.get("v")) is not int or payload["v"] != 1:
         raise ValueError("Unsupported page format")
     for key in ("tract", "page"):
@@ -241,7 +274,7 @@ def page_run_hashes(payload):
         if not finite_number(value) or value <= 0:
             raise ValueError("Invalid page typography")
     elements = payload.get("els")
-    if not isinstance(elements, list) or not elements:
+    if not isinstance(elements, list) or not (elements or allow_empty):
         raise ValueError("Empty or malformed page")
 
     expected = {}
@@ -305,13 +338,14 @@ def verify_source(db, source, source_ids, verified_sources, inputs):
         verified_sources.add(source_key)
 
 
-def verify_page(db, record, source_ids, verified_sources=None, inputs=None):
+def verify_page(db, record, source_ids, verified_sources=None, inputs=None, empty_pages=frozenset()):
     if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
         raise ValueError("Expected an object with a page payload")
     if not isinstance(record.get("coverage"), list):
         raise ValueError("Expected an array of covered runs")
     payload = record["payload"]
-    remaining = page_run_hashes(payload)
+    # Only a page the edition declares may carry no elements.
+    remaining = page_run_hashes(payload, (payload.get("tract"), payload.get("page")) in empty_pages)
     for run in record["coverage"]:
         if not isinstance(run, dict):
             raise ValueError("Invalid coverage run")
@@ -330,6 +364,36 @@ def verify_page(db, record, source_ids, verified_sources=None, inputs=None):
     if remaining:
         raise ValueError("Incomplete source coverage")
     return canonical(payload)
+
+
+def declared_empty_pages(spec):
+    """The edition's explicit list of pages that may have no elements."""
+    declared = spec.get("emptyPages", [])
+    if not isinstance(declared, list):
+        raise ValueError("emptyPages must be an array")
+    pages = set()
+    for entry in declared:
+        if (not isinstance(entry, dict) or set(entry) != {"tract", "page"}
+                or not all(isinstance(entry[k], str) and entry[k] for k in ("tract", "page"))):
+            raise ValueError("Each emptyPages entry needs exactly a tract and a page")
+        key = (entry["tract"], entry["page"])
+        if key in pages:
+            raise ValueError("Duplicate emptyPages entry")
+        pages.add(key)
+    return frozenset(pages)
+
+
+def build_artifact_path(artifact_dir, edition_id):
+    """A build-time artifact is <artifact-dir>/<edition id>.json."""
+    if not FILE_ID.fullmatch(edition_id):
+        raise ValueError(f"Edition id {edition_id!r} cannot name a build-time artifact")
+    root = artifact_dir.resolve()
+    path = (root / f"{edition_id}.json").resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("Build-time artifact leaves the artifact directory")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"Build-time artifact for {edition_id!r} is not a file")
+    return path if path.exists() else None
 
 
 def registry_editions(registry):
@@ -375,7 +439,7 @@ def read_artifact(path, previous_digest):
     return artifact, hashlib.sha256(content).hexdigest()
 
 
-def import_pages(db, edition_id, pages, current_hashes, inputs):
+def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=frozenset()):
     if not isinstance(pages, list) or not pages:
         raise ValueError("Empty or malformed edition artifact")
     if not all(current_hashes.values()):
@@ -385,12 +449,15 @@ def import_pages(db, edition_id, pages, current_hashes, inputs):
     seen = set()
     orders = {}
     verified_sources = set()
+    empty_seen = set()
     for record in pages:
-        payload = verify_page(db, record, current_hashes, verified_sources, inputs)
+        payload = verify_page(db, record, current_hashes, verified_sources, inputs, empty_pages)
         key = (record["payload"]["tract"], record["payload"]["page"])
         if key in seen:
             raise sqlite3.IntegrityError(f"Duplicate page {key!r} in edition {edition_id!r}")
         seen.add(key)
+        if not record["payload"]["els"]:
+            empty_seen.add(key)
         ordinal = orders.get(key[0], 0)
         orders[key[0]] = ordinal + 1
         db.execute("""
@@ -401,6 +468,9 @@ def import_pages(db, edition_id, pages, current_hashes, inputs):
             WHERE ordinal IS NOT excluded.ordinal OR payloadSha256 IS NOT excluded.payloadSha256
                OR coverageJson IS NOT excluded.coverageJson OR payload IS NOT excluded.payload
         """, (edition_id, *key, ordinal, payload, digest(payload), canonical(record["coverage"])))
+    if empty_seen != empty_pages:
+        # A stale declaration would silently permit a later empty page.
+        raise ValueError(f"Declared empty pages of edition {edition_id!r} are absent or not empty")
     db.executemany("DELETE FROM fixed_page_page WHERE editionId=? AND volume=? AND page=?",
                    ((edition_id, *key) for key in old_pages - seen))
     old_books = {row[0] for row in db.execute(
@@ -414,12 +484,16 @@ def import_pages(db, edition_id, pages, current_hashes, inputs):
     """, ((edition_id, book, str(value)) for book, value in current_hashes.items()))
 
 
-def sync_edition(db, spec, base, previous_books, cache, inputs):
+def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None):
     edition_id = spec["id"]
     title = spec.get("title")
     if not isinstance(title, str) or not title:
         raise ValueError(f"Missing title for edition {edition_id}")
     recipe = json.loads(validate_recipe(spec))
+    empty_pages = declared_empty_pages(spec)
+    empty_receipt = sorted([tract, page] for tract, page in empty_pages)
+    # An artifact produced during this build must match it; a registry artifact may be stale.
+    built_artifact = build_artifact_path(artifact_dir, edition_id) if artifact_dir is not None else None
     previous = db.execute("SELECT builtInputHash,recipeJson FROM fixed_page_edition WHERE id=?",
                           (edition_id,)).fetchone()
     built, old_recipe = (previous[0], json.loads(previous[1])) if previous else (None, {})
@@ -435,6 +509,8 @@ def sync_edition(db, spec, base, previous_books, cache, inputs):
         known = set(previous_books) | set(old_recipe.get("books", []))
         if not set(missing).issubset(known):
             raise ValueError(f"Missing source book(s) for edition {edition_id}: {sorted(set(missing) - known)}")
+        if built_artifact is not None:
+            raise ValueError(f"Build-time artifact for edition {edition_id} with missing source books")
         state = digest(canonical({"missing": missing, "recipe": recipe}))
         store_edition(db, edition_id, title, recipe, state, None)
         return {"editionId": edition_id, "inputHash": state, "needsBuild": True, "missingBooks": missing}
@@ -455,31 +531,39 @@ def sync_edition(db, spec, base, previous_books, cache, inputs):
         receipt = None
         built = None
     artifact = None
-    if spec.get("artifact"):
+    path = built_artifact
+    if path is None and spec.get("artifact"):
         path = (base / spec["artifact"]).resolve()
         if not path.is_relative_to(base.resolve()):
             raise ValueError("Artifact leaves registry directory")
-        can_reuse = ready and isinstance(receipt, dict)
+    if path is not None:
+        # A changed empty-page declaration requires the pages to be verified again.
+        can_reuse = (ready and isinstance(receipt, dict)
+                     and receipt.get("emptyPages", []) == empty_receipt)
         artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None)
         if artifact is not None:
             if artifact.get("editionId") != edition_id:
                 raise ValueError("Mismatched edition artifact")
             if artifact.get("inputHash") != state:
+                if path == built_artifact:
+                    raise ValueError(f"Build-time artifact for edition {edition_id} does not match its input state")
                 artifact = None
             elif not isinstance(artifact.get("pages"), list) or not artifact["pages"]:
                 raise ValueError("Empty or malformed edition artifact")
             else:
                 receipt = {"sha256": artifact_hash, "pageCount": len(artifact["pages"])}
+                if empty_receipt:
+                    receipt["emptyPages"] = empty_receipt
     if receipt:
         recipe["reviewedArtifact"] = receipt
     store_edition(db, edition_id, title, recipe, state, state if artifact is not None else built)
     if artifact is not None:
-        import_pages(db, edition_id, artifact["pages"], current_hashes, inputs)
+        import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages)
         ready = True
     return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
 
 
-def sync_locked(db, registry, base, previous_registry):
+def sync_locked(db, registry, base, previous_registry, artifact_dir=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone():
         raise ValueError("Missing library schema_meta table")
     stamp = db.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()
@@ -499,25 +583,29 @@ def sync_locked(db, registry, base, previous_registry):
     cache, report = {}, []
     inputs = SourceInputs(db) if specs else None
     for edition_id, spec in specs.items():
-        report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs))
+        report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs,
+                                   artifact_dir))
     old_ids = {row[0] for row in db.execute("SELECT id FROM fixed_page_edition")}
     db.executemany("DELETE FROM fixed_page_edition WHERE id=?", ((x,) for x in old_ids - specs.keys()))
     return report
 
 
-def sync(db, registry, base, previous_registry=None):
+def sync(db, registry, base, previous_registry=None, artifact_dir=None):
     """Read the source snapshot, validate the asset and publish it in a single transaction."""
+    if artifact_dir is not None and not Path(artifact_dir).is_dir():
+        raise ValueError(f"Artifact directory {artifact_dir} does not exist")
+    artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
     db.execute("PRAGMA foreign_keys=ON")
     if not db.execute("PRAGMA foreign_keys").fetchone()[0]:
         raise ValueError("Fixed-page import requires foreign keys")
     if not db.in_transaction:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            return sync_locked(db, registry, base, previous_registry)
+            return sync_locked(db, registry, base, previous_registry, artifact_dir)
     # Embedded callers own their outer transaction. A later failure must undo only this import.
     db.execute("SAVEPOINT import_fixed_pages")
     try:
-        report = sync_locked(db, registry, base, previous_registry)
+        report = sync_locked(db, registry, base, previous_registry, artifact_dir)
     except BaseException:
         db.execute("ROLLBACK TO import_fixed_pages")
         raise
@@ -532,11 +620,13 @@ def main():
     parser.add_argument("--registry", type=Path, default=ROOT / "fixed-pages/editions.json")
     parser.add_argument("--previous-registry", type=Path,
                         help="Registry from the previous published release, to identify retired source books")
+    parser.add_argument("--artifact-dir", type=Path,
+                        help="Directory of artifacts produced during this build, named <edition id>.json")
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
-        report = sync(db, args.registry, args.registry.parent, args.previous_registry)
+        report = sync(db, args.registry, args.registry.parent, args.previous_registry, args.artifact_dir)
     finally:
         db.close()
     args.report.parent.mkdir(parents=True, exist_ok=True)
