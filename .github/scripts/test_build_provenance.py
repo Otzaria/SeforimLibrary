@@ -157,6 +157,29 @@ class BuildProvenanceContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     contract.load(self.write(tmp, claimed))
 
+    def test_v7_records_a_pinned_fixed_page_artifact_repo_only_when_used(self):
+        acronymizer = {"tag": "20261203", "asset": "acronymizer.db", "sha256": "c" * 64}
+        editions = {"repo": "Otzaria/fixed-page-editions", "tag": "editions-1", "commit": "e" * 40}
+        with tempfile.TemporaryDirectory() as tmp:
+            value = self.value()
+            value.update(schema_version=7, acronymizer=acronymizer, allocator_seed=None)
+            value["fixed_page_editions"] = dict(editions)
+            contract.validate(contract.load(self.write(tmp, value)))
+            value["private_books"] = {"repo": "Otzaria/private-books", "tag": "pb-1", "asset_sha256": "c" * 64}
+            contract.validate(contract.load(self.write(tmp, value)))
+            del value["private_books"]
+            for bad in (None, dict(editions, commit="E" * 40), dict(editions, commit="e" * 39),
+                        dict(editions, repo="no-owner"), dict(editions, tag="bad tag"), dict(editions, extra=1),
+                        {"repo": editions["repo"], "tag": editions["tag"]}):
+                with self.assertRaises(ValueError, msg=bad):
+                    contract.validate(contract.load(self.write(tmp, dict(value, fixed_page_editions=bad))))
+            for older in (5, 6):
+                claimed = dict(value, schema_version=older)
+                if older == 6:
+                    claimed["private_books"] = {"repo": "Otzaria/p", "tag": "t", "asset_sha256": "c" * 64}
+                with self.assertRaises(ValueError):
+                    contract.load(self.write(tmp, claimed))
+
     def test_published_v2_contract_remains_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             contract.validate(contract.load(self.write(tmp, self.downgrade(2))))

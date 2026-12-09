@@ -115,6 +115,26 @@ on:
         type: string
         required: false
         default: ''
+      fixed_page_editions_repo:
+        description: 'Optional public fixed-page artifact repo (owner/name); empty = registry artifacts only'
+        type: string
+        required: false
+        default: ''
+      fixed_page_editions_tag:
+        description: 'Immutable tag in fixed_page_editions_repo'
+        type: string
+        required: false
+        default: ''
+      fixed_page_editions_sha:
+        description: 'Full commit SHA fixed_page_editions_tag must resolve to'
+        type: string
+        required: false
+        default: ''
+      fixed_page_allow_regression:
+        description: 'Comma-separated fixed-page edition IDs that may stop being ready in this release'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -248,10 +268,26 @@ jobs:
           PRIVATE_REPO: ${{ inputs.private_repo }}
           PRIVATE_TAG: ${{ inputs.private_tag }}
           PRIVATE_ASSET_SHA: ${{ inputs.private_asset_sha256 }}
+          EDITIONS_REPO: ${{ inputs.fixed_page_editions_repo }}
+          EDITIONS_TAG: ${{ inputs.fixed_page_editions_tag }}
+          EDITIONS_SHA: ${{ inputs.fixed_page_editions_sha }}
+          ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          # Fixed-page artifact repo: all three inputs or none. Nothing is fetched by default.
+          if [[ -n "$EDITIONS_REPO$EDITIONS_TAG$EDITIONS_SHA" ]]; then
+            if [[ -z "$EDITIONS_REPO" || -z "$EDITIONS_TAG" || -z "$EDITIONS_SHA" ]]; then
+              echo "::error::fixed_page_editions_repo, fixed_page_editions_tag and fixed_page_editions_sha must be given together (or all left empty)"
+              exit 1
+            fi
+            [[ "$EDITIONS_REPO" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]] || { echo "::error::invalid fixed_page_editions_repo"; exit 1; }
+            [[ "$EDITIONS_TAG" =~ ^[A-Za-z0-9._-]{1,150}$ ]] || { echo "::error::invalid fixed_page_editions_tag"; exit 1; }
+            [[ "$EDITIONS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::invalid fixed_page_editions_sha"; exit 1; }
+          fi
+          [[ -z "$ALLOW_REGRESSION" || "$ALLOW_REGRESSION" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] || {
+            echo "::error::fixed_page_allow_regression must be comma-separated edition IDs"; exit 1; }
           # Private books: all three inputs or none.
           if [[ -n "$PRIVATE_REPO$PRIVATE_TAG$PRIVATE_ASSET_SHA" ]]; then
             if [[ -z "$PRIVATE_REPO" || -z "$PRIVATE_TAG" || -z "$PRIVATE_ASSET_SHA" ]]; then
@@ -321,6 +357,9 @@ jobs:
           PRIVATE_REPO: ${{ inputs.private_repo }}
           PRIVATE_TAG: ${{ inputs.private_tag }}
           PRIVATE_ASSET_SHA: ${{ inputs.private_asset_sha256 }}
+          EDITIONS_REPO: ${{ inputs.fixed_page_editions_repo }}
+          EDITIONS_TAG: ${{ inputs.fixed_page_editions_tag }}
+          EDITIONS_SHA: ${{ inputs.fixed_page_editions_sha }}
         run: |
           set -euo pipefail
           # A build reuses only a release with the same private input (or none).
@@ -328,6 +367,12 @@ jobs:
           if [ -n "$PRIVATE_REPO" ]; then
             PRIVATE_BOOKS=$(jq -cn --arg r "$PRIVATE_REPO" --arg t "$PRIVATE_TAG" --arg s "$PRIVATE_ASSET_SHA" \
               '{repo:$r, tag:$t, asset_sha256:$s}')
+          fi
+          # ...and the same pinned fixed-page artifact repo (or none).
+          FIXED_PAGE_EDITIONS=null
+          if [ -n "$EDITIONS_REPO" ]; then
+            FIXED_PAGE_EDITIONS=$(jq -cn --arg r "$EDITIONS_REPO" --arg t "$EDITIONS_TAG" --arg c "$EDITIONS_SHA" \
+              '{repo:$r, tag:$t, commit:$c}')
           fi
           ACRONYMIZER=$(jq -cn --arg t "$ACRONYMIZER_TAG" --arg a "$ACRONYMIZER_ASSET" --arg s "$ACRONYMIZER_SHA256" \
             '{tag:$t, asset:$a, sha256:$s}')
@@ -372,7 +417,8 @@ jobs:
               --arg fd "$FORDB_ARCHIVE_SHA" --arg ft "$FORDB_TAG" \
               --arg phase2 "$PHASE2_IMPLEMENTATION_COMMIT" \
               --argjson private "$PRIVATE_BOOKS" --argjson acronymizer "$ACRONYMIZER" \
-              '(.private_books // null)==$private and .acronymizer==$acronymizer and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
+              --argjson editions "$FIXED_PAGE_EDITIONS" \
+              '(.private_books // null)==$private and (.fixed_page_editions // null)==$editions and .acronymizer==$acronymizer and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
                .sefaria_archive_sha256==$sa and .otzaria_tag==$ot and .otzaria_asset_sha256==$oa and
                .expected_links_commit==$ec and .otzaria_target_commit==$tc and
                .fordb_archive_sha256==$fd and .fordb_tag==$ft and
@@ -635,6 +681,7 @@ jobs:
             scripts/qa/check1_dependence_count.py
             scripts/qa/check2_book_base_text.py
             scripts/qa/check6_metadata_rowbyrow.py
+            tool/fixed_page_gate.py
           persist-credentials: false
 
       # PATH also applies read retries to downloads inside helper scripts.
@@ -2165,11 +2212,50 @@ jobs:
             --repo "$GITHUB_REPOSITORY" --anchors "$RUNNER_TEMP/patch-fan-anchors.tsv" \
             --prefetch-dir prefetch --work-dir "$RUNNER_TEMP"
 
+      # Optional, pinned: only a dispatch that names the repo fetches it, and the
+      # tag must resolve to exactly the dispatched commit. Its top level holds
+      # <edition id>.json artifacts produced for this build's input state.
+      - name: Fetch pinned fixed-page artifacts
+        id: fixed_page_editions
+        if: inputs.fixed_page_editions_repo != '' && steps.resume.outputs.resume != 'true'
+        env:
+          EDITIONS_REPO: ${{ inputs.fixed_page_editions_repo }}
+          EDITIONS_TAG: ${{ inputs.fixed_page_editions_tag }}
+          EDITIONS_SHA: ${{ inputs.fixed_page_editions_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EDITIONS_REPO" =~ ^[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}$ ]]
+          [[ "$EDITIONS_TAG" =~ ^[A-Za-z0-9._-]{1,150}$ ]]
+          [[ "$EDITIONS_SHA" =~ ^[0-9a-f]{40}$ ]]
+          DIR="$RUNNER_TEMP/fixed-page-editions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          rm -rf "$DIR"
+          git init -q "$DIR"
+          git -C "$DIR" fetch -q --depth 1 --no-tags "https://github.com/$EDITIONS_REPO.git" "refs/tags/$EDITIONS_TAG"
+          FETCHED=$(git -C "$DIR" rev-parse --verify 'FETCH_HEAD^{commit}')
+          [ "$FETCHED" = "$EDITIONS_SHA" ] || {
+            echo "::error::$EDITIONS_REPO tag $EDITIONS_TAG resolves to $FETCHED, not the dispatched $EDITIONS_SHA"; exit 1; }
+          git -C "$DIR" -c advice.detachedHead=false checkout -q --detach "$FETCHED"
+          rm -rf "$DIR/.git"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "fixed-page artifacts: $EDITIONS_REPO@$EDITIONS_TAG ($FETCHED)"
+
       - name: Validate fixed-page editions and report required rebuilds
         if: steps.resume.outputs.resume != 'true'
         env:
           PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}
+          FIXED_PAGE_ARTIFACT_DIR: ${{ steps.fixed_page_editions.outputs.dir }}
         run: bash .pipeline-control/.github/scripts/sync_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
+
+      # An edition the previous release served as ready must stay ready, unless
+      # this dispatch names it in fixed_page_allow_regression. The previous
+      # database is the verified anchor prefetch when complete, else a verified download.
+      - name: Gate fixed-page readiness against the previous release
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}
+          FIXED_PAGE_ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}
+          PREFETCH_DIR: prefetch
+        run: bash .pipeline-control/.github/scripts/gate_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
 
       # ─── Compact the finished DB ───────────────────────────────────────────
       # splitLineContent (schema 6) leaves the pages it freed on the freelist
@@ -2564,6 +2650,9 @@ jobs:
           PRIVATE_REPO: ${{ inputs.private_repo }}
           PRIVATE_TAG: ${{ inputs.private_tag }}
           PRIVATE_ASSET_SHA: ${{ inputs.private_asset_sha256 }}
+          EDITIONS_REPO: ${{ inputs.fixed_page_editions_repo }}
+          EDITIONS_TAG: ${{ inputs.fixed_page_editions_tag }}
+          EDITIONS_SHA: ${{ inputs.fixed_page_editions_sha }}
         run: |
           set -euo pipefail
           STAGE=release-staging
@@ -2688,6 +2777,13 @@ jobs:
                   "repo": os.environ["PRIVATE_REPO"],
                   "tag": os.environ["PRIVATE_TAG"],
                   "asset_sha256": os.environ["PRIVATE_ASSET_SHA"],
+              }
+          # Only a build with a pinned fixed-page artifact repo records it.
+          if os.environ.get("EDITIONS_REPO"):
+              value["fixed_page_editions"] = {
+                  "repo": os.environ["EDITIONS_REPO"],
+                  "tag": os.environ["EDITIONS_TAG"],
+                  "commit": os.environ["EDITIONS_SHA"],
               }
           (stage / "build_provenance.json").write_text(
               json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
@@ -2977,7 +3073,8 @@ jobs:
           # Ours first, unconditionally, with sizes so the log shows the reclaim.
           for leftover in \
             "$RUNNER_TEMP/lines-snapshot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.db" \
-            "$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; do
+            "$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            "$RUNNER_TEMP/fixed-page-editions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; do
             [ -e "$leftover" ] || continue
             echo "removing $(du -sh "$leftover" 2>/dev/null | cut -f1) $leftover"
             rm -rf "$leftover" || true
