@@ -26,9 +26,12 @@ from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tool"))
+from fixed_page_gate import READY_EDITION
+
 TZ = ZoneInfo("Asia/Jerusalem")
 TAG_RE = re.compile(r"^v([1-9][0-9]*)-[0-9]{14}$")
-CATALOG_SCHEMA = 2
+CATALOG_SCHEMA = 3
 FORUM_URL = "https://otzaria.org/forum"
 FORUM_TOPIC_ID = 20
 # maximumPostLength from https://otzaria.org/forum/api/config (read 2026-09-29).
@@ -45,6 +48,11 @@ SECTIONS = (
     ("removed", "נמחקו הספרים הבאים:"),
     ("moved", "שונה מיקום/שם של הספרים הבאים:"),
     ("changed", "השתנו הספרים הבאים:"),
+)
+FIXED_PAGE_SECTIONS = (
+    ("fixed_page_added", "צורת הדף — נוספו המהדורות הבאות:"),
+    ("fixed_page_changed", "צורת הדף — השתנו המהדורות הבאות:"),
+    ("fixed_page_removed", "צורת הדף — הוסרו המהדורות הבאות:"),
 )
 ALSO_CHANGED = " (השתנה גם תוכנו)"
 ALSO_MOVED = " (שונה גם מיקומו/שמו)"
@@ -138,6 +146,39 @@ def line_text_decoder(conn):
     return lambda value: decompressor.decompress(value).decode("utf-8") if isinstance(value, bytes) else value
 
 
+def fixed_page_editions(conn):
+    """Catalog available layouts, without reading page or font BLOBs into memory.
+
+    Pre-schema-8 databases have no editions. Stale or empty editions are not
+    available to readers, so losing/recovering availability is removal/addition.
+    """
+    tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "fixed_page_edition" not in tables:
+        return []
+    editions = []
+    for edition_id, title, version, recipe in conn.execute(
+            "SELECT e.id,e.title,e.formatVersion,e.recipeJson FROM fixed_page_edition e"
+            f" WHERE {READY_EDITION} AND EXISTS"
+            " (SELECT 1 FROM fixed_page_page WHERE editionId = e.id) ORDER BY e.id"):
+        digest = hashlib.sha256()
+
+        def update(value):
+            digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8") + b"\n")
+
+        update([title, version, json.loads(recipe)])
+        for row in conn.execute(
+                "SELECT volume,page,ordinal,payloadSha256,coverageJson FROM fixed_page_page"
+                " WHERE editionId=? ORDER BY volume,page", (edition_id,)):
+            update([*row[:4], json.loads(row[4])])
+        if "fixed_page_font" in tables:
+            for row in conn.execute(
+                    "SELECT name,sha256,boldName FROM fixed_page_font WHERE editionId=? ORDER BY name", (edition_id,)):
+                update(row)
+        editions.append({"id": edition_id, "title": title, "hash": digest.hexdigest()})
+    return editions
+
+
 def build_catalog(db_path):
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
@@ -182,7 +223,8 @@ def build_catalog(db_path):
             books[book_id]["lines"] += 1
         if current is not None:
             flush()
-        return {"schema": CATALOG_SCHEMA, "books": sorted(books.values(), key=lambda b: b["id"])}
+        return {"schema": CATALOG_SCHEMA, "books": sorted(books.values(), key=lambda b: b["id"]),
+                "fixed_pages": fixed_page_editions(conn)}
     finally:
         conn.close()
 
@@ -241,12 +283,21 @@ def diff_catalogs(old, new):
     def sort(entries):
         return sorted(entries, key=lambda e: e["name"])
 
-    return {
+    changes = {
         "added": sort(entry(b) for b in added if id(b) not in paired),
         "removed": sort(entry(b) for b in removed if id(b) not in paired),
         "moved": sort(moved),
         "changed": sort(changed),
     }
+    before = {e["id"]: e for e in old.get("fixed_pages", [])}
+    after = {e["id"]: e for e in new.get("fixed_pages", [])}
+    for key, ids, catalog in (
+            ("fixed_page_added", after.keys() - before.keys(), after),
+            ("fixed_page_changed", {i for i in before.keys() & after.keys()
+                                    if before[i] != after[i]}, after),
+            ("fixed_page_removed", before.keys() - after.keys(), before)):
+        changes[key] = sort({"name": catalog[i]["title"], "title": catalog[i]["title"]} for i in sorted(ids))
+    return changes
 
 
 def describe(key, item, spoken=False):
@@ -264,7 +315,7 @@ def describe(key, item, spoken=False):
 
 def forum_lines(changes):
     return {key: [f"* {describe(key, item)}" for item in changes[key]]
-            for key, _ in SECTIONS if changes[key]}
+            for key, _ in SECTIONS + FIXED_PAGE_SECTIONS if changes.get(key)}
 
 
 def post_length(text):
@@ -277,7 +328,7 @@ def build_forum_posts(changes, version, date_text, limit=FORUM_MAX_POST_LENGTH):
     heading = f"# גרסת ספרייה {version}"
     posts, current = [], f"{heading}\n\n**עדכון {date_text}**\n"
     for key, lines in forum_lines(changes).items():
-        title = dict(SECTIONS)[key]
+        title = dict(SECTIONS + FIXED_PAGE_SECTIONS)[key]
         block = f"\n## {title}\n"
         for line in lines:
             addition = block + line + "\n"
@@ -302,7 +353,7 @@ def build_release_notes(changes, version, date_text):
 def build_yemot_content(changes):
     """Heading -> the book names read out, one per line; same sections and items as the forum."""
     return {title: "\n".join(describe(key, item, spoken=True) for item in changes[key])
-            for key, title in SECTIONS if changes[key]}
+            for key, title in SECTIONS + FIXED_PAGE_SECTIONS if changes.get(key)}
 
 
 def heb_date(day):
@@ -443,7 +494,7 @@ def render(args):
             print(text)
         print("------------------------")
     else:
-        print("⏭️  No book changed since the previous published release — nothing to announce.")
+        print("⏭️  No book or fixed-page edition changed since the previous published release — nothing to announce.")
     (out / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     github_output = os.getenv("GITHUB_OUTPUT")
     if github_output:
