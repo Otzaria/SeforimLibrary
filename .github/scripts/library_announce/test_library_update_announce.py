@@ -81,6 +81,94 @@ def names(entries):
     return [e["name"] for e in entries]
 
 
+class FixedPageCatalogTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "seforim.db"
+        make_db(self.path, [(1, 2, 1, "בראשית")], [(1, 0, "א")])
+        self.legacy = lua.build_catalog(self.path)
+        self.conn = sqlite3.connect(self.path)
+        self.addCleanup(self.conn.close)
+        for table in json.loads((ROOT / "fixed-page-schema.json").read_text())["tables"]:
+            self.conn.execute(table["ddl"])
+        self.conn.execute("ALTER TABLE book ADD COLUMN contentHash INTEGER DEFAULT 123")
+        self.conn.execute("INSERT INTO fixed_page_edition VALUES ('genesis','בראשית — צורת הדף',2,'{\"books\":[1]}','h','h')")
+        self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('genesis',1,'123')")
+        self.conn.execute("INSERT INTO fixed_page_page VALUES ('genesis','א','א',0,?,?,'[]')",
+                          (b'page', hashlib.sha256(b'page').hexdigest()))
+        self.conn.execute("INSERT INTO fixed_page_font VALUES ('genesis','font.ttf',?,NULL,?)",
+                          (hashlib.sha256(b'font').hexdigest(), b'font'))
+        self.conn.commit()
+
+    def test_pre_schema8_to_schema8_and_removal(self):
+        current = lua.build_catalog(self.path)
+        self.assertEqual([], self.legacy["fixed_pages"])
+        added = lua.diff_catalogs(self.legacy, current)
+        self.assertEqual(["בראשית — צורת הדף"], names(added["fixed_page_added"]))
+        self.assertEqual([], added["changed"])
+        self.assertEqual(names(added["fixed_page_added"]),
+                         names(lua.diff_catalogs(current, self.legacy)["fixed_page_removed"]))
+        self.assertFalse(any(lua.diff_catalogs(current, current).values()))
+
+    def test_layout_font_and_metadata_changes_with_unchanged_book_text(self):
+        before = lua.build_catalog(self.path)
+        for statement in (
+                "UPDATE fixed_page_page SET payloadSha256='new'",
+                "UPDATE fixed_page_page SET ordinal=1",
+                "UPDATE fixed_page_page SET page='ב'",
+                "UPDATE fixed_page_page SET coverageJson='[1]'",
+                "DELETE FROM fixed_page_font",
+                "UPDATE fixed_page_font SET sha256='" + "a" * 64 + "'",
+                "UPDATE fixed_page_font SET boldName='bold.ttf'",
+                "UPDATE fixed_page_edition SET recipeJson='{\"books\":[1],\"renderer\":\"v2\"}'",
+                "UPDATE fixed_page_edition SET title='שם חדש'",
+                "UPDATE fixed_page_edition SET formatVersion=1"):
+            with self.subTest(statement=statement):
+                self.conn.execute("SAVEPOINT change")
+                self.conn.execute(statement)
+                after = {**before, "fixed_pages": lua.fixed_page_editions(self.conn)}
+                changes = lua.diff_catalogs(before, after)
+                self.assertEqual(1, len(changes["fixed_page_changed"]))
+                self.assertEqual([], changes["changed"])
+                self.conn.execute("ROLLBACK TO change")
+                self.conn.execute("RELEASE change")
+
+    def test_stale_and_empty_editions_are_removed_until_available(self):
+        before = lua.build_catalog(self.path)
+        for statement in ("UPDATE fixed_page_edition SET inputHash='stale'",
+                          "UPDATE fixed_page_edition SET builtInputHash=NULL",
+                          "DELETE FROM fixed_page_page",
+                          "UPDATE book SET contentHash=456",
+                          "UPDATE book SET contentHash=0",
+                          "DELETE FROM fixed_page_dependency",
+                          "UPDATE fixed_page_edition SET recipeJson='{\"books\":[1,2]}'"):
+            with self.subTest(statement=statement):
+                self.conn.execute("SAVEPOINT change")
+                self.conn.execute(statement)
+                after = {**before, "fixed_pages": lua.fixed_page_editions(self.conn)}
+                self.assertEqual([], after["fixed_pages"])
+                self.assertEqual(1, len(lua.diff_catalogs(before, after)["fixed_page_removed"]))
+                self.assertEqual(1, len(lua.diff_catalogs(after, before)["fixed_page_added"]))
+                self.conn.execute("ROLLBACK TO change")
+                self.conn.execute("RELEASE change")
+
+    def test_recipe_serialization_and_rebuild_with_identical_pages_do_not_announce(self):
+        before = lua.build_catalog(self.path)
+        self.conn.execute("UPDATE fixed_page_edition SET recipeJson=' { \"books\" : [1] } ',inputHash='new',builtInputHash='new'")
+        self.conn.commit()
+        self.assertEqual(before, lua.build_catalog(self.path))
+
+    def test_optional_font_table_and_deterministic_page_order(self):
+        self.conn.execute("DROP TABLE fixed_page_font")
+        self.conn.execute("INSERT INTO fixed_page_page VALUES ('genesis','א','ב',1,?,'second','[]')", (b'p',))
+        self.conn.commit()
+        before = lua.build_catalog(self.path)
+        self.conn.execute("UPDATE fixed_page_page SET rowid=-rowid")
+        self.conn.commit()
+        self.assertEqual(before, lua.build_catalog(self.path))
+
+
 class PreviousTagTest(unittest.TestCase):
     def test_picks_the_newest_older_tag_and_ignores_others(self):
         tags = ["v27-20260906092829", "v28-20260910220310", "v30-20261001000000",
@@ -614,6 +702,30 @@ class RenderAndSendTest(unittest.TestCase):
     def test_unknown_channel_is_refused(self):
         with self.assertRaises(SystemExit):
             self.render(self.old, self.new, ["--channels", "forum,chat"])
+
+    def test_fixed_page_only_release_is_announced_in_forum_and_app_notes(self):
+        old = {**self.old, "fixed_pages": [
+            {"id": "changed", "title": "משנה ברורה", "hash": "old"},
+            {"id": "removed", "title": "מהדורה שהוסרה", "hash": "old"}]}
+        new = {**self.old, "fixed_pages": [
+            {"id": "changed", "title": "משנה ברורה", "hash": "new"},
+            {"id": "added", "title": "מהדורה חדשה", "hash": "new"}]}
+        self.render(old, new)
+        notes = (self.dir / "out" / lua.RELEASE_NOTES_ASSET).read_text(encoding="utf-8")
+        posts = json.loads((self.dir / "out" / "forum_posts.json").read_text(encoding="utf-8"))
+        self.assertEqual([notes], posts)
+        for word, title in (("נוספו", "מהדורה חדשה"), ("השתנו", "משנה ברורה"), ("הוסרו", "מהדורה שהוסרה")):
+            self.assertIn(f"## צורת הדף — {word} המהדורות הבאות:\n* {title}", notes)
+        self.assertIn("has_changes=true\n", (self.dir / "gh_out").read_text(encoding="utf-8"))
+        summary = json.loads((self.dir / "out" / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(1, summary["counts"]["fixed_page_changed"])
+        spoken = json.loads((self.dir / "out" / "yemot.json").read_text(encoding="utf-8"))
+        self.assertEqual(3, len(spoken["content"]))
+        changes = lua.diff_catalogs(old, new)
+        split = lua.build_forum_posts(changes, 30, "x", limit=150)
+        self.assertTrue(all(lua.post_length(post) <= 150 for post in split))
+        for title in ("מהדורה חדשה", "משנה ברורה", "מהדורה שהוסרה"):
+            self.assertEqual(1, "\n".join(split).count(f"* {title}"))
 
     def send(self, channel, env, progress=None):
         argv = ["send", "--channel", channel, "--dir", str(self.dir / "out")]
