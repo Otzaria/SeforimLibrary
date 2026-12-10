@@ -853,15 +853,26 @@ internal enum class HavroutaSection { MISHNAH, GEMARA }
 private val hebrewWordPattern = Regex("[\u05D0-\u05EA]+")
 private val pointsPattern = Regex("[\u0591-\u05C7]")
 
-/** Hebrew words of [html], points dropped, with one prefix letter (two for ה/ד after it) off. */
+/**
+ * Hebrew words of [html] (points dropped), each cut to one form: up to two leading prefix
+ * letters off while four or more letters remain. The cut is the same with or without a
+ * prefix in front, so "מעשר" and "ומעשר" are both "עשר" (חברותא על שבת 12134 was moved off
+ * its line because the first cut took the מ off only when nothing preceded it).
+ *
+ * One-letter fragments (a bold "ו") stay in: they are never on a line, but leaving them out
+ * raised many links above [WEAK_COVERAGE] and kept about 25 verified moves from happening.
+ */
 internal fun coverageWords(html: String): List<String> =
     hebrewWordPattern.findAll(html.replace(anyTagPattern, " ").replace(pointsPattern, ""))
-        .map { coverageStem(it.value) }.toList()
+        .map { it.value.replace("יי", "י").replace("וו", "ו") }
+        .map(::coverageStem)
+        .toList()
+
+private const val PREFIX_LETTERS = "והדשבלכמ"
 
 private fun coverageStem(word: String): String {
-    var w = word.replace("יי", "י").replace("וו", "ו")
-    if (w.length > 3 && w[0] in "והדשבלכמ") w = w.substring(1)
-    if (w.length > 3 && w[0] in "הד") w = w.substring(1)
+    var w = word
+    repeat(2) { if (w.length > 3 && w[0] in PREFIX_LETTERS) w = w.substring(1) }
     return w
 }
 

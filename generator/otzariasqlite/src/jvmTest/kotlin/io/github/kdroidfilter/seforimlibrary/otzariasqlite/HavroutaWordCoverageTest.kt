@@ -57,6 +57,27 @@ class HavroutaWordCoverageTest {
     }
 
     @Test
+    fun `a prefixed and an unprefixed form are the same word (שבת 12134)`() {
+        // Real v42 lines: שבת 3021-3023 and חברותא על שבת 12133-12135. "ומעשר" on the line and
+        // "מעשר" in the quote must meet, and the bold "ו" is no word.
+        val g = listOf(
+            "<h2>דף קכו:</h2>",
+            "מַתְנִי׳ <big><strong>מְפַנִּין</strong></big> אֲפִילּוּ אַרְבַּע וְחָמֵשׁ קוּפּוֹת שֶׁל תֶּבֶן וְשֶׁל תְּבוּאָה מִפְּנֵי הָאוֹרְחִים, וּמִפְּנֵי בִּטּוּל בֵּית הַמִּדְרָשׁ. אֲבָל לֹא אֶת הָאוֹצָר.",
+            "מְפַנִּין תְּרוּמָה טְהוֹרָה, וּדְמַאי, וּמַעֲשֵׂר רִאשׁוֹן שֶׁנִּיטְלָהּ תְּרוּמָתוֹ, וּמַעֲשֵׂר שֵׁנִי וְהֶקְדֵּשׁ שֶׁנִּפְדּוּ, וְהַתּוֹרְמוֹס הַיָּבֵשׁ מִפְּנֵי שֶׁהוּא מַאֲכָל לְעִזִּים.",
+            "אֲבָל לֹא אֶת הַטֶּבֶל, וְלֹא אֶת מַעֲשֵׂר [רִאשׁוֹן] שֶׁלֹּא נִטְּלָה תְּרוּמָתוֹ, וְלֹא אֶת מַעֲשֵׂר שֵׁנִי וְהֶקְדֵּשׁ שֶׁלֹּא נִפְדּוּ, וְלֹא אֶת הַלּוּף, וְלָא אֶת הַחַרְדָּל.",
+        ).mapIndexed { i, c -> Line(id = 100L + i, bookId = 1, lineIndex = i, content = c) }
+        fun r(i: Int, c: String) = QuoteRow(Line(id = 1000L + i, bookId = 2, lineIndex = i, content = c), "קכו:",
+            extractBoldText(c), 2, HavroutaSection.MISHNAH)
+        val rows = listOf(
+            r(12133, "<b>ו</b>מפנין את ה<b>דמאי,</b> ואף שהוא ספק מעושר."),
+            r(12134, "<b>ו</b>כן מפנין <b>מעשר ראשון שנטלה</b> ממנו <b>תרומתו,</b> היינו תרומת מעשר."),
+            r(12135, "<b>ו</b>כן <b>מעשר שני והקדש</b> לאחר <b>שנפדו</b>."),
+        )
+        assertEquals(0, realignByWordCoverage(rows, g, listOf(DafSection("קכו:", 0, g.size))))
+        assertEquals(listOf(2, 2, 2), rows.map { it.talmudLineIndex })
+    }
+
+    @Test
     fun `a quote that runs over into the next line stays on its first line`() {
         val g = listOf(
             "<h2>דף ב.</h2>",
