@@ -61,6 +61,24 @@ private fun libraryBooks(files: Set<String>, bookRenames: List<Pair<String, Stri
     }
 
 /**
+ * Released non-Sefaria book titles whose library file the candidate tree no longer has (by title
+ * without quote marks, which a released title may have gained): the next build will not import them.
+ */
+internal fun findBooksLeavingWithLibraryFiles(conn: Connection, baseFiles: Set<String>, candidateFiles: Set<String>): Set<String> {
+    fun bareTitles(files: Set<String>) = libraryBooks(files, emptyList()).mapTo(HashSet()) { CategoryLabels.stripQuoteMarks(it.title) }
+    val gone = bareTitles(baseFiles) - bareTitles(candidateFiles)
+    if (gone.isEmpty()) return emptySet()
+    return conn.prepareStatement(
+        "SELECT b.title FROM book b JOIN source s ON s.id = b.sourceId WHERE s.name <> ?",
+    ).use { stmt ->
+        stmt.setString(1, SEFARIA_SOURCE_NAME)
+        stmt.executeQuery().use { rs ->
+            buildSet { while (rs.next()) rs.getString(1).let { if (CategoryLabels.stripQuoteMarks(it) in gone) add(it) } }
+        }
+    }
+}
+
+/**
  * Released category id -> its base folder, for categories built only from a removed folder
  * that no surviving folder, Sefaria book or move can recreate. Doubt keeps a category alive.
  */

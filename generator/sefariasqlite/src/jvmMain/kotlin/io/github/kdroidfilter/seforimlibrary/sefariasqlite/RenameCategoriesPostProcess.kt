@@ -714,8 +714,9 @@ internal fun renameBookTitle(
     newTitle: String,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
+    departingTitles: Set<String> = emptySet(),
 ): Int = io.github.kdroidfilter.seforimlibrary.common.fordb.renameBookTitle(
-    conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles,
+    conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles, departingTitles,
 )
 
 internal data class BookMove(val name: String, val sourcePath: String, val destPath: String)
