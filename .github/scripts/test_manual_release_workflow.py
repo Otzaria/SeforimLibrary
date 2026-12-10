@@ -2427,6 +2427,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                         f"ALLOCATOR_SEED_SHA256={digest}\n",
                     )
                     self.assertEqual(Path(tmp, "build/seforim.db.buildstate").read_bytes(), raw.read_bytes())
+                    # unzstd keeps the cache entry's 0444 mode; the generator rewrites this file.
+                    self.assertTrue(Path(tmp, "build/seforim.db.buildstate").stat().st_mode & 0o200, case)
 
     def test_weekly_database_releases_default_to_final(self):
         prerelease_input = self.workflow.split("      prerelease:\n", 1)[1].split(

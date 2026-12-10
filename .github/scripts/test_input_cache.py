@@ -137,8 +137,10 @@ class InputCacheTest(unittest.TestCase):
         self.assertNotIn("input_cache.py", private)
         seed = workflow.split("      - name: Seed allocator from offset-1 release\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn('input_cache.py lookup --sha256 "$SEED_SHA" --dest "$SEED_ZST"', seed)
-        # The writable seed is a fresh decompression, never a link into the cache.
-        self.assertIn('unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate', seed)
+        # The writable seed is a fresh decompression, never a link into the cache;
+        # unzstd copies the entry's 0444 mode, so it is made writable explicitly.
+        self.assertIn('unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate\n'
+                      '            chmod u+w build/seforim.db.buildstate\n', seed)
 
 
 if __name__ == "__main__":

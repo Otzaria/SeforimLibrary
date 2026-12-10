@@ -3,6 +3,7 @@ package io.github.kdroidfilter.seforimlibrary.common.buildstate
 import co.touchlab.kermit.Logger
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
@@ -53,7 +54,8 @@ class BuildStateWriter(private val logger: Logger = Logger.withTag("BuildStateWr
         Files.deleteIfExists(tmp)
         // A journal left by a crashed earlier attempt would be replayed into the fresh copy.
         for (suffix in listOf("-journal", "-wal", "-shm")) Files.deleteIfExists(tmp.resolveSibling("${tmp.fileName}$suffix"))
-        Files.copy(base.path, tmp)
+        // A new file, not Files.copy(path, path): that keeps the base's mode, and the runner's input cache seeds it read-only.
+        Files.newOutputStream(tmp, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE).use { Files.copy(base.path, it) }
         if (!base.matches(tmp)) {
             Files.delete(tmp)
             logger.w { "build_state at ${base.path} changed since it was loaded; no delta written" }
