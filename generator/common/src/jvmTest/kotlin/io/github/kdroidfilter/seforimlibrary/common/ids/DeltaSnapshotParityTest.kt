@@ -12,11 +12,15 @@ import io.github.kdroidfilter.seforimlibrary.common.buildstate.IdTable
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.LineKey
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.LinkKey
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.TocEntryKey
+import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.nio.file.FileSystems
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFilePermission
+import java.nio.file.attribute.PosixFilePermissions
 import java.sql.DriverManager
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -316,6 +320,25 @@ class DeltaSnapshotParityTest {
             conn.createStatement().use { it.executeUpdate("DELETE FROM id_link") }
         }
         assertFailsWith<IllegalStateException> { lookups.snapshotTo(fullPath, meta) }
+    }
+
+    @Test
+    fun `a read-only base is rewritten through a writable copy`() {
+        // The runner's input cache hands the seed out read-only; the release run of 2026-12-10 died on SQLITE_READONLY.
+        assumeTrue("posix" in FileSystems.getDefault().supportedFileAttributeViews())
+        val base = base()
+        val deltaPath = copyOf(base)
+        val fullPath = copyOf(base)
+        Files.setPosixFilePermissions(deltaPath, PosixFilePermissions.fromString("r--r--r--"))
+        val capture = Capture()
+        InMemoryIdAllocator.load(deltaPath, Logger(StaticConfig(Severity.Verbose, listOf(capture)), "test"))
+            .apply { pubPlaceId("Vilna") }.snapshotTo(deltaPath, meta)
+        InMemoryIdAllocator.fromSnapshot(BuildStateReader().read(fullPath)).apply { pubPlaceId("Vilna") }
+            .snapshotTo(fullPath, meta)
+        assertEquals(dump(fullPath), dump(deltaPath))
+        assertTrue(capture.lines.any { it.startsWith("build_state delta over ") }, "delta path not taken: ${capture.lines}")
+        // Phase-2's DiskBackedLinkIdAllocator writes the result in place.
+        assertTrue(PosixFilePermission.OWNER_WRITE in Files.getPosixFilePermissions(deltaPath))
     }
 
     @Test

@@ -11,8 +11,10 @@ and only ever renamed into place whole (atomic). Every lookup re-hashes the
 entry before handing it out, so a truncated, replaced or corrupted entry is
 evicted and the caller downloads it again; a hit is hard-linked (or copied
 across filesystems) to the attempt's own path, never handed out by name.
+A linked hit, and a stored src, share the entry's inode and so its 0444 mode.
 Callers only read these archives: anything writable (the allocator seed, the
-extracted trees, the private overlay) is produced fresh from them per attempt.
+extracted trees, the private overlay) is produced fresh from them per attempt,
+and a tool that copies the mode along (unzstd -o) needs an explicit chmod u+w.
 All operations hold one flock; the cache keeps at most INPUT_CACHE_MAX_GIB
 (default 8) by evicting the least recently used entries. Private inputs are
 never stored here.

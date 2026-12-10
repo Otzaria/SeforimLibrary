@@ -1161,7 +1161,8 @@ jobs:
             SEED_ASSET=seforim.db.buildstate.zst
             SEED_SHA="${BASH_REMATCH[1]}"
             # T26: a verified copy in the runner's input cache spares the download;
-            # the writable buildstate below is always a fresh unzstd of it.
+            # the buildstate below is always a fresh unzstd of it, made writable
+            # (unzstd keeps the 0444 mode of a cached, or just stored, archive).
             rc=0
             python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$SEED_SHA" --dest "$SEED_ZST" || rc=$?
             if [ "$rc" -eq 3 ]; then
@@ -1173,6 +1174,7 @@ jobs:
               echo "::error::input cache lookup failed (exit $rc)"; exit 1
             fi
             unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate
+            chmod u+w build/seforim.db.buildstate
             rm -f "$SEED_ZST"
           else
             echo "::warning::release $SEED_TAG carries no seforim.db.buildstate.zst — seeding from the pre-v27 uncompressed asset"
