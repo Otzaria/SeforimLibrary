@@ -193,8 +193,8 @@ class SyncTest(unittest.TestCase):
 
     def test_import_failure_rolls_back_schema_and_retry_works(self):
         f = self.fixture
-        for table in ("fixed_page_page", "fixed_page_dependency", "fixed_page_edition"):
-            self.db.execute("DROP TABLE " + table)
+        for table in reversed(fp.SCHEMA["tables"]):
+            self.db.execute("DROP TABLE " + table["name"])
         self.db.commit()
         f.artifact()
         broken = f.record()

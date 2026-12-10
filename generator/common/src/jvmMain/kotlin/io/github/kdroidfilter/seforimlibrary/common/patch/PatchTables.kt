@@ -129,7 +129,9 @@ internal val PATCH_TABLES_IN_FK_ORDER: List<PatchTable> = listOf(
  * delta replaces it whole through its migrations (DROP, CREATE, INSERT), which every
  * released applier runs verbatim, so no schema bump strands older apps.
  */
-internal val SNAPSHOT_MIGRATION_TABLES: List<String> = listOf("book_alias_rule", "alt_toc_entry_number")
+// fixed_page_font holds an edition's font files; the reader checks each file's SHA-256 itself.
+internal val SNAPSHOT_MIGRATION_TABLES: List<String> =
+    listOf("book_alias_rule", "alt_toc_entry_number", "fixed_page_font")
 
 /** Tables schema 7 added; a 6 -> 7 delta creates them through its migrations. */
 internal val SCHEMA_7_TABLES: Set<String> =

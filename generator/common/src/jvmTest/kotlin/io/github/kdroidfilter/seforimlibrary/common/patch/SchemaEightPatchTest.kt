@@ -55,6 +55,8 @@ class SchemaEightPatchTest {
                 st.execute("UPDATE fixed_page_page SET ordinal=1 WHERE page='א'")
                 st.execute("INSERT INTO fixed_page_page VALUES ('rambam','תשובה','מבוא',0,'introduction','intro-hash','[]')")
                 st.execute("UPDATE fixed_page_edition SET inputHash='new-input',builtInputHash=NULL")
+                // An edition font rides the delta as a whole-table snapshot, outside the hash.
+                st.execute("INSERT INTO fixed_page_font VALUES ('rambam','Mekorot-Medium','${"a".repeat(64)}',NULL,X'00010000')")
                 st.execute("UPDATE schema_meta SET value='9' WHERE key='db_version'")
             }
         }
@@ -80,6 +82,9 @@ class SchemaEightPatchTest {
                     if (name == "8to8") {
                         st.executeQuery("SELECT typeof(payload) FROM fixed_page_page WHERE page='א'").use {
                             assertTrue(it.next() && it.getString(1) == "blob", "Format 2 payload is not a BLOB after $name")
+                        }
+                        st.executeQuery("SELECT typeof(data) FROM fixed_page_font WHERE name='Mekorot-Medium'").use {
+                            assertTrue(it.next() && it.getString(1) == "blob", "Edition font is missing after $name")
                         }
                     }
                 }
