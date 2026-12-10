@@ -24,7 +24,11 @@ class RuntimeReceipt(unittest.TestCase):
         self.module = types.SimpleNamespace(__version__="1.0")
         self.version = mock.patch.object(runtime.metadata, "version", return_value="1.0").start()
         self.load = mock.patch.object(runtime.metadata, "distribution", return_value=self.distribution).start()
-        self.importer = mock.patch.object(runtime.importlib, "import_module", return_value=self.module).start()
+        # Scope the fake loader to the unit under test. Patching the global
+        # importlib function also intercepts lazy stdlib imports (for example
+        # sysconfig's ABI data on Python 3.14).
+        self.importer = mock.Mock(return_value=self.module)
+        mock.patch.object(runtime, "importlib", types.SimpleNamespace(import_module=self.importer)).start()
         self.addCleanup(mock.patch.stopall)
         self.receipt = self.root / "runtime-receipt.json"
         self.requirements = ["fixturepkg==1.0"]

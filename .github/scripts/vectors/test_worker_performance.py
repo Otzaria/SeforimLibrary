@@ -121,12 +121,12 @@ class ResourceContracts(unittest.TestCase):
                 worker_metrics.process_budget(8, 2, 1 << 20)
 
     def test_affinity_and_cgroup_cpu_quota_both_apply(self):
-        with mock.patch.object(worker_metrics.os, "sched_getaffinity", return_value=set(range(16))), \
+        with mock.patch.object(worker_metrics.os, "sched_getaffinity", return_value=set(range(16)), create=True), \
                 mock.patch.object(worker_metrics.Path, "read_text", return_value="250000 100000"):
             self.assertEqual(worker_metrics.available_cpus(), 3)
 
     def test_driver_cpu_cap_cannot_increase_observed_capacity(self):
-        with mock.patch.object(worker_metrics.os, "sched_getaffinity", return_value=set(range(16))), \
+        with mock.patch.object(worker_metrics.os, "sched_getaffinity", return_value=set(range(16)), create=True), \
                 mock.patch.object(worker_metrics.Path, "read_text", return_value="250000 100000"):
             for configured, expected in (("2", 2), ("20", 3)):
                 with mock.patch.dict(worker_metrics.os.environ, {"OTZARIA_VECTOR_THREADS": configured}):
