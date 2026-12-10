@@ -2677,6 +2677,13 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
                 .executeAsList()
         }
 
+    /** Ids of [bookId]'s lines that have a non-LINKER link, either direction, with [otherBookId]. */
+    suspend fun getLineIdsLinkedWithBook(bookId: Long, otherBookId: Long): Set<Long> =
+        withContext(Dispatchers.IO) {
+            database.linkQueriesQueries.selectLineIdsLinkedWithBook(bookId, otherBookId)
+                .executeAsList().toHashSet()
+        }
+
     /**
      * Migrates existing links to use the new connection_type table.
      * This should be called once after updating the database schema.
