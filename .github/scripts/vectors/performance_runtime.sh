@@ -38,9 +38,17 @@ measure() {  # <phase> <program> [arguments...]
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" measure --name "${STAGE_SCOPE:-input}:$phase" --report "$METRICS" -- "$@"
 }
 
+stage_context() {  # Build receipts survive validation-only policy changes.
+  case "$1" in
+    inputs|source-catalog|previous|plan|rotation|assemble-base|assemble-delta)
+      printf '%s\n' "${BUILD_CONTEXT:-$CONTEXT}" ;;
+    *) printf '%s\n' "$CONTEXT" ;;
+  esac
+}
+
 stage_hit() {  # <stage> [--input path...]; verifies saved inputs AND outputs
   local stage=$1; shift
-  if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" check --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$CONTEXT" "$@"; then
+  if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" check --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$(stage_context "$stage")" "$@"; then
     echo "checkpoint: ${STAGE_SCOPE:-input}:$stage verified; reuse"
     "$CONTROL_PYTHON" "$HERE/pipeline_state.py" event --report "$METRICS" --name "${STAGE_SCOPE:-input}:$stage" --kind cache_hit
     return 0
@@ -50,7 +58,7 @@ stage_hit() {  # <stage> [--input path...]; verifies saved inputs AND outputs
 
 stage_seal() {  # <stage> --input path... --output path...
   local stage=$1; shift
-  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" seal --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$CONTEXT" "$@"
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" seal --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$(stage_context "$stage")" "$@"
 }
 
 preserve_output() {  # Uncommitted/stale results stay available for diagnosis.
@@ -248,7 +256,7 @@ PY
   fi
   [ -z "$PILOT_ROTATION" ] || rotation_sha=$(sha256sum < "$PILOT_ROTATION" | cut -d' ' -f1)
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$FW/profile-context.json" \
-    "${context_files[@]}" --file "$FAMILY" --value "codec=${codec:-$DEFAULT_CODEC}" \
+    "${context_files[@]}" --file "$HERE/pins.env" --file "$FAMILY" --value "codec=${codec:-$DEFAULT_CODEC}" \
     --value "alias=$threshold" --value "rotation=$rotation_sha" --value "floors=${G6_FLOORS:-}" \
     --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
 }

@@ -214,8 +214,11 @@ tasks.register<JavaExec>("appendOtzariaLines") {
     }
     val persistDb = if (project.hasProperty("persistDb")) project.property("persistDb") as String else baseDb
 
-    // Use in-memory DB for speed; seed from baseDb; persist to persistDb (can equal baseDb)
-    args(":memory:")
+    // Match generateLines/generateLinks: retain the RAM default, but let callers
+    // choose a disk candidate to avoid holding/copying the full base in RAM.
+    // Both CLI paths verify and publish the DB/build_state pair atomically.
+    val inMemory = project.findProperty("inMemoryDb") != "false"
+    args(if (inMemory) ":memory:" else persistDb)
     systemProperty("appendExistingDb", "true")
     systemProperty("baseDb", baseDb)
     systemProperty("persistDb", persistDb)
@@ -265,7 +268,8 @@ tasks.register<JavaExec>("appendOtzariaLinks") {
     }
     val persistDb = if (project.hasProperty("persistDb")) project.property("persistDb") as String else baseDb
 
-    args(":memory:")
+    val inMemory = project.findProperty("inMemoryDb") != "false"
+    args(if (inMemory) ":memory:" else persistDb)
     // baseDb == persistDb on purpose: phase 2 appends links to the DB phase 1
     // produced and publishes it back over the same path (atomically — see
     // DbPublish). GenerateLinks refuses to run when that file is missing.

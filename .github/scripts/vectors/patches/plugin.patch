@@ -161,7 +161,7 @@ index 4e2e8d8..c8a6a78 100644
  
  Embed embed.jsonl with `otzaria-semantic-search embed-shard`, in windows of its records.";
 diff --git a/rust/src/bin/validate_semantic_vectors.rs b/rust/src/bin/validate_semantic_vectors.rs
-index 9cbec30..7913e3f 100644
+index 9cbec30..4cf6dcc 100644
 --- a/rust/src/bin/validate_semantic_vectors.rs
 +++ b/rust/src/bin/validate_semantic_vectors.rs
 @@ -100,9 +100,12 @@ mod gates {
@@ -194,7 +194,7 @@ index 9cbec30..7913e3f 100644
      struct Args {
          values: HashMap<&'static str, String>,
          /// `--release`, a flag given once per release, in order.
-@@ -155,6 +165,33 @@ mod gates {
+@@ -155,6 +165,76 @@ mod gates {
          skipped: Vec<&'static str>,
      }
  
@@ -223,12 +223,55 @@ index 9cbec30..7913e3f 100644
 +        queries: Option<Vec<String>>,
 +        vectors: Option<Vec<Vec<f32>>>,
 +        warehouse: Option<Warehouse>,
++        // Never persisted or shared with another warehouse handle. The shared snapshot
++        // lock prevents mutation until this session (and this cache) is dropped.
++        exact_results: Option<ExactResults>,
++    }
++
++    struct ExactResults {
++        identity: [u8; 32],
++        queries: Vec<Vec<(ChunkKey, f32)>>,
++    }
++
++    const EXACT_RESULTS_CACHE_BYTES: usize = 32 * 1024 * 1024;
++
++    fn exact_results_fit(queries: usize, k: usize) -> bool {
++        queries
++            .checked_mul(std::mem::size_of::<Vec<(ChunkKey, f32)>>())
++            .and_then(|headers| {
++                queries
++                    .checked_mul(k)?
++                    .checked_mul(std::mem::size_of::<(ChunkKey, f32)>())?
++                    .checked_add(headers)
++            })
++            .is_some_and(|bytes| bytes <= EXACT_RESULTS_CACHE_BYTES)
++    }
++
++    fn exact_results_identity(
++        live_entries: [u8; 32],
++        vectors: &[Vec<f32>],
++        k: usize,
++        threads: usize,
++    ) -> [u8; 32] {
++        let mut digest = Sha256::new();
++        digest.update(b"otzaria-exact-results-v1\0");
++        digest.update(live_entries);
++        digest.update((k as u64).to_le_bytes());
++        digest.update((threads as u64).to_le_bytes());
++        digest.update((vectors.len() as u64).to_le_bytes());
++        for vector in vectors {
++            digest.update((vector.len() as u64).to_le_bytes());
++            for value in vector {
++                digest.update(value.to_bits().to_le_bytes());
++            }
++        }
++        digest.finalize().into()
 +    }
 +
      impl Args {
          fn parse(args: Vec<String>) -> Result<Option<Self>> {
              let mut values = HashMap::new();
-@@ -326,6 +363,148 @@ mod gates {
+@@ -326,6 +406,148 @@ mod gates {
              search_engine::api::search_engine::configure_line_source(db.to_string())
                  .context("could not use the library database")?;
          }
@@ -377,7 +420,7 @@ index 9cbec30..7913e3f 100644
          // The set: one installed already, or the one the releases install into a set of this
          // run's own, removed after.
          let installed;
-@@ -391,11 +570,33 @@ mod gates {
+@@ -391,11 +613,33 @@ mod gates {
          );
  
          // G3 and G4 both read every book of the index against the set, once.
@@ -412,7 +455,7 @@ index 9cbec30..7913e3f 100644
          let coverage_gate = match &validation {
              _ if args.skips("G3") => Gate::skipped("G3", "coverage"),
              Some(validation) => g3(&set, validation, args.get("--plan").map(Path::new))?,
-@@ -406,6 +607,7 @@ mod gates {
+@@ -406,6 +650,7 @@ mod gates {
              Some(validation) => g4(validation, max_stale_hints),
              None => unreachable!("the index is read unless G3 and G4 are both skipped"),
          };
@@ -420,7 +463,7 @@ index 9cbec30..7913e3f 100644
          let retrieval_gate = match retrieval_inputs {
              _ if args.skips("G6") => Gate::skipped("G6", "retrieval"),
              [Some(warehouse), Some(model), Some(identity)] => g6(
-@@ -421,7 +623,10 @@ mod gates {
+@@ -421,7 +666,10 @@ mod gates {
                      min_recall_10,
                      min_recall_50,
                      threads,
@@ -431,7 +474,7 @@ index 9cbec30..7913e3f 100644
              )?,
              _ => Gate::not_run(
                  "G6",
-@@ -464,12 +669,16 @@ mod gates {
+@@ -464,12 +712,16 @@ mod gates {
                      "slotsDead": info.slots_dead,
                  },
                  "gates": gates.iter().map(Gate::json).collect::<Vec<_>>(),
@@ -453,7 +496,7 @@ index 9cbec30..7913e3f 100644
          }
          Ok(passed)
      }
-@@ -684,17 +893,42 @@ mod gates {
+@@ -684,17 +936,42 @@ mod gates {
          min_recall_10: f64,
          min_recall_50: f64,
          threads: usize,
@@ -498,7 +541,7 @@ index 9cbec30..7913e3f 100644
          let checksum = runtime.model_checksum().unwrap_or_default().to_string();
          let package = family
              .query_packages
-@@ -725,17 +959,25 @@ mod gates {
+@@ -725,17 +1002,25 @@ mod gates {
              anyhow::anyhow!("the set does not take queries from this model: {error}")
          })?;
  
@@ -534,7 +577,7 @@ index 9cbec30..7913e3f 100644
          if queries.is_empty() {
              bail!("there is no query to measure retrieval with");
          }
-@@ -746,26 +988,80 @@ mod gates {
+@@ -746,26 +1031,104 @@ mod gates {
          };
          let text = EmbeddingTextRecipe::from_version(family.embedding_text_version)?;
          let normalization = TextNormalizationRecipe::from_version(family.normalization_version)?;
@@ -598,6 +641,30 @@ index 9cbec30..7913e3f 100644
 +            );
 +            embedding_ms += begin.elapsed().as_millis() as u64;
 +        }
++        // Only the exact oracle is reused. Every candidate above has independently
++        // verified the snapshot and resolved/sorted *all* live keys; counts alone are
++        // insufficient. The runtime scan below still runs for every candidate.
++        let live_entries = reference.live_entries_sha256();
++        let exact_identity = session
++            .vectors
++            .as_ref()
++            .filter(|_| exact_results_fit(queries.len(), 50))
++            .map(|vectors| exact_results_identity(live_entries, vectors, 50, request.threads));
++        let exact_cache_hit = exact_identity.is_some_and(|identity| {
++            session.exact_results.as_ref().is_some_and(|cached| {
++                cached.identity == identity && cached.queries.len() == queries.len()
++            })
++        });
++        if !exact_cache_hit {
++            session.exact_results = None;
++        }
++        let mut exact_to_cache =
++            exact_identity
++                .filter(|_| !exact_cache_hit)
++                .map(|identity| ExactResults {
++                    identity,
++                    queries: Vec::with_capacity(queries.len()),
++                });
 +        for (batch, chunk) in queries.chunks(request.query_batch).enumerate() {
 +            let temporary_vectors;
 +            let vectors = if let Some(vectors) = session.vectors.as_ref() {
@@ -624,7 +691,7 @@ index 9cbec30..7913e3f 100644
                      &ScanRequest {
                          top_k: 50,
                          books: None,
-@@ -774,22 +1070,26 @@ mod gates {
+@@ -774,22 +1137,42 @@ mod gates {
                      },
                      &cancel,
                  )
@@ -647,12 +714,25 @@ index 9cbec30..7913e3f 100644
 +                .map_err(|error| anyhow::anyhow!("scanning the set: {error}"))?;
 +            scan_ms += begin.elapsed().as_millis() as u64;
 +            let begin = Instant::now();
-+            let exact = reference.top_k_many(&references, 50, request.threads);
++            let exact = if exact_cache_hit {
++                let offset = batch * request.query_batch;
++                session
++                    .exact_results
++                    .as_ref()
++                    .expect("matched exact cache")
++                    .queries[offset..offset + chunk.len()]
++                    .to_vec()
++            } else {
++                reference.top_k_many(&references, 50, request.threads)
++            };
 +            exact_ms += begin.elapsed().as_millis() as u64;
 +            anyhow::ensure!(
 +                scanned.len() == chunk.len() && exact.len() == chunk.len(),
 +                "query batch result cardinality mismatch"
 +            );
++            if let Some(cache) = &mut exact_to_cache {
++                cache.queries.extend(exact.iter().cloned());
++            }
 +            for (scanned, exact) in scanned.into_iter().zip(exact) {
 +                let scanned: Vec<ChunkKey> = scanned.into_iter().map(|hit| hit.key).collect();
 +                let exact: Vec<ChunkKey> = exact.into_iter().map(|(key, _)| key).collect();
@@ -664,10 +744,13 @@ index 9cbec30..7913e3f 100644
 +                worst_10 = worst_10.min(r10);
 +                worst_50 = worst_50.min(r50);
 +            }
++        }
++        if let Some(cache) = exact_to_cache {
++            session.exact_results = Some(cache);
          }
          let n = queries.len() as f64;
          let (recall_10, recall_50) = (sum_10 / n, sum_50 / n);
-@@ -817,6 +1117,8 @@ mod gates {
+@@ -817,6 +1200,8 @@ mod gates {
              metrics: json!({
                  "queries": queries.len(),
                  "querySource": source,
@@ -676,7 +759,7 @@ index 9cbec30..7913e3f 100644
                  "recallAt10": recall_10,
                  "recallAt50": recall_50,
                  "minRecallAt10": request.min_recall_10,
-@@ -827,6 +1129,14 @@ mod gates {
+@@ -827,6 +1212,16 @@ mod gates {
                  "exactKeys": reference.len(),
                  "queryPackage": { "checksum": checksum, "quantization": package.quantization },
                  "elapsedMs": started.elapsed().as_millis() as u64,
@@ -686,12 +769,14 @@ index 9cbec30..7913e3f 100644
 +                "queryEmbeddingMs": embedding_ms,
 +                "runtimeScanMs": scan_ms,
 +                "exactScanMs": exact_ms,
++                "exactCacheHit": exact_cache_hit,
++                "exactLiveEntriesSha256": live_entries.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
 +                "queryBatch": request.query_batch,
 +                "queryCacheHit": query_cache_hit,
              }),
          })
      }
-@@ -869,6 +1179,13 @@ Usage:
+@@ -869,6 +1264,13 @@ Usage:
                              last, they are installed as a device installs them into a set
                              of this run's own, removed after
    --vectors <dir>           Or a vector set installed already
@@ -705,7 +790,7 @@ index 9cbec30..7913e3f 100644
  
  G3, coverage — every keyed line of the index recorded in its book by the set:
    --plan <dir>              And the plan the set was assembled from: every record must be
-@@ -892,6 +1209,8 @@ G6, retrieval — recall of the set's scan against the exact f32 scan:
+@@ -892,6 +1294,8 @@ G6, retrieval — recall of the set's scan against the exact f32 scan:
    --min-recall-50 <r>       The least mean recall@50, over distinct texts (default 0.99;
                              0.98 for a set in rot192-i8i4)
    --threads <n>             Threads to scan with (default: every core)
@@ -714,7 +799,7 @@ index 9cbec30..7913e3f 100644
  
    --skip <gate>             Do not run G3, G4 or G6, and do not hold the release to it;
                              given once per gate, and recorded in the output and the report.
-@@ -899,6 +1218,8 @@ G6, retrieval — recall of the set's scan against the exact f32 scan:
+@@ -899,6 +1303,8 @@ G6, retrieval — recall of the set's scan against the exact f32 scan:
                              run, and fails the release. At least one gate runs: skipping
                              all three is a wrong argument
    --report <file>           Write every gate's verdict and numbers as JSON
@@ -723,6 +808,32 @@ index 9cbec30..7913e3f 100644
  
  Exit status: 0 when every gate passed or was skipped, 1 when one failed or did not run,
  2 when the inputs could not be read or the arguments are wrong.";
+@@ -907,6 +1313,25 @@ Exit status: 0 when every gate passed or was skipped, 1 when one failed or did n
+     mod tests {
+         use super::*;
+ 
++        #[test]
++        fn exact_cache_identity_requires_every_query_bit_and_live_entry() {
++            let vectors = vec![vec![0.0, 1.0], vec![2.0, 3.0]];
++            let identity = exact_results_identity([1; 32], &vectors, 50, 8);
++            assert_eq!(identity, exact_results_identity([1; 32], &vectors, 50, 8));
++            assert_ne!(identity, exact_results_identity([2; 32], &vectors, 50, 8));
++            assert_ne!(identity, exact_results_identity([1; 32], &vectors, 10, 8));
++            assert_ne!(identity, exact_results_identity([1; 32], &vectors, 50, 1));
++            let mut changed = vectors.clone();
++            changed[0][0] = -0.0;
++            assert_ne!(identity, exact_results_identity([1; 32], &changed, 50, 8));
++            changed = vectors.clone();
++            changed.swap(0, 1);
++            assert_ne!(identity, exact_results_identity([1; 32], &changed, 50, 8));
++            assert!(exact_results_fit(2_000, 50));
++            assert!(!exact_results_fit(100_000, 50));
++            assert!(!exact_results_fit(usize::MAX, 50));
++        }
++
+         /// 23 of 640 is a tie that 100 × 23 / 640 and 100 × (23 / 640) round apart.
+         #[test]
+         fn a_stale_share_prints_alike_in_the_fault_and_the_summary() {
 diff --git a/rust/src/doc_store.rs b/rust/src/doc_store.rs
 index c1098e4..d1248db 100644
 --- a/rust/src/doc_store.rs
@@ -3028,10 +3139,10 @@ index ac8a7ce..17099d3 100644
  /// index; an index without the column plans to the same files, keyed from its text.
  #[test]
 diff --git a/rust/tests/validate_semantic_vectors.rs b/rust/tests/validate_semantic_vectors.rs
-index fe02ffc..e1db78d 100644
+index fe02ffc..cd03a49 100644
 --- a/rust/tests/validate_semantic_vectors.rs
 +++ b/rust/tests/validate_semantic_vectors.rs
-@@ -422,6 +422,186 @@ fn gate<'r>(report: &'r Value, gate: &str) -> (&'r str, &'r Value) {
+@@ -422,6 +422,253 @@ fn gate<'r>(report: &'r Value, gate: &str) -> (&'r str, &'r Value) {
      (found["status"].as_str().unwrap(), &found["metrics"])
  }
  
@@ -3151,6 +3262,12 @@ index fe02ffc..e1db78d 100644
 +    }
 +    assert_eq!(gate(&first, "G6").1["queryCacheHit"], false);
 +    assert_eq!(gate(&second, "G6").1["queryCacheHit"], true);
++    assert_eq!(gate(&first, "G6").1["exactCacheHit"], false);
++    assert_eq!(gate(&second, "G6").1["exactCacheHit"], true);
++    assert_eq!(
++        gate(&first, "G6").1["exactLiveEntriesSha256"],
++        gate(&second, "G6").1["exactLiveEntriesSha256"]
++    );
 +}
 +
 +#[test]
@@ -3180,9 +3297,70 @@ index fe02ffc..e1db78d 100644
 +    assert_eq!(report(&first)["passed"], true);
 +    assert_eq!(report(&second)["passed"], false);
 +    assert_eq!(gate(&report(&second), "G3").0, "failed");
++    assert_eq!(gate(&report(&second), "G6").1["exactCacheHit"], false);
 +    assert_eq!(report(&aggregate)["passed"], false);
 +    assert_eq!(report(&aggregate)["candidates"][0]["passed"], true);
 +    assert_eq!(report(&aggregate)["candidates"][1]["passed"], false);
++}
++
++/// A same-sized candidate can have a different live population. Both must compute
++/// their own exact oracle even though the shared warehouse contains every vector.
++#[test]
++fn equal_count_candidates_with_different_live_keys_cannot_reuse_exact_results() {
++    let all = books();
++    let good = release(&all);
++    let without_line = |skip: usize| {
++        let mut subset = all.clone();
++        subset[0].4 = subset[0]
++            .4
++            .lines()
++            .enumerate()
++            .filter(|(at, _)| *at != skip)
++            .map(|(_, line)| line)
++            .collect::<Vec<_>>()
++            .join("\n");
++        release(&subset)
++    };
++    let left = without_line(0);
++    let right = without_line(1);
++    let first = good.path("left.json");
++    let second = good.path("right.json");
++    let manifest = good.path("same-count.json");
++    std::fs::write(
++        &manifest,
++        serde_json::to_vec(&serde_json::json!({
++            "version":1,"candidates":[
++                {"name":"left","vectors":left.vectors,"report":first},
++                {"name":"right","vectors":right.vectors,"report":second}
++            ]
++        }))
++        .unwrap(),
++    )
++    .unwrap();
++    let aggregate = good.path("aggregate.json");
++    let mut args = gate_inputs(&good, &good.warehouse, &aggregate);
++    args.extend([
++        "--candidates".to_owned(),
++        manifest.to_string_lossy().into_owned(),
++    ]);
++    let (code, printed) = validate(&as_args(&args));
++    assert_eq!(code, 1, "each candidate misses one source line: {printed}");
++    let first = report(&first);
++    let second = report(&second);
++    let (_, left) = gate(&first, "G6");
++    let (_, right) = gate(&second, "G6");
++    assert_eq!(left["exactKeys"], right["exactKeys"]);
++    assert_ne!(
++        left["exactLiveEntriesSha256"],
++        right["exactLiveEntriesSha256"]
++    );
++    assert_eq!(left["exactCacheHit"], false);
++    assert_eq!(right["exactCacheHit"], false);
++    assert_eq!(right["queryCacheHit"], true);
++    for candidate in [&first, &second] {
++        assert_eq!(gate(candidate, "G3").0, "failed");
++        assert_eq!(gate(candidate, "G4").0, "passed");
++    }
 +}
 +
 +#[test]

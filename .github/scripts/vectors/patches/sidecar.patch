@@ -127,7 +127,7 @@ index 46d034d..c6d3f73 100644
      sink.finish()
  }
 diff --git a/src/distribution/assemble_tests.rs b/src/distribution/assemble_tests.rs
-index 4e5740f..f6ff6da 100644
+index 4e5740f..7b97b45 100644
 --- a/src/distribution/assemble_tests.rs
 +++ b/src/distribution/assemble_tests.rs
 @@ -175,6 +175,24 @@ impl Machine {
@@ -155,10 +155,40 @@ index 4e5740f..f6ff6da 100644
  fn v1() -> Vec<(&'static str, &'static [usize])> {
      // Text 2 twice in one book; text 1 in two books.
      vec![(A, &[1, 2, 3, 2, 4]), (B, &[5, 1, 6, 7]), (C, &[8, 11])]
-@@ -1022,6 +1040,197 @@ fn the_exact_reference_finds_a_vector_itself() {
+@@ -1022,6 +1040,227 @@ fn the_exact_reference_finds_a_vector_itself() {
      assert_eq!(recall(&keys[..1], &keys), 1.0 / 3.0);
  }
  
++/// Equal key counts do not authorize exact-result reuse. A standalone base and a
++/// tombstoned chain of the same final keys do, after independent reference verification.
++#[test]
++fn exact_live_identity_distinguishes_equal_counts_and_matches_final_topologies() {
++    let machine = Machine::new("exact_live_identity");
++    let p1 = machine.plan("p1", 1, &v1(), None);
++    let base = machine.assemble(&p1, PackageKind::Base, None, NEW, "base");
++    let ledger = Ledger::open(&base.out_dir, Some(1)).unwrap();
++    let p2 = machine.plan("p2", 2, &v2(), Some(&ledger));
++    let delta = machine.assemble(
++        &p2,
++        PackageKind::Delta,
++        Some(&ledger),
++        EpochChoice::Previous,
++        "delta",
++    );
++    let rebuilt = machine.assemble(&p2, PackageKind::Base, None, NEW, "rebuilt");
++    let old = simulate_device(&machine.dir.join("old"), &[&base.out_dir]).unwrap();
++    let chain =
++        simulate_device(&machine.dir.join("chain"), &[&base.out_dir, &delta.out_dir]).unwrap();
++    let current = simulate_device(&machine.dir.join("current"), &[&rebuilt.out_dir]).unwrap();
++    let warehouse = Warehouse::open_snapshot(&machine.warehouse).unwrap();
++    let old = ExactReference::new(&old, &warehouse).unwrap();
++    let chain = ExactReference::new(&chain, &warehouse).unwrap();
++    let current = ExactReference::new(&current, &warehouse).unwrap();
++    assert_eq!(old.len(), current.len());
++    assert_ne!(old.live_entries_sha256(), current.live_entries_sha256());
++    assert_eq!(chain.live_entries_sha256(), current.live_entries_sha256());
++}
++
 +/// A full sorted oracle, independent of the heap/tiled implementation: ties, k=0,
 +/// oversized k and a query tail after two complete tiles on a live delta set.
 +#[test]
@@ -353,7 +383,7 @@ index 4e5740f..f6ff6da 100644
  /// A vector bit flipped after a base was assembled: assembly, the gates and G6's exact
  /// reference refuse the warehouse, naming the batch.
  #[test]
-@@ -1819,6 +2028,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
+@@ -1819,6 +2058,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
      assert_eq!((base.alias_records, base.alias_keys), (2, 2));
      assert!(base.alias_min_cosine.unwrap() > 0.99);
      assert_eq!(base.ledger.alias_threshold, Some(0.99));
@@ -530,10 +560,18 @@ index 0000000..814dfbf
 +    requested.min(available).max(1)
 +}
 diff --git a/src/distribution/gates.rs b/src/distribution/gates.rs
-index 1d435e3..8760a55 100644
+index 1d435e3..f2c1a81 100644
 --- a/src/distribution/gates.rs
 +++ b/src/distribution/gates.rs
-@@ -147,6 +147,7 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -31,6 +31,7 @@ use crate::semantic::segment_set::{
+     install_package, InstallExpectation, InstallSource, ReleaseManifest, SegmentSet,
+ };
+ use serde::Serialize;
++use sha2::{Digest, Sha256};
+ use std::cmp::Reverse;
+ use std::collections::BinaryHeap;
+ use std::path::{Path, PathBuf};
+@@ -147,6 +148,7 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
          request.warehouse,
          request.samples,
          alias_threshold,
@@ -541,7 +579,7 @@ index 1d435e3..8760a55 100644
      );
      let gates = vec![
          g1(&manifest, &segment, &content),
-@@ -164,7 +165,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -164,7 +166,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
  
  /// What one pass over every slot found: each slot's codes against its warehouse vector's
  /// encoding, the clipped components, and the cosines of the sample.
@@ -551,7 +589,7 @@ index 1d435e3..8760a55 100644
      slots: u64,
      tombstones: u64,
      foreign: u64,
-@@ -180,23 +182,21 @@ struct Content {
+@@ -180,23 +183,21 @@ struct Content {
      alias_min: Option<f64>,
  }
  
@@ -581,7 +619,7 @@ index 1d435e3..8760a55 100644
          without_vector: 0,
          mismatched: 0,
          bad_scales: 0,
-@@ -206,29 +206,71 @@ fn content_pass(
+@@ -206,29 +207,71 @@ fn content_pass(
          alias_faults: 0,
          alias_min: None,
      };
@@ -673,7 +711,25 @@ index 1d435e3..8760a55 100644
      let width = segment.key_len();
      for row in segment.occurrences().filter(|row| row.is_alias()) {
          content.aliases += 1;
-@@ -795,42 +837,94 @@ impl<'a> ExactReference<'a> {
+@@ -792,45 +835,112 @@ impl<'a> ExactReference<'a> {
+         self.entries.is_empty()
+     }
+ 
++    /// Identity of every live `(warehouse record, key)`, including multiplicity, in
++    /// canonical record/key order. This is suitable for process-local exact-result reuse
++    /// only while the *same immutable warehouse snapshot* remains held. It is not a
++    /// warehouse identity and must never authorize reuse across warehouse handles.
++    pub fn live_entries_sha256(&self) -> [u8; 32] {
++        let mut digest = Sha256::new();
++        digest.update(b"otzaria-exact-live-entries-v1\0");
++        digest.update((self.entries.len() as u64).to_le_bytes());
++        for (record, key) in &self.entries {
++            digest.update(record.to_le_bytes());
++            digest.update(key.0);
++        }
++        digest.finalize().into()
++    }
++
      /// The `top_k` keys whose vectors' dot product with `query` is highest, best first,
      /// ties by key; on `threads` threads.
      pub fn top_k(&self, query: &[f32], top_k: usize, threads: usize) -> Vec<(ChunkKey, f32)> {
