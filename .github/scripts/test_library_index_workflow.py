@@ -699,12 +699,14 @@ sys.exit(1)
     def synthetic_job(self, x, recipe="fork"):
         """A build_linux job exactly as the extractor expects it, from its own tables."""
         spec = x.RECIPES[recipe]
-        spec["files"] = {r: x.fingerprint(self.app_file(r)) for r in spec["files"]}
+        spec["files"] = {r: x.file_fingerprint(r, self.app_file(r)) for r in spec["files"]}
         wpe = x.RECIPES[recipe]["pins"]
         steps = []
         for name, role in x.STEPS:
             uses = {**x.MIRRORED_USES, **spec["uses"]}
-            if name in uses:
+            if name in x.OPTIONAL_STEPS:
+                steps.append(dict(json.loads(json.dumps(x.OPTIONAL_STEPS[name])), name=name))
+            elif name in uses:
                 step = json.loads(json.dumps(uses[name]))
                 if name in x.UNPINNED_ACTION_REF | spec["unpinned_ref"]:
                     step["uses"] += "@v2"
@@ -776,6 +778,9 @@ sys.exit(1)
             mirrored = [n for n, _ in x.STEPS if n in x.MIRRORED_RUN or n in x.MIRRORED_USES
                         or n in spec["uses"] or n in spec["run"] or n in (x.FLUTTER_BUILD, x.WPE_DOWNLOAD)]
             self.assertEqual([n for n, r in x.STEPS if r == "M"], mirrored, recipe)
+            # An optional step is never replayed or mirrored, run or not.
+            for name in x.OPTIONAL_STEPS:
+                self.assertIn((name, "S"), x.STEPS)
             job = self.synthetic_job(x, recipe)
             self.assertEqual(self.check(x, job, recipe=recipe), 0, recipe)
             self.assertEqual(self.check(x, job, "aarch64", recipe=recipe), 0, recipe)
@@ -856,6 +861,30 @@ sys.exit(1)
                 submodules=True),
             "another Rust toolchain": lambda c: step(c, "Install Rust (stable) with rustup").update(
                 uses="dtolnay/rust-toolchain@1.80"),
+            "a commit-pinned Rust action naming another toolchain": lambda c: step(
+                c, x.RUST_STEP).update(uses="dtolnay/rust-toolchain@" + "a" * 40,
+                                       **{"with": {"toolchain": "1.80"}}),
+            "a commit-pinned Rust action naming none": lambda c: step(c, x.RUST_STEP).update(
+                uses="dtolnay/rust-toolchain@" + "a" * 40),
+            "a commit-pinned Rust action with more inputs": lambda c: step(c, x.RUST_STEP).update(
+                uses="dtolnay/rust-toolchain@" + "a" * 40,
+                **{"with": {"toolchain": "stable", "targets": "wasm32-unknown-unknown"}}),
+            "another Rust action at a commit": lambda c: step(c, x.RUST_STEP).update(
+                uses="someone/rust-toolchain@" + "a" * 40, **{"with": {"toolchain": "stable"}}),
+            "a checkout with another input": lambda c: step(c, "Clone repository")["with"].update(
+                {"fetch-depth": 0}),
+            "another production gate": lambda c: step(
+                c, "Authorize this production signing attempt").update(
+                uses="./.github/actions/other-gate"),
+            "the production gate on another condition": lambda c: step(
+                c, "Authorize this production signing attempt").update({"if": "always()"}),
+            "the production gate running a script": lambda c: step(
+                c, "Authorize this production signing attempt").update(run="x"),
+            "the production gate moved within the raw build": lambda c: c["steps"].insert(
+                c["steps"].index(step(c, x.RAW_BUNDLE_STEP)) - 1, c["steps"].pop(c["steps"].index(
+                    step(c, "Authorize this production signing attempt")))),
+            "a replayed step reading SIGN_LINUX": lambda c: step(c, replayed).update(
+                run='[ "$SIGN_LINUX" = true ] && sign\n'),
         }
         if recipe == "fork":
             cases["another Flutter on aarch64"] = lambda c: step(
@@ -884,10 +913,15 @@ sys.exit(1)
             "an rpm step behind an env flag": lambda c: c["steps"].insert(
                 3, {"name": "Sign", "if": "matrix.target == 'rpm' && env.SIGN_LINUX == 'true'",
                     "run": "x"}),
-            # The rpm signing gate of later revisions: present or not, the raw build is the same.
-            "the rpm signing gate": lambda c: c["env"].update(x.OPTIONAL_JOB_ENV),
             "a new checkout release": lambda c: step(c, "Clone repository").update(
                 uses="actions/checkout@v8"),
+            "a checkout without persisted credentials": lambda c: step(
+                c, "Clone repository")["with"].update({"persist-credentials": False}),
+            "a commit-pinned Rust action naming stable": lambda c: step(c, x.RUST_STEP).update(
+                uses="dtolnay/rust-toolchain@" + "a" * 40, **{"with": {"toolchain": "stable"}}),
+            # The production gate of later revisions: present or not, the raw build is the same.
+            "a revision without the production gate": lambda c: c["steps"].remove(
+                step(c, "Authorize this production signing attempt")),
             "anything after the raw bundle": lambda c: c["steps"].extend(
                 [{"name": "Later", "if": "steps.a.outputs.b == 'x'", "run": "x"},
                  {"name": "Later 2", "run": "x"}]),
@@ -902,6 +936,12 @@ sys.exit(1)
                 uses="subosito/flutter-action@v3")
             free["a pub cache key"] = lambda c: step(c, "Set up Flutter")["with"].update(
                 {"pub-cache-key": "x"})
+        # The rpm signing gate of later revisions, in each form dev has carried.
+        for i, value in enumerate((
+                "${{ github.event_name == 'workflow_dispatch' && secrets.LINUX_RPM_SIGNING_KEY != '' }}",
+                "${{ github.event_name == 'workflow_dispatch' && (inputs.signing_validation == true "
+                "|| secrets.LINUX_RPM_SIGNING_KEY != '') }}")):
+            free[f"SIGN_LINUX form {i}"] = lambda c, v=value: c["env"].update(SIGN_LINUX=v)
         for label, mutate in free.items():
             self.assertEqual(drifted(mutate), 0, label)
 
@@ -944,6 +984,33 @@ sys.exit(1)
         # A legacy revision has none of these files, and needs none.
         legacy = self.synthetic_job(x, "legacy")
         self.assertEqual(self.check(x, legacy, recipe="legacy"), 0)
+
+    def test_a_cache_action_release_is_no_setup_action_drift(self):
+        x = self.extractor()
+        action, helper = x.RECIPES["fork"]["files"]
+        text = ("runs:\n  steps:\n    - name: Cache the SDK\n      uses: actions/cache@v5\n"
+                "      with:\n        path: sdk\n    - uses: actions/cache/restore@v5\n"
+                "    - uses: actions/checkout@v5\n")
+        pinned = x.file_fingerprint(action, text)
+        same = {
+            "commit-pinned": text.replace("actions/cache@v5", "actions/cache@" + "c" * 40 + " # v5"),
+            "restore commit-pinned": text.replace("cache/restore@v5", "cache/restore@" + "c" * 40),
+            "another release": text.replace("actions/cache@v5", "actions/cache@v6"),
+        }
+        for label, changed in same.items():
+            self.assertEqual(x.file_fingerprint(action, changed), pinned, label)
+        other = {
+            "another cache path": text.replace("path: sdk", "path: elsewhere"),
+            "another checkout release": text.replace("checkout@v5", "checkout@v6"),
+            "another cache action": text.replace("actions/cache@v5", "someone/cache@v5"),
+            "a cache step dropped": text.replace("    - uses: actions/cache/restore@v5\n", ""),
+        }
+        for label, changed in other.items():
+            self.assertNotEqual(x.file_fingerprint(action, changed), pinned, label)
+        # Only YAML is read as a workflow: a script's text counts as it is.
+        script = "print('uses: actions/cache@v5')\nuses: actions/cache@v5\n"
+        self.assertNotEqual(x.file_fingerprint(helper, script),
+                            x.file_fingerprint(helper, script.replace("@v5", "@v6")))
 
     def test_step_conditions_are_evaluated_exactly(self):
         x = self.extractor()

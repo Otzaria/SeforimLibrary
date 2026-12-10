@@ -50,15 +50,19 @@ MIRRORED_RUN = {
     "Find and prepare Linux packages": "21a48f84f5ae62a1db74bf93c6d9f81ab22f3cbcb80a5fd993ba76586c50c7b1",
 }
 # The index build runs no checkout action, so its release (`@ref`) is free to move; Rust's
-# `@stable` names the toolchain itself and stays pinned.
+# `@stable` names the toolchain itself and stays pinned (or a commit naming it: rust_toolchain_as_ref).
+RUST_STEP = "Install Rust (stable) with rustup"
 MIRRORED_USES = {
     "Clone repository": {
         "uses": "actions/checkout",
         "with": {"ref": "${{ needs.bump_version.outputs.sha }}"},
     },
-    "Install Rust (stable) with rustup": {"uses": "dtolnay/rust-toolchain@stable"},
+    RUST_STEP: {"uses": "dtolnay/rust-toolchain@stable"},
 }
 UNPINNED_ACTION_REF = {"Clone repository"}
+# Inputs that change nothing the index build reproduces: it checks out itself, without credentials.
+FREE_INPUTS = {"Clone repository": {"persist-credentials"}}
+COMMIT_REF = re.compile(r"^[0-9a-f]{40}$")
 
 SETUP_FLUTTER = "./.github/actions/setup-flutter"
 # Which fork, at which revision, on which upstream release; checked against the fork recipe's pins.
@@ -140,9 +144,10 @@ RECIPES = {
         "run": {},
         # The composite action installs the SDK (mirrored by the builder image) and warms the
         # SQLite hook cache with tool/ci/prepare_sqlite.py (run by the index build itself).
+        # Pinned by file_fingerprint, so a cache action's release (otzaria 9db5ab5ec) is no drift.
         "files": {
             ".github/actions/setup-flutter/action.yml":
-                "d920d53604dfaf93bb91a8fa345e5a2de5b19023da095d31ebd13486b41613f8",
+                "67bac95b9337d4742cf08a54dcb041b6aaccffdf9bbebbff02f9b2fa4bc6f62f",
             "tool/ci/setup_flutter_sdk.py":
                 "a8c0d87e932f11947cba2685fac5f3ce32b5b52aabfc68cca0558baeef01d911",
         },
@@ -188,10 +193,22 @@ JOB_ENV = {
     "LIBRARY_PATH": "/opt/wpe-sdk/lib",
     "JAVA_HOME": "/usr/lib/jvm/java-17-openjdk-${{ matrix.arch == 'aarch64' && 'arm64' || 'amd64' }}",
 }
-# Job environment a revision may carry or not, but only with exactly this value: SIGN_LINUX
-# (dev, not 0.9.98.3+809) is read only by the rpm signing step; the index build signs nothing.
+# Job environment a revision may carry or not, but only with one of these values: SIGN_LINUX
+# (dev, not 0.9.98.3+809) is read only by the rpm signing steps; the index build signs nothing.
 OPTIONAL_JOB_ENV = {
-    "SIGN_LINUX": "${{ github.event_name == 'workflow_dispatch' && secrets.LINUX_RPM_SIGNING_KEY != '' }}",
+    "SIGN_LINUX": (
+        "${{ github.event_name == 'workflow_dispatch' && secrets.LINUX_RPM_SIGNING_KEY != '' }}",
+        "${{ github.event_name == 'workflow_dispatch' && (inputs.signing_validation == true "
+        "|| secrets.LINUX_RPM_SIGNING_KEY != '') }}",
+    ),
+}
+# Steps a revision may carry or not, but only exactly as here; skipped by the index build either way.
+# The production gate (dev, not 0.9.98.3+809) checks who started the run and writes nothing.
+OPTIONAL_STEPS = {
+    "Authorize this production signing attempt": {
+        "if": "env.OFFICIAL_PRODUCTION == 'true'",
+        "uses": "./.github/actions/authorize-production-release",
+    },
 }
 CONTAINER = {"image": "debian:bookworm-slim"}
 
@@ -203,6 +220,7 @@ RAW_BUNDLE_STEP = "Find and prepare Linux packages"
 STEPS = [
     ("Prepare container base tools", "M"),
     ("Clone repository", "M"),
+    ("Authorize this production signing attempt", "S"),
     ("Set up Flutter", "M"),
     ("Set up Flutter (aarch64, from git)", "M"),
     ("Create Google Calendar Credentials", "S"),
@@ -317,7 +335,18 @@ def raw_steps(job):
     if names.count(RAW_BUNDLE_STEP) != 1:
         fail(f"build_linux has {names.count(RAW_BUNDLE_STEP)} steps named '{RAW_BUNDLE_STEP}', expected 1")
     region = job["steps"][: names.index(RAW_BUNDLE_STEP) + 1]
-    return [s.get("name") for s in region if any(runs_for_raw(s.get("if"), a) for a in ARCHES)]
+    kept = []
+    for step in region:
+        name = step.get("name")
+        if name in OPTIONAL_STEPS:
+            # Pinned whole, its condition included: listed whether or not it runs.
+            found = {k: v for k, v in step.items() if k != "name"}
+            if found != OPTIONAL_STEPS[name]:
+                fail(f"step '{name}' changed: {found}")
+            kept.append(name)
+        elif any(runs_for_raw(step.get("if"), a) for a in ARCHES):
+            kept.append(name)
+    return kept
 
 
 WPE_SHA_EXPR = re.compile(
@@ -337,6 +366,28 @@ def normalized(run):
 
 def fingerprint(run):
     return hashlib.sha256(normalized(run).encode("utf-8")).hexdigest()
+
+
+# The release of a cache action changes no SDK: the image keeps no cache (see RECIPES "cache").
+CACHE_ACTION_USES = re.compile(r"^(-\s+)?uses:\s*(actions/cache(?:/restore|/save)?)@\S+(?:\s+#.*)?$")
+
+
+def file_fingerprint(relative, text):
+    """fingerprint() of an application file; a YAML file's cache actions count without their release."""
+    if relative.endswith((".yml", ".yaml")):
+        text = "\n".join(CACHE_ACTION_USES.sub(r"\1uses: \2", line.strip()) for line in text.splitlines())
+    return fingerprint(text)
+
+
+def rust_toolchain_as_ref(found):
+    """`dtolnay/rust-toolchain@<commit>` with input `toolchain: X` installs what `@X` does."""
+    action, _, ref = str(found.get("uses", "")).partition("@")
+    if action != "dtolnay/rust-toolchain" or not COMMIT_REF.match(ref):
+        return found
+    if set(found.get("with") or {}) != {"toolchain"}:
+        return found
+    rest = {k: v for k, v in found.items() if k not in ("uses", "with")}
+    return {**rest, "uses": f"{action}@{found['with']['toolchain']}"}
 
 
 def pin(env_name):
@@ -381,7 +432,7 @@ def check_image_pins(recipe):
 
 def check_structure(job):
     names = raw_steps(job)
-    expected = [name for name, _ in STEPS]
+    expected = [name for name, _ in STEPS if name not in OPTIONAL_STEPS or name in names]
     if names != expected:
         added = [n for n in names if n not in expected]
         removed = [n for n in expected if n not in names]
@@ -391,8 +442,8 @@ def check_structure(job):
     if "raw" not in (matrix.get("target") or []) or not set(ARCHES) <= set(matrix.get("arch") or []):
         fail(f"build_linux no longer builds raw for {ARCHES}: {matrix}")
     env = dict(job.get("env") or {})
-    for key, value in OPTIONAL_JOB_ENV.items():
-        if key in env and env[key] == value:
+    for key, values in OPTIONAL_JOB_ENV.items():
+        if key in env and env[key] in values:
             env.pop(key)
     if env != JOB_ENV:
         fail(f"build_linux job environment changed: {job.get('env')}")
@@ -436,6 +487,10 @@ def check_mirrored(steps, arch, root, recipe):
     pins = spec["pins"]
     for name, expected in {**MIRRORED_USES, **spec["uses"]}.items():
         found = {k: v for k, v in steps[name].items() if k != "name"}
+        if name == RUST_STEP:
+            found = rust_toolchain_as_ref(found)
+        if name in FREE_INPUTS and "with" in found:
+            found["with"] = {k: v for k, v in found["with"].items() if k not in FREE_INPUTS[name]}
         if name in UNPINNED_ACTION_REF | spec["unpinned_ref"]:
             found["uses"] = str(found.get("uses", "")).split("@", 1)[0]
         if name in SETUP_FLUTTER_STEPS:
@@ -447,7 +502,7 @@ def check_mirrored(steps, arch, root, recipe):
         if fingerprint(steps[name].get("run")) != expected:
             fail(f"step '{name}' changed (fingerprint {fingerprint(steps[name].get('run'))})")
     for relative, expected in spec["files"].items():
-        found = fingerprint(read_app_file(root, relative))
+        found = file_fingerprint(relative, read_app_file(root, relative))
         if found != expected:
             fail(f"{relative} changed (fingerprint {found}); the index build no longer mirrors it")
 
@@ -496,6 +551,9 @@ def extract(steps, out_dir):
         run = step.get("run") or ""
         if not run.strip() or "${{" in run:
             fail(f"step '{name}' is empty or uses a workflow expression")
+        for key in OPTIONAL_JOB_ENV:
+            if key in run:
+                fail(f"step '{name}' reads {key}, which the index build does not set")
         with open(os.path.join(out_dir, f"{stem}.sh"), "w", encoding="utf-8") as handle:
             handle.write(run)
         print(f"extracted '{name}' -> {stem}.sh")
@@ -535,7 +593,7 @@ def main():
             print(f"{fingerprint(steps[name].get('run'))}  {name}")
         root = app_root(sys.argv[2])
         for relative in RECIPES[recipe]["files"]:
-            print(f"{fingerprint(read_app_file(root, relative))}  {relative}")
+            print(f"{file_fingerprint(relative, read_app_file(root, relative))}  {relative}")
         return
     if len(sys.argv) != 4:
         fail("usage: extract_app_build_steps.py <workflow> <out-dir> <arch>")
