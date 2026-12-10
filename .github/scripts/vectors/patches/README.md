@@ -27,7 +27,7 @@ The plugin patch changes:
 - `rust/src/semantic_plan.rs`: reusable document loaders, ordinal grouping, fewer text copies, source catalogs, authenticated per-book recipe reuse, byte-guided batching and an equivalent range sampler.
 - `rust/src/semantic_plan_cache.rs`: content-addressed source/expected/plan entries, source authentication, bounded/concurrent admission, durable receipts and safe fallback when optional cache capacity is exhausted.
 - `rust/src/bin/export_semantic_plan.rs`: cheap `--identity-only`, canonical optional `--codec`, catalog producer and optional cache/metrics arguments.
-- `rust/src/bin/validate_semantic_vectors.rs`: independent multi-candidate topology validation sharing source/query preparation and a verified warehouse session, tiled runtime/exact scans and detailed timing.
+- `rust/src/bin/validate_semantic_vectors.rs`: independent multi-candidate topology validation sharing source/query preparation and a verified warehouse session, tiled runtime/exact scans and detailed timing. A 32 MiB process-local exact-result cache requires the complete verified live-entry digest and exact query-vector bits within the same locked warehouse snapshot; every candidate retains its own live-key verification, runtime scan and gates.
 - `rust/src/doc_store.rs`, exporter/validator tests and a focused ignored loader benchmark.
 - `rust/Cargo.lock`: the sidecar package changes from a git-source lock entry to the reviewed local path override. The dependency declared in `Cargo.toml` still names its immutable upstream revision. No absolute build-machine path is committed.
 

@@ -280,7 +280,7 @@ fi
 mkdir -p "$JOURNAL"
 context_files=()
 while IFS= read -r -d '' source; do context_files+=(--file "$source"); done < <(
-  find "$HERE" -maxdepth 1 -type f \( -name '*.py' -o -name '*.sh' -o -name '*.env' \) ! -name 'test_*' -print0 | sort -z)
+  find "$HERE" -maxdepth 1 -type f \( -name '*.py' -o -name '*.sh' -o -name '*.env' \) ! -name 'test_*' ! -name pins.env -print0 | sort -z)
 [ ! -f "$HERE/patches/manifest.json" ] || context_files+=(--file "$HERE/patches/manifest.json")
 [ ! -d "$HERE/model-pins" ] || context_files+=(--file "$HERE/model-pins")
 for binary in "$CLI" "$EXPORT" "$VALIDATE"; do
@@ -288,7 +288,16 @@ for binary in "$CLI" "$EXPORT" "$VALIDATE"; do
 done
 "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$RUN_CONTEXT.next" \
   --value "tag=$TAG" --value "repository=$REPO" --value "sidecar=$SIDECAR_REV" --value "plugin=$PLUGIN_REV" \
+  "${context_files[@]}" --file "$HERE/pins.env"
+# Only literal G6 policy assignments are omitted from the build identity. Every
+# other pin and implementation byte remains bound; full validation/publication
+# still uses RUN_CONTEXT and must rerun when the validation policy changes.
+BUILD_RUN_CONTEXT=$JOURNAL/build-run-context.json
+"$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$BUILD_RUN_CONTEXT" \
+  --value "tag=$TAG" --value "repository=$REPO" --value "sidecar=$SIDECAR_REV" --value "plugin=$PLUGIN_REV" \
+  --value "build-pins=$("$CONTROL_PYTHON" "$HERE/build_pin_identity.py" "$HERE/pins.env")" \
   "${context_files[@]}"
+BUILD_CONTEXT=$BUILD_RUN_CONTEXT
 # Keep the old context for diagnosis. A changed implementation invalidates the
 # receipts; it never grants permission to overwrite a committed shard/release.
 mv "$RUN_CONTEXT.next" "$RUN_CONTEXT"
@@ -796,11 +805,16 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   need_free_space   # the families before this one hold space too
   mkdir -p "$FW/shards" "$FW/files"
   export TMPDIR="$FW"   # every family temporary uses its admitted WORK volume
-  local CONTEXT=$FW/context.json
+  local CONTEXT=$FW/context.json BUILD_CONTEXT=$FW/build-context.json
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$CONTEXT" \
     --file "$RUN_CONTEXT" --file "$WORK/input-identity.json" --file "$FAMILY" \
     --value "mode=$MODE" --value "codec=$codec" --value "alias=$threshold" --value "floors=${G6_FLOORS:-}" \
-    --value "queries=${G6_QUERIES:-}" --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
+    --value "queries=${G6_QUERIES:-}" --value "query-batch=${VECTORS_QUERY_BATCH:-8}" \
+    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
+  "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$BUILD_CONTEXT" \
+    --file "$BUILD_RUN_CONTEXT" --file "$WORK/input-identity.json" --file "$FAMILY" \
+    --value "mode=$MODE" --value "codec=$codec" --value "alias=$threshold" \
+    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
   PREV=""; PV=""; PREV_TAG=""; PREV_RELEASE=""; PREVIOUS=(); CHAIN=(); ROTATION=""; ROTATION_FITTED=""
   # A fitted rotation is the warehouse's: another warehouse fits its own.
   ROTATION_KEY=$name.${WAREHOUSE##*/}; ROTATION_KEPT=$LEDGERS/rotations/$ROTATION_KEY.bin

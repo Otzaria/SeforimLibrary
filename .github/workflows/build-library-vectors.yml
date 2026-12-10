@@ -306,4 +306,23 @@ jobs:
       - name: Reconcile the released application manifest
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-        run: timeout 120 gh workflow run library-release-sync.yml --repo Otzaria/otzaria --ref dev
+        run: |
+          set -euo pipefail
+          if timeout 120 gh workflow run library-release-sync.yml --repo Otzaria/otzaria --ref dev; then
+            exit 0
+          else
+            status=$?
+          fi
+          # This job runs after a successful publish. A dispatch failure must
+          # stay red, but its recovery must not repeat the vector build.
+          echo "::error::Vectors were built successfully; the application notification failed (exit $status). For HTTP 403, check PIPELINE_TOKEN has Actions write access to Otzaria/otzaria. Then re-run failed jobs only."
+          {
+            echo '### Application notification needs recovery'
+            echo
+            echo 'The vector build succeeded. The cross-repository notification failed.'
+            echo 'For HTTP 403, repair PIPELINE_TOKEN access to Actions in Otzaria/otzaria.'
+            echo 'Use **Re-run failed jobs** on this run to retry the notification without rebuilding vectors:'
+            echo
+            printf '    gh run rerun %s --repo %s --failed\n' "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

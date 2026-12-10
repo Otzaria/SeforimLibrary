@@ -62,6 +62,31 @@ class OtzariaBookRenameCliTest {
     fun freshMemoryAppendRenamesOnlyDisplayTitlesAndKeepsIdentityAndLinks() = freshAppend(inMemory = true)
 
     @Test
+    fun diskAndMemoryAppendPublishEquivalentContentToSeparateDestinations() = fixture { root, source ->
+        val base = root.resolve("base.db")
+        emptyDatabase(base)
+        seedState(base, source)
+        val originalDb = Files.readAllBytes(base)
+        val originalState = Files.readAllBytes(statePath(base))
+        val renames = archive(root, "equivalence", books.filter { it.renamed != it.display })
+        val outputs = listOf(false, true).map { inMemory ->
+            val output = root.resolve(if (inMemory) "memory.db" else "disk.db")
+            Files.copy(statePath(base), statePath(output))
+            // The wrappers support a distinct -PbaseDb and -PpersistDb. Phase 1
+            // reads the base, while phase 2 must seed from its own new output.
+            nextBuildVersion = 20261130
+            succeeds(cli(root, output, source, renames, "GenerateLinesKt", inMemory, baseDb = base))
+            succeeds(cli(root, output, source, renames, "GenerateLinksKt", inMemory))
+            assertCanonicalIdentity(output)
+            assertAuthoredLinks(output)
+            output
+        }
+        assertEquals(snapshot(outputs[0], includeTitles = true), snapshot(outputs[1], includeTitles = true))
+        assertContentEquals(originalDb, Files.readAllBytes(base), "A separate append destination must preserve the base DB")
+        assertContentEquals(originalState, Files.readAllBytes(statePath(base)), "Its allocator must also remain untouched")
+    }
+
+    @Test
     fun finalDisplayTitleAcronymsAreReconciledBeforeDiskPublication() = renamedAcronyms(inMemory = false)
 
     @Test
@@ -396,6 +421,7 @@ class OtzariaBookRenameCliTest {
         archive: Path,
         facade: String,
         inMemory: Boolean,
+        baseDb: Path = db,
     ): Pair<Int, String> {
         val urls = generateSequence(javaClass.classLoader) { it.parent }
             .filterIsInstance<URLClassLoader>().flatMap { it.urLs.asSequence() }
@@ -407,7 +433,7 @@ class OtzariaBookRenameCliTest {
             Path.of(System.getProperty("java.home"), "bin", "java").toString(), "-Xmx256m",
             "--enable-native-access=ALL-UNNAMED",
             "-DforDbArchive=$archive", "-DforDbSha256=${sha(Files.readAllBytes(archive))}",
-            "-DappendExistingDb=true", "-DbaseDb=$db", "-DpersistDb=$db",
+            "-DappendExistingDb=true", "-DbaseDb=$baseDb", "-DpersistDb=$db",
             "-DbuildStatePath=${statePath(db)}", "-DbuildVersion=${nextBuildVersion++}",
             "-DgeneratorReportDir=${root.resolve("reports")}",
             "-cp", classpath, "io.github.kdroidfilter.seforimlibrary.otzariasqlite.$facade",
