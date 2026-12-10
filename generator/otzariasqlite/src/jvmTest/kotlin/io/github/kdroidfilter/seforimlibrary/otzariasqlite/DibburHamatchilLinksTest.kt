@@ -120,6 +120,69 @@ class DibburHamatchilLinksTest {
         assertEquals(listOf(Match(1, TOSAFOT, 50)), DibburHamatchilLinks.align(book, tosafot, rashi))
     }
 
+    @Test
+    fun aSameDibburAfterAParagraphWithASecondDibburFollowsTheLastOne() {
+        // צאן קדשים: "ד"ה X כו' הס"ד ואח"כ ד"ה Y כו' כצ"ל", then בא"ד lines that belong to Y.
+        val book = listOf(
+            BookLine(0, "דף ה."),
+            BookLine(1, "ד\"ה ליגמר מנזיר כו' דדחי הס\"ד ואח\"כ ד\"ה שכן ישנו בשאלה כו' כצ\"ל:"),
+            BookLine(2, "בא\"ד וניגמר במה הצד כו' כצ\"ל:"),
+            BookLine(3, "בא\"ד ועוד כו'"),
+        )
+        val withContext = listOf(BookLine(-1, "תוס' ד\"ה לרבנן מנא להו כו'")) + book
+        assertEquals(
+            listOf(Match(1, TOSAFOT, 50), Match(2, TOSAFOT, 51), Match(3, TOSAFOT, 51)),
+            DibburHamatchilLinks.align(withContext, tosafot, rashi).filter { it.bookLineIndex >= 0 },
+        )
+        // When the second dibbur cannot be found, the chain stops instead of keeping the first.
+        val unknownSecond = listOf(
+            BookLine(0, "דף ה."),
+            BookLine(1, "תוס' ד\"ה ליגמר מנזיר כו' הס\"ד ואח\"כ ד\"ה דבר שאינו כאן כו'"),
+            BookLine(2, "בא\"ד ועוד"),
+        )
+        assertEquals(listOf(Match(1, TOSAFOT, 50)), DibburHamatchilLinks.align(unknownSecond, tosafot, rashi))
+    }
+
+    @Test
+    fun aSectionHeadingOfAnotherWorkEndsTheContext() {
+        // קובץ שיטות קמאי: "<h2>תוספות רי"ד</h2>" is not the printed Tosafot.
+        val otherWork = listOf(
+            BookLine(0, "דף ה."),
+            BookLine(1, "תוס' ד\"ה לרבנן מנא להו כו'"),
+            BookLine(2, "<h3>תוספות רי\"ד</h3>"),
+            BookLine(3, "ד\"ה ליגמר מנזיר כו'"),
+        )
+        assertEquals(listOf(Match(1, TOSAFOT, 46)), DibburHamatchilLinks.align(otherWork, tosafot, rashi))
+        // A bare "תוספות" heading names the commentary for the paragraphs under it.
+        val bare = listOf(BookLine(0, "דף ה."), BookLine(1, "<h3>תוספות</h3>"), BookLine(2, "ד\"ה ליגמר מנזיר כו'"))
+        assertEquals(listOf(Match(2, TOSAFOT, 50)), DibburHamatchilLinks.align(bare, tosafot, rashi))
+        // The book's own parts ("חדושים", "הגהות", "פרק …") keep the commentary (ברכת הזבח).
+        for (part in listOf("חדושים", "הגהות", "פרק שני")) {
+            val book = listOf(
+                BookLine(0, "דף ה."),
+                BookLine(1, "תוס' ד\"ה לרבנן מנא להו כו'"),
+                BookLine(2, "<h3>$part</h3>"),
+                BookLine(3, "ד\"ה ליגמר מנזיר כו'"),
+            )
+            assertEquals(listOf(Match(1, TOSAFOT, 46), Match(3, TOSAFOT, 50)), DibburHamatchilLinks.align(book, tosafot, rashi), part)
+        }
+    }
+
+    @Test
+    fun anUnreadableAmudHeadingDoesNotKeepThePreviousAmud() {
+        val unreadable = listOf(
+            BookLine(0, "דף ה."),
+            BookLine(1, "<h2>דף ו</h2>"), // no side
+            BookLine(2, "תוס' ד\"ה ליגמר מנזיר כו'"),
+        )
+        assertTrue(DibburHamatchilLinks.align(unreadable, tosafot, rashi).isEmpty())
+        // "דף ה ע\"ב" and "(דף ה:)" are read.
+        for (heading in listOf("דף ה ע\"ב", "(דף ה:)")) {
+            val book = listOf(BookLine(0, heading), BookLine(1, "תוס' ד\"ה כולה משעטנז כו'"))
+            assertEquals(listOf(Match(1, TOSAFOT, 53)), DibburHamatchilLinks.align(book, tosafot, rashi), heading)
+        }
+    }
+
     /** The generator adds the link and keeps an authored link to the same commentary. */
     @Test
     fun generatorAddsOnlyLinksTheBookDoesNotHave() = runBlocking {
