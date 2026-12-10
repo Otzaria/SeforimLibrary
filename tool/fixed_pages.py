@@ -608,6 +608,22 @@ def declared_fonts(spec):
     for name, (_, bold) in fonts.items():
         if bold is not None and bold not in fonts:
             raise ValueError(f"The bold font of {name} must be embedded too")
+    for entry in declared:
+        bold_file = entry.get("bold")
+        if bold_file is not None and fonts[FONT_FILE.fullmatch(bold_file).group(1)][0] != bold_file:
+            raise ValueError(f"The bold font file {bold_file} must be embedded exactly as declared")
+    # The reader does not register bold companions as independent faces. A cycle
+    # would therefore hide every face in that cycle, despite all files being present.
+    checked = set()
+    for name in fonts:
+        path = set()
+        current = name
+        while current is not None and current not in checked:
+            if current in path:
+                raise ValueError("Embedded font bold references must not form a cycle")
+            path.add(current)
+            current = fonts[current][1]
+        checked.update(path)
     return fonts
 
 

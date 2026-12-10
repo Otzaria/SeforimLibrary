@@ -14,6 +14,7 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.sql.DriverManager
 import kotlin.test.assertEquals
+import kotlin.test.assertContentEquals
 import kotlin.test.assertTrue
 
 class SchemaEightPatchTest {
@@ -45,6 +46,13 @@ class SchemaEightPatchTest {
         create(oldest, 6)
         create(prev, 7)
         create(next, 8)
+        connection(next).use { conn ->
+            conn.prepareStatement("INSERT INTO fixed_page_font VALUES ('rambam','Mekorot-Medium',?,NULL,?)").use { ps ->
+                ps.setString(1, "a".repeat(64))
+                ps.setBytes(2, ByteArray(256) { it.toByte() })
+                ps.executeUpdate()
+            }
+        }
         Files.copy(next, changed)
         connection(changed).use { conn ->
             conn.createStatement().use { st ->
@@ -55,9 +63,13 @@ class SchemaEightPatchTest {
                 st.execute("UPDATE fixed_page_page SET ordinal=1 WHERE page='א'")
                 st.execute("INSERT INTO fixed_page_page VALUES ('rambam','תשובה','מבוא',0,'introduction','intro-hash','[]')")
                 st.execute("UPDATE fixed_page_edition SET inputHash='new-input',builtInputHash=NULL")
-                // An edition font rides the delta as a whole-table snapshot, outside the hash.
-                st.execute("INSERT INTO fixed_page_font VALUES ('rambam','Mekorot-Medium','${"a".repeat(64)}',NULL,X'00010000')")
                 st.execute("UPDATE schema_meta SET value='9' WHERE key='db_version'")
+            }
+            // A realistic font must not expand into a migration longer than the
+            // released SQLite driver's SQL limit. Export it for the Dart round trip too.
+            conn.prepareStatement("UPDATE fixed_page_font SET data=? WHERE name='Mekorot-Medium'").use { ps ->
+                ps.setBytes(1, ByteArray(1024 * 1024) { it.toByte() })
+                ps.executeUpdate()
             }
         }
         for ((from, to, source, target, name) in listOf(
@@ -79,12 +91,14 @@ class SchemaEightPatchTest {
                     st.executeQuery("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_fixed_page_read_order'").use {
                         assertTrue(it.next(), "Missing page-order index after $name")
                     }
+                    st.executeQuery("SELECT typeof(data),data FROM fixed_page_font WHERE name='Mekorot-Medium'").use {
+                        assertTrue(it.next() && it.getString(1) == "blob", "Edition font is missing after $name")
+                        val size = if (name == "8to8") 1024 * 1024 else 256
+                        assertContentEquals(ByteArray(size) { it.toByte() }, it.getBytes(2))
+                    }
                     if (name == "8to8") {
                         st.executeQuery("SELECT typeof(payload) FROM fixed_page_page WHERE page='א'").use {
                             assertTrue(it.next() && it.getString(1) == "blob", "Format 2 payload is not a BLOB after $name")
-                        }
-                        st.executeQuery("SELECT typeof(data) FROM fixed_page_font WHERE name='Mekorot-Medium'").use {
-                            assertTrue(it.next() && it.getString(1) == "blob", "Edition font is missing after $name")
                         }
                     }
                 }
