@@ -2215,6 +2215,12 @@ class DatabaseGenerator(
             val commentaryLines = commentaries.mapValues { (_, book) ->
                 repository.getLines(book.id, 0, book.totalLines - 1)
             }
+            // Only Talmud commentaries carry an amud; "רש\"י על בראשית" never matches, so its
+            // tractate's books are not read at all.
+            val withAmud = commentaryLines.values.any { lines ->
+                DibburHamatchilLinks.hasAmudRefs(lines.map { DibburHamatchilLinks.CommentaryLine(it.lineIndex, it.heRef, "") })
+            }
+            if (!withAmud) continue
             fun inputOf(kind: DibburHamatchilLinks.Commentary) = commentaryLines[kind].orEmpty().map {
                 DibburHamatchilLinks.CommentaryLine(it.lineIndex, it.heRef, it.content)
             }

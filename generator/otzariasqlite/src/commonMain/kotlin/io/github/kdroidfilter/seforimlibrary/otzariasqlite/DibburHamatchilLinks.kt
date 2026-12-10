@@ -41,7 +41,22 @@ internal object DibburHamatchilLinks {
     private val POINTS = Regex("[\u0591-\u05C7]")
     private val NON_WORD = Regex("[^\u05D0-\u05EA\"' ]")
     private val SPACED_DASH = Regex("\\s[-\u2013\u2014]\\s")
-    private val DAF_HEADING = Regex("^\\s*דף\\s+([\u05D0-\u05EA\"']+)\\s*([.:])\\s*$")
+    private val DAF_HEADING = Regex(
+        "^\\(?\\s*דף\\s+([\u05D0-\u05EA\"']+?)\\s*(?:([.:])|ע\"([אב])|עמוד\\s+([אב]))\\s*\\)?\\s*[.:]?\\s*$",
+    )
+    /** A short `דף …` / `(דף …)` line, parsed or not: it starts a new amud. */
+    private val DAF_LIKE = Regex("^\\(?\\s*דף\\s")
+    private const val MAX_DAF_HEADING_LENGTH = 25
+    private val HEADING_TAG = Regex("<h[1-6](?:\\s|>)", RegexOption.IGNORE_CASE)
+    private val TOSAFOT_HEADING = Regex("^(?:תוס'|תוספות)\\s*[:.]?$")
+    private val RASHI_HEADING = Regex("^(?:רש\"י|פרש\"י|פירש\"י)\\s*[:.]?$")
+    /** Headings of a book's own parts ("חדושים", "הגהות", "פרק …"): they name no other work. */
+    private val NEUTRAL_HEADING = Regex("^(?:(?:חדושים|חידושים|הגהות|השמטות|הוספות|מילואים)\\s*[:.]?|(?:פרק|מסכת)\\s.*)$")
+    /**
+     * A further dibbur the paragraph goes on to: `… הס"ד ואח"כ ד"ה Y`. A bare `ד"ה` inside a
+     * paragraph is usually a reference elsewhere ("עיין תוס' דנזיר ד"ה …") and does not count.
+     */
+    private val FURTHER_DIBBUR = Regex("(?:הס\"ד|ו?אח\"כ)[\\s:.,()]*(?:ו?אח\"כ[\\s:.,]*)?ב?ד\"ה\\s*")
     private val COMMENT_DAF = Regex("^.*?, ([\u05D0-\u05EA\"']+[.:]), ")
     private val TOSAFOT = Regex("^(?:ו?ב?תוס(?:'|פות)(?:\\s+ב?ד\"ה)?|ב?תוד\"ה|ב?תד\"ה)\\s*")
     private val RASHI = Regex("^(?:ו?ב?פ?רש\"י(?:\\s+ב?ד\"ה)?|ב?פירש\"י(?:\\s+ב?ד\"ה)?)\\s*")
@@ -136,9 +151,21 @@ internal object DibburHamatchilLinks {
         var previous: Match? = null
         for (line in book.sortedBy { it.lineIndex }) {
             val text = plain(line.content)
-            val heading = DAF_HEADING.find(text)
-            if (heading != null) {
-                daf = dafKey(heading.groupValues[1], heading.groupValues[2].single())
+            if (text.length <= MAX_DAF_HEADING_LENGTH && DAF_LIKE.containsMatchIn(text)) {
+                // An amud we cannot read must not leave the previous one in force.
+                daf = DAF_HEADING.matchEntire(text)?.let { amudOf(it) }
+                previous = null
+                continue
+            }
+            if (HEADING_TAG.containsMatchIn(line.content)) {
+                // A section heading starts another work's comments ("תוספות רי\"ד", "שיטה
+                // מקובצת", "דקדוקי סופרים"); only a bare "תוספות" / "רש\"י" heading names one.
+                context = when {
+                    TOSAFOT_HEADING.matches(text) -> Commentary.TOSAFOT
+                    RASHI_HEADING.matches(text) -> Commentary.RASHI
+                    NEUTRAL_HEADING.matches(text) -> context
+                    else -> null
+                }
                 previous = null
                 continue
             }
@@ -189,10 +216,34 @@ internal object DibburHamatchilLinks {
                     ?.let { Match(line.lineIndex, commentary, it) }
             }
             if (match != null) matches += match
-            previous = match
+            // A paragraph may go on to a further dibbur ("ד"ה X … הס"ד ואח"כ ד"ה Y"); a
+            // following בא"ד belongs to the last one, so the chain follows it or stops.
+            val further = FURTHER_DIBBUR.findAll(if (sameDibbur) text else rest.orEmpty()).lastOrNull()
+            previous = if (further == null) {
+                match
+            } else {
+                val after = (if (sameDibbur) text else rest.orEmpty()).substring(further.range.last + 1)
+                val dibbur = words(DIBBUR_END.split(after, 2)[0]).take(MAX_DIBBUR_WORDS).filter { it != "דה" }
+                matchDibbur(dibbur, byCommentary.getValue(commentary)[amud].orEmpty())
+                    ?.let { Match(line.lineIndex, commentary, it) }
+            }
         }
         return matches
     }
+
+    private fun amudOf(m: MatchResult): String? {
+        val side = when {
+            m.groupValues[2].isNotEmpty() -> m.groupValues[2].single()
+            m.groupValues[3] == "א" || m.groupValues[4] == "א" -> '.'
+            m.groupValues[3] == "ב" || m.groupValues[4] == "ב" -> ':'
+            else -> return null
+        }
+        return dafKey(m.groupValues[1], side)
+    }
+
+    /** Whether any of [lines] carries a Talmud amud in its heRef (Tosafot/Rashi on a tractate). */
+    fun hasAmudRefs(lines: List<CommentaryLine>): Boolean =
+        lines.any { line -> line.heRef?.let { COMMENT_DAF.containsMatchIn(it) } == true }
 
     private val TRACTATE_COMMENTARY_TITLE = Regex("^.+ על (.+)$")
 
