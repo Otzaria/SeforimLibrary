@@ -34,6 +34,9 @@ LINE_DICTIONARY_SHA256 = "7b08b7c3534c9f9cd0e8f18414b4326aeeb64cfd574cc0f12d83b6
 # A format 2 run of only U+0020 spaces (or no text) carries no source classification.
 SPACE_RUN = re.compile(" *")
 INT64 = 1 << 63
+# An embedded font is named by its file name without the extension, as pages name it in `fonts`.
+FONT_FILE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.(?:ttf|otf)")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def canonical(value):
@@ -572,6 +575,69 @@ def directory_artifact_path(artifact_dir, edition_id):
     return path
 
 
+def declared_fonts(spec):
+    """The font files an edition ships, as {face name: (file, bold face name or None)}.
+
+    Each file must be pinned in recipe.fonts, so the stored bytes are the ones the layout names.
+    embedFonts stays outside the recipe: shipping a font does not change the layout input.
+    """
+    declared = spec.get("embedFonts", [])
+    if not isinstance(declared, list):
+        raise ValueError("embedFonts must be an array")
+    pinned = spec["recipe"].get("fonts")
+    fonts = {}
+    for entry in declared:
+        if not isinstance(entry, dict) or "file" not in entry or not set(entry) <= {"file", "bold"}:
+            raise ValueError("Each embedFonts entry needs a file and an optional bold file")
+        names = []
+        for key in ("file", "bold"):
+            value = entry.get(key)
+            if value is None and key == "bold":
+                names.append(None)
+                continue
+            match = FONT_FILE.fullmatch(value) if isinstance(value, str) else None
+            if match is None:
+                raise ValueError(f"Invalid embedded font file {value!r}")
+            if not isinstance(pinned, dict) or not SHA256.fullmatch(str(pinned.get(value))):
+                raise ValueError(f"Embedded font {value} needs a SHA-256 pin in recipe.fonts")
+            names.append(match.group(1))
+        name, bold = names
+        if name in fonts or bold == name:
+            raise ValueError(f"Duplicate or self-referencing embedded font {name}")
+        fonts[name] = (entry["file"], bold)
+    for name, (_, bold) in fonts.items():
+        if bold is not None and bold not in fonts:
+            raise ValueError(f"The bold font of {name} must be embedded too")
+    return fonts
+
+
+def sync_fonts(db, spec, font_dir):
+    """Stores the edition's declared font files; a stored file with the pinned hash is not read again."""
+    edition_id = spec["id"]
+    fonts = declared_fonts(spec)
+    pinned = spec["recipe"].get("fonts") or {}
+    stored = dict(db.execute("SELECT name,sha256 FROM fixed_page_font WHERE editionId=?", (edition_id,)))
+    for name, (file, bold) in fonts.items():
+        expected = pinned[file]
+        if stored.get(name) == expected:
+            db.execute("UPDATE fixed_page_font SET boldName=? WHERE editionId=? AND name=? AND boldName IS NOT ?",
+                       (bold, edition_id, name, bold))
+            continue
+        path = font_dir / file if font_dir is not None else None
+        if path is None or not path.is_file():
+            raise ValueError(f"Font file {file} of edition {edition_id} is missing from {font_dir}")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError(f"Font file {file} of edition {edition_id} does not match its recipe pin")
+        db.execute("""
+            INSERT INTO fixed_page_font(editionId,name,sha256,boldName,data) VALUES (?,?,?,?,?)
+            ON CONFLICT(editionId,name) DO UPDATE SET sha256=excluded.sha256, boldName=excluded.boldName,
+                data=excluded.data
+        """, (edition_id, name, expected, bold, data))
+    db.executemany("DELETE FROM fixed_page_font WHERE editionId=? AND name=?",
+                   ((edition_id, name) for name in stored.keys() - fonts.keys()))
+
+
 def registry_editions(registry):
     if isinstance(registry, Path):
         registry = json.loads(registry.read_text(encoding="utf-8"))
@@ -758,7 +824,7 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
     return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
 
 
-def sync_locked(db, registry, base, previous_registry, artifact_dir=None):
+def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_dir=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone():
         raise ValueError("Missing library schema_meta table")
     stamp = db.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()
@@ -782,12 +848,15 @@ def sync_locked(db, registry, base, previous_registry, artifact_dir=None):
     for edition_id, spec in specs.items():
         report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs,
                                    artifact_dir, encoders))
+        sync_fonts(db, spec, base / "fonts" if font_dir is None else font_dir)
     old_ids = {row[0] for row in db.execute("SELECT id FROM fixed_page_edition")}
     db.executemany("DELETE FROM fixed_page_edition WHERE id=?", ((x,) for x in old_ids - specs.keys()))
+    # Font rows ride deltas as a snapshot table, outside the edition foreign key.
+    db.execute("DELETE FROM fixed_page_font WHERE editionId NOT IN (SELECT id FROM fixed_page_edition)")
     return report
 
 
-def sync(db, registry, base, previous_registry=None, artifact_dir=None):
+def sync(db, registry, base, previous_registry=None, artifact_dir=None, font_dir=None):
     """Read the source snapshot, validate the asset and publish it in a single transaction."""
     if artifact_dir is not None and not Path(artifact_dir).is_dir():
         raise ValueError(f"Artifact directory {artifact_dir} does not exist")
@@ -798,11 +867,11 @@ def sync(db, registry, base, previous_registry=None, artifact_dir=None):
     if not db.in_transaction:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            return sync_locked(db, registry, base, previous_registry, artifact_dir)
+            return sync_locked(db, registry, base, previous_registry, artifact_dir, font_dir)
     # Embedded callers own their outer transaction. A later failure must undo only this import.
     db.execute("SAVEPOINT import_fixed_pages")
     try:
-        report = sync_locked(db, registry, base, previous_registry, artifact_dir)
+        report = sync_locked(db, registry, base, previous_registry, artifact_dir, font_dir)
     except BaseException:
         db.execute("ROLLBACK TO import_fixed_pages")
         raise
@@ -819,11 +888,14 @@ def main():
                         help="Registry from the previous published release, to identify retired source books")
     parser.add_argument("--artifact-dir", type=Path,
                         help="Pinned artifact directory holding <edition id>.json; takes precedence over the registry")
+    parser.add_argument("--font-dir", type=Path,
+                        help="Directory holding the embedFonts files; defaults to fonts/ beside the registry")
     parser.add_argument("--report", required=True, type=Path)
     args = parser.parse_args()
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
-        report = sync(db, args.registry, args.registry.parent, args.previous_registry, args.artifact_dir)
+        report = sync(db, args.registry, args.registry.parent, args.previous_registry, args.artifact_dir,
+                      args.font_dir)
     finally:
         db.close()
     args.report.parent.mkdir(parents=True, exist_ok=True)

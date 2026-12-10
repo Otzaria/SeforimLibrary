@@ -24,6 +24,14 @@
         "page"
       ],
       "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload BLOB NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))"
+    },
+    {
+      "name": "fixed_page_font",
+      "pk": [
+        "editionId",
+        "name"
+      ],
+      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_font (editionId TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), boldName TEXT CHECK(boldName IS NULL OR boldName<>name), data BLOB NOT NULL, PRIMARY KEY(editionId,name))"
     }
   ],
   "indexes": [
