@@ -83,6 +83,47 @@ class FontTest(unittest.TestCase):
         self.spec.pop("embedFonts")
         self.assertEqual(self.fixture.state(), state)
 
+    def test_bold_reference_requires_the_exact_embedded_file_not_just_its_stem(self):
+        self.spec["recipe"]["fonts"]["Mekorot-Bold.otf"] = sha(b"different bold font")
+        self.spec["embedFonts"][0]["bold"] = "Mekorot-Bold.otf"
+        with self.assertRaisesRegex(ValueError, "must be embedded exactly as declared"):
+            self.fixture.sync()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_edition").fetchone()[0], 0)
+
+    def test_bold_reference_cycles_are_rejected_without_changing_published_rows(self):
+        self.fixture.sync()
+        before = self.rows()
+        self.spec["embedFonts"][1]["bold"] = "Mekorot-Medium.ttf"
+        with self.assertRaisesRegex(ValueError, "must not form a cycle"):
+            self.fixture.sync()
+        self.assertEqual(self.rows(), before)
+
+    def test_longer_bold_cycles_are_rejected(self):
+        self.spec["recipe"]["fonts"]["Third.ttf"] = sha(b"third")
+        self.spec["embedFonts"][1]["bold"] = "Third.ttf"
+        self.spec["embedFonts"].append({"file": "Third.ttf", "bold": "Mekorot-Medium.ttf"})
+        with self.assertRaisesRegex(ValueError, "must not form a cycle"):
+            fp.declared_fonts(self.spec)
+
+    def test_changing_only_the_bold_mapping_updates_it_without_reading_the_files(self):
+        self.fixture.sync()
+        state = self.fixture.state()
+        self.spec["embedFonts"][0].pop("bold")
+        for path in self.fonts.iterdir():
+            path.unlink()
+        self.assertFalse(self.fixture.sync()[0]["needsBuild"])
+        self.assertEqual(self.fixture.state(), state)
+        self.assertTrue(all(row[3] is None for row in self.rows()))
+
+    def test_shared_bold_companion_is_valid(self):
+        self.spec["recipe"]["fonts"]["Other.ttf"] = sha(REGULAR)
+        self.spec["embedFonts"].append({"file": "Other.ttf", "bold": "Mekorot-Bold.ttf"})
+        (self.fonts / "Other.ttf").write_bytes(REGULAR)
+        self.fixture.artifact()
+        self.assertFalse(self.fixture.sync()[0]["needsBuild"])
+        self.assertEqual(len(self.rows()), 3)
+
     def test_withdrawn_fonts_and_retired_editions_lose_their_rows(self):
         self.fixture.sync()
         self.spec["embedFonts"] = [{"file": "Mekorot-Bold.ttf"}]
