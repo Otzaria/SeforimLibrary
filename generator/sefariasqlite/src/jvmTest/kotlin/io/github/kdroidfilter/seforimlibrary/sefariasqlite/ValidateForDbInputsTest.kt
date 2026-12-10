@@ -85,6 +85,24 @@ class ValidateForDbInputsTest {
     }
 
     @Test
+    fun `a departing library twin does not claim a rule written for its Sefaria book`() {
+        // The 2026-12-10 release: the released DB has only the MoreBooks copy; the next build has the Sefaria book.
+        withConnection { conn ->
+            insertCategory(conn, 1, "root", parentId = null, level = 0)
+            insertBook(conn, 10, "חידושי רמב״ן על כתובות", categoryId = 1)
+            conn.autoCommit = false
+            val rule = listOf("חידושי רמב\"ן על כתובות" to "חידושי הרמב\"ן על כתובות")
+            fun failures(departing: Set<String>) = collectForDbRuleFailures(
+                conn, emptyList(), emptyList(), rule, emptyList(), logger,
+                checkRestoredQuoteTitles = true, departingTitles = departing,
+            )
+            assertTrue(failures(emptySet()).single().message.contains("the book is now titled"))
+            assertEquals(emptyList(), failures(setOf("חידושי רמב״ן על כתובות")))
+            conn.rollback()
+        }
+    }
+
+    @Test
     fun `failed rule rolls back its partial destination leaf before the next rule`() {
         withConnection { conn ->
             insertCategory(conn, 1, "root", parentId = null, level = 0)

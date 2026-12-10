@@ -61,14 +61,18 @@ fun parseForDbCsvLine(line: String): List<String> {
 }
 
 
-/** Renames one exact display title, retaining its id, canonical refs and all other columns. */
+/**
+ * Renames one exact display title, retaining its id, canonical refs and all other columns.
+ * [departingTitles]: books the next build drops, which a rule's former title need not follow.
+ */
 fun renameBookTitle(
     conn: Connection,
     oldTitle: String,
     newTitle: String,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
-): Int = applyBookTitleRename(conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles).changed
+    departingTitles: Set<String> = emptySet(),
+): Int = applyBookTitleRename(conn, oldTitle, newTitle, logger, checkRestoredQuoteTitles, departingTitles).changed
 
 private data class BookTitleRenameResult(val bookIds: List<Long>, val changed: Int)
 
@@ -78,6 +82,7 @@ private fun applyBookTitleRename(
     newTitle: String,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean,
+    departingTitles: Set<String> = emptySet(),
 ): BookTitleRenameResult {
     val ids = findBookIdsByTitle(conn, oldTitle)
     if (ids.isEmpty()) {
@@ -90,7 +95,12 @@ private fun applyBookTitleRename(
             return BookTitleRenameResult(alreadyRenamed, changed = 0)
         }
         if (checkRestoredQuoteTitles) {
-            val gainedQuotes = allBookTitles(conn).filter { it != oldTitle && CategoryLabels.onlyAddsQuoteMarks(it, oldTitle) }
+            val (departing, gainedQuotes) = allBookTitles(conn)
+                .filter { it != oldTitle && CategoryLabels.onlyAddsQuoteMarks(it, oldTitle) }
+                .partition { it in departingTitles }
+            for (title in departing) {
+                logger.w { "Book rename '$oldTitle' -> '$newTitle': '$title' leaves with its library file; not the rule's book" }
+            }
             check(gainedQuotes.isEmpty()) {
                 "Book rename '$oldTitle' -> '$newTitle': the book is now titled ${gainedQuotes.joinToString { "'$it'" }}; " +
                     "update book_renames.csv to that title"

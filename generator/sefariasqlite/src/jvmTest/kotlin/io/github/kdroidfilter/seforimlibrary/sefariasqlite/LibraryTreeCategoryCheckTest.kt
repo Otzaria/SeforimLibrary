@@ -91,6 +91,17 @@ class LibraryTreeCategoryCheckTest {
     }
 
     @Test
+    fun `books leaving with their library file`() = withReleasedDb { conn ->
+        insertBook(conn, 12, "שו״ת משכיל", 3, OTZARIA)
+        insertBook(conn, 13, "ספריא", 3, SEFARIA)
+        val baseFiles = base + "קבלה/אחרונים/שות משכיל.txt" + "קבלה/אחרונים/ספריא.txt"
+        // Moved, not removed: nothing leaves.
+        assertEquals(emptySet(), findBooksLeavingWithLibraryFiles(conn, baseFiles, moved + "קבלה/אחרונים/שות משכיל.txt" + "קבלה/אחרונים/ספריא.txt"))
+        // Matched without quote marks; a Sefaria book whose file twin left stays.
+        assertEquals(setOf("שו״ת משכיל", "אחר"), findBooksLeavingWithLibraryFiles(conn, baseFiles, setOf("קבלה/אחרונים/משכיל.txt")))
+    }
+
+    @Test
     fun `tree file must list relative paths`() {
         val path = Files.createTempFile("tree-", ".bin")
         try {

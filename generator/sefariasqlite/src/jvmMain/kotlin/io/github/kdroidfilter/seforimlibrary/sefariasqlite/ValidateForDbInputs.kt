@@ -49,6 +49,7 @@ internal fun collectForDbRuleFailures(
     logger: Logger,
     categoryDescriptionOverrides: List<CategoryDescriptionOverride> = emptyList(),
     checkRestoredQuoteTitles: Boolean = false,
+    departingTitles: Set<String> = emptySet(),
 ): List<ForDbRuleFailure> {
     val failures = mutableListOf<ForDbRuleFailure>()
     val descriptionOverridesByPath = categoryDescriptionOverrides.associateBy { it.canonicalPath }
@@ -86,7 +87,7 @@ internal fun collectForDbRuleFailures(
             applyCategoryMove(conn, it, logger)
         }
         section("book_renames.csv", bookRenames, { "'${it.first}' -> '${it.second}'" }) {
-            renameBookTitle(conn, it.first, it.second, logger, checkRestoredQuoteTitles)
+            renameBookTitle(conn, it.first, it.second, logger, checkRestoredQuoteTitles, departingTitles)
         }
         val resolvedBookMoves = expandSplitBookMoves(conn, bookMoves)
         section("book_moves.csv", resolvedBookMoves, { "'${it.name}': '${it.sourcePath}' -> '${it.destPath}'" }) {
@@ -161,12 +162,17 @@ fun main(args: Array<String>) {
     val gemaraDafRules = downloadOptionalForDbFile(GEMARA_DAF_ALT_TOC_FILE, logger)
         ?.let(::parseGemaraDafRules).orEmpty()
 
+    var departingTitles: Set<String> = emptySet()
     DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+        // Released books whose file is gone (e.g. a library copy dropped for its Sefaria twin).
+        departingTitles = libraryTrees?.let { (base, candidate) -> findBooksLeavingWithLibraryFiles(conn, base, candidate) }.orEmpty()
+        for (title in departingTitles.sorted()) logger.i { "Leaves with its library file: '$title'" }
         conn.autoCommit = false
         val failures = try {
             collectForDbRuleFailures(
                 conn, categoryRenames, categoryMoves, bookRenames, bookMoves, logger, categoryDescriptionOverrides,
                 checkRestoredQuoteTitles = checkRestoredQuoteTitles,
+                departingTitles = departingTitles,
             )
         } finally {
             conn.rollback() // dry-run only — the DB is NEVER mutated by this task
@@ -199,6 +205,7 @@ fun main(args: Array<String>) {
             val replayFailures = collectForDbRuleFailures(
                 conn, categoryRenames, categoryMoves, bookRenames, bookMoves, logger, categoryDescriptionOverrides,
                 checkRestoredQuoteTitles = checkRestoredQuoteTitles,
+                departingTitles = departingTitles,
             )
             check(replayFailures.isEmpty()) { "rename/move replay unexpectedly diverged on the validation copy" }
             lostCategories = libraryTrees?.let { (base, candidate) ->
