@@ -106,25 +106,74 @@ jobs:
               def api(self, path, deadline, method="GET", payload=None, allow_404=False, paginate=False):
                   args = ["gh", "api", "--hostname", "github.com", "--method", method, path]
                   if paginate:
-                      args += ["--paginate", "--slurp"]
+                      # gh 2.45 on this runner supports pagination but predates --slurp.
+                      args += ["--paginate"]
                   data = None
                   if payload is not None:
                       args += ["--input", "-"]
                       data = json.dumps(payload).encode()
-                  response = self.invoke(args, deadline, 12, "GitHub " + method, data=data)
-                  if response.returncode:
-                      # Raw stderr may contain debug output: expose only a numeric HTTP code.
+                  for attempt in range(2 if method == "GET" else 1):
+                      try:
+                          response = self.invoke(args, deadline, 12, "GitHub " + method, data=data)
+                      except ProbeError as error:
+                          if (method == "GET" and attempt == 0 and str(error) == "GitHub GET: bounded timeout"
+                                  and deadline - time.monotonic() > 2.5):
+                              print("GitHub GET: bounded timeout; one read retry after 2s")
+                              time.sleep(2)
+                              continue
+                          raise
+                      if not response.returncode:
+                          break
+                      # Raw stderr may contain secrets: expose only an allowlisted class.
                       status = re.search(rb"HTTP ([0-9]{3})", response.stderr)
                       if allow_404 and status and status.group(1) == b"404":
                           return None
-                      reason = "HTTP " + status.group(1).decode() if status else "request failed"
-                      raise ProbeError("GitHub " + method + ": " + reason)
+                      reason = "HTTP " + status.group(1).decode() if status else self.failure_class(response.stderr)
+                      transient = (
+                          (status and (status.group(1) in (b"408", b"429") or status.group(1).startswith(b"5")))
+                          or reason in ("TLS handshake failed", "proxy connection failed", "DNS lookup failed",
+                                        "network timeout", "connection failed", "connection closed")
+                      )
+                      if method == "GET" and attempt == 0 and transient and deadline - time.monotonic() > 2.5:
+                          print(f"GitHub GET: {reason}; one read retry after 2s")
+                          time.sleep(2)
+                          continue
+                      raise ProbeError(f"GitHub {method}: {reason} (exit={response.returncode})")
                   if method == "DELETE":
                       return {}
                   try:
+                      if paginate:
+                          # Older gh emits consecutive JSON documents, one per page.
+                          remaining = response.stdout.decode("utf-8").strip()
+                          if not remaining:
+                              raise ProbeError("GitHub returned empty paginated JSON")
+                          pages = []
+                          decoder = json.JSONDecoder()
+                          while remaining:
+                              page, end = decoder.raw_decode(remaining)
+                              pages.append(page)
+                              remaining = remaining[end:].lstrip()
+                          return pages
                       return json.loads(response.stdout)
                   except (ValueError, UnicodeError):
                       raise ProbeError("GitHub returned invalid JSON") from None
+
+              @staticmethod
+              def failure_class(stderr):
+                  message = stderr.lower()
+                  classes = (
+                      ("CLI option rejected", (b"unknown flag", b"unknown shorthand flag", b"unknown command")),
+                      ("authentication unavailable", (b"gh auth login", b"gh_token environment variable", b"not logged")),
+                      ("TLS certificate verification failed", (b"x509:", b"failed to verify certificate", b"ssl certificate problem")),
+                      ("TLS handshake failed", (b"tls handshake", b"handshake failure")),
+                      ("proxy connection failed", (b"proxyconnect", b"could not resolve proxy")),
+                      ("DNS lookup failed", (b"no such host", b"temporary failure in name resolution", b"could not resolve host")),
+                      ("network timeout", (b"context deadline exceeded", b"i/o timeout", b"client.timeout", b"timed out")),
+                      ("connection failed", (b"connection refused", b"network is unreachable", b"no route to host", b"connection reset")),
+                      ("connection closed", (b"unexpected eof", b"eof")),
+                  )
+                  return next((label for label, patterns in classes if any(item in message for item in patterns)),
+                              "unclassified client or transport failure")
 
               def save(self):
                   temporary = self.receipt_path.with_suffix(".tmp")
@@ -290,6 +339,11 @@ jobs:
                   if status.returncode or "100.82.8.41" not in identity.get("Self", {}).get("TailscaleIPs", []):
                       raise ProbeError("unexpected runner; refusing the probe")
                   print("Verified WSL runner 100.82.8.41; transport=" + self.transport)
+                  version = self.invoke(["gh", "--version"], deadline, 5, "gh version")
+                  match = re.search(rb"\bgh version ([0-9]+\.[0-9]+\.[0-9]+)\b", version.stdout)
+                  if version.returncode or not match:
+                      raise ProbeError("cannot identify the installed GitHub CLI version")
+                  print("GitHub CLI version=" + match.group(1).decode())
                   self.no_tag(deadline)
                   if any(release.get("tag_name") == self.tag for release in self.releases(deadline)):
                       raise ProbeError("a release already uses the probe tag; refusing creation")
@@ -386,7 +440,7 @@ jobs:
           if __name__ == "__main__":
               sys.exit(main())
           PY
-          timeout --kill-after=5s 215s python3 "$probe_dir/netprobe.py"
+          timeout --kill-after=5s 215s python3 -u "$probe_dir/netprobe.py"
 
       - name: Verify cleanup even if the probe was interrupted
         if: always()
@@ -396,7 +450,7 @@ jobs:
           set -euo pipefail
           probe_dir="$RUNNER_TEMP/netprobe-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           if [ -f "$probe_dir/netprobe.py" ]; then
-            timeout --kill-after=3s 50s python3 "$probe_dir/netprobe.py" --cleanup-only
+            timeout --kill-after=3s 50s python3 -u "$probe_dir/netprobe.py" --cleanup-only
           else
             echo 'No probe script was created; no remote draft was requested.'
           fi

@@ -76,6 +76,8 @@ class FakeProbe(Probe):
         return copy.deepcopy(self.remote)
 
     def invoke(self, args, deadline, seconds, label, data=None, env=None):
+        if args == ["gh", "--version"]:
+            return subprocess.CompletedProcess(args, 0, b"gh version 2.45.0 (Ubuntu package)\n", b"")
         if args[0] == "tailscale":
             return subprocess.CompletedProcess(args, 0, json.dumps(
                 {"Self": {"TailscaleIPs": ["100.82.8.41"]}}).encode(), b"")
@@ -239,6 +241,64 @@ class NetprobeChecks(unittest.TestCase):
         self.assertIn(b'max-time = "85"', data)
         for key in ("GH_TOKEN", "GITHUB_TOKEN", "PIPELINE_TOKEN"):
             self.assertNotIn(key, env)
+
+    def test_api_failure_classes_never_expose_raw_stderr(self):
+        cases = (
+            (b"unknown flag: --hostname", "CLI option rejected"),
+            (b"To get started with GitHub CLI, please run: gh auth login", "authentication unavailable"),
+            (b"tls: failed to verify certificate: x509: unknown authority", "TLS certificate verification failed"),
+            (b"dial tcp: lookup api.github.com: no such host", "DNS lookup failed"),
+            (b"proxyconnect tcp: connection refused", "proxy connection failed"),
+            (b"context deadline exceeded", "network timeout"),
+            (b"gh: Bad credentials (HTTP 401)", "HTTP 401"),
+            (b"unrecognized transport failure", "unclassified client or transport failure"),
+        )
+        for stderr, expected in cases:
+            with self.subTest(expected=expected):
+                probe = Probe()
+                result = subprocess.CompletedProcess([], 1, b"", stderr + b" secret-output-fixture")
+                with patch.object(probe, "invoke", return_value=result):
+                    with self.assertRaises(ProbeError) as error:
+                        probe.api("repos/example/test", 9999999999)
+                self.assertEqual(str(error.exception), f"GitHub GET: {expected} (exit=1)")
+                self.assertNotIn("secret-output-fixture", str(error.exception))
+
+    def test_api_pagination_supports_gh_245_consecutive_documents(self):
+        probe = Probe()
+        result = subprocess.CompletedProcess([], 0, b'[{"id": 1}]\n[{"id": 2}]\n', b"")
+        with patch.object(probe, "invoke", return_value=result) as invoke:
+            self.assertEqual(probe.api("repos/example/test/releases", 9999999999, paginate=True),
+                             [[{"id": 1}], [{"id": 2}]])
+        args = invoke.call_args.args[0]
+        self.assertIn("--paginate", args)
+        self.assertNotIn("--slurp", args)
+        for body in (b"", b"[]\nnot-json"):
+            with self.subTest(body=body):
+                result = subprocess.CompletedProcess([], 0, body, b"")
+                with patch.object(probe, "invoke", return_value=result):
+                    with self.assertRaises(ProbeError):
+                        probe.api("repos/example/test/releases", 9999999999, paginate=True)
+
+    def test_api_404_keeps_preflight_absence_semantics(self):
+        probe = Probe()
+        result = subprocess.CompletedProcess([], 1, b'{"message":"Not Found"}', b"gh: Not Found (HTTP 404)")
+        with patch.object(probe, "invoke", return_value=result) as invoke:
+            self.assertIsNone(probe.api("repos/example/test/git/ref/tags/missing", 9999999999, allow_404=True))
+            self.assertEqual(invoke.call_count, 1)
+
+    def test_api_retries_only_one_transient_read_and_never_a_write(self):
+        probe = Probe()
+        failed = subprocess.CompletedProcess([], 1, b"", b"Get: unexpected EOF secret-fixture")
+        ok = subprocess.CompletedProcess([], 0, b'{"id": 1}', b"")
+        with patch.object(probe, "invoke", side_effect=[failed, ok]) as invoke, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(probe.api("repos/example/test", 9999999999), {"id": 1})
+            self.assertEqual(invoke.call_count, 2)
+        for method in ("GET", "POST", "DELETE"):
+            with self.subTest(method=method):
+                with patch.object(probe, "invoke", return_value=failed) as invoke, contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(ProbeError):
+                        probe.api("repos/example/test", 9999999999, method=method)
+                    self.assertEqual(invoke.call_count, 2 if method == "GET" else 1)
 
     def test_windows_rejects_untrusted_upload_url_before_invoking(self):
         for url in (
