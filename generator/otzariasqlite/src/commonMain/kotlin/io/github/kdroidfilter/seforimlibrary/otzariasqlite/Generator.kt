@@ -2178,6 +2178,7 @@ class DatabaseGenerator(
             logger.i { "Removed ${legacyLinkIdsToDelete.size} superseded legacy Otzaria links" }
         }
         reportDroppedManualLinks()
+        addDibburHamatchilLinks()
 
         // Count links after processing
         val linksAfter = repository.countLinks()
@@ -2188,6 +2189,80 @@ class DatabaseGenerator(
 
         // Update the book_has_links table
         updateBookHasLinksTable()
+    }
+
+    /**
+     * Adds Tosafot/Rashi → Acharon COMMENTARY links by the dibbur hamatchil an Otzaria
+     * `X על <tractate>` book prints ([DibburHamatchilLinks]). Runs after the authored link
+     * files, and never touches a paragraph that already has a link to that commentary.
+     * Tractates are handled one at a time so only one tractate's commentaries are in memory.
+     */
+    private suspend fun addDibburHamatchilLinks() {
+        val typeId = bindings.upsertConnectionType(ConnectionType.COMMENTARY.name)
+        fun sefariaBook(title: String) = booksByTitle[title].orEmpty().singleOrNull { it.id in sefariaBookIds }
+        val byTractate = booksById.values
+            .filter { it.id !in sefariaBookIds }
+            .mapNotNull { book -> DibburHamatchilLinks.tractateOf(book.title)?.let { it to book } }
+            .groupBy({ it.first }, { it.second })
+            .toSortedMap()
+        var added = 0
+        var books = 0
+        for ((tractate, tractateBooks) in byTractate) {
+            val commentaries = DibburHamatchilLinks.Commentary.values().mapNotNull { kind ->
+                sefariaBook(DibburHamatchilLinks.commentaryTitle(kind, tractate))?.let { kind to it }
+            }.toMap()
+            if (commentaries.isEmpty()) continue
+            val commentaryLines = commentaries.mapValues { (_, book) ->
+                repository.getLines(book.id, 0, book.totalLines - 1)
+            }
+            // Only Talmud commentaries carry an amud; "רש\"י על בראשית" never matches, so its
+            // tractate's books are not read at all.
+            val withAmud = commentaryLines.values.any { lines ->
+                DibburHamatchilLinks.hasAmudRefs(lines.map { DibburHamatchilLinks.CommentaryLine(it.lineIndex, it.heRef, "") })
+            }
+            if (!withAmud) continue
+            fun inputOf(kind: DibburHamatchilLinks.Commentary) = commentaryLines[kind].orEmpty().map {
+                DibburHamatchilLinks.CommentaryLine(it.lineIndex, it.heRef, it.content)
+            }
+            val tosafot = inputOf(DibburHamatchilLinks.Commentary.TOSAFOT)
+            val rashi = inputOf(DibburHamatchilLinks.Commentary.RASHI)
+            for (book in tractateBooks.sortedBy { it.id }) {
+                if (book.totalLines <= 0) continue
+                val lines = repository.getLines(book.id, 0, book.totalLines - 1)
+                val matches = DibburHamatchilLinks.align(
+                    lines.map { DibburHamatchilLinks.BookLine(it.lineIndex, it.content) }, tosafot, rashi,
+                )
+                if (matches.isEmpty()) continue
+                val lineIdByIndex = lines.associate { it.lineIndex to it.id }
+                var bookAdded = 0
+                for ((kind, matchesOfKind) in matches.groupBy { it.commentary }) {
+                    val commentary = commentaries.getValue(kind)
+                    val commentaryLineIds = commentaryLines.getValue(kind).associate { it.lineIndex to it.id }
+                    val alreadyLinked = repository.getLineIdsLinkedWithBook(book.id, commentary.id)
+                    for (match in matchesOfKind) {
+                        val bookLineId = lineIdByIndex[match.bookLineIndex] ?: continue
+                        val commentaryLineId = commentaryLineIds[match.commentaryLineIndex] ?: continue
+                        if (bookLineId in alreadyLinked) continue
+                        if (bookLineId in headingLineIds || commentaryLineId in headingLineIds) continue
+                        bindings.insertLinkStable(
+                            sourceBookId = commentary.id,
+                            targetBookId = book.id,
+                            sourceLineId = commentaryLineId,
+                            targetLineId = bookLineId,
+                            targetLineIndex = match.bookLineIndex.toLong(),
+                            connectionTypeId = typeId,
+                        )
+                        bookAdded++
+                    }
+                }
+                if (bookAdded > 0) {
+                    books++
+                    added += bookAdded
+                    logger.d { "Dibbur hamatchil links: $bookAdded for ${book.title}" }
+                }
+            }
+        }
+        logger.i { "Dibbur hamatchil links: added $added Tosafot/Rashi links to $books books" }
     }
 
     /**

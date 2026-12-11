@@ -187,6 +187,14 @@ ORDER BY b.orderIndex, b.title;
 selectIdsBySourceAndTargetLine:
 SELECT id FROM link WHERE sourceLineId = ? AND targetLineId = ?;
 
+-- Lines of :bookId linked (either direction, any type but LINKER) with a line of :otherBookId.
+selectLineIdsLinkedWithBook:
+SELECT l.sourceLineId AS lineId FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId
+WHERE l.sourceBookId = :bookId AND l.targetBookId = :otherBookId AND ct.name != 'LINKER'
+UNION
+SELECT l.targetLineId AS lineId FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId
+WHERE l.targetBookId = :bookId AND l.sourceBookId = :otherBookId AND ct.name != 'LINKER';
+
 insert:
 INSERT INTO link (sourceBookId, targetBookId, sourceLineId, targetLineId, targetLineIndex, targetBookOrderIndex, connectionTypeId, baseProvenance)
 VALUES (?, ?, ?, ?, ?, ?, ?, ?);

@@ -541,7 +541,10 @@ private suspend fun processBookPair(
     // Process each Havrouta line
     var currentDafRef: String? = null
     var lastMatchedIndex = 0  // Track last matched line for sequential reading
+    var section: HavroutaSection? = null
     for (havroutaLine in havroutaLines) {
+        if (havroutaLine.content.contains("<big><b>מתניתין")) section = HavroutaSection.MISHNAH
+        else if (havroutaLine.content.contains("<big><b>גמרא")) section = HavroutaSection.GEMARA
         // Check if this is a daf header
         val dafMatch = havroutaDafPattern.find(havroutaLine.content)
         if (dafMatch != null) {
@@ -573,13 +576,15 @@ private suspend fun processBookPair(
         // Find the best matching line
         val matchingLineIndex = findBestMatch(normalizedBold, talmudLinesInDaf, lastMatchedIndex)
         if (matchingLineIndex != null) lastMatchedIndex = matchingLineIndex  // Update for sequential reading
-        rows += QuoteRow(havroutaLine, currentDafRef, boldText, matchingLineIndex)
+        rows += QuoteRow(havroutaLine, currentDafRef, boldText, matchingLineIndex, section)
     }
 
     // Second pass: a link whose Talmud line does not hold its quote is moved to the
     // line that does, when that line fits between its neighbours.
     val realigned = realignQuotes(rows, talmudLines, talmudDafs, logger)
     if (realigned > 0) logger.i { "  Realigned $realigned links to the Talmud line that holds their quote" }
+    val byWords = realignByWordCoverage(rows, talmudLines, talmudDafs)
+    if (byWords > 0) logger.i { "  Realigned $byWords links to the Talmud line that holds most of their words" }
 
     val links = insertQuoteLinks(repository, bindings, ctCommentary, rows, talmudLines, talmudBookId, havroutaBookId)
     val sections = sectionsOf(
@@ -839,7 +844,178 @@ internal class QuoteRow(
     val dafRef: String,
     val boldText: String,
     var talmudLineIndex: Int?,
+    /** The Havrouta section (`מתניתין:` / `גמרא:` heading) the line is in, if any. */
+    val section: HavroutaSection? = null,
 )
+
+internal enum class HavroutaSection { MISHNAH, GEMARA }
+
+private val hebrewWordPattern = Regex("[\u05D0-\u05EA]+")
+private val pointsPattern = Regex("[\u0591-\u05C7]")
+
+/**
+ * Hebrew words of [html] (points dropped), each cut to one form: up to two leading prefix
+ * letters off while four or more letters remain. The cut is the same with or without a
+ * prefix in front, so "מעשר" and "ומעשר" are both "עשר" (חברותא על שבת 12134 was moved off
+ * its line because the first cut took the מ off only when nothing preceded it).
+ *
+ * One-letter fragments (a bold "ו") stay in: they are never on a line, but leaving them out
+ * raised many links above [WEAK_COVERAGE] and kept about 25 verified moves from happening.
+ */
+internal fun coverageWords(html: String): List<String> =
+    hebrewWordPattern.findAll(html.replace(anyTagPattern, " ").replace(pointsPattern, ""))
+        .map { it.value.replace("יי", "י").replace("וו", "ו") }
+        .map(::coverageStem)
+        .toList()
+
+private const val PREFIX_LETTERS = "והדשבלכמ"
+
+private fun coverageStem(word: String): String {
+    var w = word
+    repeat(2) { if (w.length > 3 && w[0] in PREFIX_LETTERS) w = w.substring(1) }
+    return w
+}
+
+private fun coverage(words: List<String>, line: Set<String>): Double =
+    if (words.isEmpty()) 0.0 else words.count { it in line }.toDouble() / words.size
+
+/** At most this share of a quote's words in its line makes the link suspect. */
+private const val WEAK_COVERAGE = 0.5
+
+/** At least this share of a quote's words makes a line hold the quote. */
+private const val STRONG_COVERAGE = 0.8
+
+/** How much better than the linked line a replacement must be. */
+private const val COVERAGE_GAIN = 0.3
+
+/** Quotes of fewer words than this are not moved on word counts alone. */
+private const val MIN_COVERAGE_WORDS = 3
+
+/** Farthest a sandwiched row is pulled back to its neighbours' line. */
+private const val MAX_SANDWICH_DISTANCE = 6
+
+/** At least this share of a line's own words in the quote makes the line part of the quote. */
+private const val QUOTED_LINE_SHARE = 0.6
+
+/** Words of a quote's opening that a line must hold, in order, to be where the quote starts. */
+private const val OPENING_LENGTH = 3
+
+/**
+ * Third pass, after [realignQuotes]: Havrouta spells many words unlike the Vilna text
+ * (`המתאימות` / `התיומת`, `והפנימיות` / `הפנימיים`), so a quote that no line holds
+ * verbatim is matched by [findBestMatch] on its first three words, which the Gemara
+ * often repeats a few lines on. חברותא על בכורות 3428 (`רבי חנינא בן אנטיגנוס אומר: אין
+ * בודקין מן המתאימות ולפנים`) went to the baraita at 1335 instead of the Mishnah at 1331,
+ * and 3427 with it (Otzaria link reports v42, B.7). Words are compared after
+ * [coverageWords]; links already made are kept unless:
+ *
+ * - (A) the linked line holds at most half of a quote of three or more words, and a line
+ *   of the same daf between the nearest rows whose lines hold 80% of their quotes holds
+ *   80% of it and 30 points more. The best such line wins, the nearest on a tie. When
+ *   the linked line ends with the quote's opening words and the winner is the next line,
+ *   the quote runs over into it and the link stays on its first line. Likewise when the
+ *   linked line holds the quote's first three words in order, the winner does not, and
+ *   at least 60% of the linked line's own words are in the quote: the quote starts there
+ *   and goes on elsewhere (חברותא על כתובות 1469, `כל שלא מושמש אינו יכול לטעון טענת
+ *   בתולים מיבעי ליה`, is the Gemara's `כל שלא מושמש מיבעי ליה` at 283 with words of the
+ *   baraita at 282, which holds more of them).
+ * - (B) the rows before and after link to one line, within six lines, that holds at
+ *   least half of this row's words: the row moves there when that line holds more of its
+ *   (three or more) words than its own, or when all three rows are in a `מתניתין:`
+ *   section, that line is the Mishnah, and this row went past a `גמ׳` line after it.
+ *
+ * Rows without a link do not take part. Returns how many links moved.
+ */
+internal fun realignByWordCoverage(
+    rows: List<QuoteRow>,
+    talmudLines: List<Line>,
+    talmudDafs: List<DafSection>,
+): Int {
+    if (talmudLines.withIndex().any { (i, l) -> l.lineIndex != i }) return 0
+    val heading = talmudLines.map { talmudDafPattern.containsMatchIn(it.content) }
+    val sequence = talmudLines.map { coverageWords(it.content) }
+    val wordSet = sequence.map { it.toHashSet() }
+    val plainStart = talmudLines.map { it.content.replace(anyTagPattern, "").replace(pointsPattern, "").trim() }
+    fun dafOf(index: Int): DafSection? = talmudDafs.firstOrNull { index >= it.startLineIndex && index < it.endLineIndex }
+
+    class Row(val row: QuoteRow, val words: List<String>, var line: Int)
+    val linked = rows.filter { it.talmudLineIndex != null }
+        .map { Row(it, coverageWords(it.boldText), it.talmudLineIndex!!) }
+    var moved = 0
+    val groups = LinkedHashMap<DafSection?, MutableList<Row>>()
+    for (r in linked) groups.getOrPut(dafOf(r.line)) { mutableListOf() } += r
+    for ((daf, rs) in groups) {
+        daf ?: continue
+        val lines = (daf.startLineIndex until daf.endLineIndex).filter { !heading[it] }
+        if (lines.isEmpty()) continue
+        val anchor = rs.map { r ->
+            r.line.takeIf { r.words.size >= MIN_COVERAGE_WORDS && coverage(r.words, wordSet[it]) >= STRONG_COVERAGE }
+        }
+        // (A)
+        for ((k, r) in rs.withIndex()) {
+            if (r.words.size < MIN_COVERAGE_WORDS) continue
+            val current = coverage(r.words, wordSet[r.line])
+            if (current > WEAK_COVERAGE) continue
+            val lo = (k - 1 downTo 0).firstNotNullOfOrNull { anchor[it] } ?: lines.first()
+            val hi = (k + 1 until rs.size).firstNotNullOfOrNull { anchor[it] } ?: lines.last()
+            if (lo > hi) continue
+            val candidates = lines.filter { it in lo..hi && it != r.line }
+                .map { it to coverage(r.words, wordSet[it]) }
+                .filter { (_, c) -> c >= STRONG_COVERAGE && c - current >= COVERAGE_GAIN }
+            if (candidates.isEmpty()) continue
+            val best = candidates.maxOf { it.second }
+            val winner = candidates.filter { it.second == best }.map { it.first }
+                .minWith(compareBy<Int>({ kotlin.math.abs(it - r.line) }, { it }))
+            val next = (r.line + 1..r.line + 3).firstOrNull { it < talmudLines.size && !heading[it] }
+            if (winner == next && endsWithOpening(sequence[r.line], r.words)) continue
+            if (startsOn(sequence[r.line], r.words) && !holdsOpening(sequence[winner], r.words)) continue
+            r.line = winner
+            moved++
+        }
+        // (B)
+        for (k in 1 until rs.size - 1) {
+            val p = rs[k - 1]
+            val r = rs[k]
+            val n = rs[k + 1]
+            if (p.line != n.line || p.line == r.line || r.words.isEmpty()) continue
+            if (kotlin.math.abs(r.line - p.line) > MAX_SANDWICH_DISTANCE) continue
+            val theirs = coverage(r.words, wordSet[p.line])
+            if (theirs < WEAK_COVERAGE) continue
+            val own = coverage(r.words, wordSet[r.line])
+            val mishnah = { i: Int -> plainStart[i].startsWith("מתני") }
+            val gemaraBetween = (minOf(p.line, r.line) + 1..maxOf(p.line, r.line)).any { plainStart[it].startsWith("גמ") }
+            val pulledBack = theirs > own && r.words.size >= MIN_COVERAGE_WORDS ||
+                listOf(p, r, n).all { it.row.section == HavroutaSection.MISHNAH } &&
+                mishnah(p.line) && !mishnah(r.line) && r.line > p.line && gemaraBetween
+            if (!pulledBack) continue
+            r.line = p.line
+            moved++
+        }
+    }
+    for (r in linked) r.row.talmudLineIndex = r.line
+    return moved
+}
+
+/**
+ * [line] is where [quote] starts: it holds the quote's first [OPENING_LENGTH] words in order
+ * and is itself mostly quote ([QUOTED_LINE_SHARE] of its words are words of the quote).
+ */
+private fun startsOn(line: List<String>, quote: List<String>): Boolean {
+    if (!holdsOpening(line, quote)) return false
+    val words = quote.toHashSet()
+    return line.count { it in words }.toDouble() / line.size >= QUOTED_LINE_SHARE
+}
+
+/** [line] holds the first [OPENING_LENGTH] words of [quote] in order. */
+private fun holdsOpening(line: List<String>, quote: List<String>): Boolean {
+    if (quote.size < OPENING_LENGTH) return false
+    val opening = quote.subList(0, OPENING_LENGTH)
+    return (0..line.size - OPENING_LENGTH).any { line.subList(it, it + OPENING_LENGTH) == opening }
+}
+
+/** [line] ends with the first two or more words of [quote]. */
+private fun endsWithOpening(line: List<String>, quote: List<String>): Boolean =
+    (minOf(quote.size, line.size) downTo 2).any { m -> line.subList(line.size - m, line.size) == quote.subList(0, m) }
 
 /** Shorter quotes are too common to move a link on the strength of a containing line. */
 private const val MIN_REALIGN_QUOTE_LENGTH = 15
