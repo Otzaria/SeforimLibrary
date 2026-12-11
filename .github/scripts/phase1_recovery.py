@@ -38,7 +38,8 @@ CHUNK = 8 * 1024 * 1024
 METADATA_LIMIT = 64 * 1024
 COPY_DEADLINE = 30 * 60
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW
+# A FIFO must be rejected by fstat, not block waiting for a writer at open().
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 CREATE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 
 

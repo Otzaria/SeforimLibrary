@@ -195,6 +195,22 @@ class Phase1RecoveryTest(unittest.TestCase):
             self.restore()
         self.assertEqual(list(actual_build.iterdir()), [])
 
+    def test_nonregular_metadata_and_source_are_refused_without_open_blocking(self):
+        ready = self.backup / "READY.json"
+        raw = ready.read_bytes()
+        ready.unlink()
+        os.mkfifo(ready)
+        with self.assertRaisesRegex(recovery.Refused, "invalid metadata file"):
+            self.restore()
+        ready.unlink()
+        ready.write_bytes(raw)
+        source = self.backup / "linker_sidecar.tsv"
+        source.unlink()
+        os.mkfifo(source)
+        with self.assertRaisesRegex(recovery.Refused, "wrong-sized"):
+            self.restore()
+        self.assertEqual(list(self.build.iterdir()), [])
+
     def test_sqlite_sidecar_or_incomplete_marker_is_refused(self):
         for name in ("seforim.db-wal", "seforim.db.buildstate-journal", "seforim.db.candidate", "INCOMPLETE"):
             path = self.backup / name
