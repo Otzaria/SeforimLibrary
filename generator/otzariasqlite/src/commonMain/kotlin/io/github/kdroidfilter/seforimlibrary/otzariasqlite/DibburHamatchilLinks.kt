@@ -24,7 +24,8 @@ package io.github.kdroidfilter.seforimlibrary.otzariasqlite
  *   past on either side when the words as written do not match (אור הישר על בבא קמא 813,
  *   `רש"י ד"ה אין מגדלין בהמה דקה`, is Rashi's `מתני' אין מגדלין בהמה דקה`, not the
  *   two-word `אין מגדלין תרנגולין`). Two words are not enough when the three quoted words
- *   stand inside another comment's dibbur.
+ *   stand inside another comment's dibbur. A line that is only a label and a few words
+ *   (`מתני' שילוח הקן:`) heads the comments after it and is never a target.
  * - `בא"ד` follows the paragraph right before it, and only when that paragraph was matched.
  * - A `בד"ה` paragraph whose dibbur opens a comment of the other commentary on the amud too is
  *   dropped when the words it quotes fit that other comment better: the words after the
@@ -71,8 +72,14 @@ internal object DibburHamatchilLinks {
     private val SAME_DIBBUR = Regex("^ב?א\"ד(?![\u05D0-\u05EA])")
     private val GEMARA = Regex("^(?:ב?גמ(?:'|רא)|מתני'|במתני'|במשנה|משנה)")
     private val DIBBUR_END = Regex("כו'|וכו'|\\.")
-    /** A label before the words of a dibbur: `מתני'`, `גמ'`, `ה"ג`, `(מתני')`. */
-    private val LEADING_LABEL = Regex("^\\(?(?:מתני'|גמ'|ה\"ג|הכי גרסינן)\\)?[.:]?\\s+")
+    /** A label before the words of a dibbur: `מתני'` (also without the geresh), `גמ'`, `ה"ג`, `(מתני')`. */
+    private val LEADING_LABEL = Regex("^\\(?(?:מתני'?|גמ'|ה\"ג|הכי גרסינן)\\)?[.:]?\\s+")
+    /** A `מתני'`/`גמ'` label opening a comment line. */
+    private val SECTION_LABEL = Regex("^\\(?(?:מתני'?|גמ')\\)?[.:]?\\s")
+    /** A version note (`גרסינן`, `ה"ג`) is a comment even when it is short and has no body. */
+    private val VERSION_NOTE = Regex("גרס|ה\"ג")
+    /** Words after the label of a heading line such as `מתני' שילוח הקן:`. */
+    private const val MAX_HEADING_WORDS = 4
     /** Words of a comment's opening compared with the words of a quoted dibbur. */
     private const val OPENING_WORDS = 12
     private const val MAX_DIBBUR_WORDS = 6
@@ -126,6 +133,7 @@ internal object DibburHamatchilLinks {
             val token = daf.groupValues[1]
             val text = plain(line.content)
             val dash = SPACED_DASH.find(text)
+            if (dash == null && isHeading(text)) continue
             val dibbur = if (dash != null && dash.range.first < 200) {
                 text.substring(0, dash.range.first)
             } else {
@@ -137,6 +145,16 @@ internal object DibburHamatchilLinks {
         }
         return out
     }
+
+    /**
+     * A line that only names the Mishnah or Gemara it opens (`מתני' שילוח הקן:`, `מתני' כסוי
+     * הדם:`): a label, a few words and no comment. The Acharon's dibbur names the comment
+     * after it (איזהו מקומן על חולין 22837, `ד"ה שילוח הקן - וה"ה לבד ממתנות`, is Tosafot's
+     * `לבד מראשית הגז`), so it is never a target. Called for lines without a ` - ` body.
+     */
+    private fun isHeading(text: String): Boolean =
+        SECTION_LABEL.containsMatchIn(text) && !VERSION_NOTE.containsMatchIn(text) &&
+            words(unlabelled(text)).size <= MAX_HEADING_WORDS
 
     private fun opens(comment: List<String>, dibbur: List<String>, size: Int): Boolean =
         comment.size >= size && comment.subList(0, size) == dibbur.subList(0, size)
