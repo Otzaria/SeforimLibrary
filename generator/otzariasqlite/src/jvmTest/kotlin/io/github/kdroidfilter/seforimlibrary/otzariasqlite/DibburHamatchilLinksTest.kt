@@ -309,6 +309,60 @@ class DibburHamatchilLinksTest {
     }
 
 
+    @Test
+    fun aMishnahLabelWithoutItsGereshIsReadPastToo() {
+        // קובץ שיטות קמאי על נזיר 536 (v42): "רש"י בד"ה אמר הריני וכו' מכאן ועד סוף העולם … גדולה"
+        // is Rashi on the Mishnah "אחת גדולה" (ז., ב, א, written "מתני אמר הריני", no geresh). With
+        // only "מתני'" read past, "אמר הריני" opened the other Mishnah alone (ז., יג, א); read past
+        // in both, the two words open two comments and the paragraph is left unlinked.
+        val book = listOf(
+            BookLine(500, "<h2>דף ז.</h2>"),
+            BookLine(536, "רש\"י בד\"ה אמר הריני וכו' מכאן ועד סוף העולם וה\"ה כי אמר גדולה משמע דאמר אריכא לי הדא מילתיה בגדולה. ובד\"ה והתניא דמסייעא וכו' כל ימי חייו ה\"ז נזיר עולם דלית ביה קיצותא אבל אמר הריני נזיר אפי' ק' שנה או אפי' אלף שנים דהוי כל ימיו לא הוי נזיר עולם וכו'. ובד\"ה אלא נזיר וכו' בתגלחת כל ימיו משום דק' שנים או אלף שנים אית בה קיצותא אבל היכא וכו'. ובד\"ה דקי\"ל וכו' אחר היום דהא דכתיב ויהי ערב ויהי בקר יום א' דהיום הולך אחר הלילה ולעולם וכו'. ובד\"ה רבה וכו' טעמא מאי אמר הכי משמע כמ\"ד וכו' דהא דקאמר אחת דהריני נזיר אחת אסיפא נמי קאי דהכי משמע אם אמר הריני נזיר אחת מכאן וע\"ס העולם דמשמע וכו'. ובד\"ה אמר הריני וכו' חיילא עליה נזירות ראשונה כי הדר ואמר יום א' משמע דאמר ועד יום א' וחלה עליה נזירות דהאומר הריני נזיר יום א' ה\"ז נזיר ל' יום או שאמר הריני נזיר ושעה אחת ה\"ז נזיר שתים דמשמע דאמר ועוד שעה אחת וחל עליו נזירות שעה דהאומר הריני נזיר שעה אחת ה\"ז נזיר ל' או שאמר הריני נזיר ומחצה הוי נזיר שתים דמשמע ועוד ומחצה וכו' אבל אמר הריני נזיר ל\"א או ל\"ב כיון דפירש אינו נזיר שתים אלא כמנין הימים שפירש. רש\"י כ\"י."),
+        )
+        val tosafot = emptyList<CommentaryLine>()
+        val rashi = listOf(
+            CommentaryLine(169, "רש\"י על נזיר, ז., ב, א", "<b><b></b><i></i>מתני אמר הריני נזיר אחת קטנה</b> - לא תהא פחותה משלשי' יום ואפילו אמר הריני נזיר יום אחד הרי זה נזיר ל' יום לפי שאין נזירות פחותה משלשים או שאמר הריני נזיר אחת גדולה אפילו אמר שתהא גדולה מכאן ועד סוף העולם הרי זה אינו נזיר אלא שלשים יום כדאמר בגמ' דאי אמר הכי משמע דאמר אריכא עליה הדא נזירות דשלשים כמכאן עד סוף העולם:"),
+            CommentaryLine(183, "רש\"י על נזיר, ז., יג, א", "<b><b></b><i></i>מתני' אמר הריני נזיר ויום אחד</b> - נזיר שתי נזירות דכיון דאמר הריני נזיר חיילא עליה נזירות ראשונה וכי הדר ואמר יום אחד או שעה אחת או אחת ומחצה שבנזירות חיילא עליה נזירות שניה וחייב שתים דקאמר ועוד מחצה דכי אמר הריני נזיר אחת חל עליו נזירות אחת וכי חזר ואמר ומחצה חל עליו נזירות שניה אבל אם אמר הריני נזיר שלשים ואחד או שלשים ושתים כיון שפירש אינו נזיר שתים אלא כמנין הימים שקבל עליו:"),
+        )
+        assertTrue(DibburHamatchilLinks.align(book, tosafot, rashi).isEmpty())
+    }
+
+    @Test
+    fun aHeadingLineIsNeverATarget() {
+        // איזהו מקומן על חולין 22837 (v42): "ד"ה שילוח הקן - וה"ה לבד ממתנות" quotes Tosafot's "לבד
+        // מראשית הגז" (קלח:, ה, א); "מתני' שילוח הקן:" (קלח:, ג, א) only heads the Mishnah's comments.
+        val book = listOf(
+            BookLine(22800, "<h3>דף קלח:</h3>"),
+            BookLine(22836, "<h4>תוס'</h4>"),
+            BookLine(22837, "<b><big>ד\"ה</big> שילוח הקן - וה\"ה לבד ממתנות וחדא מינייהו נקט -</b> רש\"י כתב דהא דנקט 'ראשית הגז' משום דעלה אמר ר' אלעאי בהדיא, ופירשו מהרש\"א ומהר\"ם שרש\"י לשיטתו לעיל קלו. דלא גרס התם בדברי ר' אלעאי 'מתנות' אלא 'ראשית הגז' בלבד, אבל תוס' גרסי התם גם 'מתנות', לכך הוצרכו לפרש דחדא מינייהו נקט. ועי' מהרש\"א לעיל קלו. בהרחבה, ובדברינו שם ד\"ה אי מה תרומה. וראה עוד תפארת יעקב כאן (ד\"ה בגמ' כל היכא)."),
+        )
+        val tosafot = listOf(
+            CommentaryLine(1564, "תוספות על חולין, קלח:, ג, א", "מתני' שילוח הקן: "),
+            CommentaryLine(1565, "תוספות על חולין, קלח:, ה, א", "<b><b></b><i></i>לבד מראשית הגז</b> - וה\"ה לבד ממתנות וחדא מינייהו נקט:"),
+        )
+        val rashi = emptyList<CommentaryLine>()
+        assertTrue(DibburHamatchilLinks.align(book, tosafot, rashi).isEmpty())
+    }
+
+    @Test
+    fun shortCommentsThatAreNotHeadingsStayTargets() {
+        // איזהו מקומן על עירובין 14352 (v42): "מתני לה" is Gemara wording, matched as written.
+        val book = listOf(
+            BookLine(14300, "<h3>דף צ:</h3>"),
+            BookLine(14301, "<h4>רש\"י</h4>"),
+            BookLine(14352, "<b><big>ד\"ה</big> מתני לה - להא דרב חייא בר יוסף -</b> עי' בדברינו בגמ' ד\"ה רב אשי."),
+        )
+        val tosafot = emptyList<CommentaryLine>()
+        val rashi = listOf(
+            CommentaryLine(4290, "רש\"י על עירובין, צ:, ה, א", "<b><b></b><i></i>מתני לה</b> - להא דרב חייא בר יוסף אאכסדרה:"),
+        )
+        assertEquals(listOf(Match(14352, RASHI, 4290)), DibburHamatchilLinks.align(book, tosafot, rashi))
+        // A version note under a label is a comment, even short and without a body.
+        val note = listOf(CommentaryLine(7, "רש\"י על שבת, ב., ג, א", "גמ' לעשות חריץ גרסינן:"))
+        val paragraph = listOf(BookLine(0, "<h2>דף ב.</h2>"), BookLine(1, "רש\"י ד\"ה לעשות חריץ כו'"))
+        assertEquals(listOf(Match(1, RASHI, 7)), DibburHamatchilLinks.align(paragraph, emptyList(), note))
+    }
+
     /** The generator adds the link and keeps an authored link to the same commentary. */
     @Test
     fun generatorAddsOnlyLinksTheBookDoesNotHave() = runBlocking {
