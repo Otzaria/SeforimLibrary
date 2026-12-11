@@ -115,6 +115,14 @@ on:
         type: string
         required: false
         default: ''
+      phase1_recovery:
+        description: |
+          Optional reviewed post-Generate backup selector (original run_id:attempt).
+          Requires the exact original public inputs and a committed recovery record.
+          Local runner only; any validation failure stops instead of rebuilding.
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -210,6 +218,7 @@ jobs:
             test_step_metrics \
             test_input_cache \
             test_release_checkpoint \
+            test_phase1_recovery \
             test_gh_retry_shim; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
@@ -245,6 +254,7 @@ jobs:
           SAGA_RUN_ID: ${{ inputs.saga_run_id }}
           SAGA_RUN_ATTEMPT: ${{ inputs.saga_run_attempt }}
           RELINK_RECOVERY_RUN_ID: ${{ inputs.relink_recovery_run_id }}
+          PHASE1_RECOVERY: ${{ inputs.phase1_recovery }}
           PRIVATE_REPO: ${{ inputs.private_repo }}
           PRIVATE_TAG: ${{ inputs.private_tag }}
           PRIVATE_ASSET_SHA: ${{ inputs.private_asset_sha256 }}
@@ -275,19 +285,38 @@ jobs:
           [[ "${BASH_REMATCH[3]}" == "$SEFARIA_TAG" ]]
           [[ "${BASH_REMATCH[4]}" == "$SEFARIA_METADATA_SHA" ]]
           [[ -z "$RELINK_RECOVERY_RUN_ID" || "$RELINK_RECOVERY_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ -z "$PHASE1_RECOVERY" || "$PHASE1_RECOVERY" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]]
           if [[ -n "$SAGA_RUN_ID" || -n "$SAGA_RUN_ATTEMPT" ]]; then
             [[ "$SAGA_RUN_ID" =~ ^[1-9][0-9]*$ ]]
             [[ "$SAGA_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
           fi
+      - name: Validate reviewed Phase1 recovery contract
+        id: phase1_contract
+        if: inputs.phase1_recovery != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PHASE1_RECOVERY: ${{ inputs.phase1_recovery }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: python3 .github/scripts/phase1_recovery.py preflight
+
       # Acronyms follow the latest SeforimAcronymizer on purpose, resolved once per run
       # (re-run failed jobs keeps these outputs); part of the reuse identity.
       - name: Resolve this run's acronymizer release
         id: acronymizer
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PHASE1_RECOVERY: ${{ inputs.phase1_recovery }}
+          RECOVERY_ACRONYMIZER_TAG: ${{ steps.phase1_contract.outputs.acronymizer_tag }}
+          RECOVERY_ACRONYMIZER_ASSET: ${{ steps.phase1_contract.outputs.acronymizer_asset }}
+          RECOVERY_ACRONYMIZER_SHA256: ${{ steps.phase1_contract.outputs.acronymizer_sha256 }}
         run: |
           set -euo pipefail
-          gh api repos/Otzaria/SeforimAcronymizer/releases/latest > "$RUNNER_TEMP/acronymizer-latest.json"
+          if [ -n "$PHASE1_RECOVERY" ]; then
+            test -n "$RECOVERY_ACRONYMIZER_TAG"
+            gh api "repos/Otzaria/SeforimAcronymizer/releases/tags/$RECOVERY_ACRONYMIZER_TAG" > "$RUNNER_TEMP/acronymizer-latest.json"
+          else
+            gh api repos/Otzaria/SeforimAcronymizer/releases/latest > "$RUNNER_TEMP/acronymizer-latest.json"
+          fi
           IFS=$'\t' read -r TAG ASSET SHA < <(jq -er '
             select(.draft == false and .prerelease == false) |
             [.assets[] | select(.name | endswith(".db"))] as $dbs |
@@ -298,6 +327,11 @@ jobs:
           [[ "$TAG" =~ ^[A-Za-z0-9._-]{1,100}$ ]] || { echo "::error::invalid acronymizer tag '$TAG'"; exit 1; }
           [[ "$ASSET" =~ ^[A-Za-z0-9._-]{1,100}\.db$ ]] || { echo "::error::invalid acronymizer asset '$ASSET'"; exit 1; }
           [[ "$SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::acronymizer $TAG/$ASSET publishes no sha256 digest"; exit 1; }
+          if [ -n "$PHASE1_RECOVERY" ]; then
+            [ "$TAG" = "$RECOVERY_ACRONYMIZER_TAG" ] && [ "$ASSET" = "$RECOVERY_ACRONYMIZER_ASSET" ] && [ "$SHA" = "$RECOVERY_ACRONYMIZER_SHA256" ] || {
+              echo '::error::reviewed Phase1 acronymizer release changed'; exit 1;
+            }
+          fi
           { echo "tag=$TAG"; echo "asset=$ASSET"; echo "sha256=$SHA"; } >> "$GITHUB_OUTPUT"
           echo "acronymizer for this run: $TAG/$ASSET sha256=$SHA"
       - name: Find and verify exact provenance
@@ -708,6 +742,13 @@ jobs:
           CONTROL_COMMIT: ${{ github.sha }}
           DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
         run: python3 .pipeline-control/.github/scripts/release_checkpoint.py resume release-staging release-staging.descriptors.json
+
+      - name: Preflight reviewed Phase1 backup on this runner
+        if: inputs.phase1_recovery != '' && steps.resume.outputs.resume != 'true'
+        env:
+          PHASE1_RECOVERY: ${{ inputs.phase1_recovery }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+        run: python3 .pipeline-control/.github/scripts/phase1_recovery.py inspect
 
       - name: Bootstrap durable cross-repo host lease
         run: >-
@@ -1131,8 +1172,32 @@ jobs:
           echo "release_tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "Release tag: ${TAG}"
 
+      - name: Restore verified Phase1 backup
+        id: phase1_restore
+        if: inputs.phase1_recovery != '' && steps.resume.outputs.resume != 'true'
+        timeout-minutes: 35
+        env:
+          PHASE1_RECOVERY: ${{ inputs.phase1_recovery }}
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+          DISCOVER_DB_VERSION: ${{ steps.discover.outputs.db_version }}
+          DISCOVER_SEED_TAG: ${{ steps.discover.outputs.seed_tag }}
+        run: python3 .pipeline-control/.github/scripts/phase1_recovery.py restore
+
+      - name: Restore exact acronymizer for Phase1 QA
+        if: inputs.phase1_recovery != '' && steps.resume.outputs.resume != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          set -euo pipefail
+          target=generator/otzariasqlite/build/acronymizer/acronymizer.db
+          test ! -e "$target"
+          mkdir -p "$(dirname "$target")"
+          gh release download "$ACRONYMIZER_TAG" -R Otzaria/SeforimAcronymizer \
+            --pattern "$ACRONYMIZER_ASSET" --output "$target"
+          echo "$ACRONYMIZER_SHA256  $target" | sha256sum -c -
+
       - name: Seed allocator from offset-1 release
-        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''
         run: |
           set -euo pipefail
           SEED_TAG="${{ steps.discover.outputs.seed_tag }}"
@@ -1244,7 +1309,7 @@ jobs:
       # "The operation was canceled"). Reading the DB from disk keeps the peak
       # bounded; the indexing stays well within budget.
       - name: Generate Seforim Database
-        if: steps.resume.outputs.resume != 'true'
+        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''
         run: |
           # -PlinkerSidecar makes the Sefaria import dump the RefEntry→lineId sidecar
           # this build's LINKER Phase-2 needs (see next step).
@@ -1301,7 +1366,7 @@ jobs:
       # (delta — minutes), and Phase-2 injects the fresh artifacts back into this same DB.
       # The published release therefore always carries a COMPLETE link set (no one-cycle lag).
       - name: Dump lines snapshot for the linker
-        if: steps.resume.outputs.resume != 'true'
+        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''
         run: |
           set -euo pipefail
           # zstd policy, stated once for both compress steps in this job:

@@ -2385,7 +2385,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 Path(tmp, "latest.json").write_text(json.dumps(release), encoding="utf-8")
                 out = Path(tmp, "out")
                 result = self.run_body(
-                    run, tmp, {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(out)},
+                    run, tmp, {"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(out), "PHASE1_RECOVERY": ""},
                     '[ "$*" = "api repos/Otzaria/SeforimAcronymizer/releases/latest" ] || return 90; cat "$RUNNER_TEMP/latest.json"',
                 )
                 self.assertEqual(result.returncode == 0, ok, (case, result.stdout, result.stderr))
@@ -2394,6 +2394,22 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                         out.read_text(encoding="utf-8"),
                         f"tag=20261203\nasset=acronymizer.db\nsha256={'b' * 64}\n",
                     )
+
+        # Phase1 recovery selects its reviewed release, never a newer /latest.
+        for expected_digest, ok in (("b" * 64, True), ("c" * 64, False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "latest.json").write_text(json.dumps(latest), encoding="utf-8")
+                out = Path(tmp, "out")
+                result = self.run_body(run, tmp, {
+                    "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(out), "PHASE1_RECOVERY": "48780359002:1",
+                    "RECOVERY_ACRONYMIZER_TAG": "20261203", "RECOVERY_ACRONYMIZER_ASSET": "acronymizer.db",
+                    "RECOVERY_ACRONYMIZER_SHA256": expected_digest,
+                }, '[ "$*" = "api repos/Otzaria/SeforimAcronymizer/releases/tags/20261203" ] || return 90; cat "$RUNNER_TEMP/latest.json"')
+                self.assertEqual(result.returncode == 0, ok, (result.stdout, result.stderr))
+                if ok:
+                    self.assertIn("sha256=" + expected_digest, out.read_text())
+                else:
+                    self.assertFalse(out.exists())
 
         # The staged provenance is v7 and records both pins; the validator accepts it.
         provenance = stage.split(
@@ -2827,8 +2843,9 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         apply_links = self.step("Apply LINKER links (Phase-2)")
 
         self.assertIn("if: inputs.relink_recovery_run_id == ''", publish)
-        # Only the T27 resume gate, which recovery never trips: the dump always runs on a build.
-        self.assertIn("        if: steps.resume.outputs.resume != 'true'\n", dump)
+        # Relink-only recovery still dumps; a separately verified Phase1 backup
+        # already supplies the exact compressed snapshot and its digest.
+        self.assertIn("        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''\n", dump)
         self.assertEqual(dump.count("if:"), 1)
         self.assertIn(
             'echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst', dump
@@ -3941,6 +3958,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_step_metrics",
             "test_input_cache",
             "test_release_checkpoint",
+            "test_phase1_recovery",
             "test_gh_retry_shim",
         ]
         positions = [step.index(suite) for suite in suites]
