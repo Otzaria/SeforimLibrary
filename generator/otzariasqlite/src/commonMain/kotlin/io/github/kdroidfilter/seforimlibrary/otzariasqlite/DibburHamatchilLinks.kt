@@ -20,10 +20,17 @@ package io.github.kdroidfilter.seforimlibrary.otzariasqlite
  *   candidates.
  * - The dibbur's first three words (two when it has fewer, or when no comment shares three)
  *   must open exactly one comment of that amud. One word is enough only when it has four
- *   letters or more and is unique in the amud.
+ *   letters or more and is unique in the amud. A leading `מתני'`/`גמ'`/`ה"ג` label is read
+ *   past on either side when the words as written do not match (אור הישר על בבא קמא 813,
+ *   `רש"י ד"ה אין מגדלין בהמה דקה`, is Rashi's `מתני' אין מגדלין בהמה דקה`, not the
+ *   two-word `אין מגדלין תרנגולין`). Two words are not enough when the three quoted words
+ *   stand inside another comment's dibbur.
  * - `בא"ד` follows the paragraph right before it, and only when that paragraph was matched.
  * - A `בד"ה` paragraph whose dibbur opens a comment of the other commentary on the amud too is
- *   dropped when the words it quotes after the dibbur fit that other comment better.
+ *   dropped when the words it quotes fit that other comment better: the words after the
+ *   dibbur, and, for a dibbur closed by `כו'`, its own words against each comment's opening
+ *   (אבן העוזר על עירובין 15, `בד"ה תאמר במבוי וא"ת היא גופא כו'` after a Rashi paragraph,
+ *   quotes Tosafot's question, not Rashi's two-word `תאמר במבוי`).
  * A paragraph that already has any link to that commentary is never touched.
  */
 internal object DibburHamatchilLinks {
@@ -64,6 +71,10 @@ internal object DibburHamatchilLinks {
     private val SAME_DIBBUR = Regex("^ב?א\"ד(?![\u05D0-\u05EA])")
     private val GEMARA = Regex("^(?:ב?גמ(?:'|רא)|מתני'|במתני'|במשנה|משנה)")
     private val DIBBUR_END = Regex("כו'|וכו'|\\.")
+    /** A label before the words of a dibbur: `מתני'`, `גמ'`, `ה"ג`, `(מתני')`. */
+    private val LEADING_LABEL = Regex("^\\(?(?:מתני'|גמ'|ה\"ג|הכי גרסינן)\\)?[.:]?\\s+")
+    /** Words of a comment's opening compared with the words of a quoted dibbur. */
+    private const val OPENING_WORDS = 12
     private const val MAX_DIBBUR_WORDS = 6
     private const val QUOTE_WORDS = 25
 
@@ -75,13 +86,40 @@ internal object DibburHamatchilLinks {
             .map { it.replace("\"", "").replace("'", "") }
             .filter { it.isNotEmpty() }
 
+    /** [text] without the labels it opens with. */
+    private fun unlabelled(text: String): String {
+        var t = text.trim()
+        repeat(3) { t = t.replaceFirst(LEADING_LABEL, "") }
+        return t
+    }
+
+    /** A word without ו and י, so that plene and defective spellings meet. */
+    private fun defective(word: String): String = word.replace("ו", "").replace("י", "")
+
+    /** The words of a dibbur as written and with its leading labels read past. */
+    internal class Dibbur(val words: List<String>, val bare: List<String>) {
+        val labelled get() = words != bare
+    }
+
+    private fun dibburOf(text: String): Dibbur {
+        fun read(t: String) = words(t).take(MAX_DIBBUR_WORDS).filter { it != "דה" }
+        val written = read(text)
+        return Dibbur(written, read(unlabelled(text)).ifEmpty { written })
+    }
+
+    /** A comment of the amud: its line and the words of its dibbur, as written and bare. */
+    internal class Comment(val index: Int, val words: List<String>, val bare: List<String>)
+
+    /** Which comment a dibbur opens, and whether its words were read past a label. */
+    internal data class Found(val index: Int, val bare: Boolean)
+
     /** `ה.` / `ה:` keys of a commentary heRef or a `דף ה.` heading, quote marks dropped. */
     private fun dafKey(letters: String, side: Char): String =
         letters.replace("\"", "").replace("'", "") + side
 
     /** Comments of each amud, with the words of their dibbur. */
-    private fun commentsByDaf(lines: List<CommentaryLine>): Map<String, List<Pair<Int, List<String>>>> {
-        val out = LinkedHashMap<String, MutableList<Pair<Int, List<String>>>>()
+    private fun commentsByDaf(lines: List<CommentaryLine>): Map<String, List<Comment>> {
+        val out = LinkedHashMap<String, MutableList<Comment>>()
         for (line in lines) {
             val ref = line.heRef ?: continue
             val daf = COMMENT_DAF.find(ref) ?: continue
@@ -93,23 +131,44 @@ internal object DibburHamatchilLinks {
             } else {
                 text.split(Regex("\\s+")).take(MAX_DIBBUR_WORDS).joinToString(" ")
             }
+            val written = words(dibbur)
             out.getOrPut(dafKey(token.dropLast(1), token.last())) { mutableListOf() } +=
-                line.lineIndex to words(dibbur)
+                Comment(line.lineIndex, written, words(unlabelled(dibbur)).ifEmpty { written })
         }
         return out
     }
 
-    private fun unique(dibbur: List<String>, comments: List<Pair<Int, List<String>>>, size: Int): Int? =
-        comments.filter { (_, w) -> w.size >= size && w.subList(0, size) == dibbur.subList(0, size) }
-            .singleOrNull()?.first
+    private fun opens(comment: List<String>, dibbur: List<String>, size: Int): Boolean =
+        comment.size >= size && comment.subList(0, size) == dibbur.subList(0, size)
 
-    internal fun matchDibbur(dibbur: List<String>, comments: List<Pair<Int, List<String>>>): Int? {
-        if (dibbur.isEmpty()) return null
-        val size = minOf(dibbur.size, 3)
-        if (size < 2 && dibbur[0].length < 4) return null
-        val exact = comments.count { (_, w) -> w.size >= size && w.subList(0, size) == dibbur.subList(0, size) }
-        if (exact == 1) return unique(dibbur, comments, size)
-        if (exact == 0 && size == 3) return unique(dibbur, comments, 2)
+    /**
+     * The one comment whose dibbur opens with the first three words of [dibbur] (two when it
+     * has fewer; one of four letters or more): first as written, then both sides with their
+     * labels read past. Failing that, the one opening with its first two words, unless the
+     * three words stand inside another comment's dibbur: that comment is then the one quoted,
+     * behind an opening word not read past. [asWritten] keeps the dibbur's own label.
+     */
+    internal fun matchDibbur(dibbur: Dibbur, comments: List<Comment>, asWritten: Boolean = false): Found? {
+        val other = if (asWritten) dibbur.words else dibbur.bare
+        val readings = listOf(Triple(dibbur.words, false, Comment::words), Triple(other, true, Comment::bare))
+        for ((d, bare, side) in readings) {
+            if (d.isEmpty()) continue
+            val size = minOf(d.size, 3)
+            if (size < 2 && d[0].length < 4) continue
+            val found = comments.filter { opens(side(it), d, size) }
+            if (found.size == 1) return Found(found[0].index, bare)
+            if (found.size > 1) return null
+        }
+        for ((d, bare, side) in readings) {
+            if (d.size < 3) continue
+            val found = comments.filter { opens(side(it), d, 2) }
+            if (found.size > 1) return null
+            val only = found.singleOrNull() ?: continue
+            val inside = comments.any { c ->
+                c.index != only.index && (1..c.words.size - 3).any { j -> c.words.subList(j, j + 3) == d.subList(0, 3) }
+            }
+            return if (inside) null else Found(only.index, bare)
+        }
         return null
     }
 
@@ -130,19 +189,40 @@ internal object DibburHamatchilLinks {
         fun commentWords(kind: Commentary, index: Int): Set<String> = wordSets.getOrPut(kind to index) {
             words(plain(wordsOf.getValue(kind)[index].orEmpty())).toHashSet()
         }
+        val openingSets = HashMap<Pair<Commentary, Int>, Set<String>>()
+        fun openingWords(kind: Commentary, index: Int): Set<String> = openingSets.getOrPut(kind to index) {
+            words(plain(wordsOf.getValue(kind)[index].orEmpty())).take(OPENING_WORDS).map(::defective).toHashSet()
+        }
 
         /**
          * A `בד"ה` paragraph names its commentary only through the last marker. When the
          * other commentary has the same dibbur on that amud too (Rashi and Tosafot often
-         * open alike), the words the Acharon quotes after the dibbur must not fit the other
-         * comment better; otherwise the paragraph is left unlinked rather than guessed.
+         * open alike), the words the Acharon quotes must not fit the other comment better;
+         * otherwise the paragraph is left unlinked rather than guessed. The quote is the
+         * words after the dibbur and, when `כו'` closes the dibbur, its own words: they are
+         * then a quote, compared with the opening words of each comment.
          */
-        fun quotesTheOtherBetter(rest: String, dibbur: List<String>, kind: Commentary, found: Int, amud: String): Boolean {
+        fun quotesTheOtherBetter(
+            rest: String,
+            dibbur: Dibbur,
+            quoted: Boolean,
+            kind: Commentary,
+            found: Found,
+            amud: String,
+        ): Boolean {
             val other = if (kind == Commentary.TOSAFOT) Commentary.RASHI else Commentary.TOSAFOT
-            val rival = matchDibbur(dibbur, byCommentary.getValue(other)[amud].orEmpty()) ?: return false
-            val quote = words(rest).drop(dibbur.size).take(QUOTE_WORDS).filter { it.length > 2 }
-            val mine = quote.count { it in commentWords(kind, found) }
-            val theirs = quote.count { it in commentWords(other, rival) }
+            // A dibbur matched with the label it is written with has no rival without it.
+            val asWritten = !found.bare && dibbur.labelled
+            val rival = matchDibbur(dibbur, byCommentary.getValue(other)[amud].orEmpty(), asWritten)?.index
+                ?: return false
+            val quote = words(rest).drop(dibbur.words.size).take(QUOTE_WORDS).filter { it.length > 2 }
+            var mine = quote.count { it in commentWords(kind, found.index) }
+            var theirs = quote.count { it in commentWords(other, rival) }
+            if (quoted) {
+                val own = dibbur.words.filter { it.length > 2 }.map(::defective)
+                mine += own.count { it in openingWords(kind, found.index) }
+                theirs += own.count { it in openingWords(other, rival) }
+            }
             return theirs > mine
         }
         val matches = mutableListOf<Match>()
@@ -206,14 +286,16 @@ internal object DibburHamatchilLinks {
             val match = if (sameDibbur) {
                 previous?.takeIf { it.commentary == commentary }?.copy(bookLineIndex = line.lineIndex)
             } else {
-                val dibbur = words(DIBBUR_END.split(rest.orEmpty(), 2)[0])
-                    .take(MAX_DIBBUR_WORDS)
-                    .filter { it != "דה" }
+                val segment = DIBBUR_END.split(rest.orEmpty(), 2)[0]
+                val dibbur = dibburOf(segment)
+                // Closed by כו' within MAX_DIBBUR_WORDS words: every word of it is quoted.
+                val quoted = DIBBUR_END.find(rest.orEmpty())?.value.let { it != null && it != "." } &&
+                    words(segment).size <= MAX_DIBBUR_WORDS
                 matchDibbur(dibbur, byCommentary.getValue(commentary)[amud].orEmpty())
                     ?.takeUnless { found ->
-                        inherited && quotesTheOtherBetter(rest.orEmpty(), dibbur, commentary, found, amud)
+                        inherited && quotesTheOtherBetter(rest.orEmpty(), dibbur, quoted, commentary, found, amud)
                     }
-                    ?.let { Match(line.lineIndex, commentary, it) }
+                    ?.let { Match(line.lineIndex, commentary, it.index) }
             }
             if (match != null) matches += match
             // A paragraph may go on to a further dibbur ("ד"ה X … הס"ד ואח"כ ד"ה Y"); a
@@ -223,9 +305,8 @@ internal object DibburHamatchilLinks {
                 match
             } else {
                 val after = (if (sameDibbur) text else rest.orEmpty()).substring(further.range.last + 1)
-                val dibbur = words(DIBBUR_END.split(after, 2)[0]).take(MAX_DIBBUR_WORDS).filter { it != "דה" }
-                matchDibbur(dibbur, byCommentary.getValue(commentary)[amud].orEmpty())
-                    ?.let { Match(line.lineIndex, commentary, it) }
+                matchDibbur(dibburOf(DIBBUR_END.split(after, 2)[0]), byCommentary.getValue(commentary)[amud].orEmpty())
+                    ?.let { Match(line.lineIndex, commentary, it.index) }
             }
         }
         return matches
