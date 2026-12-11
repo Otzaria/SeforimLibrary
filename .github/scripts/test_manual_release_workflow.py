@@ -1280,8 +1280,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 'gh release create "$RELEASE_TAG" --target "$SOURCE_COMMIT" '
                 '--title "$RELEASE_TAG" --draft'
             ),
-            2,
-            "the draft create + retry pair may exist only in the shared script",
+            1,
+            "the bounded draft-create loop may exist only in the shared script",
         )
         self.assertNotIn('gh release create "$RELEASE_TAG"', self.workflow)
 
@@ -1607,6 +1607,221 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "recovery parent must retain exactly one live source snapshot artifact",
             relink,
         )
+
+    def _run_release_transport(self, target="snapshot", initial="empty", creates=(),
+                               uploads=(), query_errors=0, automatic_writable=False,
+                               pending_settles=True):
+        """Execute the real snapshot step or draft helper against a stateful gh stub."""
+        if target != "snapshot" and shutil.which("jq") is None:
+            self.skipTest("jq unavailable")
+        stub = textwrap.dedent("""\
+            import json, os, sys
+            from pathlib import Path
+            path = Path("server.json")
+            doc = json.loads(path.read_text())
+            args = sys.argv[1:]
+            action = "query" if args[0] == "api" else args[1]
+            doc["calls"].append({"action": action, "token": os.environ.get("GH_TOKEN"),
+                                 "args": args})
+            def save():
+                path.write_text(json.dumps(doc))
+            if "--clobber" in args:
+                save()
+                raise SystemExit("unexpected clobber")
+            if action == "query":
+                if doc["query_errors"]:
+                    doc["query_errors"] -= 1
+                    save()
+                    print("HTTP 502: simulated failed reconciliation", file=sys.stderr)
+                    raise SystemExit(1)
+                state = doc["state"]
+                snapshot = os.environ["TEST_TARGET"] == "snapshot"
+                tag = os.environ["RELEASE_TAG"]
+                asset = {"name": os.environ["TEST_ASSET_NAME"], "size": 8,
+                         "digest": "sha256:" + os.environ["SNAPSHOT_ZST_SHA256"]}
+                if state == "conflict":
+                    asset["digest"] = "sha256:" + "f" * 64
+                elif state == "wrong-size":
+                    asset["size"] = 7
+                elif state == "pending":
+                    asset["digest"] = None
+                    if doc["pending_settles"]:
+                        doc["state"] = "exact"
+                assets = [] if state in ("absent", "empty") else [asset]
+                if state == "extra":
+                    assets.append(dict(asset, name="unrelated.bin"))
+                release = {"id": 23, "tag_name": tag, "name": tag,
+                           "target_commitish": os.environ["SOURCE_COMMIT"],
+                           "draft": not snapshot, "prerelease": snapshot, "assets": assets}
+                save()
+                if snapshot and state == "absent":
+                    print("HTTP 404: Not Found", file=sys.stderr)
+                    raise SystemExit(1)
+                if "--paginate" in args:
+                    print(json.dumps([] if state == "absent" else [release]))
+                else:
+                    print(json.dumps(release))
+            elif action in ("create", "upload"):
+                index = doc[action + "_count"]
+                doc[action + "_count"] += 1
+                plan = doc[action + "_plan"]
+                outcome = plan[index] if index < len(plan) else {}
+                error = outcome.get("error")
+                doc["state"] = outcome.get("state", doc["state"] if error else
+                                           ("empty" if action == "create" else "exact"))
+                doc["query_errors"] = outcome.get("query_errors", 0)
+                save()
+                if error:
+                    print(error, file=sys.stderr)
+                    raise SystemExit(1)
+            else:
+                save()
+                raise SystemExit("unexpected gh command")
+            """)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "build").mkdir()
+            name = "lines_snapshot.db.zst" if target == "snapshot" else "seforim.db.buildstate.zst"
+            (root / "build" / name).write_bytes(b"snapshot")
+            (root / "gh_stub.py").write_text(stub, encoding="utf-8")
+            gh = root / "bin" / "gh"
+            gh.write_text('#!/bin/sh\nexec "$REAL_PYTHON" "$TEST_GH_STUB" "$@"\n', encoding="utf-8")
+            gh.chmod(0o755)
+            control = root / ".pipeline-control" / ".github" / "scripts"
+            (control / "vectors").mkdir(parents=True)
+            shutil.copy(SCRIPTS_DIR / "step_metrics.py", control / "step_metrics.py")
+            shutil.copy(SCRIPTS_DIR / "vectors/resource_sampler.py", control / "vectors/resource_sampler.py")
+            shutil.copy(RELEASE_DRAFT, root / "release_draft.sh")
+            (root / "server.json").write_text(json.dumps({
+                "state": initial, "create_plan": list(creates), "upload_plan": list(uploads),
+                "create_count": 0, "upload_count": 0, "query_errors": query_errors,
+                "pending_settles": pending_settles, "calls": [],
+            }), encoding="utf-8")
+            driver = textwrap.dedent("""\
+                set -euo pipefail
+                python3() { "$REAL_PYTHON" "$@"; }
+                sleep() { :; }
+                # The snapshot uses GNU stat on its Linux runner.
+                stat() {
+                  [ "$1" != --version ] || return 1
+                  python3 -c 'import os,sys; print(os.path.getsize(sys.argv[-1]))' "$@"
+                }
+                """)
+            if target == "snapshot":
+                if yaml is None:
+                    self.skipTest("PyYAML unavailable")
+                steps = yaml.safe_load(self.workflow)["jobs"]["build-and-release"]["steps"]
+                driver += next(step["run"] for step in steps if step.get("name") ==
+                               "Publish immutable snapshot release for the relink run")
+            else:
+                driver += 'source ./release_draft.sh\nuse_token "$RELEASE_TOKEN_KIND"\n'
+                if target == "draft_create":
+                    driver += "ensure_draft\n"
+                else:
+                    driver += 'RELEASE_ID=23\nupload_asset "build/$TEST_ASSET_NAME" "$SNAPSHOT_ZST_SHA256"\n'
+                    driver += "release_upload_summary\n"
+            env = dict(os.environ, PATH=str(root / "bin") + os.pathsep + os.environ["PATH"],
+                       REAL_PYTHON=sys.executable, TEST_GH_STUB=str(root / "gh_stub.py"),
+                       TEST_TARGET=target, TEST_ASSET_NAME=name, RUNNER_TEMP=tmp,
+                       GITHUB_ENV=str(root / "github_env"), GITHUB_REPOSITORY="Otzaria/SeforimLibrary",
+                       SNAPSHOT_ZST_SHA256="a" * 64, SOURCE_COMMIT="b" * 40,
+                       RELEASE_TAG="lines-snapshot-sha256-" + "a" * 64 if target == "snapshot" else "v99-sandbox",
+                       RELEASE_TOKEN_KIND="cross-repo", RELEASE_CROSS_REPO_WRITABLE="true",
+                       RELEASE_AUTOMATIC_WRITABLE=str(automatic_writable).lower(),
+                       CROSS_REPO_TOKEN="cross-repo", AUTOMATIC_TOKEN="automatic")
+            result = subprocess.run(["bash", "-c", driver], cwd=tmp, env=env,
+                                    capture_output=True, text=True, timeout=20)
+            server = json.loads((root / "server.json").read_text())
+            output = (root / "github_env").read_text() if (root / "github_env").exists() else ""
+            return result, server, output
+
+    def test_release_transport_retries_408_with_the_only_writable_token(self):
+        # Reproduces run 48694550833: CROSS_REPO works, AUTOMATIC cannot write.
+        for target in ("snapshot", "draft_upload"):
+            with self.subTest(target=target):
+                run, server, output = self._run_release_transport(
+                    target, uploads=[{"error": "HTTP 408: Upload body timed out due to inactivity"}])
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                writes = [c for c in server["calls"] if c["action"] == "upload"]
+                self.assertEqual([c["token"] for c in writes], ["cross-repo", "cross-repo"])
+                if target == "snapshot":
+                    self.assertIn("SNAPSHOT_RELEASE_CREATED_HERE=0\n", output)
+
+    def test_release_transport_reconciles_a_lost_upload_before_retrying(self):
+        for target in ("snapshot", "draft_upload"):
+            for state in ("exact", "pending"):
+                with self.subTest(target=target, state=state):
+                    run, server, _ = self._run_release_transport(
+                        target, uploads=[{"error": "TLS handshake timeout", "state": state}])
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(server["upload_count"], 1)
+
+    def test_release_transport_fails_closed_on_conflict_or_unknown_state(self):
+        for target in ("snapshot", "draft_upload"):
+            for outcome in ({"state": "conflict"}, {"state": "wrong-size"},
+                            {"query_errors": 100}, {"state": "pending"}):
+                with self.subTest(target=target, outcome=outcome):
+                    run, server, _ = self._run_release_transport(
+                        target, uploads=[dict(outcome, error="HTTP 408: timed out")],
+                        pending_settles=False)
+                    self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertEqual(server["upload_count"], 1)
+            with self.subTest(target=target, initial_query_error=True):
+                run, server, _ = self._run_release_transport(target, query_errors=100)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual((server["create_count"], server["upload_count"]), (0, 0))
+        run, server, _ = self._run_release_transport(initial="extra")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(server["upload_count"], 0)
+
+    def test_release_transport_read_recovery_and_write_budget(self):
+        for target in ("snapshot", "draft_upload"):
+            with self.subTest(target=target, transient_query=True):
+                run, server, _ = self._run_release_transport(
+                    target, uploads=[{"error": "HTTP 408: timed out", "query_errors": 1}])
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(server["upload_count"], 2)
+            for final_state, ok in (("empty", False), ("exact", True)):
+                with self.subTest(target=target, final_state=final_state):
+                    failures = [{"error": "HTTP 408: timed out"}] * 2
+                    failures.append({"error": "HTTP 408: timed out", "state": final_state})
+                    run, server, _ = self._run_release_transport(target, uploads=failures)
+                    self.assertEqual(run.returncode == 0, ok, run.stdout + run.stderr)
+                    self.assertEqual(server["upload_count"], 3)
+
+    def test_release_transport_credential_fallback_is_authorization_only(self):
+        for target in ("snapshot", "draft_upload"):
+            for error, automatic, tokens, ok in (
+                ("HTTP 403: Resource not accessible by integration", True, ["cross-repo", "automatic"], True),
+                ("HTTP 403: Resource not accessible by integration", False, ["cross-repo"], False),
+                ("HTTP 400: malformed request", True, ["cross-repo"], False),
+                ("HTTP 403: API rate limit exceeded", True, ["cross-repo", "cross-repo"], True),
+            ):
+                with self.subTest(target=target, error=error, automatic=automatic):
+                    run, server, _ = self._run_release_transport(
+                        target, uploads=[{"error": error}], automatic_writable=automatic)
+                    self.assertEqual(run.returncode == 0, ok, run.stdout + run.stderr)
+                    self.assertEqual([c["token"] for c in server["calls"] if c["action"] == "upload"], tokens)
+
+    def test_release_transport_create_retries_and_ownership(self):
+        for target in ("snapshot", "draft_create"):
+            for state, expected_creates, owned in (("absent", 2, "1"), ("empty", 1, "0")):
+                with self.subTest(target=target, state=state):
+                    run, server, output = self._run_release_transport(
+                        target, initial="absent",
+                        creates=[{"error": "TLS handshake timeout", "state": state}])
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    writes = [c for c in server["calls"] if c["action"] == "create"]
+                    self.assertEqual([c["token"] for c in writes], ["cross-repo"] * expected_creates)
+                    if target == "snapshot":
+                        self.assertIn("SNAPSHOT_RELEASE_CREATED_HERE=" + owned + "\n", output)
+            with self.subTest(target=target, unknown_after_create=True):
+                run, server, _ = self._run_release_transport(
+                    target, initial="absent",
+                    creates=[{"error": "TLS handshake timeout", "query_errors": 100}])
+                self.assertNotEqual(run.returncode, 0)
+                self.assertEqual((server["create_count"], server["upload_count"]), (1, 0))
 
     def test_recovery_inputs_are_preflighted_before_any_expensive_work(self):
         # Run 34021998271 rebuilt the database (35 min), dumped the snapshot and
@@ -2797,8 +3012,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             'echo "$verb $name $size sha256=${digest:0:12} in ${elapsed}s (${rate} MB/s)"',
             machinery,
         )
-        self.assertEqual(machinery.count("_release_upload_note reused"), 2)
-        self.assertEqual(machinery.count("_release_upload_note uploaded"), 4)
+        self.assertEqual(machinery.count('_release_upload_note "$verb"'), 2)
+        self.assertEqual(machinery.count("_release_upload_note uploaded"), 2)
         # ...and one closing line naming the release and the totals.
         self.assertIn("release_upload_summary() {", machinery)
         self.assertIn(
@@ -2810,19 +3025,19 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("release_upload_summary", uploader)
         # The early uploader must not restate what upload_asset already printed.
         self.assertNotIn("early upload ${path##*/}", uploader)
-        # Reporting only: no failure message and no retry budget moved.
+        # Every unsafe state remains an explicit failure.
         for kept in (
             "::error::Conflicting remote asset:",
             "::error::Digest metadata never settled for existing asset:",
             "::error::Unknown asset state:",
             "::warning::Upload failed for",
-            "::error::Refusing to duplicate an upload whose digest metadata is still pending:",
+            "::error::Refusing to duplicate an upload with unresolved state",
         ):
             self.assertIn(kept, machinery)
         self.assertEqual(
             re.findall(r"gh release upload[^\n]*", machinery),
-            ['gh release upload "$RELEASE_TAG" "$asset_path"; then'] * 2,
-            "the upload invocations themselves must be untouched (never --clobber)",
+            ['gh release upload "$RELEASE_TAG" "$asset_path" 2> "$err"; then'],
+            "all attempts use the same bounded upload loop (never --clobber)",
         )
 
     def test_release_draft_uses_the_right_stat_dialect_on_gnu_and_bsd(self):
@@ -2987,6 +3202,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                     "hidden_until": doc["list_calls"] + plan["lag"],
                 })
             (state / "server.json").write_text(json.dumps(doc))
+            if plan["rc"]:
+                print(plan.get("error", "TLS handshake timeout"), file=sys.stderr)
             raise SystemExit(plan["rc"])
         (state / "server.json").write_text(json.dumps(doc))
         """
@@ -3147,7 +3364,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertEqual((server["list_calls"], server["sleeps"]), (6, 4))
 
         # A create that really did nothing: "absent" is trusted only after the
-        # whole 12-poll window, then the other credential creates exactly once.
+        # whole 12-poll window, then the verified credential retries exactly once.
         rc, out, err, server = self._run_draft_listing(
             "ensure_draft",
             create_plan=[

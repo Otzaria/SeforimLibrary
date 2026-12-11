@@ -87,6 +87,47 @@ switch_token() {
   esac
 }
 
+RELEASE_WRITE_ATTEMPTS=3
+
+# A failed reconciliation GET never authorizes another write. The gh shim also
+# retries transport errors; this bound covers callers without that shim.
+_release_checked_state() {
+  local state query_attempt
+  for query_attempt in 1 2 3; do
+    if state=$("$@"); then
+      printf '%s\n' "$state"
+      return 0
+    fi
+    [ "$query_attempt" -lt 3 ] || {
+      echo "::error::Cannot establish release state before a write." >&2
+      return 1
+    }
+    sleep $((5 * query_attempt))
+  done
+}
+
+# The caller reconciles first and keeps credential_fallback_used local to one
+# create/asset operation. Network failures retain the verified writable token;
+# only an authorization failure can select another preflighted credential.
+_release_retry_write() {
+  local attempt="$1" err="$2"
+  [ "$attempt" -lt "$RELEASE_WRITE_ATTEMPTS" ] || {
+    echo "::error::Release write exhausted $RELEASE_WRITE_ATTEMPTS attempts." >&2
+    return 1
+  }
+  if grep -qE 'HTTP (408|429|5[0-9][0-9])|TLS handshake timeout|i/o timeout|Client\.Timeout|context deadline exceeded|timed out|connection reset|connection refused|broken pipe|unexpected EOF|no such host|temporary failure in name resolution|server misbehaving|stream error|http2: |API rate limit exceeded|secondary rate limit' "$err"; then
+    :
+  elif grep -qE 'HTTP (401|403)|Bad credentials|Resource not accessible by integration' "$err" \
+      && [ "$credential_fallback_used" = false ] && switch_token; then
+    credential_fallback_used=true
+  else
+    echo "::error::Release write failed without a safe retry or writable credential fallback." >&2
+    return 1
+  fi
+  echo "::warning::Release write attempt $attempt/$RELEASE_WRITE_ATTEMPTS failed; rechecking before retry with $CURRENT_TOKEN_KIND credential." >&2
+  sleep $((15 * attempt))
+}
+
 list_matching_releases() {
   gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | \
     jq -s --arg tag "$RELEASE_TAG" '[add[] | select(.tag_name == $tag)]'
@@ -126,43 +167,35 @@ PY
 }
 
 ensure_draft() {
-  local state
-  state=$(release_state) || return 1
-  case "$state" in
-    exact-draft)
-      echo "Adopting this build's existing draft release."
-      return 0
-      ;;
-    conflict)
-      echo "::error::Release tag already exists with conflicting identity or assets."
-      return 1
-      ;;
-    absent) ;;
-    *) echo "::error::Unknown release state: $state"; return 1 ;;
-  esac
-  if gh release create "$RELEASE_TAG" --target "$SOURCE_COMMIT" --title "$RELEASE_TAG" --draft; then
-    return 0
-  fi
-  echo "::warning::Release create failed with ${CURRENT_TOKEN_KIND:-}; reconciling before retry."
-  state=$(settled_release_state)
-  [ "$state" != conflict ] || return 1
-  if [ "$state" = exact-draft ]; then return 0; fi
-  switch_token || {
-    echo "::error::No independently preflighted release credential remains."
-    return 1
-  }
-  state=$(release_state) || return 1
-  case "$state" in
-    exact-draft) return 0 ;;
-    absent)
-      if gh release create "$RELEASE_TAG" --target "$SOURCE_COMMIT" --title "$RELEASE_TAG" --draft; then
+  local state attempt credential_fallback_used=false
+  local err="$RUNNER_TEMP/release-create-$$.err"
+  for ((attempt = 1; attempt <= RELEASE_WRITE_ATTEMPTS; attempt++)); do
+    state=$(_release_checked_state release_state) || return 1
+    case "$state" in
+      exact-draft)
+        echo "Adopting this build's existing draft release."
         return 0
-      fi
-      state=$(settled_release_state)
-      [ "$state" = exact-draft ]
-      ;;
-    *) echo "::error::Release tag is conflicting after credential fallback."; return 1 ;;
-  esac
+        ;;
+      conflict)
+        echo "::error::Release tag already exists with conflicting identity or assets."
+        return 1
+        ;;
+      absent) ;;
+      *) echo "::error::Unknown release state: $state"; return 1 ;;
+    esac
+    if gh release create "$RELEASE_TAG" --target "$SOURCE_COMMIT" --title "$RELEASE_TAG" --draft 2> "$err"; then
+      return 0
+    fi
+    cat "$err" >&2
+    echo "::warning::Release create failed with ${CURRENT_TOKEN_KIND:-}; reconciling before retry."
+    state=$(settled_release_state)
+    case "$state" in
+      exact-draft) return 0 ;;
+      absent) ;;
+      *) echo "::error::Release create could not be reconciled: $state"; return 1 ;;
+    esac
+    _release_retry_write "$attempt" "$err" || return 1
+  done
 }
 
 # The release listing can lag a create (27/09 and 10/10 listed nothing right
@@ -307,59 +340,52 @@ file_size_bytes() {
 # name+size+digest and continue. Never use --clobber. A caller holding the
 # asset's frozen sha256 (release_descriptors.py) passes it instead of a re-hash.
 upload_asset() {
-  local asset_path="$1" expected_size expected_digest="${2:-}" state attempt
+  local asset_path="$1" expected_size expected_digest="${2:-}" state attempt poll
   local name="${asset_path##*/}" started="$SECONDS"
+  local err="$RUNNER_TEMP/release-upload-$$.err" credential_fallback_used=false verb=reused
   expected_size=$(file_size_bytes "$asset_path")
   [ -n "$expected_digest" ] || expected_digest=$(sha256sum "$asset_path" | cut -d ' ' -f1)
-  state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || return 1
-  case "$state" in
-    exact) _release_upload_note reused "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;
-    conflict) echo "::error::Conflicting remote asset: ${asset_path##*/}"; return 1 ;;
-    absent) ;;
-    pending)
-      for attempt in $(seq 1 12); do
-        sleep 5
-        state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || state=query-error
-        case "$state" in
-          exact) _release_upload_note reused "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;
-          conflict|absent) return 1 ;;
-        esac
-      done
-      echo "::error::Digest metadata never settled for existing asset: ${asset_path##*/}"
-      return 1
-      ;;
-    *) echo "::error::Unknown asset state: $state"; return 1 ;;
-  esac
-  if gh release upload "$RELEASE_TAG" "$asset_path"; then
-    _release_upload_note uploaded "$name" "$expected_size" "$expected_digest" "$started"
-    return 0
-  fi
-  echo "::warning::Upload failed for ${asset_path##*/}; reconciling before retry."
-  for attempt in $(seq 1 12); do
-    state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || state=query-error
+  for ((attempt = 1; attempt <= RELEASE_WRITE_ATTEMPTS; attempt++)); do
+    state=$(_release_checked_state asset_state "$asset_path" "$expected_size" "$expected_digest") || return 1
     case "$state" in
-      exact) _release_upload_note uploaded "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;
-      conflict) return 1 ;;
+      exact) _release_upload_note "$verb" "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;
+      conflict) echo "::error::Conflicting remote asset: ${asset_path##*/}"; return 1 ;;
+      absent) ;;
+      pending)
+        for poll in $(seq 1 12); do
+          sleep 5
+          state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || state=query-error
+          case "$state" in
+            exact) _release_upload_note "$verb" "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;
+            conflict|absent) return 1 ;;
+          esac
+        done
+        echo "::error::Digest metadata never settled for existing asset: ${asset_path##*/}"
+        return 1
+        ;;
+      *) echo "::error::Unknown asset state: $state"; return 1 ;;
     esac
-    sleep 5
-  done
-  if [ "$state" = pending ]; then
-    echo "::error::Refusing to duplicate an upload whose digest metadata is still pending: ${asset_path##*/}"
-    return 1
-  fi
-  switch_token || return 1
-  if gh release upload "$RELEASE_TAG" "$asset_path"; then
-    _release_upload_note uploaded "$name" "$expected_size" "$expected_digest" "$started"
-    return 0
-  fi
-  for attempt in $(seq 1 6); do
-    state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || state=query-error
-    [ "$state" != conflict ] || return 1
-    if [ "$state" = exact ]; then
+    verb=uploaded
+    if gh release upload "$RELEASE_TAG" "$asset_path" 2> "$err"; then
       _release_upload_note uploaded "$name" "$expected_size" "$expected_digest" "$started"
       return 0
     fi
-    sleep 2
+    cat "$err" >&2
+    echo "::warning::Upload failed for ${asset_path##*/}; reconciling before retry."
+    for poll in $(seq 1 12); do
+      state=$(asset_state "$asset_path" "$expected_size" "$expected_digest") || state=query-error
+      case "$state" in
+        exact) _release_upload_note uploaded "$name" "$expected_size" "$expected_digest" "$started"; return 0 ;;
+        conflict) return 1 ;;
+      esac
+      sleep 5
+    done
+    # Both pending metadata and failed queries forbid another upload. Only a
+    # positively observed absent asset may be retried after this settle window.
+    [ "$state" = absent ] || {
+      echo "::error::Refusing to duplicate an upload with unresolved state $state: ${asset_path##*/}"
+      return 1
+    }
+    _release_retry_write "$attempt" "$err" || return 1
   done
-  return 1
 }

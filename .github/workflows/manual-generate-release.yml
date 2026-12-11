@@ -1390,6 +1390,8 @@ jobs:
           # later attempt that rebuilds byte-identical bytes resolves to an
           # existing release and must never claim (or delete) it.
           created_here=0
+          max_write_attempts=3
+          snapshot_token_switched=false
           expected_size=$(stat --format='%s' "$snapshot")
           [ "$expected_size" -le 2147483647 ] || {
             echo "::error::snapshot exceeds GitHub's 2 GiB release-asset limit"
@@ -1446,60 +1448,96 @@ jobs:
               else: print("exact" if digest=="sha256:"+sys.argv[3] else "conflict")
           PY
           }
-          ensure_release() {
-            local state
-            state=$(release_state) || return 1
-            case "$state" in
-              exact|empty|pending) return 0 ;;
-              conflict) echo "::error::conflicting immutable snapshot release $tag"; return 1 ;;
-              absent) ;;
-              *) echo "::error::unknown snapshot release state: $state"; return 1 ;;
-            esac
-            if gh release create "$tag" --target "$SOURCE_COMMIT" \
-                --title "Immutable Linker snapshot $SNAPSHOT_ZST_SHA256" \
-                --notes "Content-addressed lines snapshot for exact weekly Linker handoff." \
-                --prerelease; then
-              created_here=1
-              return 0
+          checked_release_state() {
+            # A failed GET is not evidence that a write is safe to repeat.
+            local state query_attempt
+            for query_attempt in 1 2 3; do
+              if state=$(release_state); then
+                printf '%s\n' "$state"
+                return 0
+              fi
+              [ "$query_attempt" -lt 3 ] || {
+                echo "::error::cannot establish the immutable snapshot release state" >&2
+                return 1
+              }
+              sleep $((5 * query_attempt))
+            done
+          }
+          retry_snapshot_write() {
+            local attempt="$1" err="$2"
+            [ "$attempt" -lt "$max_write_attempts" ] || {
+              echo "::error::snapshot publication exhausted $max_write_attempts write attempts" >&2
+              return 1
+            }
+            # Transport errors do not invalidate the preflighted credential.
+            # In particular, the automatic token may be known to be read-only.
+            if grep -qE 'HTTP (408|429|5[0-9][0-9])|TLS handshake timeout|i/o timeout|Client\.Timeout|context deadline exceeded|timed out|connection reset|connection refused|broken pipe|unexpected EOF|no such host|temporary failure in name resolution|server misbehaving|stream error|http2: |API rate limit exceeded|secondary rate limit' "$err"; then
+              :
+            elif grep -qE 'HTTP (401|403)|Bad credentials|Resource not accessible by integration' "$err" \
+                && [ "$snapshot_token_switched" = false ] && switch_token; then
+              snapshot_token_switched=true
+            else
+              echo "::error::snapshot write failed without a safe retry or writable credential fallback" >&2
+              return 1
             fi
-            state=$(release_state) || state=query-error
-            case "$state" in exact|empty|pending) return 0 ;; conflict) return 1 ;; esac
-            switch_token || return 1
-            state=$(release_state) || return 1
-            case "$state" in
-              exact|empty|pending) return 0 ;;
-              conflict) return 1 ;;
-              absent)
-                if gh release create "$tag" --target "$SOURCE_COMMIT" \
+            echo "::warning::snapshot write attempt $attempt/$max_write_attempts failed; rechecking before retry with $token_kind credential" >&2
+            sleep $((15 * attempt))
+          }
+          ensure_release() {
+            local state attempt err="$RUNNER_TEMP/snapshot-write.err"
+            for ((attempt = 1; attempt <= max_write_attempts; attempt++)); do
+              state=$(checked_release_state) || return 1
+              case "$state" in
+                exact|empty|pending) return 0 ;;
+                conflict) echo "::error::conflicting immutable snapshot release $tag"; return 1 ;;
+                absent) ;;
+                *) echo "::error::unknown snapshot release state: $state"; return 1 ;;
+              esac
+              if gh release create "$tag" --target "$SOURCE_COMMIT" \
                   --title "Immutable Linker snapshot $SNAPSHOT_ZST_SHA256" \
                   --notes "Content-addressed lines snapshot for exact weekly Linker handoff." \
-                  --prerelease; then
-                  created_here=1
-                else
-                  state=$(release_state) || return 1
-                  case "$state" in exact|empty|pending) return 0 ;; *) return 1 ;; esac
-                fi
-                ;;
-              *) echo "::error::unknown snapshot release state after credential fallback: $state"; return 1 ;;
-            esac
+                  --prerelease 2> "$err"; then
+                created_here=1
+                return 0
+              fi
+              cat "$err" >&2
+              # A timed-out create may already have succeeded. Adopt it without
+              # claiming ownership; only an acknowledged create sets created_here.
+              state=$(checked_release_state) || return 1
+              case "$state" in
+                exact|empty|pending) return 0 ;;
+                absent) ;;
+                *) echo "::error::snapshot release changed after create: $state"; return 1 ;;
+              esac
+              retry_snapshot_write "$attempt" "$err" || return 1
+            done
+          }
+          upload_snapshot() {
+            local state attempt err="$RUNNER_TEMP/snapshot-write.err"
+            for ((attempt = 1; attempt <= max_write_attempts; attempt++)); do
+              state=$(checked_release_state) || return 1
+              case "$state" in
+                exact|pending) return 0 ;;
+                empty) ;;
+                *) echo "::error::snapshot release is not safe to upload: $state"; return 1 ;;
+              esac
+              if python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot" 2> "$err"; then
+                cat "$err" >&2
+                return 0
+              fi
+              cat "$err" >&2
+              # Never clobber: reconcile first even when the final attempt fails.
+              state=$(checked_release_state) || return 1
+              case "$state" in
+                exact|pending) return 0 ;;
+                empty) ;;
+                *) echo "::error::snapshot release changed after upload: $state"; return 1 ;;
+              esac
+              retry_snapshot_write "$attempt" "$err" || return 1
+            done
           }
           ensure_release
-          state=$(release_state)
-          if [ "$state" = empty ]; then
-            if ! python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot"; then
-              state=$(release_state) || state=query-error
-              case "$state" in
-                exact|pending) ;;
-                conflict) exit 1 ;;
-                *)
-                  switch_token
-                  python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot"
-                  ;;
-              esac
-            fi
-          elif [ "$state" = conflict ]; then
-            exit 1
-          fi
+          upload_snapshot
           verified=false
           for _ in $(seq 1 24); do
             state=$(release_state) || state=query-error
