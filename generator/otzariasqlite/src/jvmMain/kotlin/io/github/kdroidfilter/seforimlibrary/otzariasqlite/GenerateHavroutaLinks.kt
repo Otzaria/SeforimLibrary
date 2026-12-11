@@ -894,6 +894,12 @@ private const val MIN_COVERAGE_WORDS = 3
 /** Farthest a sandwiched row is pulled back to its neighbours' line. */
 private const val MAX_SANDWICH_DISTANCE = 6
 
+/** At least this share of a line's own words in the quote makes the line part of the quote. */
+private const val QUOTED_LINE_SHARE = 0.6
+
+/** Words of a quote's opening that a line must hold, in order, to be where the quote starts. */
+private const val OPENING_LENGTH = 3
+
 /**
  * Third pass, after [realignQuotes]: Havrouta spells many words unlike the Vilna text
  * (`המתאימות` / `התיומת`, `והפנימיות` / `הפנימיים`), so a quote that no line holds
@@ -907,7 +913,12 @@ private const val MAX_SANDWICH_DISTANCE = 6
  *   of the same daf between the nearest rows whose lines hold 80% of their quotes holds
  *   80% of it and 30 points more. The best such line wins, the nearest on a tie. When
  *   the linked line ends with the quote's opening words and the winner is the next line,
- *   the quote runs over into it and the link stays on its first line.
+ *   the quote runs over into it and the link stays on its first line. Likewise when the
+ *   linked line holds the quote's first three words in order, the winner does not, and
+ *   at least 60% of the linked line's own words are in the quote: the quote starts there
+ *   and goes on elsewhere (חברותא על כתובות 1469, `כל שלא מושמש אינו יכול לטעון טענת
+ *   בתולים מיבעי ליה`, is the Gemara's `כל שלא מושמש מיבעי ליה` at 283 with words of the
+ *   baraita at 282, which holds more of them).
  * - (B) the rows before and after link to one line, within six lines, that holds at
  *   least half of this row's words: the row moves there when that line holds more of its
  *   (three or more) words than its own, or when all three rows are in a `מתניתין:`
@@ -957,6 +968,7 @@ internal fun realignByWordCoverage(
                 .minWith(compareBy<Int>({ kotlin.math.abs(it - r.line) }, { it }))
             val next = (r.line + 1..r.line + 3).firstOrNull { it < talmudLines.size && !heading[it] }
             if (winner == next && endsWithOpening(sequence[r.line], r.words)) continue
+            if (startsOn(sequence[r.line], r.words) && !holdsOpening(sequence[winner], r.words)) continue
             r.line = winner
             moved++
         }
@@ -982,6 +994,23 @@ internal fun realignByWordCoverage(
     }
     for (r in linked) r.row.talmudLineIndex = r.line
     return moved
+}
+
+/**
+ * [line] is where [quote] starts: it holds the quote's first [OPENING_LENGTH] words in order
+ * and is itself mostly quote ([QUOTED_LINE_SHARE] of its words are words of the quote).
+ */
+private fun startsOn(line: List<String>, quote: List<String>): Boolean {
+    if (!holdsOpening(line, quote)) return false
+    val words = quote.toHashSet()
+    return line.count { it in words }.toDouble() / line.size >= QUOTED_LINE_SHARE
+}
+
+/** [line] holds the first [OPENING_LENGTH] words of [quote] in order. */
+private fun holdsOpening(line: List<String>, quote: List<String>): Boolean {
+    if (quote.size < OPENING_LENGTH) return false
+    val opening = quote.subList(0, OPENING_LENGTH)
+    return (0..line.size - OPENING_LENGTH).any { line.subList(it, it + OPENING_LENGTH) == opening }
 }
 
 /** [line] ends with the first two or more words of [quote]. */

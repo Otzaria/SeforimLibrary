@@ -92,4 +92,64 @@ class HavroutaWordCoverageTest {
         assertEquals(0, realignByWordCoverage(rows, g, listOf(DafSection("ב.", 0, g.size))))
         assertEquals(1, rows.single().talmudLineIndex)
     }
+
+    private fun lines(vararg contents: String) =
+        contents.mapIndexed { i, c -> Line(id = 100L + i, bookId = 1, lineIndex = i, content = c) }
+
+    private fun row(index: Int, content: String, target: Int, section: HavroutaSection, daf: String) =
+        QuoteRow(Line(id = 1000L + index, bookId = 2, lineIndex = index, content = content), daf,
+            extractBoldText(content), target, section)
+
+    @Test
+    fun `a quote that starts on its line stays there (כתובות 1469)`() {
+        // Real v42 lines: כתובות 280-284 (index - 279) and חברותא על כתובות 1462-1473. 1469 quotes the
+        // Gemara's "כל שלא מושמש מיבעי ליה" (283) with the baraita's "אינו יכול לטעון טענת בתולים",
+        // which 282 holds with more of the quote's words.
+        val g = lines(
+            "<h2>דף יב.</h2>",
+            "בִּיהוּדָה, בָּרִאשׁוֹנָה הָיוּ מַעֲמִידִין לָהֶם שְׁנֵי שׁוֹשְׁבִינִין, אֶחָד לוֹ וְאֶחָד לָהּ, כְּדֵי לְמַשְׁמֵשׁ אֶת הֶחָתָן וְאֶת הַכַּלָּה בִּשְׁעַת כְּנִיסָתָן לַחוּפָּה, וּבַגָּלִיל לֹא הָיוּ עוֹשִׂין כֵּן.",
+            "בִּיהוּדָה, בָּרִאשׁוֹנָה הָיוּ שׁוֹשְׁבִינִין יְשֵׁנִים בַּבַּיִת שֶׁחָתָן וְכַלָּה יְשֵׁנִים בָּהּ, וּבַגָּלִיל לֹא הָיוּ עוֹשִׂין כֵּן.",
+            "וְכֹל שֶׁלֹּא נָהַג כַּמִּנְהָג הַזֶּה — אֵינוֹ יָכוֹל לִטְעוֹן טַעֲנַת בְּתוּלִים. אַהֵיָיא? אִילֵּימָא אַרֵישָׁא, ״כֹּל שֶׁנָּהַג״ מִיבְּעֵי לֵיהּ!",
+            "אֶלָּא אַסֵּיפָא, ״כֹּל שֶׁלֹּא מוּשְׁמַשׁ״ מִיבְּעֵי לֵיהּ!",
+            "אָמַר אַבָּיֵי: לְעוֹלָם אַרֵישָׁא, וּתְנִי: ״כֹּל שֶׁנָּהַג״. אֲמַר לֵיהּ רָבָא: וְהָא ״כֹּל שֶׁלֹּא נָהַג״ קָתָנֵי. אֶלָּא אָמַר רָבָא, הָכִי קָאָמַר: כׇּל שֶׁלֹּא נָהַג מִנְהַג גָּלִיל בַּגָּלִיל, אֶלָּא מִנְהַג יְהוּדָה בַּגָּלִיל — אֵינוֹ יָכוֹל לִטְעוֹן טַעֲנַת בְּתוּלִים. רַב אָשֵׁי אָמַר: לְעוֹלָם אַסֵּיפָא, וּתְנִי: ״כֹּל שֶׁלֹּא מוּשְׁמַשׁ״.",
+        )
+        val rows = listOf(
+            row(1462, "עוד שנינו בהמשך הברייתא: <b>וכל שלא נהג כמנהג הזה, אינו יכול לטעון טענת בתולים.</b>", 3, HavroutaSection.GEMARA, "יב."),
+            row(1466, "ו<b>\"כל שנהג כמנהג הזה</b> להתייחד עם הכלה, אין לו טענת בתולים\" - <b>מיבעי ליה</b> לתנא <b>לומר!</b>", 3, HavroutaSection.GEMARA, "יב."),
+            row(1467, "<b>אלא</b> שמא תרצה לתרץ, ש\"כל שלא נהג\" <b>אסיפא</b> נאמר, על המנהנ שמייחדים עדים למשמש את החתן והכלה, שאם לא העמיד עדים למשמש אין לו טענת בתולים.", 4, HavroutaSection.GEMARA, "יב."),
+            row(1469, "<b>\"כל שלא מושמש</b> על ידי עדים, <b>אינו יכול לטעון טענת בתולים</b>\" - <b>מיבעי ליה,</b> היה צריך <b>התנ</b>א לומר! שהרי הבעל הוא זה שמושמש על ידי העדים.", 4, HavroutaSection.GEMARA, "יב."),
+            row(1470, "ומתרץ <b>אמר אביי: לעולם</b> \"כל שלא נהג\" - נאמר <b>ארישא,</b> על המנהג ביהודה שהיו מייחדים את החתן והכלה.", 5, HavroutaSection.GEMARA, "יב."),
+            row(1473, "<b>אמר ליה רבא: והא כל \"שלא נהג\" קתני!</b>", 5, HavroutaSection.GEMARA, "יב."),
+        )
+        realignByWordCoverage(rows, g, listOf(DafSection("יב.", 0, g.size)))
+        assertEquals(4, rows.single { it.havroutaLine.lineIndex == 1469 }.talmudLineIndex)
+    }
+
+    @Test
+    fun `a line that holds the opening among other words does not keep the quote (זבחים 3646)`() {
+        // זבחים 2169-2170: "אמר רבי יוחנן" opens the quote and the linked line, but the rest of that
+        // line is another saying; the quote is on the line before.
+        val g = lines(
+            "<h2>דף סד.</h2>",
+            "מִלְּמַעְלָה: נִיסּוּךְ הַמַּיִם, וְהַיַּיִן, וְעוֹלַת הָעוֹף כְּשֶׁהִיא רַבָּה בַּמִּזְרָח. מַאי טַעְמָא? רַבִּי יוֹחָנָן אָמַר: מִפְּנֵי שֶׁקְּרוֹבָה מִבֵּית הַדֶּשֶׁן.",
+            "אָמַר רַבִּי יוֹחָנָן: בֹּא וּרְאֵה כַּמָּה גָּדוֹל כֹּחָן שֶׁל כֹּהֲנִים – שֶׁאֵין לָךְ קַל בָּעוֹפוֹת יוֹתֵר מִמּוּרְאָה וְנוֹצָה, פְּעָמִים שֶׁהַכֹּהֵן זוֹרְקָן יוֹתֵר מִשְּׁלֹשִׁים אַמָּה.",
+        )
+        val rows = listOf(row(3646, "<b>אמר רבי יוחנן</b>: טעם הדבר שעיקר מקומה של עולת העוף הוא במזרח <b>מפני שקרובה מבית הדשן</b> שבמזרחו של כבש היה מקום הדשן ששם היו מניחים בכל בוקר את תרומת הדשן, ומפני שנאמר להשליך את המוראה והנוצה [פירוש: מקום הרעי של העוף עם בני המעיים] של עולת העוף אל מקום הדשן, לכן לכתחלה היתה עולת העוף נעשית במזרח שהוא הקרוב למקום הדשן כדי שיהיה קל להשליך המוראה והנוצה.", 2, HavroutaSection.GEMARA, "סד."))
+        assertEquals(1, realignByWordCoverage(rows, g, listOf(DafSection("סד.", 0, g.size))))
+        assertEquals(1, rows.single().talmudLineIndex)
+    }
+
+    @Test
+    fun `a quote whose opening is on the winner too still moves (בבא קמא 11328)`() {
+        // בבא קמא 4420-4421: both lines open with "מעיקרא סברי כרבי אבין"; the quote goes on with
+        // "דאמר רבי אבין" of the second.
+        val g = lines(
+            "<h2>דף קיז.</h2>",
+            "לָא; מֵעִיקָּרָא סָבְרִי כְּרַבִּי אָבִין, וּלְבַסּוֹף סָבְרִי כְּרַבִּי יִרְמְיָה.",
+            "מֵעִיקָּרָא סָבְרִי כְּרַבִּי אָבִין – דְּאָמַר רַבִּי אָבִין: זָרַק חֵץ מִתְּחִילַּת אַרְבַּע לְסוֹף אַרְבַּע, וְקָרַע שִׁירָאִין בַּהֲלִיכָתוֹ – פָּטוּר; שֶׁהֲרֵי עֲקִירָה צוֹרֶךְ הַנָּחָה הִיא, וּמִתְחַיֵּיב בְּנַפְשׁוֹ.",
+        )
+        val rows = listOf(row(11328, "<b>מעיקרא סברי כרבי אבין, דאמר רבי אבין: זרק</b> בשבת <b>חץ</b> ברשות הרבים <b>מתחילת ארבע</b> אמות <b>ולבסוף ארבע</b> אמות <b>וקרע</b> החץ <b>שיראין</b> [בגדים] <b>בהליכתו</b> - <b>פטור</b> מלשלם על הבגדים שקרע.", 1, HavroutaSection.GEMARA, "קיז."))
+        assertEquals(1, realignByWordCoverage(rows, g, listOf(DafSection("קיז.", 0, g.size))))
+        assertEquals(2, rows.single().talmudLineIndex)
+    }
 }
