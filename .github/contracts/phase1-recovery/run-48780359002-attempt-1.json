@@ -1,0 +1,38 @@
+{
+  "format": "otzaria-phase1-recovery-v1",
+  "run_id": 48780359002,
+  "run_attempt": 1,
+  "source_commit": "beabce5f34b916a5c4c89f352001c98b9fba8b83",
+  "control_commit": "2174e933a1b18bd234164fa2e910924d63ca168f",
+  "manifest_sha256": "d4dd8bd84d75adbade5fe2d24a1157f40cb8dace0c1414dbc5cfe726e2178614",
+  "source_workspace": "/opt/actions-runner/_work/SeforimLibrary/SeforimLibrary",
+  "db_version": 43,
+  "db_schema_version": 7,
+  "acronymizer": {
+    "tag": "20261208",
+    "asset": "acronymizer.db",
+    "sha256": "1175de57f96ce044a3ff133de6fcf7e8dc2fe2a785e03c9b1210e496455af894"
+  },
+  "allocator_seed": {
+    "tag": "v42-20261206004418",
+    "asset": "seforim.db.buildstate.zst",
+    "sha256": "e0d7e1cee51a52aeecf03c956e5e0e74e19adc17f9fc0833cd75deb505f9d01a"
+  },
+  "inputs": {
+    "runner_selection": "local",
+    "prerelease": false,
+    "source_commit": "beabce5f34b916a5c4c89f352001c98b9fba8b83",
+    "sefaria_tag": "2026-12-11_03-13-48688316753-1",
+    "sefaria_release_metadata_sha256": "ac0348571337e826fed0349622406e14e8ecc47e4f681ed89865a1cc674811ea",
+    "sefaria_archive_sha256": "c52682b906a7d3cd5957faf65467fe104f7f7ad5d5f2ec3e215b52d3682a4e11",
+    "otzaria_tag": "library-links-48692331114-1-640ae774b3d8",
+    "otzaria_asset_sha256": "f8095103421622052ae80e28fd3715679e567a030439f0c450eb530aca2692ff",
+    "fordb_archive_sha256": "50e77d9bf9c7f0b3e08ab17f957f99bd73a642c178896be59f2f358d2d183524",
+    "fordb_tag": "fordb-sha256-50e77d9bf9c7f0b3e08ab17f957f99bd73a642c178896be59f2f358d2d183524",
+    "saga_run_id": "48691123138",
+    "saga_run_attempt": "1",
+    "expected_links_commit": "640ae774b3d81763d96cac3279d5a19d4b8ab426",
+    "otzaria_target_commit": "640ae774b3d81763d96cac3279d5a19d4b8ab426",
+    "correlation_id": "sefaria:48688316753:1:2026-12-11_03-13-48688316753-1:ac0348571337e826fed0349622406e14e8ecc47e4f681ed89865a1cc674811ea"
+  }
+}

@@ -75,6 +75,7 @@ jobs:
             test_step_metrics \
             test_input_cache \
             test_release_checkpoint \
+            test_phase1_recovery \
             test_gh_retry_shim; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
