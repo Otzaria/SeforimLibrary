@@ -105,8 +105,16 @@ project(":generator-common").tasks.matching { it.name == "splitLineContent" }.co
 // stamp runs at the very end of the pipeline (not concurrently with content
 // inserts).
 project(":generator-common").tasks.matching { it.name == "stampSchemaVersion" }.configureEach {
+    if (!providers.gradleProperty("deferFixedPages").map { it.toBooleanStrict() }.getOrElse(false)) {
+        finalizedBy(":generator-common:syncStampedFixedPages")
+    }
     lineContentWriters.forEach { mustRunAfter(it) }
     mustRunAfter(":generator-common:splitLineContent")
+}
+project(":generator-common").tasks.matching { it.name in setOf("syncFixedPages", "syncStampedFixedPages") }.configureEach {
+    lineContentWriters.forEach { mustRunAfter(it) }
+    mustRunAfter(":generator-common:stampSchemaVersion")
+    mustRunAfter(":sefariasqlite:generateLinkerLinks")
 }
 // sqlite_stat1 must describe the final rows, so ANALYZE follows the split, the
 // stamp and Phase-2 (generateLinkerLinks), the last writer in the release workflow.
@@ -114,6 +122,7 @@ project(":generator-common").tasks.matching { it.name == "analyzeSeforimDb" }.co
     mustRunAfter(":generator-common:splitLineContent")
     mustRunAfter(":generator-common:stampSchemaVersion")
     mustRunAfter(":sefariasqlite:generateLinkerLinks")
+    mustRunAfter(":generator-common:syncFixedPages", ":generator-common:syncStampedFixedPages")
 }
 // Compression follows the last reader of plain text (Phase-2), and compaction
 // reclaims the space the shorter rows free.

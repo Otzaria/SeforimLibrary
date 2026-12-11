@@ -13,15 +13,25 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from functools import cache
 from pathlib import Path
+
+import yaml
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 import align_generation_ids as align  # noqa: E402
 
 WORKFLOW = SCRIPTS_DIR.parent / "workflows" / "manual-generate-release.yml"
-
+ALIGN_STEP = "Align generation ids with the previous release"
 LEGACY = ["אחרונים", "ראשונים", 'חז"ל', "מחברי זמננו", "תורה שבכתב"]
+
+
+@cache
+def release_steps():
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["build-and-release"]["steps"]
+    return {step["name"]: step for step in steps if "name" in step}
 
 
 def make_db(path: Path, names: list[str], links: list[tuple[int, str]] | None = None, version: int = 41) -> None:
@@ -165,13 +175,14 @@ class AlignGenerationIdsTest(unittest.TestCase):
         self.assertEqual(rows(self.db)[0], {"a": 1, "b": 2, "c": 3})
 
     def test_workflow_step_runs_before_the_db_is_compacted(self) -> None:
-        text = WORKFLOW.read_text(encoding="utf-8")
-        step = text.index("      - name: Align generation ids with the previous release")
-        self.assertLess(text.index("      - name: Apply LINKER links (Phase-2)"), step)
-        self.assertLess(step, text.index("      - name: Compact Seforim Database (VACUUM INTO)"))
-        self.assertLess(step, text.index("      - name: Produce + verify patch fan"))
-        body = text[step:text.index("      - name: Compact Seforim Database (VACUUM INTO)")]
-        self.assertIn("if: steps.resume.outputs.resume != 'true'", body)
+        steps = release_steps()
+        names = list(steps)
+        position = names.index(ALIGN_STEP)
+        self.assertLess(names.index("Apply LINKER links (Phase-2)"), position)
+        self.assertLess(position, names.index("Compact Seforim Database (VACUUM INTO)"))
+        self.assertLess(position, names.index("Produce + verify patch fan"))
+        self.assertEqual(steps[ALIGN_STEP]["if"], "steps.resume.outputs.resume != 'true'")
+        body = steps[ALIGN_STEP]["run"]
         self.assertIn("python3 .pipeline-control/.github/scripts/align_generation_ids.py", body)
         self.assertIn('--seed-tag "${ALLOCATOR_SEED_TAG:-}"', body)
         self.assertIn('--prefetch-dir prefetch', body)
@@ -387,9 +398,7 @@ class ReleaseAlignmentTest(unittest.TestCase):
         (folder / 'seforim.db.zst').write_bytes(b'x' * len(payload) if corrupt else payload)
 
     def run_step(self, **env):
-        step = WORKFLOW.read_text().split('      - name: Align generation ids with the previous release\n', 1)[1]
-        body = step.split('        run: |\n', 1)[1].split('\n      #', 1)[0]
-        body = '\n'.join(line[10:] for line in body.splitlines())
+        body = release_steps()[ALIGN_STEP]["run"]
         result = subprocess.run(['bash', '-c', body], cwd=self.root, env={**self.env, **env}, text=True, capture_output=True, timeout=20)
         self.assertFalse(list(self.runner.glob('generation-*')), 'expanded anchor leaked')
         return result
