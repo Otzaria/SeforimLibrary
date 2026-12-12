@@ -1176,6 +1176,42 @@ internal class SefariaLinksImporter(
             )
             """.trimIndent(),
         )
+        // Halakha, Mishnah and the rest: the Tur inside Turei Zahav on Choshen Mishpat, a mishnah inside
+        // Rif Shabbat. The foreign book must supply under half of what the declared bases do, so a
+        // dependant that really covers two books (Malbim on Leviticus and the Sifra) keeps both.
+        // Talmud and Tanakh sources have their own rules above.
+        retypeAsRelated(
+            dependantTypes,
+            """
+            AND EXISTS (
+              SELECT 1 FROM book sb JOIN book tb
+                ON sb.id = link.sourceBookId AND tb.id = link.targetBookId
+              WHERE sb.sourceId = 1 AND tb.sourceId = 1 AND sb.isBaseBook = 1
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM _book_corpus sc WHERE sc.bookId = link.sourceBookId AND sc.corpus = 'תנ״ך'
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM _book_corpus sc JOIN _book_corpus tc ON tc.bookId = link.targetBookId
+              WHERE sc.bookId = link.sourceBookId AND sc.corpus = 'תלמוד' AND tc.corpus = 'תלמוד'
+            )
+            $notOwnBase
+            AND (
+              SELECT COUNT(*) FROM link pair
+              WHERE pair.sourceBookId = link.sourceBookId AND pair.targetBookId = link.targetBookId
+                AND pair.connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
+            ) * 2 < (
+              SELECT COUNT(*) FROM link o
+              JOIN book_base_text own ON own.baseBookId = o.sourceBookId
+              WHERE o.targetBookId = link.targetBookId AND own.bookId = link.targetBookId
+            )
+            AND EXISTS (
+              SELECT 1 FROM link toBase
+              JOIN book_base_text own ON own.baseBookId = toBase.sourceBookId
+              WHERE toBase.targetBookId = link.targetBookId AND own.bookId = link.targetBookId
+            )
+            """.trimIndent(),
+        )
         repository.executeRawQuery("DROP TABLE IF EXISTS _book_corpus")
         repository.executeRawQuery("DROP TABLE IF EXISTS _kept_base_edge")
     }

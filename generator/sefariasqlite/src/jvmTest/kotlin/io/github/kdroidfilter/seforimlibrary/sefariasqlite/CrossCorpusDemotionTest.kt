@@ -278,4 +278,69 @@ class CrossCorpusDemotionTest {
         assertEquals("COMMENTARY", typeOf(psalms, 0, pardesYosef), "a mixed pair is not proven a citation")
         assertEquals("COMMENTARY", typeOf(psalms, 1, pardesYosef), "a mixed pair is not proven a citation")
     }
+
+    // Otzaria/otzaria#6577: the Tur quoted inside Turei Zahav is not a base of it.
+    @Test
+    fun halakhaBaseBookSupplyingUnderHalfOfTheDeclaredBaseLinksIsDemoted() = runBlocking {
+        val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
+        SeforimDb.Schema.create(driver)
+        val repo = SeforimRepository(":memory:", driver)
+        val bindings = IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo)
+        ConnectionType.values().forEach { bindings.upsertConnectionType(it.name) }
+
+        val sourceId = repo.insertSource("Sefaria")
+        val halakhaRoot = repo.insertCategory(Category(0, null, "הלכה", level = 0, order = 1))
+        repo.rebuildCategoryClosure()
+
+        fun book(id: Long, title: String, base: Boolean) = Book(
+            id = id, categoryId = halakhaRoot, sourceId = sourceId, title = title, heRef = title,
+            authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
+            heShortDesc = null, notesContent = null, order = id.toFloat(), topics = emptyList(),
+            isBaseBook = base, totalLines = 4, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
+        )
+        val shulchanArukh = 1L
+        val tur = 2L
+        val tureiZahav = 3L
+        val beitYosef = 4L
+        val partner = 5L
+        listOf(
+            shulchanArukh to "שולחן ערוך", tur to "טור", tureiZahav to "טורי זהב",
+            beitYosef to "בית יוסף", partner to "פירוש על שני ספרים",
+        ).forEach { (id, title) -> repo.insertBook(book(id, title, id != beitYosef && id != tureiZahav && id != partner)) }
+        (1L..5L).forEach { bid ->
+            repo.insertLinesBatch(
+                (0..3).map { Line(id = bid * 10 + it, bookId = bid, lineIndex = it, content = "c$bid$it", heRef = "r$bid$it") },
+            )
+        }
+        repo.insertBookBaseText(tureiZahav, shulchanArukh)
+        repo.insertBookBaseText(partner, shulchanArukh)
+
+        fun link(src: Long, srcLine: Int, tgt: Long, tgtLine: Int) = Link(
+            sourceBookId = src, targetBookId = tgt, sourceLineId = src * 10 + srcLine, targetLineId = tgt * 10 + tgtLine,
+            targetLineIndex = tgtLine, connectionType = ConnectionType.COMMENTARY, baseProvenance = 0,
+        )
+        (0..2).forEach { repo.insertLink(link(shulchanArukh, it, tureiZahav, it)) }
+        repo.insertLink(link(tur, 0, tureiZahav, 0)) // 1 of 3 base links: a citation — must demote
+        repo.insertLink(link(beitYosef, 0, tureiZahav, 1)) // not a base book — must stay
+        repo.insertLink(link(shulchanArukh, 0, partner, 0))
+        repo.insertLink(link(tur, 0, partner, 1)) // as many links as the declared base: covers both — must stay
+
+        SefariaLinksImporter(repo, bindings, Logger.withTag("CrossCorpusDemotionTest"))
+            .demoteCrossCorpusDependantLinks()
+
+        fun typeOf(src: Long, tgt: Long, tgtLine: Int): String {
+            val conn: Connection = driver.getConnection()
+            conn.createStatement().use { st ->
+                st.executeQuery(
+                    "SELECT ct.name FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId " +
+                        "WHERE l.sourceBookId = $src AND l.targetBookId = $tgt AND l.targetLineId = ${tgt * 10 + tgtLine}",
+                ).use { rs -> return if (rs.next()) rs.getString(1) else "MISSING" }
+            }
+        }
+
+        assertEquals("RELATED", typeOf(tur, tureiZahav, 0), "the Tur only cited by Turei Zahav")
+        assertEquals("COMMENTARY", typeOf(shulchanArukh, tureiZahav, 0), "declared base keeps its commentary")
+        assertEquals("COMMENTARY", typeOf(beitYosef, tureiZahav, 1), "a commentary source is a chain, not a citation")
+        assertEquals("COMMENTARY", typeOf(tur, partner, 1), "a source as strong as the declared base is real commentary")
+    }
 }
