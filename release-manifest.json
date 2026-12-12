@@ -55,6 +55,58 @@
         "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/linker-corrections-report.json"
       },
       {
+        "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871574040",
+        "contentType": "application/json",
+        "createdAt": "2026-12-12T19:57:53Z",
+        "digest": "sha256:e7ff541febfaba4f1bd871ce739938cc1cdc4540e098099a826e9bf50be3a43a",
+        "id": "RA_kwDOQ6kTXM4z8yoY",
+        "label": "",
+        "name": "otzaria-library-index.provenance.json",
+        "size": 2032,
+        "state": "uploaded",
+        "updatedAt": "2026-12-12T19:57:54Z",
+        "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/otzaria-library-index.provenance.json"
+      },
+      {
+        "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871574011",
+        "contentType": "application/json",
+        "createdAt": "2026-12-12T19:57:53Z",
+        "digest": "sha256:b48adb82a82d6483aa163001f8152bb98008e9cd8ec2544b0042049639ab210e",
+        "id": "RA_kwDOQ6kTXM4z8yn7",
+        "label": "",
+        "name": "otzaria-library-index.tar.zst.manifest.json",
+        "size": 610,
+        "state": "uploaded",
+        "updatedAt": "2026-12-12T19:57:53Z",
+        "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/otzaria-library-index.tar.zst.manifest.json"
+      },
+      {
+        "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871573990",
+        "contentType": "application/octet-stream",
+        "createdAt": "2026-12-12T19:57:52Z",
+        "digest": "sha256:bb93294415a56fd33f9c5a045ea9a79bf877d4ab083acf5fbe175bda9f1ec0e7",
+        "id": "RA_kwDOQ6kTXM4z8ynm",
+        "label": "",
+        "name": "otzaria-library-index.tar.zst.part-000",
+        "size": 1992294400,
+        "state": "uploaded",
+        "updatedAt": "2026-12-12T20:41:57Z",
+        "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/otzaria-library-index.tar.zst.part-000"
+      },
+      {
+        "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871574042",
+        "contentType": "application/octet-stream",
+        "createdAt": "2026-12-12T19:57:53Z",
+        "digest": "sha256:872e925bcf0c2d9eb80a160cb1fd620662aac483a62f1ede0f222628295df37a",
+        "id": "RA_kwDOQ6kTXM4z8yoa",
+        "label": "",
+        "name": "otzaria-library-index.tar.zst.part-001",
+        "size": 115729635,
+        "state": "uploaded",
+        "updatedAt": "2026-12-12T20:03:21Z",
+        "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/otzaria-library-index.tar.zst.part-001"
+      },
+      {
         "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871001160",
         "contentType": "application/zstd",
         "createdAt": "2026-12-12T17:08:31Z",
