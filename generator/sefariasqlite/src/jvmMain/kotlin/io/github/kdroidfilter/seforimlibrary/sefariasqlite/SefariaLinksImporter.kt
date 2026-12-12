@@ -1110,6 +1110,46 @@ internal class SefariaLinksImporter(
               )
             """.trimIndent()
         )
+        // Within the Talmud: a commentary declares its base tractate, so a typed link into it from
+        // another tractate is a citation (Rif Pesachim quoting Bava Batra), not a commentary.
+        // Otzaria/otzaria#6577. A grand-base (the Talmud under Ran → Rif) and a book that never
+        // links to its declared base (Maharsha's Aggadot on Keritot, declared on Chullin) are kept.
+        repository.executeRawQuery(
+            """
+            UPDATE link SET connectionTypeId = (SELECT id FROM connection_type WHERE name='RELATED' LIMIT 1)
+            WHERE baseProvenance = 0
+              AND connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
+              AND NOT EXISTS (
+                SELECT 1 FROM _kept_base_edge k
+                WHERE k.baseBookId = link.sourceBookId AND k.depBookId = link.targetBookId
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM book sb JOIN book tb
+                  ON sb.id = link.sourceBookId AND tb.id = link.targetBookId
+                JOIN _book_corpus sc ON sc.bookId = sb.id
+                JOIN _book_corpus tc ON tc.bookId = tb.id
+                WHERE sb.sourceId = 1 AND tb.sourceId = 1
+                  AND sb.isBaseBook = 1
+                  AND sc.corpus = 'תלמוד' AND tc.corpus = 'תלמוד'
+              )
+              AND EXISTS (SELECT 1 FROM book_base_text own WHERE own.bookId = link.targetBookId)
+              AND NOT EXISTS (
+                SELECT 1 FROM book_base_text own
+                WHERE own.bookId = link.targetBookId AND own.baseBookId = link.sourceBookId
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM book_base_text own
+                JOIN book_base_text grand ON grand.bookId = own.baseBookId
+                WHERE own.bookId = link.targetBookId AND grand.baseBookId = link.sourceBookId
+              )
+              AND EXISTS (
+                SELECT 1 FROM link toBase
+                JOIN book_base_text own ON own.baseBookId = toBase.sourceBookId
+                WHERE toBase.targetBookId = link.targetBookId AND own.bookId = link.targetBookId
+              )
+            """.trimIndent()
+        )
         repository.executeRawQuery("DROP TABLE IF EXISTS _book_corpus")
         repository.executeRawQuery("DROP TABLE IF EXISTS _kept_base_edge")
     }

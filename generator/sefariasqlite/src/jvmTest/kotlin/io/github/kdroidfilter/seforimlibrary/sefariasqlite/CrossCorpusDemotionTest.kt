@@ -128,4 +128,77 @@ class CrossCorpusDemotionTest {
         assertEquals("MIDRASH", typeOf(1, 2), "מדרש>הלכה book must be tagged מדרש and keep its Tanakh MIDRASH link")
         assertEquals("RELATED", typeOf(1, 3), "a real הלכה-root target must still be demoted")
     }
+
+    // Otzaria/otzaria#6577: Rif Pesachim linked from Bava Batra is a citation, not its commentary.
+    @Test
+    fun talmudCommentaryLinkedFromAnotherTractateIsDemoted_ownBaseGrandBaseAndUnlinkedBaseKept() = runBlocking {
+        val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
+        SeforimDb.Schema.create(driver)
+        val repo = SeforimRepository(":memory:", driver)
+        val bindings = IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo)
+        ConnectionType.values().forEach { bindings.upsertConnectionType(it.name) }
+
+        val sourceId = repo.insertSource("Sefaria")
+        val talmudRoot = repo.insertCategory(Category(0, null, "תלמוד בבלי", level = 0, order = 1))
+        repo.rebuildCategoryClosure()
+
+        fun book(id: Long, title: String, base: Boolean) = Book(
+            id = id, categoryId = talmudRoot, sourceId = sourceId, title = title, heRef = title,
+            authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
+            heShortDesc = null, notesContent = null, order = id.toFloat(), topics = emptyList(),
+            isBaseBook = base, totalLines = 1, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
+        )
+        val bavaBatra = 1L
+        val pesachim = 2L
+        val rifPesachim = 3L
+        val rifBavaBatra = 4L
+        val ranPesachim = 5L
+        val keritot = 6L
+        val chullin = 7L
+        val maharshaKeritot = 8L
+        repo.insertBook(book(bavaBatra, "בבא בתרא", true))
+        repo.insertBook(book(pesachim, "פסחים", true))
+        repo.insertBook(book(rifPesachim, "רי\"ף פסחים", false))
+        repo.insertBook(book(rifBavaBatra, "רי\"ף בבא בתרא", false))
+        repo.insertBook(book(ranPesachim, "ר\"ן על פסחים", false))
+        repo.insertBook(book(keritot, "כריתות", true))
+        repo.insertBook(book(chullin, "חולין", true))
+        repo.insertBook(book(maharshaKeritot, "מהרש\"א - חידושי אגדות על כריתות", false))
+        (1L..8L).forEach { bid ->
+            repo.insertLinesBatch(listOf(Line(id = bid * 10, bookId = bid, lineIndex = 0, content = "c$bid", heRef = "r$bid")))
+        }
+        repo.insertBookBaseText(rifPesachim, pesachim)
+        repo.insertBookBaseText(rifBavaBatra, bavaBatra)
+        repo.insertBookBaseText(ranPesachim, rifPesachim)
+        repo.insertBookBaseText(maharshaKeritot, chullin)
+
+        fun link(src: Long, tgt: Long) = Link(
+            sourceBookId = src, targetBookId = tgt, sourceLineId = src * 10, targetLineId = tgt * 10,
+            targetLineIndex = 0, connectionType = ConnectionType.COMMENTARY, baseProvenance = 0,
+        )
+        repo.insertLink(link(pesachim, rifPesachim)) // its own base
+        repo.insertLink(link(bavaBatra, rifBavaBatra)) // its own base
+        repo.insertLink(link(bavaBatra, rifPesachim)) // another tractate — must demote
+        repo.insertLink(link(pesachim, ranPesachim)) // grand-base of Ran (via Rif) — must stay
+        repo.insertLink(link(keritot, maharshaKeritot)) // declared base never linked — must stay
+
+        SefariaLinksImporter(repo, bindings, Logger.withTag("CrossCorpusDemotionTest"))
+            .demoteCrossCorpusDependantLinks()
+
+        fun typeOf(src: Long, tgt: Long): String {
+            val conn: Connection = driver.getConnection()
+            conn.createStatement().use { st ->
+                st.executeQuery(
+                    "SELECT ct.name FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId " +
+                        "WHERE l.sourceBookId = $src AND l.targetBookId = $tgt",
+                ).use { rs -> return if (rs.next()) rs.getString(1) else "MISSING" }
+            }
+        }
+
+        assertEquals("RELATED", typeOf(bavaBatra, rifPesachim), "another tractate is not a base of Rif Pesachim")
+        assertEquals("COMMENTARY", typeOf(pesachim, rifPesachim), "the declared base keeps its commentary")
+        assertEquals("COMMENTARY", typeOf(bavaBatra, rifBavaBatra), "the declared base keeps its commentary")
+        assertEquals("COMMENTARY", typeOf(pesachim, ranPesachim), "a grand-base keeps the chained commentary")
+        assertEquals("COMMENTARY", typeOf(keritot, maharshaKeritot), "a commentary never linked to its declared base is kept")
+    }
 }
