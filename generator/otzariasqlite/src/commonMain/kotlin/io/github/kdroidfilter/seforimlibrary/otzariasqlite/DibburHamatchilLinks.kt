@@ -41,6 +41,16 @@ package io.github.kdroidfilter.seforimlibrary.otzariasqlite
  *   later `אין מחשבה מועלת - לר' שמעון … אלא מפתח היכל`). Words quoted after the dibbur that
  *   only another comment holds overrule an opening or an ending (but not in a correction,
  *   `כצ"ל`). Without such evidence the paragraph is left unlinked.
+ * - A comment the Acharon's dibbur names is contested by comments that open with it once an
+ *   abbreviation on either side is read out (`למ"ד`, `למאן דאמר`: איזהו מקומן על מנחות 10956,
+ *   `ד"ה אלא למ"ד כספינה רוקדת`, is Rashi's `אלא למאן דאמר כספינה רוקדת`, not `אלא למ"ד כמין
+ *   תיבה פרוצה`), or spelled but for ו and י alike or a letter apart (אור הישר על נדה 215,
+ *   `תוד"ה למעוטי רוב דאיכא חזקה`, is Tosafot's `למעוטי רובא דאיכא חזקה בהדיה`, not the two
+ *   words of `למעוטי רוב דרבי יהודה`). They never make a match. One of them is taken on the
+ *   evidence above, the opening aside and the quote weighed up to twelve words and up to his own
+ *   words (`. פי' …`, `, ע' …`); a word a letter apart needs two pairs or the closing words,
+ *   and none is taken from a comment whose words the quote opens with. Without evidence the
+ *   match stays, unless a contester holds quoted pairs and it none.
  * - The dibbur names the comment, but the quote proves it: when the comment holds neither two
  *   of the words quoted after the dibbur in a row nor two of them at all, and the comment next
  *   to it holds four in a row, the paragraph links to that one (איזהו מקומן על יומא 2759, `ד"ה
@@ -68,6 +78,13 @@ package io.github.kdroidfilter.seforimlibrary.otzariasqlite
  *   dibbur, and, for a dibbur closed by `כו'`, its own words against each comment's opening
  *   (אבן העוזר על עירובין 15, `בד"ה תאמר במבוי וא"ת היא גופא כו'` after a Rashi paragraph,
  *   quotes Tosafot's question, not Rashi's two-word `תאמר במבוי`).
+ * - Two shared quoted words are no proof for a `בא"ד` while another comment of the amud holds
+ *   its quote (up to his own words): four words and half the quote in pairs, two more than the
+ *   chain's comment and beginning where the quote begins (אור הישר על גיטין 161, `בא"ד וי"ל דלא
+ *   תקינו מעמד שלשתן בכתובה …`, is Tosafot's `תנהו לפלוני במעמד ג' קנה`, not `גופא אמר רב
+ *   הונא`, which only says `מעמד שלשתן`). It moves there when no third comes within two, the
+ *   chain with it; otherwise it is not linked and the chain stops. A quote opening with more of
+ *   the chain's comment, or closed by `הס"ד` on its last word, stays.
  * A paragraph that already has any link to that commentary is never touched.
  */
 internal object DibburHamatchilLinks {
@@ -127,6 +144,11 @@ internal object DibburHamatchilLinks {
     private const val MAX_CLOSING_WORDS = 3
     /** Where the words an Acharon quotes end: `הס"ד`, `הד"א`, `עכ"ל`, `כצ"ל`, `ואח"כ ד"ה …`, `כו'.`. */
     private val QUOTE_END = Regex("ו?הס\"ד|ו?הד\"א|עכ\"ל|ו?כצ\"ל|ו?אח\"כ|ו?ב?ד\"ה|ו?כו'[.:]")
+    /**
+     * Where an Acharon's own words begin after what he quotes: his references (`…, ע' …`, `. עיין
+     * …`) or his explanation (`. פי' …`, `. ר"ל …`, `. צ"ע …`).
+     */
+    private val OWN_WORDS = Regex("[.,:;]\\s*\\(?\\s*(?:ו?עיין|ו?עי'|ו?ע'|ו?ע\"ע|ו?עמש\"כ|ו?עיי\"ש|פי'|פירוש|ר\"ל|נ\"ב|ו?צ\"ע)(?![\u05D0-\u05EA])")
     /** `הד"א`: the Acharon reads the words he quotes as one dibbur with the one he names. */
     private const val ONE_DIBBUR = "הד\"א"
     private const val CORRECTION = "כצ\"ל"
@@ -160,6 +182,83 @@ internal object DibburHamatchilLinks {
         return out
     }
 
+    /**
+     * The words of [text] written as abbreviations, a `"` between their letters (`למ"ד`,
+     * `וה"ה`), as [words] gives them (`למד`).
+     */
+    private fun abbreviations(text: String): Set<String> {
+        var out: MutableSet<String>? = null
+        val word = StringBuilder()
+        var marked = false
+        fun end() {
+            if (marked && word.length >= 2) (out ?: HashSet<String>().also { out = it }) += word.toString()
+            word.setLength(0)
+            marked = false
+        }
+        for (ch in text) {
+            when {
+                ch in '\u05D0'..'\u05EA' -> word.append(ch)
+                ch == '"' -> if (word.isNotEmpty()) marked = true
+                ch == '\'' -> {}
+                else -> end()
+            }
+        }
+        end()
+        return out ?: emptySet()
+    }
+
+    /**
+     * How many words from [at] of [words] the abbreviation [abbr] stands for: a prefix of the
+     * first (one or two letters: `למ"ד` is `למאן דאמר`) and the first letter of each of the
+     * others (`וה"ה`, `והוא הדין`); 0 when it does not.
+     */
+    private fun shortens(abbr: String, words: List<String>, at: Int): Int {
+        for (k in 2..abbr.length) {
+            val lead = abbr.length - (k - 1)
+            if (lead > 2 || at + k > words.size) continue
+            if (!words[at].startsWith(abbr.substring(0, lead))) continue
+            if ((1 until k).all { t -> words[at + t].first() == abbr[lead + t - 1] }) return k
+        }
+        return 0
+    }
+
+    /**
+     * How many words of [d] [o] opens with, the words compared by [same]; an abbreviation on
+     * either side ([dAbbr], [oAbbr]) stands for the words it shortens on the other (איזהו מקומן
+     * על מנחות 10956, `ד"ה אלא למ"ד כספינה רוקדת`, is Rashi's `אלא למאן דאמר כספינה רוקדת`).
+     * [exhausted]: whether all of [o] was read.
+     */
+    private class Reach(val words: Int, val exhausted: Boolean)
+
+    private fun reach(
+        d: List<String>,
+        dAbbr: Set<String>,
+        o: List<String>,
+        oAbbr: Set<String>,
+        same: (String, String) -> Boolean = { a, b -> a == b },
+    ): Reach {
+        var i = 0
+        var j = 0
+        while (i < d.size && j < o.size) {
+            if (same(d[i], o[j])) { i++; j++; continue }
+            val k = if (d[i] in dAbbr) shortens(d[i], o, j) else 0
+            if (k > 0) { i++; j += k; continue }
+            val m = if (o[j] in oAbbr) shortens(o[j], d, i) else 0
+            if (m > 0) { i += m; j++; continue }
+            break
+        }
+        return Reach(i, j == o.size)
+    }
+
+    /** Whether two words (in [form]) differ by one letter added, dropped or changed (`רוב`, `רובא`). */
+    private fun nearly(a: String, b: String): Boolean {
+        if (a == b || kotlin.math.abs(a.length - b.length) > 1) return false
+        if (a.length == b.length) return a.indices.count { a[it] != b[it] } == 1
+        val (short, long) = if (a.length < b.length) a to b else b to a
+        val at = short.indices.firstOrNull { short[it] != long[it] } ?: return true
+        return short.substring(at) == long.substring(at + 1)
+    }
+
     /** [text] without the labels it opens with. */
     private fun unlabelled(text: String): String {
         var t = text.trim()
@@ -181,14 +280,14 @@ internal object DibburHamatchilLinks {
     }
 
     /** The words of a dibbur as written and with its leading labels read past. */
-    internal class Dibbur(val words: List<String>, val bare: List<String>) {
+    internal class Dibbur(val words: List<String>, val bare: List<String>, val abbr: Set<String> = emptySet()) {
         val labelled get() = words != bare
     }
 
     private fun dibburOf(text: String): Dibbur {
         fun read(t: String) = words(t).take(MAX_DIBBUR_WORDS).filter { it != "דה" }
         val written = read(text)
-        return Dibbur(written, read(unlabelled(text)).ifEmpty { written })
+        return Dibbur(written, read(unlabelled(text)).ifEmpty { written }, abbreviations(text))
     }
 
     /**
@@ -204,8 +303,11 @@ internal object DibburHamatchilLinks {
         val openingBare: List<String> = bare,
         val text: List<String> = emptyList(),
         val continuation: Boolean = false,
+        val abbr: Set<String> = emptySet(),
     ) {
         val textSet: Set<String> by lazy { text.toHashSet() }
+        /** The pairs of words standing in a row in [text]. */
+        val pairs: Set<String> by lazy { text.zipWithNext { a, b -> "$a $b" }.toHashSet() }
     }
 
     /**
@@ -222,7 +324,12 @@ internal object DibburHamatchilLinks {
         val corrected: Boolean = false,
         val joined: Boolean = false,
         val clipped: Boolean = false,
-    )
+        /** How many of [words] stand before his own words (`. פי' …`, `, ע' …`). */
+        val own: Int = Int.MAX_VALUE,
+    ) {
+        /** The same quote, as though he had not closed it himself. */
+        fun unbounded() = Quote(words, closing, dibbur, false, corrected, joined, clipped, own)
+    }
 
     /**
      * Which comment a dibbur opens, whether its words were read past a label, and how many of
@@ -259,6 +366,7 @@ internal object DibburHamatchilLinks {
                 words(unlabelled(text)).take(OPENING_WORDS).ifEmpty { all.take(OPENING_WORDS) },
                 words(unlabelled(text)).map(::form),
                 dash == null,
+                abbreviations(text),
             )
         }
         return out
@@ -274,17 +382,44 @@ internal object DibburHamatchilLinks {
         SECTION_LABEL.containsMatchIn(text) && !VERSION_NOTE.containsMatchIn(text) &&
             words(unlabelled(text)).size <= MAX_HEADING_WORDS
 
-    private fun opens(comment: List<String>, dibbur: List<String>, size: Int): Boolean =
-        comment.size >= size && comment.subList(0, size) == dibbur.subList(0, size)
+    private fun opens(comment: List<String>, dibbur: List<String>, size: Int, cAbbr: Set<String> = emptySet(), dAbbr: Set<String> = emptySet()): Boolean =
+        reach(dibbur, dAbbr, comment, cAbbr).words >= size
 
     /**
      * Whether [c] opens with the first [size] words of [d]: its dibbur, or, when its dibbur is
      * shorter, its dibbur and the words of its body after it (ראש יוסף על ביצה 353, `ד"ה לוקה
      * משום לא תעשה כל מלאכה`, is Rashi's `לוקה - משום (לא תעשה כל מלאכה)`).
      */
-    private fun opens(c: Comment, d: List<String>, size: Int, bare: Boolean): Boolean {
+    private fun opens(c: Comment, d: List<String>, dAbbr: Set<String>, size: Int, bare: Boolean, abbr: Boolean = true): Boolean {
         val dibbur = if (bare) c.bare else c.words
-        return if (dibbur.size >= size) opens(dibbur, d, size) else opens(if (bare) c.openingBare else c.opening, d, size)
+        val cAbbr = if (abbr) c.abbr else emptySet()
+        val opening = if (bare) c.openingBare else c.opening
+        if (dibbur.size < size) return opens(opening, d, size, cAbbr, dAbbr)
+        val r = reach(d, dAbbr, dibbur, cAbbr)
+        // An abbreviation may take the dibbur's words past the comment's own: its body goes on.
+        return r.words >= size || r.exhausted && (cAbbr.isNotEmpty() || dAbbr.isNotEmpty()) && opens(opening, d, size, cAbbr, dAbbr)
+    }
+
+    /**
+     * Whether [c] opens with the first [n] words of [d] spelled otherwise ([apart]): אור הישר על
+     * נדה 215, `תוד"ה למעוטי רוב דאיכא חזקה`, is Tosafot's `למעוטי רובא דאיכא חזקה בהדיה`.
+     */
+    private fun opensNearly(c: Comment, d: List<String>, bare: Boolean, n: Int = 3): Boolean = apart(c, d, bare, n) >= 0
+
+    /**
+     * How many of the first [n] words of [d] [c] opens with spelled otherwise: none but for ו and
+     * י (`כשירין`, `כשרין`), or one a letter apart; -1 when it opens otherwise.
+     */
+    private fun apart(c: Comment, d: List<String>, bare: Boolean, n: Int = 3): Int {
+        if (n < 2 || d.size < n) return -1
+        val own = (if (bare) c.bare else c.words).let { if (it.size >= n) it else if (bare) c.openingBare else c.opening }
+        if (own.size < n) return -1
+        val differ = (0 until n).filter { form(own[it]) != form(d[it]) }
+        return when {
+            differ.isEmpty() -> 0
+            differ.size == 1 && own[differ[0]].length >= 3 && d[differ[0]].length >= 3 && nearly(form(own[differ[0]]), form(d[differ[0]])) -> 1
+            else -> -1
+        }
     }
 
     /**
@@ -305,12 +440,6 @@ internal object DibburHamatchilLinks {
         // `ד"ה X - quoted words - his own words`: the second dash closes the quote.
         val second = SPACED_DASH.findAll(quote).drop(1).firstOrNull() ?: return quote
         return quote.substring(0, second.range.first)
-    }
-
-    private fun commonPrefix(a: List<String>, b: List<String>): Int {
-        var n = 0
-        while (n < a.size && n < b.size && a[n] == b[n]) n++
-        return n
     }
 
     /** For each comment (read on with its span), the pairs of words quoted in a row that it alone of them holds. */
@@ -348,7 +477,7 @@ internal object DibburHamatchilLinks {
 
     /** [span] as one comment: the first one's dibbur and opening, the text of all of them. */
     private fun joinedComment(span: List<Comment>): Comment = span.first().let { c ->
-        if (span.size == 1) c else Comment(c.index, c.words, c.bare, c.opening, c.openingBare, span.flatMap { it.text }, c.continuation)
+        if (span.size == 1) c else Comment(c.index, c.words, c.bare, c.opening, c.openingBare, span.flatMap { it.text }, c.continuation, c.abbr)
     }
 
     /** Whether [c] holds the two quoted words of [pair] in a row. */
@@ -385,12 +514,14 @@ internal object DibburHamatchilLinks {
         comments: List<Comment>,
         readings: List<Pair<List<String>, Boolean>>,
         quote: Quote,
+        dAbbr: Set<String> = emptySet(),
+        byOpening: Boolean = true,
     ): Found? {
         if (found.size == 1) return found.single()
         val rivals = found.map { it.index }.toSet()
         val spans = found.map { f -> spanOf(comments.first { it.index == f.index }, comments, quote.joined, rivals) }
         val byIndex = found.mapIndexed { n, f -> f to joinedComment(spans[n]) }
-        val opening = longestOpening(byIndex, readings)
+        val opening = if (byOpening) longestOpening(byIndex, readings, dAbbr) else null
         val ending = closingWords(byIndex, quote, spans)
         // Words quoted in a row after the dibbur that only another comment holds, the opening or
         // ending one holding none: the paragraph is not decided (קובץ שיטות קמאי על בכורות 652).
@@ -404,19 +535,74 @@ internal object DibburHamatchilLinks {
     }
 
     /**
+     * [found] told apart by [decide], contested by [rivals] that open with the dibbur only once an
+     * abbreviation is read out or a word is spelled a letter apart: a rival is taken on the
+     * evidence [decide] weighs; without it, what [found] alone gives stays, unless a rival holds
+     * pairs of words quoted in a row and it none (not in a correction, `כצ"ל`).
+     */
+    private fun contest(
+        found: List<Found>,
+        rivals: List<Found>,
+        comments: List<Comment>,
+        readings: List<Pair<List<String>, Boolean>>,
+        quote: Quote,
+        dAbbr: Set<String>,
+        loose: Set<Int> = emptySet(),
+    ): Found? {
+        if (rivals.isEmpty()) return decide(found, comments, readings, quote, dAbbr)
+        // Weighed by the words right after the dibbur: further on he speaks for himself (תפארת יעקב
+        // על גיטין 2329, `בד"ה אין נפרעין מנכסי יתומים … צ"ע דהא בדיבור שלפני זה …`).
+        val near = Quote(
+            quote.words.take(minOf(quote.dibbur + NEIGHBOUR_QUOTE_WORDS, maxOf(quote.own, quote.dibbur))), quote.closing, quote.dibbur,
+            quote.bounded, quote.corrected, quote.joined, quote.clipped,
+        )
+        // How many of the words after the dibbur [f] holds in a row from the first.
+        val after = near.words.drop(near.dibbur).dropWhile { it in ETC }.map { if (it in ETC) "" else form(it) }
+        fun leading(f: Found): Int {
+            val text = comments.first { it.index == f.index }.text
+            var n = 0
+            while (n < after.size && after[n].isNotEmpty() && longestRun(after.subList(0, n + 1), text) == n + 1) n++
+            return if (n >= 2) n else 0
+        }
+        val anchored = found.maxOf { leading(it) }
+        // They open alike but for the spelling or an abbreviation: the opening tells them not apart.
+        decide(found + rivals, comments, readings, near, dAbbr, byOpening = false)
+            // A rival a letter apart is taken on two pairs of quoted words, or on the closing words.
+            ?.let { w -> if (w.index in loose) decide(found + rivals, comments, readings, near.unbounded(), dAbbr, byOpening = false) else w }
+            // Not when the quote opens with more words of the comment the dibbur names (צאן קדשים על
+            // מנחות 3418, `ד"ה ופטר חמור כו' טומאת נבילת ל"א …`, ends Rashi's `ופטר חמור` and moves
+            // the next line's `ל"א` into it).
+            ?.takeUnless { w -> found.none { it.index == w.index } && leading(w) < anchored }
+            ?.let { return it }
+        val kept = decide(found, comments, readings, quote, dAbbr) ?: return null
+        if (quote.corrected) return kept
+        val byIndex = (listOf(kept) + rivals).map { f -> f to comments.first { it.index == f.index } }
+        val held = quotedPairCounts(byIndex, near, minOf(kept.size, rivals.minOf { it.size }))
+        val least = if (quote.bounded) 1 else MIN_PAIRS
+        return kept.takeUnless { held[0] == 0 && held.indices.drop(1).any { held[it] >= if (byIndex[it].first.index in loose) MIN_PAIRS else least } }
+    }
+
+    /**
      * The one comment opening with all the dibbur's words, its own dibbur and body, when the
      * others open with fewer (אור הישר על חולין 3853, `אם יש בה בנ"ט באותה חתיכה`, is not
      * `… באותה קדרה`, which only goes on one word further).
      */
-    private fun longestOpening(byIndex: List<Pair<Found, Comment>>, readings: List<Pair<List<String>, Boolean>>): Found? {
-        val reach = byIndex.map { (_, c) ->
-            readings.maxOf { (d, bare) ->
-                val n = commonPrefix(d.map(::form), (if (bare) c.openingBare else c.opening).map(::form))
-                if (n == d.size) n else 0
+    private fun longestOpening(byIndex: List<Pair<Found, Comment>>, readings: List<Pair<List<String>, Boolean>>, dAbbr: Set<String>): Found? {
+        fun longest(shortened: Boolean): Found? {
+            val reach = byIndex.map { (_, c) ->
+                readings.maxOf { (d, bare) ->
+                    val o = if (bare) c.openingBare else c.opening
+                    val n = if (shortened) reach(d, dAbbr, o, c.abbr) { a, b -> form(a) == form(b) }.words else reach(d, emptySet(), o, emptySet()) { a, b -> form(a) == form(b) }.words
+                    if (n == d.size) n else 0
+                }
             }
+            val longest = reach.max()
+            return if (longest > 0 && reach.count { it == longest } == 1) byIndex[reach.indexOf(longest)].first else null
         }
-        val longest = reach.max()
-        return if (longest > 0 && reach.count { it == longest } == 1) byIndex[reach.indexOf(longest)].first else null
+        // An opening that only an abbreviation read out makes the longest is no evidence (יד דוד על
+        // שבת 2175, `תוס' ד"ה והא אמר ר' יוחנן`, between `והא א"ר יוחנן …` and `והא אמר רבי יוחנן …`).
+        val literal = longest(shortened = false)
+        return literal.takeIf { dAbbr.isEmpty() && byIndex.all { it.second.abbr.isEmpty() } || it?.index == longest(shortened = true)?.index }
     }
 
     /**
@@ -472,15 +658,28 @@ internal object DibburHamatchilLinks {
     ): Found? {
         val other = if (asWritten) dibbur.words else dibbur.bare
         val readings = listOf(dibbur.words to false, other to true)
-        val exact = readings.map { (d, bare) ->
+        fun opening(abbr: Boolean) = readings.map { (d, bare) ->
             val size = minOf(d.size, 3)
             if (d.isEmpty() || size < 2 && d[0].length < 4) emptyList()
-            else comments.filter { opens(it, d, size, bare) }.map { Found(it.index, bare, size) }
+            else comments.filter { opens(it, d, if (abbr) dibbur.abbr else emptySet(), size, bare, abbr) }.map { Found(it.index, bare, size) }
+        }
+        val exact = opening(abbr = false)
+        // Comments opening with the dibbur once an abbreviation on either side stands for the
+        // words it shortens (`למ"ד`, `למאן דאמר`): they contest a match, never make one.
+        val shortened by lazy {
+            (opening(abbr = true).flatten() + readings.flatMap { (d, bare) -> comments.filter { opensNearly(it, d, bare, minOf(d.size, 3)) }.map { Found(it.index, bare, minOf(d.size, 3)) } })
+                .distinctBy { it.index }.filter { s -> (exact[0] + exact[1]).none { it.index == s.index } }
         }
         // A label the Acharon writes and the comment opens with names that comment.
         if (dibbur.labelled && !asWritten && exact[0].size == 1) return exact[0].single()
         val all = (exact[0] + exact[1]).distinctBy { it.index }
-        if (all.isNotEmpty()) return if (decided) decide(all, comments, readings, quote) else all.singleOrNull()
+        // Rivals a letter apart, and not by an abbreviation: another word perhaps (`בימי`, `ביום`).
+        fun loose(rivals: List<Found>): Set<Int> = rivals.filter { r ->
+            val c = comments.first { it.index == r.index }
+            readings.any { (d, bare) -> apart(c, d, bare, minOf(d.size, 3)) == 1 || apart(c, d, bare) == 1 } &&
+                readings.none { (d, bare) -> apart(c, d, bare, minOf(d.size, 3)) == 0 || opens(c, d, dibbur.abbr, minOf(d.size, 3), bare) }
+        }.map { it.index }.toSet()
+        if (all.isNotEmpty()) return if (decided) contest(all, shortened, comments, readings, quote, dibbur.abbr, loose(shortened)) else all.singleOrNull()
         val two = readings.map { (d, bare) ->
             if (d.size < 3) emptyList()
             else comments.filter { opens(if (bare) it.bare else it.words, d, 2) }.map { Found(it.index, bare, 2) }
@@ -492,7 +691,16 @@ internal object DibburHamatchilLinks {
             fallback.none { it.index == c.index } &&
                 (1..c.words.size - 3).any { j -> c.words.subList(j, j + 3) == d.subList(0, 3) }
         }
-        return if (inside) null else if (decided) decide(fallback, comments, readings, quote) else fallback.singleOrNull()
+        if (inside) return null
+        if (!decided) return fallback.singleOrNull()
+        // Two words are no proof while another comment opens with three of the dibbur's words, one
+        // spelled a letter apart: the quote decides between them, or nothing does.
+        val nearly = readings.flatMap { (d, bare) -> comments.filter { opensNearly(it, d, bare) }.map { Found(it.index, bare, 3) } }
+        val twoShortened = readings.flatMap { (d, bare) ->
+            if (d.size < 3) emptyList() else comments.filter { opens(if (bare) it.bare else it.words, d, 2, it.abbr, dibbur.abbr) }.map { Found(it.index, bare, 2) }
+        }
+        val rivals = (nearly + shortened + twoShortened).distinctBy { it.index }.filter { n -> fallback.none { it.index == n.index } }
+        return contest(fallback, rivals, comments, readings, quote, dibbur.abbr, loose(rivals))
     }
 
     /**
@@ -500,15 +708,51 @@ internal object DibburHamatchilLinks {
      * dibbur ([after]) when [found] does not: איזהו מקומן על יומא 2759, `ד"ה תמיד קרב - והא
      * כראב"י היא דלית ליה חד להעלות מכבש למזבח`, quotes Rashi's `עצמו`, the comment after
      * `מתני' תמיד קרב`. The neighbour must hold [NEIGHBOUR_RUN] quoted words in a row, and
-     * [found] not [holdsQuote].
+     * [found] not [holdsQuote]. With no such neighbour, the one comment of the amud, or of the
+     * amud before or after ([adjacent]), whose opening holds the dibbur's words and that holds
+     * them so: a comment quoting the dibbur in its body (צאן קדשים על מנחות 1772, `ד"ה סימנא
+     * בעלמא כו' דביום חינוך הוו בה ששה מבוקרים`, is Rashi's `ה"ג תנא בעלמא קאי - סימנא בעלמא
+     * נקט …`, not `סימנא בעלמא - שלא תטעה בגירסא`), or Tosafot's comment printed on the amud
+     * before the Acharon's heading (ברכת הזבח על זבחים 3650, `תוס' ד"ה חטאת העוף כו' הא לא משמע
+     * מבנין אב` under `דף צ:`, is Tosafot's צ. `חטאת העוף לעולת בהמה`, not צ: `חטאת העוף ועולת
+     * בהמה`).
      */
-    private fun placeOfQuote(found: Found, after: List<String>, comments: List<Comment>): Found {
+    private fun placeOfQuote(
+        found: Found,
+        after: List<String>,
+        comments: List<Comment>,
+        dibbur: Dibbur,
+        adjacent: List<Comment>,
+    ): Found {
         val at = comments.indexOfFirst { it.index == found.index }
         val quote = after.take(NEIGHBOUR_QUOTE_WORDS).map { if (it in ETC) "" else form(it) }
         if (at < 0 || quote.count { it.isNotEmpty() } < NEIGHBOUR_RUN || holdsQuote(comments[at], after, quote)) return found
         val near = listOfNotNull(comments.getOrNull(at - 1), comments.getOrNull(at + 1))
             .filter { longestRun(quote, it.text) >= NEIGHBOUR_RUN }
-        return near.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: found
+        if (near.isNotEmpty()) return near.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: found
+        val written = (if (found.bare) dibbur.bare else dibbur.words).take(found.size)
+        val d = written.map(::form)
+        // Its dibbur's words stand in its opening: a comment that quotes them (`ה"ג תנא בעלמא קאי -
+        // סימנא בעלמא נקט`), or Tosafot's comment on the amud before.
+        fun names(c: Comment): Boolean {
+            val opening = (if (found.bare) c.openingBare else c.opening).map(::form)
+            return if (d.size >= 2) longestRun(d, opening) == d.size else d.size == 1 && written[0].length >= 4 && opening.firstOrNull() == d[0]
+        }
+        val there = (comments.filterIndexed { n, _ -> n !in at - 1..at + 1 } + adjacent)
+            .filter { names(it) && longestRun(quote, it.text) >= NEIGHBOUR_RUN }
+        return there.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: found
+    }
+
+    /** How many of the [quote]d words stand in [c] with the word before or after them in the quote. */
+    private fun coverage(quote: List<String>, c: Comment): Int {
+        val covered = BooleanArray(quote.size)
+        for (i in 0 until quote.size - 1) {
+            if (quote[i].isNotEmpty() && quote[i + 1].isNotEmpty() && "${quote[i]} ${quote[i + 1]}" in c.pairs) {
+                covered[i] = true
+                covered[i + 1] = true
+            }
+        }
+        return covered.count { it }
     }
 
     /** Whether [c] holds two of the [quote]d words in a row, or two of them of three letters or more. */
@@ -536,13 +780,21 @@ internal object DibburHamatchilLinks {
      * unless it is short and holds none of them. Fewer than two quoted words keep [index].
      * [joined]: the chain reads its dibbur with the next one; [chain]: the comments it went through.
      */
-    private fun followQuote(index: Int, after: List<String>, comments: List<Comment>, joined: Boolean, chain: List<Int>): Int? {
+    private fun followQuote(
+        index: Int,
+        after: List<String>,
+        comments: List<Comment>,
+        joined: Boolean,
+        chain: List<Int>,
+        quoted: List<String> = after,
+        closed: Boolean = false,
+    ): Followed {
         val said = after.take(NEIGHBOUR_QUOTE_WORDS)
         val quote = said.map { if (it in ETC) "" else form(it) }
         val at = comments.indexOfFirst { it.index == index }
         val content = quote.indices.filter { said[it].length > 2 && quote[it].isNotEmpty() }
         // Nothing quoted to weigh (`בא"ד כו' כצ"ל`): the paragraph goes on with the dibbur.
-        if (at < 0 || content.isEmpty()) return index
+        if (at < 0 || content.isEmpty()) return Followed(index)
         val here = comments[at]
         val mine = longestRun(quote, here.text)
         val all = quote.count { it.isNotEmpty() }
@@ -562,10 +814,11 @@ internal object DibburHamatchilLinks {
         // Of following comments holding as much, the nearest: the dibbur goes on in order.
         val near = runs.filter { it.second == best && best >= need }.map { it.first }
             .let { top -> top.singleOrNull() ?: top.takeIf { t -> t.isNotEmpty() && t.all { it in next } }?.first() }?.index
-        if (near != null) return near
+        if (near != null) return Followed(near)
+        rivalOf(at, quoted, comments, closed)?.let { return it }
         // One word to weigh (`בא"ד לר"י הס"ד`), not found where the dibbur goes on: it stays.
-        if (content.size < 2) return index
-        if (holdsQuote(here, said, quote)) return index
+        if (content.size < 2) return Followed(index)
+        if (holdsQuote(here, said, quote)) return Followed(index)
         // The comment holds none of the quoted words, the comment after it (or one the chain went
         // through) half of them, two at least: Sefaria parts there a dibbur the Acharon reads as
         // one (צאן קדשים על זבחים 3148, `בא"ד ויש בו ק"ק לחלק גבוה שני דברים` after `ד"ה מפני
@@ -578,14 +831,63 @@ internal object DibburHamatchilLinks {
             val holders = reach.map { c -> c to distinct.count { it in c.textSet } }
                 .filter { (_, n) -> n >= 2 && 2 * n >= distinct.size }
             val most = holders.maxOfOrNull { it.second }
-            holders.filter { it.second == most }.singleOrNull()?.let { return it.first.index }
+            holders.filter { it.second == most }.singleOrNull()?.let { return Followed(it.first.index) }
         }
         // One word of one or two, spelled alike, and the other perhaps not (`ותימא`, `ותימה`).
-        if (held >= 1 && 2 * held >= distinct.size) return index
+        if (held >= 1 && 2 * held >= distinct.size) return Followed(index)
         // Words quoted after `בא"ד` that neither its comment nor the comments its dibbur goes on
         // into hold: the paragraph quotes a text we do not have, and is not linked (צאן קדשים על
         // מנחות 1004, `בא"ד ככר שאינה באה כו' הד"א`, after Rashi's `היינו - דאיצטריך …`).
-        return null
+        return Followed(null)
+    }
+
+    /**
+     * Where a `בא"ד` paragraph goes: [index], or none; [contradicted] when another comment of the
+     * amud holds its quote, so that the chain does not go on with [index].
+     */
+    private class Followed(val index: Int?, val contradicted: Boolean = false)
+
+    /**
+     * Another comment of the amud holding the quote of a `בא"ד` paragraph ([quoted], up to his
+     * own references: `ע' …`) that the comment of the chain (at [at]) does not: the words in
+     * pairs of the quote, [NEIGHBOUR_RUN] and half the quote at least, two more than the chain's
+     * comment. The paragraph moves there when no third comment comes within two of it (אור הישר
+     * על גיטין 161, `בא"ד וי"ל דלא תקינו מעמד שלשתן בכתובה דאפשר …`, after `תוד"ה גופא`, is
+     * Tosafot's `תנהו לפלוני במעמד ג' קנה`, which holds it, not `גופא אמר רב הונא`, which holds
+     * `מעמד שלשתן`); otherwise it is not linked, and the chain stops. Lines continuing the
+     * chain's comment are its own.
+     */
+    private fun rivalOf(at: Int, quoted: List<String>, comments: List<Comment>, closed: Boolean): Followed? {
+        val quote = quoted.take(NEIGHBOUR_QUOTE_WORDS).map { if (it in ETC) "" else form(it) }
+        val size = quote.count { it.isNotEmpty() }
+        val mine = coverage(quote, comments[at])
+        if (size < NEIGHBOUR_RUN || mine >= NEIGHBOUR_RUN) return null
+        // A quote closed by `הס"ד` on the last word of the chain's comment is its end, as he reads
+        // it (צאן קדשים על זבחים 611, `בא"ד למילף שתויי יין ממחוסר בגדים הס"ד וכצ"ל`, ends Rashi's
+        // `הני מילי`, not the later `והכי קאמר`, which says `למילף שתויי יין ממחוסר בגדים` inside).
+        val last = quoted.lastOrNull { it !in ETC }?.let(::form)
+        if (closed && last != null && comments[at].text.lastOrNull() == last) return null
+        // How many of the quote's first words [c] holds in a row.
+        fun opensQuote(c: Comment): Int {
+            var n = 0
+            while (n < quote.size && quote[n].isNotEmpty() && longestRun(quote.subList(0, n + 1), c.text) == n + 1) n++
+            return if (n >= 2) n else 0
+        }
+        var end = at + 1
+        while (end < comments.size && comments[end].continuation) end++
+        val scored = comments.indices.filter { it !in at until end }.map { it to coverage(quote, comments[it]) }
+            .sortedByDescending { it.second }
+        val (best, most) = scored.firstOrNull() ?: return null
+        if (most < NEIGHBOUR_RUN || most < mine + 2 || 2 * most < size) return null
+        // The other comment holds where the quote begins: its first words, or the second and third.
+        val start = comments[best].let { c -> (0..1).any { i -> quote.size > i + 1 && quote[i].isNotEmpty() && quote[i + 1].isNotEmpty() && "${quote[i]} ${quote[i + 1]}" in c.pairs } }
+        if (!start) return null
+        // A quote opening with more words of the chain's comment than of the other goes on from
+        // there, though what follows be his own reading (צאן קדשים על מעילה 678, `בא"ד משתכר עתה
+        // ותימא לימא גבי קטנית נמי …`, ends Tosafot's `כגון דאייתי` and reads it on as he corrects it).
+        if (opensQuote(comments[at]) > opensQuote(comments[best])) return null
+        val second = scored.getOrNull(1)?.second ?: 0
+        return if (most >= second + 2) Followed(comments[best].index) else Followed(null, contradicted = true)
     }
 
     /**
@@ -597,6 +899,8 @@ internal object DibburHamatchilLinks {
             Commentary.TOSAFOT to commentsByDaf(tosafot),
             Commentary.RASHI to commentsByDaf(rashi),
         )
+        /** The amuds of each commentary in its order. */
+        internal val amuds = byCommentary.mapValues { (_, byDaf) -> byDaf.keys.toList() }
         private val contentOf = mapOf(
             Commentary.TOSAFOT to tosafot.associate { it.lineIndex to it.content },
             Commentary.RASHI to rashi.associate { it.lineIndex to it.content },
@@ -621,6 +925,13 @@ internal object DibburHamatchilLinks {
 
     fun align(book: List<BookLine>, commentaries: Commentaries): List<Match> {
         val byCommentary = commentaries.byCommentary
+        /** The comments of the amuds before and after [amud]. */
+        fun adjacent(kind: Commentary, amud: String): List<Comment> {
+            val order = commentaries.amuds.getValue(kind)
+            val at = order.indexOf(amud)
+            if (at < 0) return emptyList()
+            return listOfNotNull(order.getOrNull(at - 1), order.getOrNull(at + 1)).flatMap { byCommentary.getValue(kind)[it].orEmpty() }
+        }
         fun commentWords(kind: Commentary, index: Int) = commentaries.commentWords(kind, index)
         fun openingWords(kind: Commentary, index: Int) = commentaries.openingWords(kind, index)
 
@@ -718,11 +1029,16 @@ internal object DibburHamatchilLinks {
                 previous = null
                 continue
             }
+            var contradicted = false
             val match = if (sameDibbur) {
                 previous?.takeIf { it.commentary == commentary }?.let { head ->
-                    val after = words(quoteOf(text.replaceFirst(SAME_DIBBUR, ""), dibbur = false)).filter { it != "דה" }
-                    followQuote(head.commentaryLineIndex, after, byCommentary.getValue(commentary)[amud].orEmpty(), joined, chain)
-                        ?.let { Match(line.lineIndex, commentary, it) }
+                    val quote = quoteOf(text.replaceFirst(SAME_DIBBUR, ""), dibbur = false)
+                    val after = words(quote).filter { it != "דה" }
+                    val own = words(OWN_WORDS.find(quote)?.let { quote.substring(0, it.range.first) } ?: quote).filter { it != "דה" }
+                    val closed = quoteEnd(text.replaceFirst(SAME_DIBBUR, ""), dibbur = false)?.value?.removePrefix("ו") == "הס\"ד"
+                    val followed = followQuote(head.commentaryLineIndex, after, byCommentary.getValue(commentary)[amud].orEmpty(), joined, chain, own, closed)
+                    contradicted = followed.contradicted
+                    followed.index?.let { Match(line.lineIndex, commentary, it) }
                 }
             } else {
                 val segment = DIBBUR_END.split(rest.orEmpty(), 2)[0]
@@ -740,6 +1056,7 @@ internal object DibburHamatchilLinks {
                     said.take(QUOTE_WORDS + dibbur.words.size), closing, dibbur.words.size, bounded,
                     CORRECTION in rest.orEmpty(), ONE_DIBBUR in rest.orEmpty(),
                     quoteOf(rest.orEmpty()).trim().split(Regex("\\s+")).last().let { it.endsWith("'") && words(it).singleOrNull() !in ETC },
+                    OWN_WORDS.find(rest.orEmpty())?.let { m -> words(rest.orEmpty().substring(0, m.range.first)).count { it != "דה" } } ?: Int.MAX_VALUE,
                 )
                 val comments = byCommentary.getValue(commentary)[amud].orEmpty()
                 val label = words(segment).filter { it != "דה" }.size - words(unlabelled(segment)).filter { it != "דה" }.size
@@ -748,7 +1065,7 @@ internal object DibburHamatchilLinks {
                         val own = comments.first { it.index == found.index }.let { if (found.bare) it.bare else it.words }
                         // A dibbur read on into the comment's body, or read with the next (`הד"א`), stays.
                         val stays = own.size < found.size || quoteEnd(rest.orEmpty())?.value?.removePrefix("ו") == ONE_DIBBUR
-                        found to (if (stays) found else placeOfQuote(found, said.drop(found.size + if (found.bare) label else 0), comments))
+                        found to (if (stays) found else placeOfQuote(found, said.drop(found.size + if (found.bare) label else 0), comments, dibbur, adjacent(commentary, amud)))
                     }
                     // The other commentary is weighed against the comment the dibbur names and the
                     // line its quote moves on to, together (איזהו מקומן על חולין 22340).
@@ -766,8 +1083,9 @@ internal object DibburHamatchilLinks {
             // following בא"ד belongs to the last one, so the chain follows it or stops.
             val further = FURTHER_DIBBUR.findAll(if (sameDibbur) text else rest.orEmpty()).lastOrNull()
             previous = if (further == null) {
-                // A בא"ד quoting another comment leaves the chain on the paragraph it follows.
-                if (sameDibbur && match == null) previous else match
+                // A בא"ד quoting another comment leaves the chain on the paragraph it follows, unless
+                // another comment of the amud holds what it quotes: the chain's comment is wrong.
+                if (sameDibbur && match == null) previous.takeUnless { contradicted } else match
             } else {
                 val after = (if (sameDibbur) text else rest.orEmpty()).substring(further.range.last + 1)
                 matchDibbur(dibburOf(DIBBUR_END.split(after, 2)[0]), byCommentary.getValue(commentary)[amud].orEmpty())
