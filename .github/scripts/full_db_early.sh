@@ -38,6 +38,26 @@ alive() {
   [ -n "${pid:-}" ] && ps -o args= -p "$pid" 2>/dev/null | grep -q 'full_db_early\.sh'
 }
 
+retain_cached_archive() {
+  local asset="$1" sha=""
+  if [ -f "$root/staged/$asset.manifest.json" ]; then
+    sha=$(jq -er .sha256 "$root/staged/$asset.manifest.json") || sha=""
+  else
+    sha=$(sha256sum "$root/staged/$asset" | awk '{print $1}') || sha=""
+  fi
+  # Store the original archive before deleting it, never the staged inodes:
+  # input_cache links/chmods its source; staged descriptor identity must not change.
+  # This is optional acceleration for the index on this runner. Its consumer
+  # still resolves the published digest and verifies every cache hit against it.
+  if [[ "$sha" =~ ^[0-9a-f]{64}$ ]] && timeout --kill-after=5 180 \
+       python3 "$here/input_cache.py" store --sha256 "$sha" --src "$root/$asset"; then
+    echo "full DB archive retained in the verified runner cache"
+  else
+    echo "::warning::full DB archive cache unavailable; the index can download the verified release"
+  fi
+  return 0
+}
+
 case "$mode" in
   start)
     asset="${1:?usage: full_db_early.sh start <full-db-asset> <workers>}"
@@ -58,6 +78,7 @@ case "$mode" in
     if python3 "$here/step_metrics.py" run --name compress-full-db-background -- \
          nice -n 10 zstd -T"$workers" -19 -f -o "$root/$asset" "$db" \
        && stage_full_db "$root/$asset" "$root/staged" \
+        && retain_cached_archive "$asset" \
        && rm -f "$root/$asset" \
        && python3 - "$root/staged" "$root/.verified/$asset.json" <<'PY'
 import hashlib, json, os, sys

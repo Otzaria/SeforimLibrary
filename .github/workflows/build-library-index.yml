@@ -847,50 +847,81 @@ jobs:
           # Above the GitHub limit the DB ships in parts; their manifest carries the whole's digest.
           SPLIT_MANIFEST=$(jq -r "$FULL_DB_ASSET_JQ | .manifest // empty" "$WORK/release.json")
           if [ -n "$SPLIT_MANIFEST" ]; then
-            EXPECTED=$(split_full_db_meta "$RELEASE_TAG" "$DB_ASSET" "$GITHUB_REPOSITORY" | cut -f2)
+            timeout --kill-after=30 5m gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$SPLIT_MANIFEST" -O "$WORK/full-db.manifest.json"
+            EXPECTED=$(python3 .github/scripts/verify_full_db_manifest.py --name "$DB_ASSET" \
+              --manifest "$WORK/full-db.manifest.json" --release "$WORK/release.json")
           fi
           EXPECTED="${EXPECTED#sha256:}"
           printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$' || {
             echo "::error::release $RELEASE_TAG publishes no sha256 digest for $DB_ASSET"
             exit 1
           }
-          # gh and zstd both print nothing while they work, so a slow phase
-          # and a hung one look identical from the log. Report growth.
+          # This includes app files, split parts, local reassembly and extraction.
+          # It is a liveness signal, not downloaded bytes or network throughput.
           watch_growth() {
-            local label="$1" last cur rate
+            local label="$1" last cur
             last=$(du -sb "$WORK" | cut -f1)
             while sleep 30; do
               cur=$(du -sb "$WORK" | cut -f1)
-              rate=$(( (cur - last) / 30720 ))
-              echo "$label: $(( cur / 1048576 )) MiB present, $rate KiB/s"
+              echo "$label: workspace apparent size $(( cur / 1048576 )) MiB; change $(( (cur - last) / 1048576 )) MiB since prior sample (not network throughput)"
               last=$cur
             done
           }
           trap 'kill "${WATCH:-}" 2>/dev/null || true' EXIT
           PHASE_START=$(date +%s)
-          watch_growth downloading & WATCH=$!
-          disown "$WATCH" 2>/dev/null || true
-          if [ -n "$SPLIT_MANIFEST" ]; then
-            mkdir -p "$WORK/split-db"
-            timeout --kill-after=60 60m \
-              bash -c '. .github/scripts/db_asset_names.sh && download_full_db_by_name "$@"' _ \
-                "$RELEASE_TAG" "$DB_ASSET" "$WORK/split-db" "$GITHUB_REPOSITORY"
-            mv "$WORK/split-db/$DB_ASSET" "$WORK/seforim.db.zst"
-            rm -rf "$WORK/split-db"
-          else
-            timeout --kill-after=60 60m \
-              gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-                -p "$DB_ASSET" -O "$WORK/seforim.db.zst"
+          # The producer retains this exact compressed archive before its cleanup.
+          # A different runner or corrupt/missing cache falls back to the release.
+          CACHE_HIT=false
+          cache_rc=0
+          timeout --kill-after=5 180 python3 .github/scripts/input_cache.py lookup \
+            --sha256 "$EXPECTED" --dest "$WORK/seforim.db.zst" || cache_rc=$?
+          case "$cache_rc" in
+            0) CACHE_HIT=true ;;
+            3) ;;
+            *)
+              echo "::warning::full DB cache lookup unavailable (exit $cache_rc); downloading the release"
+              rm -f "$WORK/seforim.db.zst"  # discard any failed cross-filesystem copy
+              ;;
+          esac
+          if [ "$CACHE_HIT" = true ] && [ -n "$SPLIT_MANIFEST" ]; then
+            # A warm cache must prove the same part bytes/order/size as a download.
+            # Hash local ranges; never skip manifest validation or redownload the parts.
+            timeout --kill-after=5 180 python3 .github/scripts/verify_full_db_manifest.py --name "$DB_ASSET" \
+              --manifest "$WORK/full-db.manifest.json" --release "$WORK/release.json" \
+              --archive "$WORK/seforim.db.zst" >/dev/null
           fi
-          kill "$WATCH" 2>/dev/null || true
+          if [ "$CACHE_HIT" != true ]; then
+            watch_growth downloading & WATCH=$!
+            disown "$WATCH" 2>/dev/null || true
+            if [ -n "$SPLIT_MANIFEST" ]; then
+              mkdir -p "$WORK/split-db"
+              timeout --kill-after=60 60m \
+                bash -c '. .github/scripts/db_asset_names.sh && download_full_db_by_name "$@"' _ \
+                  "$RELEASE_TAG" "$DB_ASSET" "$WORK/split-db" "$GITHUB_REPOSITORY"
+              mv "$WORK/split-db/$DB_ASSET" "$WORK/seforim.db.zst"
+              rm -rf "$WORK/split-db"
+            else
+              timeout --kill-after=60 60m \
+                gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+                  -p "$DB_ASSET" -O "$WORK/seforim.db.zst"
+            fi
+            kill "$WATCH" 2>/dev/null || true
+            WATCH=""
+          fi
           DB_BYTES=$(stat -c %s "$WORK/seforim.db.zst")
-          echo "downloaded $DB_BYTES bytes in $(( $(date +%s) - PHASE_START ))s"
+          echo "prepared $DB_BYTES archive bytes in $(( $(date +%s) - PHASE_START ))s (verified cache hit: $CACHE_HIT)"
           ACTUAL=$(sha256sum "$WORK/seforim.db.zst" | awk '{print $1}')
           [ "$ACTUAL" = "$EXPECTED" ] || {
             echo "::error::$DB_ASSET downloaded as $ACTUAL but the release publishes $EXPECTED"
             exit 1
           }
           echo "seforim_db_zst_sha256=$ACTUAL" >> "$GITHUB_OUTPUT"
+          if [ "$CACHE_HIT" != true ]; then
+            timeout --kill-after=5 180 python3 .github/scripts/input_cache.py store \
+              --sha256 "$EXPECTED" --src "$WORK/seforim.db.zst" \
+              || echo "::warning::full DB cache store unavailable; this verified archive remains usable"
+          fi
           # --long=31 is how the application expands this same asset. --memory
           # is NOT a budget for this job: it raises zstd's refusal threshold for
           # the 2 GiB decompression window the stream declares, and zstd rejects

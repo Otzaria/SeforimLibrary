@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -179,14 +180,14 @@ class FullDbEarlyTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         scripts = self.tmp / "scripts"
         scripts.mkdir()
-        for name in ("full_db_early.sh", "db_asset_names.sh", "split_release_asset.sh", "step_metrics.py"):
+        for name in ("full_db_early.sh", "db_asset_names.sh", "split_release_asset.sh", "step_metrics.py", "input_cache.py"):
             shutil.copy(SCRIPTS / name, scripts / name)
         (self.tmp / "build").mkdir()
         self.db = self.tmp / "build" / "seforim.db"
         # Compressible but not trivial, so the split threshold below is crossed.
         self.db.write_bytes(b"".join(hashlib.sha256(str(i).encode()).digest() * 3 for i in range(4000)))
         self.env = dict(os.environ, RUNNER_TEMP=str(self.tmp), FULL_DB_SPLIT_THRESHOLD="20000",
-                        FULL_DB_PART_SIZE="16384")
+                        FULL_DB_PART_SIZE="16384", INPUT_CACHE_DIR=str(self.tmp / "cache"))
 
     def sh(self, *args):
         return subprocess.run([BASH, str(self.tmp / "scripts" / "full_db_early.sh"), *args],
@@ -231,6 +232,47 @@ class FullDbEarlyTest(unittest.TestCase):
             data = (staged / asset["name"]).read_bytes()
             self.assertEqual((asset["size"], asset["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))
         self.assertFalse((self.tmp / "full-db" / NAME).exists())
+        archive = (self.tmp / NAME).read_bytes()
+        cached = self.tmp / "cache" / (hashlib.sha256(archive).hexdigest() + ".blob")
+        self.assertEqual(cached.read_bytes(), archive)
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o444)
+
+    def test_whole_archive_cache_does_not_change_frozen_staged_identity(self):
+        self.env["FULL_DB_SPLIT_THRESHOLD"] = "10000000"
+        self.assertEqual(self.start_without_setsid().returncode, 0)
+        staged = self.tmp / "full-db" / "staged"
+        digest = hashlib.sha256((staged / NAME).read_bytes()).hexdigest()
+        descriptors = self.tmp / "descriptors.json"
+        for command in (
+            [sys.executable, str(SCRIPTS / "release_descriptors.py"), "freeze", str(staged), str(descriptors)],
+            [sys.executable, str(SCRIPTS / "input_cache.py"), "lookup", "--sha256", digest,
+             "--dest", str(self.tmp / "consumer.db.zst")],
+            [sys.executable, str(SCRIPTS / "release_descriptors.py"), "check", str(staged), str(descriptors)],
+        ):
+            done = subprocess.run(command, env=self.env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        cached = self.tmp / "cache" / (digest + ".blob")
+        self.assertNotEqual((staged / NAME).stat().st_ino, cached.stat().st_ino)
+        # Exact index extraction: stream a readonly cache-linked archive, then
+        # unlink the work copy separately. No zstd --rm or input chmod is needed.
+        expanded = self.tmp / "expanded.db"
+        with expanded.open("wb") as target:
+            subprocess.run(["zstd", "-d", "-c", "--long=31", "--memory=2048MB",
+                            str(self.tmp / "consumer.db.zst")], stdout=target, check=True)
+        self.assertEqual(expanded.read_bytes(), self.db.read_bytes())
+        (self.tmp / "consumer.db.zst").unlink()
+        shutil.rmtree(self.tmp / "full-db")
+        self.assertEqual(hashlib.sha256(cached.read_bytes()).hexdigest(), digest)
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o444)
+
+    def test_unavailable_cache_does_not_fail_the_verified_producer(self):
+        (self.tmp / "cache").write_text("not a cache directory")
+        run = self.start_without_setsid()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("::warning::full DB archive cache unavailable", run.stdout)
+        finish = self.sh("finish", "60")
+        self.assertEqual(finish.returncode, 0, finish.stdout + finish.stderr)
+        self.assertTrue((self.tmp / "full-db" / ".verified" / f"{NAME}.json").is_file())
 
     def test_a_db_written_after_the_start_fails_the_finish(self):
         self.assertEqual(self.start_without_setsid().returncode, 0)
