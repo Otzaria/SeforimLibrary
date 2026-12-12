@@ -40,9 +40,10 @@ INDEX_PROVENANCE_KEYS = {
 }
 INDEX_CATALOG_KEYS = {"sourceCatalogAsset", "sourceCatalogSha256", "sourceCatalogPatchset"}
 # Added since (schemaVersion stays 1): the engine's index, the channel, the application's
-# semantic models, and the run that promoted a candidate.
+# semantic models, the run that promoted a candidate, and the uncompressed DB size.
 INDEX_ADDED_KEYS = {"indexFormat", "indexSchemaVersion", "minReadableSchemaVersion", "lineTextVersion",
-                    "semanticModels", "requiredSemanticModels", "channel", "promotedBy"}
+                    "semanticModels", "requiredSemanticModels", "channel", "promotedBy",
+                    "seforimDbUncompressedBytes"}
 
 
 class OwnershipError(Exception):
@@ -123,6 +124,11 @@ def index_slot_assets(repo: str, tag: str, remote: dict, db_sha256: str, work: P
     if not INDEX_PROVENANCE_KEYS <= keys or not keys <= INDEX_PROVENANCE_KEYS | INDEX_CATALOG_KEYS | INDEX_ADDED_KEYS \
             or len(keys & INDEX_CATALOG_KEYS) not in (0, len(INDEX_CATALOG_KEYS)):
         raise OwnershipError(f"{provenance_name} has an unknown key set")
+    # Older indexes omit this field; DB identity remains bound to the archive SHA below.
+    if "seforimDbUncompressedBytes" in provenance:
+        db_bytes = provenance["seforimDbUncompressedBytes"]
+        if type(db_bytes) is not int or db_bytes <= 0:
+            raise OwnershipError(f"{provenance_name} seforimDbUncompressedBytes is not a positive integer")
     for field, expected in (("schemaVersion", 1), ("libraryReleaseTag", tag),
                             ("indexArchive", archive), ("seforimDbZstSha256", db_sha256)):
         if provenance[field] != expected:
