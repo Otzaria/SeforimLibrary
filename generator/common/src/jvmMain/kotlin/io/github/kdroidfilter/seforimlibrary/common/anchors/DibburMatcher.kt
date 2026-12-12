@@ -123,7 +123,12 @@ internal object DibburMatcher {
      * The tokens of a printed dibbur. A continuation marker (`כו'`, `וגו'`) ends it: the
      * quotation was cut short, so only the words before it are matched.
      */
-    fun tokens(dibbur: String): List<Token> {
+    fun tokens(dibbur: String): List<Token> = tokens(dibbur, resumeAfterContinuation = false)
+
+    /** The tokens after the last continuation marker of [quotation]: the words leading up to its end. */
+    fun tokensAfterContinuation(quotation: String): List<Token> = tokens(quotation, resumeAfterContinuation = true)
+
+    private fun tokens(dibbur: String, resumeAfterContinuation: Boolean): List<Token> {
         val tokens = ArrayList<Token>()
         val text = dibbur.replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
             .replace("&nbsp;", " ").replace("&#160;", " ")
@@ -133,7 +138,11 @@ internal object DibburMatcher {
             if (letters.isEmpty()) continue
             val lastQuote = word.indexOfLast(::isQuote)
             val endsWithQuote = lastQuote == word.lastIndex
-            if (endsWithQuote && letters in CONTINUATION) break
+            if (endsWithQuote && letters in CONTINUATION) {
+                if (!resumeAfterContinuation) break
+                tokens.clear()
+                continue
+            }
             tokens += when {
                 lastQuote < 0 -> Token.Plain(letters)
                 endsWithQuote -> Token.Truncated(letters)
@@ -318,6 +327,36 @@ internal object DibburMatcher {
             if (end <= start) null else Match(start, end - 1, words[end - 1].visEnd, Quality.EXACT)
         }
         return exact.ifEmpty { listOfNotNull(uniqueTypo(tokens, words, 0, 0)) }
+    }
+
+    /** One consecutive alignment of a quotation: the base word where the words after its marker begin. */
+    data class MarkerAlignment(val boundary: Int, val literal: Boolean)
+
+    /**
+     * Every alignment of [before] then [after] on consecutive base [words]. Between two tokens an
+     * alignment may pass over a parenthesized group ([skipTo]: the word after it, or -1), never at
+     * either end; [MarkerAlignment.literal] is letter-for-letter with no group passed over.
+     */
+    fun markerAlignments(
+        before: List<Token>, after: List<Token>, words: List<Word>, skipTo: IntArray,
+    ): Set<MarkerAlignment> {
+        val tokens = before + after
+        val found = HashSet<MarkerAlignment>()
+        if (tokens.isEmpty()) return found
+        fun go(t: Int, w: Int, boundary: Int, literal: Boolean) {
+            val b = if (t == before.size && boundary < 0) w else boundary
+            if (t == tokens.size) {
+                found += MarkerAlignment(b, literal)
+                return
+            }
+            if (t > 0 && w < words.size && skipTo[w] >= 0) go(t, skipTo[w], b, false)
+            val token = tokens[t]
+            for (end in consume(token, words, w)) {
+                go(t + 1, end, b, literal && token is Token.Plain && token.letters == words[w].letters)
+            }
+        }
+        for (start in words.indices) go(0, start, -1, true)
+        return found
     }
 
     data class OrderedStarts(val matches: List<Match?>, val ambiguousCount: Int)
