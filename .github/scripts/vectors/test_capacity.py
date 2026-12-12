@@ -331,8 +331,10 @@ class CapacityPreflight(unittest.TestCase):
 
     def test_cli_persists_a_reviewable_failure_and_accepts_exact_boundary(self):
         args = self.arguments()
-        budgets = capacity.cold_run_budgets(self.estimate)
-        required = budgets["work_bytes"] + budgets["state_bytes"]
+        stages = capacity.stage_budgets(self.estimate)
+        required = max(value for name, value in stages.items() if name != "overlap")
+        self.assertLess(required, sum(capacity.cold_run_budgets(self.estimate)[k]
+                                      for k in ("work_bytes", "state_bytes")))
         for free, code in ((required - 1, 2), (required, 0)):
             with self.subTest(free=free), redirect_stdout(io.StringIO()) as output, \
                  mock.patch.object(capacity, "host_volume", return_value=None), \
@@ -344,6 +346,20 @@ class CapacityPreflight(unittest.TestCase):
                 self.assertEqual(report["stage"], "preflight")
                 self.assertIn("metadata_and_allocation_margin", report["budgets"]["work"])
                 self.assertTrue(any("RSS/VRAM" in value for value in report["budgets"]["assumptions"]))
+
+    def test_cli_preflight_checks_each_separate_volume_for_its_own_peak(self):
+        args = self.arguments()
+        stages = capacity.stage_budgets(self.estimate)
+        work = max(stages[n] for n in ("embed", "assemble", "package", "backup"))
+        state = max(stages[n] for n in ("warehouse", "persist"))
+        for free, code in (({self.work: work, self.state: state - 1}, 2),
+                           ({self.work: work, self.state: state}, 0)):
+            with self.subTest(free=free), redirect_stdout(io.StringIO()), \
+                 mock.patch.object(capacity, "host_volume", return_value=None), \
+                 self.volumes({self.work: 1, self.state: 2}, free):
+                self.assertEqual(capacity.main(args), code)
+                self.assertEqual(json.loads(self.report.read_text())["admission"],
+                                 {"work_bytes": work, "state_bytes": state})
 
     def test_publication_cli_requires_actual_bytes_and_checks_the_work_volume(self):
         report = self.work / "publication-capacity.json"

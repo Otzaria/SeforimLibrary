@@ -2,9 +2,8 @@
 
 The estimate is additional live bytes, not a sum of cumulative bytes written.
 Unknown compression is charged at its uncompressed bound. Reflinks are never
-assumed when admitting a stage. Cold-run preflight deliberately retains some
-non-overlapping temporaries at once: failure means conservative headroom is
-unavailable, not that the measured peak must be that large. This is a disk-space
+assumed when admitting a stage. Cold-run preflight admits the largest single
+stage; the sum of every stage is reported as a forecast only. This is a disk-space
 admission guard, not an RSS, VRAM, runtime or compression-ratio prediction.
 """
 from __future__ import annotations
@@ -289,6 +288,19 @@ def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
             ]}
 
 
+def peak_stage_admission(estimate, *, same_filesystem, backup_bytes=0):
+    """Cold-run admission: the largest single stage, not the sum of all of them.
+
+    Stages run one at a time and each is checked again before it starts.
+    """
+    stages = stage_budgets(estimate, backup_bytes=backup_bytes)
+    work = max(stages[name] for name in ("embed", "assemble", "package", "backup"))
+    state = max(stages[name] for name in ("warehouse", "persist"))
+    if same_filesystem:
+        return {"work_bytes": max(work, state), "state_bytes": 0}
+    return {"work_bytes": work, "state_bytes": state}
+
+
 def warehouse_index_size(path):
     index = Path(path) / "index.bin"
     if index.is_symlink():
@@ -410,17 +422,21 @@ def main(argv=None):
             parser.error("preflight requires --estimate, --work-path, --state-path and --warehouse-path, without --bytes")
         if nearest_existing(args.warehouse_path).stat().st_dev != nearest_existing(args.state_path).stat().st_dev:
             parser.error("preflight STATE must name the filesystem containing both warehouse and persisted ledgers")
-        budgets = cold_run_budgets(json.loads(args.estimate.read_text()),
-            known_chain_bytes=args.known_chain_bytes,
+        estimate = json.loads(args.estimate.read_text())
+        # The full sum is reported as a forecast only; it also validates the estimate.
+        budgets = cold_run_budgets(estimate, known_chain_bytes=args.known_chain_bytes,
             warehouse_index_bytes=warehouse_index_size(args.warehouse_path), backup_bytes=args.backup_bytes)
-        checks = cold_run_checks(budgets, args.work_path, args.state_path, reserve,
+        same = (nearest_existing(args.work_path).stat().st_dev
+                == nearest_existing(args.state_path).stat().st_dev)
+        admission = peak_stage_admission(estimate, same_filesystem=same, backup_bytes=args.backup_bytes)
+        checks = cold_run_checks(admission, args.work_path, args.state_path, reserve,
             pending_upload_bytes=args.pending_upload_bytes,
             work_host_path=host_volume(args.work_host_path or args.host_path),
             state_host_path=host_volume(args.state_host_path or args.host_path))
         report = {"format": "otzaria-vector-capacity-v1", "stage": "preflight",
-            "additional_bytes": budgets["work_bytes"] + budgets["state_bytes"] + args.pending_upload_bytes,
-            "pending_publisher_reserve": args.pending_upload_bytes, "budgets": budgets,
-            "checks": checks, "passed": all(item["passed"] for item in checks)}
+            "additional_bytes": admission["work_bytes"] + admission["state_bytes"] + args.pending_upload_bytes,
+            "pending_publisher_reserve": args.pending_upload_bytes, "admission": admission,
+            "budgets": budgets, "checks": checks, "passed": all(item["passed"] for item in checks)}
         atomic_json(args.report, report)
         print(json.dumps(report, sort_keys=True))
         return 0 if report["passed"] else 2
