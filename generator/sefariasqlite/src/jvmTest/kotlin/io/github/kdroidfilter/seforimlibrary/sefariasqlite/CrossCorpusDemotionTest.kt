@@ -201,4 +201,81 @@ class CrossCorpusDemotionTest {
         assertEquals("COMMENTARY", typeOf(pesachim, ranPesachim), "a grand-base keeps the chained commentary")
         assertEquals("COMMENTARY", typeOf(keritot, maharshaKeritot), "a commentary never linked to its declared base is kept")
     }
+
+    // Otzaria/otzaria#6577: verses cited inside Lekach Tov are not commentary on those books.
+    @Test
+    fun tanakhBookCitedInDeclaredOtherBaseIsDemotedOnlyWhenEveryLinkOfThePairIsAnchored() = runBlocking {
+        val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
+        SeforimDb.Schema.create(driver)
+        val repo = SeforimRepository(":memory:", driver)
+        val bindings = IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo)
+        ConnectionType.values().forEach { bindings.upsertConnectionType(it.name) }
+
+        val sourceId = repo.insertSource("Sefaria")
+        val tanakhRoot = repo.insertCategory(Category(0, null, "תנ״ך", level = 0, order = 1))
+        repo.rebuildCategoryClosure()
+
+        fun book(id: Long, title: String, base: Boolean) = Book(
+            id = id, categoryId = tanakhRoot, sourceId = sourceId, title = title, heRef = title,
+            authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
+            heShortDesc = null, notesContent = null, order = id.toFloat(), topics = emptyList(),
+            isBaseBook = base, totalLines = 2, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
+        )
+        val genesis = 1L
+        val exodus = 2L
+        val isaiah = 3L
+        val psalms = 4L
+        val lekachTov = 5L
+        val pardesYosef = 6L
+        listOf(
+            genesis to "בראשית", exodus to "שמות", isaiah to "ישעיהו", psalms to "תהילים",
+            lekachTov to "מדרש לקח טוב", pardesYosef to "פרדס יוסף",
+        ).forEach { (id, title) -> repo.insertBook(book(id, title, id <= psalms)) }
+        // Two lines per book: id = book * 10 + lineIndex.
+        (1L..6L).forEach { bid ->
+            repo.insertLinesBatch(
+                (0..1).map { Line(id = bid * 10 + it, bookId = bid, lineIndex = it, content = "c$bid$it", heRef = "r$bid$it") },
+            )
+        }
+        repo.insertBookBaseText(lekachTov, genesis)
+        repo.insertBookBaseText(pardesYosef, genesis)
+
+        fun link(src: Long, srcLine: Int, tgt: Long, tgtLine: Int) = Link(
+            sourceBookId = src, targetBookId = tgt, sourceLineId = src * 10 + srcLine, targetLineId = tgt * 10 + tgtLine,
+            targetLineIndex = tgtLine, connectionType = ConnectionType.COMMENTARY, baseProvenance = 0,
+        )
+        // Lekach Tov: both lines are reached by its declared base, so the Isaiah citations are noise.
+        repo.insertLink(link(genesis, 0, lekachTov, 0))
+        repo.insertLink(link(genesis, 1, lekachTov, 1))
+        repo.insertLink(link(isaiah, 0, lekachTov, 0))
+        repo.insertLink(link(isaiah, 1, lekachTov, 1))
+        // Psalms into Pardes Yosef: one link on an anchored line, one on a line no declared base
+        // reaches. The pair is mixed, so both stay.
+        repo.insertLink(link(psalms, 0, pardesYosef, 0))
+        repo.insertLink(link(psalms, 1, pardesYosef, 1))
+        // Pardes Yosef: its Exodus part is reached only by Exodus, so that is its real commentary.
+        repo.insertLink(link(genesis, 0, pardesYosef, 0))
+        repo.insertLink(link(exodus, 0, pardesYosef, 1))
+
+        SefariaLinksImporter(repo, bindings, Logger.withTag("CrossCorpusDemotionTest"))
+            .demoteCrossCorpusDependantLinks()
+
+        fun typeOf(src: Long, srcLine: Int, tgt: Long): String {
+            val conn: Connection = driver.getConnection()
+            conn.createStatement().use { st ->
+                st.executeQuery(
+                    "SELECT ct.name FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId " +
+                        "WHERE l.sourceLineId = ${src * 10 + srcLine} AND l.targetBookId = $tgt",
+                ).use { rs -> return if (rs.next()) rs.getString(1) else "MISSING" }
+            }
+        }
+
+        assertEquals("RELATED", typeOf(isaiah, 0, lekachTov), "Isaiah only cites Lekach Tov")
+        assertEquals("RELATED", typeOf(isaiah, 1, lekachTov), "Isaiah only cites Lekach Tov")
+        assertEquals("COMMENTARY", typeOf(genesis, 0, lekachTov), "declared base keeps its commentary")
+        assertEquals("COMMENTARY", typeOf(exodus, 0, pardesYosef), "a line only the other base reaches is real commentary")
+        assertEquals("COMMENTARY", typeOf(genesis, 0, pardesYosef), "declared base keeps its commentary")
+        assertEquals("COMMENTARY", typeOf(psalms, 0, pardesYosef), "a mixed pair is not proven a citation")
+        assertEquals("COMMENTARY", typeOf(psalms, 1, pardesYosef), "a mixed pair is not proven a citation")
+    }
 }
