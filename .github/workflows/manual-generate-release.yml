@@ -581,6 +581,8 @@ jobs:
     name: Build seforim.db + bundle + delta fan, publish release
     needs: reconcile
     if: needs.reconcile.outputs.reuse != 'true'
+    outputs:
+      release_tag: ${{ steps.publish.outputs.release_tag }}
     runs-on: ${{ inputs.runner_selection == 'local' && fromJSON('["otzaria-db"]') || (inputs.runner_selection == 'server-2' && fromJSON('["self-hosted", "Linux", "X64", "server-2"]') || fromJSON('["self-hosted", "Linux", "ARM64"]')) }}
     # Self-hosted jobs have a five-day (7200-minute) execution ceiling.  What this
     # parent waits on is the whole child CHAIN in relink.yml, not one job: the default
@@ -3345,6 +3347,8 @@ jobs:
     name: Return the already-published exact build
     needs: reconcile
     if: needs.reconcile.outputs.reuse == 'true'
+    outputs:
+      release_tag: ${{ needs.reconcile.outputs.release_tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -3535,5 +3539,10 @@ jobs:
       - name: Dispatch independently of the release event
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-and-release.outputs.release_tag || needs.reuse-result.outputs.release_tag }}
         run: |
-          timeout 120 gh workflow run build-library-index.yml --repo "$GITHUB_REPOSITORY" --ref otzaria
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+-[0-9]{14}$ ]] || {
+            echo "::error::the completed producer has no exact published database release tag"; exit 1; }
+          timeout 120 gh workflow run build-library-index.yml --repo "$GITHUB_REPOSITORY" --ref otzaria \
+            -f release_tag="$RELEASE_TAG"

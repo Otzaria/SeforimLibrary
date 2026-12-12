@@ -161,20 +161,45 @@ def built_for(provenance, shas):
     return str((provenance.get("otzaria") or {}).get("sha", "")) in shas
 
 
+def built_from_published_binary(provenance, app_release, app_manifest):
+    from released_app_bundle import same_binary, selection
+    app = provenance.get("otzaria")
+    receipt = app.get("releasedApp") if isinstance(app, dict) else None
+    if not isinstance(receipt, dict):
+        return False
+    runtime = receipt.get("runtimeApp")
+    source = receipt.get("sourceExpectation")
+    if (not isinstance(runtime, dict) or not isinstance(runtime.get("fullVersion"), str)
+            or not runtime["fullVersion"] or runtime["fullVersion"] != app.get("appVersion")
+            or not isinstance(source, dict) or source.get("sha") != app.get("sha")
+            or app.get("repository") != "Otzaria/otzaria" or app.get("releaseTag") != receipt.get("releaseTag")):
+        return False
+    try:
+        expected = selection(app_release, app_manifest, receipt.get("architecture"))
+        return same_binary(receipt, expected)
+    except (TypeError, ValueError):
+        return False
+
+
 def candidates(found):
     """Candidate slots, highest schema first."""
     return sorted((s for s in found if s != "legacy"), key=lambda s: -int(s[1:]))
 
 
-def decide(gh, tag, db_sha, channel, target, released):
+def decide(gh, tag, db_sha, channel, target, released, app_release=None, app_manifest=None):
     release = gh.release(tag)
     _, found = stored(gh, tag, release, db_sha)
     if channel == "released":
         provenance, why = found.get("legacy", (None, "the release holds no released index"))
         if why is None and not built_for(provenance, released):
             why = f"the released slot holds an index of {provenance['otzaria'].get('sha')}"
+        if why is None and app_release is not None and not built_from_published_binary(provenance, app_release, app_manifest):
+            why = "the stored index has no matching published application binary identity"
         if why is None:
             return "skip", "legacy", "the released slot already holds this revision's index of this database"
+        if app_release is not None:
+            # Candidate/source-built indexes predate the released-executable contract.
+            return "build", "legacy", why
         for slot in candidates(found):
             candidate, not_held = found[slot]
             if not_held is None and built_for(candidate, released):
@@ -262,6 +287,8 @@ def main(argv=None):
     p.add_argument("--slot")
     p.add_argument("--release-tag")
     p.add_argument("--run-id")
+    p.add_argument("--app-release", type=Path)
+    p.add_argument("--app-manifest", type=Path)
     a = p.parse_args(argv)
     released = set(a.released_shas.split())
     try:
@@ -275,7 +302,13 @@ def main(argv=None):
                 raise Refused("decide needs --channel and a --target-sha commit")
             if (a.channel == "released") != (a.target_sha in released):
                 raise Refused(f"channel {a.channel} contradicts {a.target_sha} against the released revisions")
-            action, slot, why = decide(gh, a.tag, a.db_sha, a.channel, a.target_sha, released)
+            if bool(a.app_release) != bool(a.app_manifest):
+                raise Refused("published binary reuse needs both --app-release and --app-manifest")
+            if a.app_release and a.channel != "released":
+                raise Refused("published binary reuse is only valid for the released slot")
+            app_release = json.loads(a.app_release.read_bytes()) if a.app_release else None
+            app_manifest = a.app_manifest.read_bytes() if a.app_manifest else None
+            action, slot, why = decide(gh, a.tag, a.db_sha, a.channel, a.target_sha, released, app_release, app_manifest)
             print(f"action={action}")
             print(f"slot={slot}")
             print(f"{action} ({slot or 'by schema'}): {why}", file=sys.stderr)
@@ -285,7 +318,7 @@ def main(argv=None):
         with tempfile.TemporaryDirectory() as work:
             promote(gh, a.tag, a.db_sha, released, a.slot, a.release_tag, a.run_id, work)
         return 0
-    except Refused as error:
+    except (Refused, OSError, ValueError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
 

@@ -44,18 +44,11 @@ run-name: library-index ${{ github.event.release.tag_name || inputs.release_tag 
 #
 # FOR WHICH APPLICATION
 # ---------------------
-# By default, the application release users get: Otzaria/otzaria releases/latest
-# (its target_commitish, or the commit its tag names; both count as released).
-# Never dev HEAD unless asked for. The index the released application reads is
-# stored under the names every application release hard-codes
-# (otzaria-library-index.*, the released slot); an index of any other revision
-# (dev, a release run not yet published) goes to its engine schema's own
-# candidate slot, otzaria-library-index-s<N>.*, and never touches the released
-# one. The channel is decided here from the revision built, not by the caller.
-# A released run whose index is already stored ends green without building; one
-# whose index a candidate slot already holds renames it into the released slot
-# (library_index_slots.py). The builder image follows the revision too: its
-# workflow names the Flutter recipe (extract_app_build_steps.py RECIPES).
+# Both a new database and a new application release use an already published
+# Otzaria application. otzaria_ref names its release tag; empty pins Latest once
+# in the gate. The exact published Linux DEB is verified and executed unchanged.
+# Source metadata is read only to check compatibility, never to compile an app.
+# Existing source-built indexes rebuild once to acquire binary asset provenance.
 
 on:
   release:
@@ -68,12 +61,12 @@ on:
         required: false
         default: ''
       otzaria_run_id:
-        description: 'Otzaria/otzaria build run whose exact commit (head_sha) to build. With otzaria_ref, the run must be of that branch or commit.'
+        description: 'Optional legacy build run ID. Its head must match the selected published application release; unpublished runs are refused.'
         type: string
         required: false
         default: ''
       otzaria_ref:
-        description: 'Branch of Otzaria/otzaria, a full commit SHA, or an application release tag (0.9.98.3+809), to build. Empty = the released application (releases/latest), which is what every release-triggered run builds.'
+        description: 'Published application release tag (for example 0.9.98.3+809). Empty pins releases/latest once. Legacy SHA input is accepted only when it matches that published release.'
         type: string
         required: false
         default: ''
@@ -106,7 +99,7 @@ jobs:
   # still running) and the pipeline-result-* ones included. Only a database
   # release, whose tag manual-generate-release.yml composes as
   # `v<dbVersion>-<utcTimestamp>`, may start an index build. The gate also
-  # resolves the application revision, its channel and its build recipe, and
+  # pins the published application release and its binary descriptors, and
   # whether the index is stored already, so a run with nothing to build never
   # waits for the database runner.
   gate:
@@ -128,16 +121,7 @@ jobs:
       channel: ${{ steps.otzaria.outputs.channel }}
       otzaria_release_tag: ${{ steps.otzaria.outputs.release_tag }}
       released_shas: ${{ steps.otzaria.outputs.released_shas }}
-      recipe: ${{ steps.recipe.outputs.RECIPE }}
-      flutter_version: ${{ steps.recipe.outputs.FLUTTER_VERSION }}
-      flutter_commit: ${{ steps.recipe.outputs.FLUTTER_COMMIT }}
-      flutter_sha256_x86_64: ${{ steps.recipe.outputs.FLUTTER_SHA256_X86_64 }}
-      flutter_repository: ${{ steps.recipe.outputs.FLUTTER_REPOSITORY }}
-      flutter_base_commit: ${{ steps.recipe.outputs.FLUTTER_BASE_COMMIT }}
-      wpe_version: ${{ steps.recipe.outputs.WPE_VERSION }}
-      wpe_tag: ${{ steps.recipe.outputs.WPE_TAG }}
-      wpe_sha256_x86_64: ${{ steps.recipe.outputs.WPE_SHA256_X86_64 }}
-      wpe_sha256_aarch64: ${{ steps.recipe.outputs.WPE_SHA256_AARCH64 }}
+      otzaria_release_id: ${{ steps.otzaria.outputs.release_id }}
       db_sha: ${{ steps.stored.outputs.db_sha }}
       action: ${{ steps.stored.outputs.action }}
       slot: ${{ steps.stored.outputs.slot }}
@@ -192,110 +176,78 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve the application revision to build
+      - name: Pin an already published application release
         if: steps.classify.outputs.proceed == 'true'
         id: otzaria
         env:
-          # Both empty on a release-triggered run, which therefore builds the released application.
           OTZARIA_REF_INPUT: ${{ inputs.otzaria_ref }}
           OTZARIA_RUN_ID: ${{ inputs.otzaria_run_id }}
+          RUNNER_SELECTION: ${{ inputs.runner_selection }}
         run: |
           set -euo pipefail
-          WORK="$RUNNER_TEMP"
+          WORK="$RUNNER_TEMP/app-release"
+          mkdir -p "$WORK"
           is_sha() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; }
           uri() { jq -rn --arg s "$1" '$s | @uri'; }
-          # The application release users get, and the revisions that count as it: the
-          # commit it was built from (target_commitish) and the commit its tag names, which
-          # may be a later one (0.9.98.3+809: a changelog fix after the build).
-          timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/releases/latest" > "$WORK/otzaria-release.json" || {
-            echo "::error::cannot read the latest release of $OTZARIA_REPO: which revision is released is unknown"; exit 1; }
-          RELEASE=$(jq -r '.tag_name // ""' "$WORK/otzaria-release.json")
-          TARGET=$(jq -r '.target_commitish // ""' "$WORK/otzaria-release.json")
-          [ -n "$RELEASE" ] || { echo "::error::the latest release of $OTZARIA_REPO has no tag"; exit 1; }
-          TAG_SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$(uri "$RELEASE")" --jq '.sha') || {
-            echo "::error::$OTZARIA_REPO has no commit for its release tag $RELEASE"; exit 1; }
-          is_sha "$TAG_SHA" || { echo "::error::release tag $RELEASE resolved to '$TAG_SHA'"; exit 1; }
-          RELEASED="$TAG_SHA"
-          if is_sha "$TARGET" && [ "$TARGET" != "$TAG_SHA" ]; then RELEASED="$TARGET $TAG_SHA"; fi
           REF="$OTZARIA_REF_INPUT"
-          if [ -n "$OTZARIA_RUN_ID" ]; then
-            # Exactly the commit that run built; a given otzaria_ref must agree with it.
-            printf '%s' "$OTZARIA_RUN_ID" | grep -Eq '^[0-9]+$' || {
-              echo "::error::otzaria_run_id '$OTZARIA_RUN_ID' is not a run id"; exit 1; }
-            timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/actions/runs/$OTZARIA_RUN_ID" \
-              > "$WORK/otzaria-run.json" || {
-              echo "::error::cannot read run $OTZARIA_RUN_ID of $OTZARIA_REPO"; exit 1; }
-            SHA=$(jq -r '.head_sha // ""' "$WORK/otzaria-run.json")
-            RUN_BRANCH=$(jq -r '.head_branch // ""' "$WORK/otzaria-run.json")
-            RUN_REPO=$(jq -r '.head_repository.full_name // ""' "$WORK/otzaria-run.json")
-            [ "$RUN_REPO" = "$OTZARIA_REPO" ] || {
-              echo "::error::run $OTZARIA_RUN_ID built '$RUN_REPO', not $OTZARIA_REPO"; exit 1; }
-            if [ -z "$REF" ]; then
-              REF="$RUN_BRANCH"
-            elif is_sha "$REF"; then
-              [ "$SHA" = "$REF" ] || {
-                echo "::error::run $OTZARIA_RUN_ID built $SHA, not otzaria_ref $REF"; exit 1; }
-            else
-              [ "$RUN_BRANCH" = "$REF" ] || {
-                echo "::error::run $OTZARIA_RUN_ID built branch '$RUN_BRANCH', not otzaria_ref '$REF'"; exit 1; }
-            fi
-            [ -n "$REF" ] || {
-              echo "::error::run $OTZARIA_RUN_ID has no head branch; pass otzaria_ref explicitly"; exit 1; }
-          elif [ -z "$REF" ]; then
-            # The released application, as its build commit when the release names one.
-            REF="$RELEASE"
-            SHA="${RELEASED%% *}"
-          elif is_sha "$REF"; then
-            SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$REF" --jq '.sha') || {
-              echo "::error::$OTZARIA_REPO has no commit $REF"; exit 1; }
-            [ "$SHA" = "$REF" ] || {
-              echo "::error::$OTZARIA_REPO resolved commit $REF to $SHA"; exit 1; }
-          elif printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/+-]+$'; then
-            # A branch, or else a tag: an application release tag (0.9.98.3+809) carries a
-            # `+`, which only the commits endpoint resolves, URL-encoded.
-            SHA=""
-            if printf '%s' "$REF" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
-              SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/branches/$REF" --jq '.commit.sha' 2>/dev/null) || SHA=""
-            fi
-            if [ -z "$SHA" ]; then
-              SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$(uri "$REF")" --jq '.sha') || {
-                echo "::error::$OTZARIA_REPO has no branch or tag '$REF'"; exit 1; }
-            fi
+          if [ -z "$REF" ] || is_sha "$REF"; then
+            endpoint="repos/$OTZARIA_REPO/releases/latest"
           else
-            echo "::error::otzaria_ref '$REF' is neither a full commit SHA, a branch nor a tag name"
-            exit 1
+            endpoint="repos/$OTZARIA_REPO/releases/tags/$(uri "$REF")"
           fi
-          is_sha "$SHA" || {
-            echo "::error::$OTZARIA_REPO returned '$SHA' for $REF, not a commit SHA"; exit 1; }
-          CHANNEL=candidate; RELEASE_OUT=""
-          for released in $RELEASED; do
-            [ "$SHA" != "$released" ] || { CHANNEL=released; RELEASE_OUT="$RELEASE"; }
-          done
+          timeout --kill-after=30 5m gh api "$endpoint" > "$WORK/release.json" || {
+            echo "::error::otzaria_ref must name an already published application release; branches and unpublished revisions cannot build an index"; exit 1; }
+          RELEASE=$(jq -r '.tag_name // empty' "$WORK/release.json")
+          RELEASE_ID=$(jq -r '.id // empty' "$WORK/release.json")
+          printf '%s' "$RELEASE" | grep -Eq '^[A-Za-z0-9._/+~-]+$' || {
+            echo "::error::the published application has an invalid release tag"; exit 1; }
+          printf '%s' "$RELEASE_ID" | grep -Eq '^[1-9][0-9]*$' || {
+            echo "::error::the published application has no exact release ID"; exit 1; }
+          TARGET=$(jq -r '.target_commitish // empty' "$WORK/release.json")
+          TAG_SHA=$(timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/commits/$(uri "$RELEASE")" --jq .sha)
+          is_sha "$TAG_SHA" || { echo "::error::application release tag has no exact commit"; exit 1; }
+          # Some published tags include a later changelog-only commit (809).
+          # This is a source expectation; the DEB asset itself is the executable identity.
+          SHA="$TAG_SHA"
+          if is_sha "$TARGET"; then SHA="$TARGET"; fi
+          if is_sha "$REF" && [ "$REF" != "$SHA" ] && [ "$REF" != "$TAG_SHA" ]; then
+            echo "::error::legacy SHA $REF is not tied to the selected published release; pass its exact release tag"; exit 1
+          fi
+          if [ -n "$OTZARIA_RUN_ID" ]; then
+            printf '%s' "$OTZARIA_RUN_ID" | grep -Eq '^[1-9][0-9]*$' || {
+              echo "::error::otzaria_run_id is not a run ID"; exit 1; }
+            timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/actions/runs/$OTZARIA_RUN_ID" > "$WORK/run.json"
+            jq -e --arg repo "$OTZARIA_REPO" --arg sha "$SHA" \
+              '.head_repository.full_name == $repo and .head_sha == $sha' "$WORK/run.json" >/dev/null || {
+                echo "::error::the legacy build run does not match the selected published application"; exit 1; }
+          fi
+          MANIFEST_ID=$(jq -er '[.assets[] | select(.name == "otzaria-release-manifest.json")] | if length == 1 then .[0].id else error("release manifest missing or ambiguous") end' "$WORK/release.json")
+          timeout --kill-after=30 5m gh api -H 'Accept: application/octet-stream' \
+            "repos/$OTZARIA_REPO/releases/assets/$MANIFEST_ID" > "$WORK/manifest.json"
+          ARCH=x86_64
+          [ "$RUNNER_SELECTION" != ARM64 ] || ARCH=aarch64
+          python3 .github/scripts/released_app_bundle.py select --release "$WORK/release.json" \
+            --manifest "$WORK/manifest.json" --arch "$ARCH" --receipt "$WORK/selection.json"
           {
             echo "sha=$SHA"
-            echo "ref=$REF"
-            echo "channel=$CHANNEL"
-            echo "release_tag=$RELEASE_OUT"
-            echo "released_shas=$RELEASED"
+            echo "ref=$RELEASE"
+            echo "channel=released"
+            echo "release_tag=$RELEASE"
+            echo "release_id=$RELEASE_ID"
+            echo "released_shas=$SHA"
           } >> "$GITHUB_OUTPUT"
-          echo "Building $OTZARIA_REPO $REF @ $SHA${OTZARIA_RUN_ID:+ (run $OTZARIA_RUN_ID)}: channel $CHANNEL (released: $RELEASE @ $RELEASED)"
+          echo "Pinned published $OTZARIA_REPO release $RELEASE (ID $RELEASE_ID); source expectation $SHA"
 
-      - name: Choose the build recipe of that revision
+      - name: Preserve the pinned application release descriptors
         if: steps.classify.outputs.proceed == 'true'
-        id: recipe
-        env:
-          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
-        run: |
-          set -euo pipefail
-          # The pins of the recipe the revision's own build_linux names, as this step's outputs:
-          # the builder image is built from them, and the extraction inside it checks both.
-          app="$RUNNER_TEMP/app"
-          mkdir -p "$app/.github/workflows"
-          timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/contents/.github/workflows/build-and-announce.yml?ref=$OTZARIA_SHA" \
-            -H 'Accept: application/vnd.github.raw' > "$app/.github/workflows/build-and-announce.yml" || {
-            echo "::error::cannot read build-and-announce.yml of $OTZARIA_REPO@$OTZARIA_SHA"; exit 1; }
-          python3 .github/scripts/extract_app_build_steps.py --recipe "$app/.github/workflows/build-and-announce.yml" \
-            | tee -a "$GITHUB_OUTPUT"
+        uses: actions/upload-artifact@v6
+        with:
+          name: library-index-app-release
+          path: |
+            ${{ runner.temp }}/app-release/release.json
+            ${{ runner.temp }}/app-release/manifest.json
+          retention-days: 30
+          if-no-files-found: error
 
       - name: Decide whether the index is stored already
         if: steps.classify.outputs.proceed == 'true'
@@ -324,6 +276,7 @@ jobs:
           echo "db_sha=$EXPECTED" >> "$GITHUB_OUTPUT"
           python3 .github/scripts/library_index_slots.py decide --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
             --db-sha "$EXPECTED" --channel "$CHANNEL" --target-sha "$OTZARIA_SHA" --released-shas "$RELEASED_SHAS" \
+            --app-release "$RUNNER_TEMP/app-release/release.json" --app-manifest "$RUNNER_TEMP/app-release/manifest.json" \
             | tee -a "$GITHUB_OUTPUT"
 
       # What this run is for, for build-library-vectors.yml: it embeds only a released
@@ -335,15 +288,16 @@ jobs:
           OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
           CHANNEL: ${{ steps.otzaria.outputs.channel }}
           OTZARIA_RELEASE_TAG: ${{ steps.otzaria.outputs.release_tag }}
+          OTZARIA_RELEASE_ID: ${{ steps.otzaria.outputs.release_id }}
           ACTION: ${{ steps.stored.outputs.action }}
           SLOT: ${{ steps.stored.outputs.slot }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/target"
           jq -n --arg tag "$RELEASE_TAG" --arg sha "$OTZARIA_SHA" --arg channel "$CHANNEL" \
-            --arg release "$OTZARIA_RELEASE_TAG" --arg action "$ACTION" --arg slot "$SLOT" \
+            --arg release "$OTZARIA_RELEASE_TAG" --argjson releaseId "$OTZARIA_RELEASE_ID" --arg action "$ACTION" --arg slot "$SLOT" \
             '{schemaVersion: 1, libraryReleaseTag: $tag, channel: $channel, action: $action, slot: $slot,
-              otzaria: {sha: $sha, releaseTag: (if $release == "" then null else $release end)}}' \
+              otzaria: {sha: $sha, releaseTag: $release, releaseId: $releaseId}}' \
             | tee "$RUNNER_TEMP/target/library-index-target.json"
 
       - name: Upload the record of this run
@@ -355,93 +309,33 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-  # A candidate already built for the released revision becomes the released index by
-  # renaming its assets: no rebuild, and no wait for the database runner.
-  promote:
-    name: Promote the stored candidate index to the released slot
-    needs: gate
-    if: needs.gate.outputs.action == 'promote'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-      RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
-      SLOT: ${{ needs.gate.outputs.slot }}
-      DB_SHA: ${{ needs.gate.outputs.db_sha }}
-      RELEASED_SHAS: ${{ needs.gate.outputs.released_shas }}
-      OTZARIA_RELEASE_TAG: ${{ needs.gate.outputs.otzaria_release_tag }}
-    steps:
-      - name: Checkout SeforimLibrary
-        uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-
-      - name: Rename the candidate into the released slot
-        run: |
-          set -euo pipefail
-          timeout --kill-after=60 25m python3 .github/scripts/library_index_slots.py promote \
-            --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" --db-sha "$DB_SHA" \
-            --released-shas "$RELEASED_SHAS" --slot "$SLOT" --release-tag "$OTZARIA_RELEASE_TAG" \
-            --run-id "$GITHUB_RUN_ID"
-
   index:
     name: Build the index and attach it to the release
     needs: gate
     if: needs.gate.outputs.action == 'build'
     runs-on: ${{ fromJSON(needs.gate.outputs.runner_labels) }}
-    # Measured, not estimated: in run 34779834547 the indexing itself took
-    # 4m35s for 7,405 books — the 104 minutes of that job's "Create Linux FULL
-    # portable bundle" step were its two zstd -19 passes over ~19 GiB, not the
-    # index. What is left here is the application build (9 min on a hosted
-    # runner in run 35842760972, plus the builder image on its first run), the
-    # database download (~5 min), one zstd -19 pass and the upload. 180 is
-    # generous against that and deliberately not more: this holds the very
-    # runner the database build needs, so a job wedged at its ceiling delays
-    # the NEXT weekly release, not this one.
+    # This runner also serves database builds. Keep the existing bounded job
+    # ceiling for archive preparation, indexing, compression and publication.
     timeout-minutes: 180
     env:
       # Writes this repository's release.
       GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
+      EXPECTED_DB_SHA: ${{ needs.gate.outputs.db_sha }}
       OTZARIA_REPO: Otzaria/otzaria
       OTZARIA_RUN_ID: ${{ inputs.otzaria_run_id }}
-      # What the gate resolved: the revision, and whether it is the released application
-      # (the released slot) or another revision (its schema's candidate slot).
+      # Immutable published release and source expectation resolved by the gate.
       OTZARIA_SHA: ${{ needs.gate.outputs.otzaria_sha }}
       OTZARIA_REF: ${{ needs.gate.outputs.otzaria_ref }}
       CHANNEL: ${{ needs.gate.outputs.channel }}
       OTZARIA_RELEASE_TAG: ${{ needs.gate.outputs.otzaria_release_tag }}
+      OTZARIA_RELEASE_ID: ${{ needs.gate.outputs.otzaria_release_id }}
       # GitHub refuses an asset of 2 GiB or more; same part size as the
       # application's own split assets.
       PART_SIZE: '1992294400'
-      # The application commit whose ONNX Runtime bundling reads the NuGet package
-      # (onnxruntime_from_nuget.py): an older revision's GitHub release assets answer 404.
-      ORT_NUGET_SHA: 26c50bf19ce0f39338c54d103ef120671e9156b7
-      # One image per recipe, so a run of the other recipe does not rebuild this one.
-      BUILDER_IMAGE: otzaria-index-builder:bookworm-3-${{ needs.gate.outputs.recipe }}
-      # The runner's trust store; on the database runner it carries NetFree's root.
+      # Runtime dependencies only: no Flutter, Rust, WPE SDK or app compilation.
+      BUILDER_IMAGE: otzaria-index-runtime:bookworm-1
       HOST_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
-      # The builder image's toolchain. Flutter and WPE are the pins of the recipe the
-      # revision's own build_linux names (the gate's outputs; extract_app_build_steps.py
-      # RECIPES), and the extraction inside the image checks the application against them.
-      # A pin the recipe does not use is empty. Rust is what the application's `stable`
-      # resolved in run 35842760972.
-      RECIPE: ${{ needs.gate.outputs.recipe }}
-      FLUTTER_VERSION: ${{ needs.gate.outputs.flutter_version }}
-      FLUTTER_COMMIT: ${{ needs.gate.outputs.flutter_commit }}
-      FLUTTER_SHA256_X86_64: ${{ needs.gate.outputs.flutter_sha256_x86_64 }}
-      FLUTTER_REPOSITORY: ${{ needs.gate.outputs.flutter_repository }}
-      FLUTTER_BASE_COMMIT: ${{ needs.gate.outputs.flutter_base_commit }}
-      RUST_VERSION: '1.98.1'
-      RUSTUP_VERSION: '1.29.1'
-      RUSTUP_SHA256_X86_64: dda7234360b7f578ca8b0ddcb80145646fa61a67c1720a5abc7051b35c9fcb71
-      RUSTUP_SHA256_AARCH64: 15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433
-      WPE_VERSION: ${{ needs.gate.outputs.wpe_version }}
-      WPE_TAG: ${{ needs.gate.outputs.wpe_tag }}
-      WPE_SHA256_X86_64: ${{ needs.gate.outputs.wpe_sha256_x86_64 }}
-      WPE_SHA256_AARCH64: ${{ needs.gate.outputs.wpe_sha256_aarch64 }}
 
     steps:
       - name: Checkout SeforimLibrary
@@ -461,14 +355,14 @@ jobs:
           # debian:bookworm-slim and needs that whole host-side stack — the one
           # half bundle_wpe.sh deliberately does not bundle. Recreating it by
           # hand would also mean tracking noble's t64 library renames. The image
-          # the binary is compiled in already has it, exactly.
+          # supplies those runtime libraries without installing a compiler or SDK.
           #
           # docker is provisioned on this runner on purpose: bootstrap-ubuntu.sh
           # installs docker.io and puts the runner user in the docker group, and
           # the host's own boot check (verify-local-host.sh) asserts `command -v
           # docker` on every start. So this fires only if the daemon is down.
           command -v docker >/dev/null 2>&1 || {
-            echo "::error::docker is required on this runner: the index is built inside debian:bookworm-slim, the image the application binary is compiled in. This host provisions docker.io in bootstrap-ubuntu.sh — check that provisioning rather than working around it."
+            echo "::error::docker is required on this runner: the published Linux application runs inside a Debian Bookworm runtime image. This host provisions docker.io in bootstrap-ubuntu.sh — check that provisioning rather than working around it."
             exit 1
           }
           docker info >/dev/null 2>&1 || {
@@ -501,75 +395,44 @@ jobs:
           # root-owned container output behind that this could not otherwise
           # remove.
           sudo rm -rf "$WORK"
-          mkdir -p "$WORK/books" "$WORK/data" "$WORK/app" "$WORK/parts"
+          mkdir -p "$WORK/books" "$WORK/data" "$WORK/parts"
           echo "WORK=$WORK" >> "$GITHUB_ENV"
 
-      - name: Build the builder image
+      - name: Read the pinned application release descriptors
+        uses: actions/download-artifact@v4
+        with:
+          name: library-index-app-release
+          path: ${{ env.WORK }}/app-release
+
+      - name: Prepare the application runtime image
         run: |
           set -euo pipefail
-          case "$RECIPE" in
-            legacy|fork) echo "Flutter recipe $RECIPE: Flutter $FLUTTER_VERSION" ;;
-            *) echo "::error::the gate named no known Flutter recipe ('$RECIPE')"; exit 1 ;;
+          APP_ARCH=$(uname -m)
+          case "$APP_ARCH" in
+            x86_64|aarch64) ;;
+            *) echo "::error::no published Linux DEB for runner architecture $APP_ARCH"; exit 1 ;;
           esac
-          # Native to the runner: an x86_64 build on the ARM host would not even start.
-          case "$(uname -m)" in
-            x86_64)
-              APP_ARCH=x86_64
-              RUSTUP_SHA256="$RUSTUP_SHA256_X86_64"; WPE_SHA256="$WPE_SHA256_X86_64" ;;
-            aarch64)
-              APP_ARCH=aarch64
-              RUSTUP_SHA256="$RUSTUP_SHA256_AARCH64"; WPE_SHA256="$WPE_SHA256_AARCH64" ;;
-            *) echo "::error::no Linux application build for runner architecture $(uname -m)"; exit 1 ;;
-          esac
-          {
-            echo "APP_ARCH=$APP_ARCH"
-            echo "WPE_SHA256=$WPE_SHA256"
-          } >> "$GITHUB_ENV"
-
-          # Every HTTPS client in the image trusts what the runner trusts, so a
-          # TLS-intercepting filter (NetFree on the database runner) works unchanged.
+          echo "APP_ARCH=$APP_ARCH" >> "$GITHUB_ENV"
           grep -q 'BEGIN CERTIFICATE' "$HOST_CA_BUNDLE" 2>/dev/null || {
-            echo "::error::$HOST_CA_BUNDLE is missing or holds no certificate — the builder image takes its trust store from the runner"
-            exit 1
-          }
-          CONTEXT="$WORK/builder-context"
-          rm -rf "$CONTEXT"
+            echo "::error::$HOST_CA_BUNDLE has no certificate; the runtime takes its trust store from the runner"; exit 1; }
+          CONTEXT="$WORK/runtime-context"
           mkdir -p "$CONTEXT"
           cp "$HOST_CA_BUNDLE" "$CONTEXT/host-ca-bundle.crt"
-
-          # Not an invented package list: this is verbatim the "Prepare
-          # container base tools" and "Install Linux build dependencies" steps
-          # of build_linux in Otzaria/otzaria (python3-yaml added to replay its
-          # steps), and the same image then runs the index. Guessing
-          # a smaller runtime-only set is how you discover that bundle_wpe.sh
-          # bundles only the transitive closure of the WPE libraries — the
-          # application's own libsecret, libcurl and libharfbuzz-icu come from
-          # the host and are not in it. libharfbuzz-icu0 is appended because the
-          # deb declares it (linux/packaging/deb/make_config.yaml) and no -dev
-          # package above pulls it in. Xvfb is required because the Linux
-          # embedder brings up a GTK window before Dart main() runs, even for a
-          # command-line invocation.
+          # Runtime counterparts of the published Linux application's dependencies.
+          # Its DEB already includes the native engine, ONNX and WPE runtime files.
           cat > "$CONTEXT/Dockerfile" <<'DOCKERFILE'
           FROM debian:bookworm-slim
-          LABEL org.otzaria.image=index-builder
+          LABEL org.otzaria.image=index-runtime
           SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
           ENV DEBIAN_FRONTEND=noninteractive
           RUN apt-get update -y \
-           && apt-get install -y \
-                ca-certificates curl git unzip zip xz-utils zstd jq \
-                build-essential ninja-build libgtk-3-dev libblkid1 liblzma5 \
-                clang-14 lld-14 cmake git pkg-config liblzma-dev rpm cpio patchelf curl xz-utils zstd \
-                libcurl4-openssl-dev \
-                libsecret-1-dev \
-                libglib2.0-dev libsoup-3.0-dev libxkbcommon-dev openjdk-17-jdk-headless \
-                libwebkit2gtk-4.1-dev xvfb xauth \
-                libharfbuzz-icu0 python3-yaml \
+           && apt-get install -y --no-install-recommends \
+                ca-certificates curl git jq zstd dpkg python3 python3-yaml \
+                libgtk-3-0 libblkid1 liblzma5 libcurl4 libsecret-1-0 \
+                libglib2.0-0 libsoup-3.0-0 libxkbcommon0 libwebkit2gtk-4.1-0 \
+                libharfbuzz-icu0 libgl1 libegl1 libgles2 xvfb xauth \
            && rm -rf /var/lib/apt/lists/* \
-           && update-alternatives --install /usr/bin/clang clang /usr/bin/clang-14 100 \
-           && update-alternatives --install /usr/bin/clang++ clang++ /usr/bin/clang++-14 100 \
-           && git config --system --add safe.directory '*'
-
-          # Merged into the system store before the first HTTPS download; a changed bundle rebuilds from here.
+           && git config --system --add safe.directory /work/engine-git
           COPY host-ca-bundle.crt /tmp/host-ca-bundle.crt
           RUN mkdir /usr/local/share/ca-certificates/runner \
            && awk '/-----BEGIN CERTIFICATE-----/ { n++; f = sprintf("/usr/local/share/ca-certificates/runner/%04d.crt", n) } \
@@ -581,244 +444,111 @@ jobs:
           ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
               CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
               GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt \
-              REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt \
-              NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt \
-              PIP_CERT=/etc/ssl/certs/ca-certificates.crt
-
-          ARG APP_ARCH
-          ARG FLUTTER_RECIPE
-          ARG FLUTTER_VERSION
-          ARG FLUTTER_COMMIT
-          ARG FLUTTER_SHA256_X86_64
-          ARG FLUTTER_REPOSITORY
-          ARG FLUTTER_BASE_COMMIT
-          # The Flutter of the revision's recipe, nothing else:
-          #  legacy  stock Flutter, as subosito/flutter-action installs it on x86_64 (the
-          #          release archive) and the application clones it on aarch64 (the tag);
-          #  fork    on both arches, what the application's setup-flutter action does on Linux
-          #          (tool/ci/setup_flutter_sdk.py): the fork's revision, and the upstream release
-          #          tag it is verified against (and that names its version).
-          RUN case "$FLUTTER_RECIPE:$APP_ARCH" in \
-                legacy:x86_64) \
-                  curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-                    -o /tmp/flutter.tar.xz \
-                    "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz" \
-                  && echo "$FLUTTER_SHA256_X86_64  /tmp/flutter.tar.xz" | sha256sum -c - \
-                  && tar -C /opt -xJf /tmp/flutter.tar.xz \
-                  && rm /tmp/flutter.tar.xz ;; \
-                legacy:aarch64) \
-                  git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git /opt/flutter ;; \
-                fork:*) \
-                  git init -q /opt/flutter \
-                  && git -C /opt/flutter remote add origin "$FLUTTER_REPOSITORY" \
-                  && git -C /opt/flutter fetch -q --no-tags --depth=64 origin "$FLUTTER_COMMIT" \
-                  && git -C /opt/flutter fetch -q --no-tags --depth=1 https://github.com/flutter/flutter.git \
-                       "+refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION" \
-                  && [ "$(git -C /opt/flutter rev-parse "refs/tags/$FLUTTER_VERSION^{commit}")" = "$FLUTTER_BASE_COMMIT" ] \
-                  && git -C /opt/flutter merge-base --is-ancestor "$FLUTTER_BASE_COMMIT" "$FLUTTER_COMMIT" \
-                  && git -C /opt/flutter checkout -q --detach "$FLUTTER_COMMIT" ;; \
-                *) echo "unsupported Flutter recipe '$FLUTTER_RECIPE' on $APP_ARCH"; exit 1 ;; \
-              esac \
-           && [ "$(git -C /opt/flutter rev-parse HEAD)" = "$FLUTTER_COMMIT" ] \
-           && /opt/flutter/bin/flutter --version \
-           && /opt/flutter/bin/flutter precache --linux --no-android --no-ios --no-web
-
-          ARG RUSTUP_VERSION
-          ARG RUSTUP_SHA256
-          ARG RUST_VERSION
-          # The .rustup/.cargo layout: build hooks get no RUSTUP_HOME, and the engine infers it from it.
-          ENV RUSTUP_HOME=/opt/rust/.rustup CARGO_HOME=/opt/rust/.cargo
-          ENV PATH=/opt/rust/.cargo/bin:/opt/flutter/bin:$PATH
-          # cargokit only ever runs `rustup run stable`, so the pinned toolchain is installed under that name.
-          RUN curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-                -o /tmp/rustup-init \
-                "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${APP_ARCH}-unknown-linux-gnu/rustup-init" \
-           && echo "$RUSTUP_SHA256  /tmp/rustup-init" | sha256sum -c - \
-           && chmod 755 /tmp/rustup-init \
-           && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION" \
-           && rm /tmp/rustup-init \
-           && mv "$RUSTUP_HOME/toolchains/$RUST_VERSION-$APP_ARCH-unknown-linux-gnu" \
-                 "$RUSTUP_HOME/toolchains/stable-$APP_ARCH-unknown-linux-gnu" \
-           && rustup default stable \
-           && [ "$(rustup run stable rustc --version | cut -d' ' -f2)" = "$RUST_VERSION" ]
-
-          ARG WPE_VERSION
-          ARG WPE_TAG
-          ARG WPE_SHA256
-          RUN asset="wpe-runtime-${WPE_VERSION}-linux-${APP_ARCH}.tar.zst" \
-           && curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-                -o "/tmp/$asset" \
-                "https://github.com/Otzaria/otzaria-wpe-runtime/releases/download/${WPE_TAG}/${asset}" \
-           && echo "$WPE_SHA256  /tmp/$asset" | sha256sum -c - \
-           && tar -C /opt -I zstd -xf "/tmp/$asset" \
-           && rm "/tmp/$asset" \
-           && PKG_CONFIG_PATH=/opt/wpe-sdk/lib/pkgconfig pkg-config --print-errors --exists \
-                wpe-webkit-2.0 wpe-platform-2.0 wpe-platform-headless-2.0 wpe-1.0
+              REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
           DOCKERFILE
-          # The context holds only the Dockerfile and the CA bundle: the work
-          # directory holds a 7 GiB database and must never be shipped to the daemon.
-          # --pull so the base is re-resolved instead of the tag freezing on
-          # whatever the first build cached, runner by runner.
-          # Bounded like everything else in this job: it resolves a base image
-          # and downloads ~40 packages and the toolchains, so a socket that
-          # stays open without transferring is the same two-hour silence the
-          # index step exists to make impossible.
-          timeout --kill-after=60 60m \
-            docker build --pull \
-              --build-arg APP_ARCH="$APP_ARCH" --build-arg FLUTTER_RECIPE="$RECIPE" \
-              --build-arg FLUTTER_VERSION --build-arg FLUTTER_COMMIT --build-arg FLUTTER_SHA256_X86_64 \
-              --build-arg FLUTTER_REPOSITORY --build-arg FLUTTER_BASE_COMMIT \
-              --build-arg RUSTUP_VERSION --build-arg RUST_VERSION \
-              --build-arg RUSTUP_SHA256="$RUSTUP_SHA256" \
-              --build-arg WPE_VERSION --build-arg WPE_TAG \
-              --build-arg WPE_SHA256="$WPE_SHA256" \
-              -t "$BUILDER_IMAGE" "$CONTEXT"
+          timeout --kill-after=60 60m docker build --pull -t "$BUILDER_IMAGE" "$CONTEXT"
 
-          # Cleanup only: a failure here warns and never fails the job.
-          for superseded in otzaria-index-builder:bookworm-1 otzaria-index-builder:bookworm-2; do
-            if docker image inspect "$superseded" > /dev/null 2>&1; then
-              timeout --kill-after=30 5m docker rmi "$superseded" > /dev/null \
-                || echo "::warning::could not remove the superseded $superseded"
-            fi
-          done
-          timeout --kill-after=30 5m docker image prune -f --filter label=org.otzaria.image=index-builder > /dev/null \
-            || echo "::warning::could not prune the superseded builder images"
-
-      - name: Build the application from that revision
+      - name: Download and verify the published application binary
         run: |
           set -euo pipefail
-          # shellcheck source=.github/scripts/bounded_docker_run.sh
           . .github/scripts/bounded_docker_run.sh
-          # git comes from the image, so the runner needs none of its own.
-          bounded_run 15m checkout --rm \
-            -e OTZARIA_REPO -e OTZARIA_SHA \
-            -v "$WORK":/work \
-            "$BUILDER_IMAGE" \
-            bash -euo pipefail -c '
-            git init -q /work/otzaria-src
-            git -C /work/otzaria-src fetch --depth 1 --no-tags "https://github.com/$OTZARIA_REPO.git" "$OTZARIA_SHA"
-            git -C /work/otzaria-src checkout -q --detach FETCH_HEAD
-            [ "$(git -C /work/otzaria-src rev-parse HEAD)" = "$OTZARIA_SHA" ]
-            ' || {
-            echo "::error::could not check out $OTZARIA_REPO at $OTZARIA_SHA"
-            exit 1
-          }
-          # ONNX Runtime's bundling as of $ORT_NUGET_SHA, for a revision that still downloads it
-          # from microsoft/onnxruntime's GitHub releases (gone: run 47660103792). The overlay
-          # inside the build changes nothing unless the revision pins that same version.
-          mkdir -p "$WORK/ort-nuget"
-          for file in onnxruntime.cmake onnxruntime_release.txt; do
-            curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 60 \
-              -o "$WORK/ort-nuget/$file" \
-              "https://raw.githubusercontent.com/$OTZARIA_REPO/$ORT_NUGET_SHA/tool/onnxruntime/$file" || {
-              echo "::error::could not read tool/onnxruntime/$file of $OTZARIA_REPO@$ORT_NUGET_SHA"
-              exit 1
-            }
-          done
+          timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/releases/$OTZARIA_RELEASE_ID" > "$WORK/app-release/live.json"
+          python3 .github/scripts/released_app_bundle.py select --release "$WORK/app-release/release.json" \
+            --manifest "$WORK/app-release/manifest.json" --live-release "$WORK/app-release/live.json" \
+            --arch "$APP_ARCH" --receipt "$WORK/app-selection.json"
+          ASSET_ID=$(jq -r .asset.id "$WORK/app-selection.json")
+          ASSET_SHA=$(jq -r .asset.sha256 "$WORK/app-selection.json")
+          cache_rc=0
+          timeout --kill-after=5 180 python3 .github/scripts/input_cache.py lookup \
+            --sha256 "$ASSET_SHA" --dest "$WORK/app.deb" || cache_rc=$?
+          if [ "$cache_rc" != 0 ]; then
+            [ "$cache_rc" = 3 ] || echo "::warning::application archive cache unavailable (exit $cache_rc)"
+            rm -f "$WORK/app.deb"
+            timeout --kill-after=60 30m gh api -H 'Accept: application/octet-stream' \
+              "repos/$OTZARIA_REPO/releases/assets/$ASSET_ID" > "$WORK/app.deb"
+          fi
+          bounded_run 300 extract-app --rm --network none \
+            -v "$WORK":/work -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            python3 /scripts/released_app_bundle.py extract --release /work/app-release/release.json \
+              --manifest /work/app-release/manifest.json --live-release /work/app-release/live.json \
+              --arch "$APP_ARCH" --archive /work/app.deb --out /work/app --receipt /work/released-app.json
+          sudo chown -R "$(id -u):$(id -g)" "$WORK/app" "$WORK/released-app.json"
+          timeout --kill-after=5 180 python3 .github/scripts/input_cache.py store \
+            --sha256 "$ASSET_SHA" --src "$WORK/app.deb" \
+            || echo "::warning::application archive cache store unavailable"
+          rm -f "$WORK/app.deb"
+          echo "Using published release $OTZARIA_RELEASE_TAG asset $ASSET_ID ($ASSET_SHA)"
 
-          case "$APP_ARCH" in
-            x86_64) FLUTTER_ARCH=x64; JDK_ARCH=amd64 ;;
-            aarch64) FLUTTER_ARCH=arm64; JDK_ARCH=arm64 ;;
-            *) echo "::error::unexpected APP_ARCH '$APP_ARCH'"; exit 1 ;;
-          esac
-          # The raw target of build_linux: its job environment, its secret-free steps
-          # replayed from the checked-out workflow, and its flutter build without retries.
-          # Measured at 9 minutes on a hosted runner (run 35842760972); the bound only catches a hang.
-          bounded_run 120m app --rm \
-            -e APP_ARCH -e WPE_VERSION -e WPE_TAG -e WPE_SHA256 -e WPE_SHA256_X86_64 -e WPE_SHA256_AARCH64 \
-            -e FLUTTER_VERSION -e FLUTTER_COMMIT -e FLUTTER_SHA256_X86_64 \
-            -e FLUTTER_REPOSITORY -e FLUTTER_BASE_COMMIT \
-            -e GITHUB_WORKSPACE=/work/otzaria-src \
-            -e FLUTTER_BUILD_DIR="build/linux/$FLUTTER_ARCH/release" \
-            -e PKG_CONFIG_PATH=/opt/wpe-sdk/lib/pkgconfig \
-            -e LD_LIBRARY_PATH=/opt/wpe-sdk/lib \
-            -e LIBRARY_PATH=/opt/wpe-sdk/lib \
-            -e JAVA_HOME="/usr/lib/jvm/java-17-openjdk-$JDK_ARCH" \
-            -v "$WORK":/work \
-            -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro \
-            -w /work/otzaria-src \
-            "$BUILDER_IMAGE" \
-            bash -euo pipefail -c '
-            python3 /scripts/extract_app_build_steps.py \
-              .github/workflows/build-and-announce.yml /work/app-steps "$APP_ARCH"
-            replay() {
-              echo "::group::$1 (replayed from build-and-announce.yml)"
-              bash --noprofile --norc -eo pipefail "/work/app-steps/$1.sh"
-              echo "::endgroup::"
-            }
-            # RECIPE and PREPARE_SQLITE, of the recipe this very workflow names.
-            . /work/app-steps/recipe.env
-            python3 /scripts/onnxruntime_from_nuget.py . /work/ort-nuget
-            if [ "$PREPARE_SQLITE" = true ]; then
-              # The last step of the setup-flutter action (pinned by the extractor): warm and
-              # verify the sqlite3 hook cache before pub get, as the application build does.
-              echo "::group::Prepare verified SQLite native asset (setup-flutter)"
-              python3 tool/ci/prepare_sqlite.py
-              echo "::endgroup::"
-            fi
-            replay wpe-script
-            replay pub-deps
-            # The engine this pub get resolved, read here where its source is: what index it
-            # writes, and what the application makes of the semantic vectors.
-            python3 /scripts/app_index_identity.py . > /work/app-identity.json
-            replay cargokit-options
-            replay patch-inappwebview
-            echo "::group::flutter build linux"
-            CC=clang CXX=clang++ \
-            CFLAGS=-Wno-error=unknown-warning-option \
-            CXXFLAGS=-Wno-error=unknown-warning-option \
-              flutter build linux --verbose 2>&1 | tee -a "$GITHUB_WORKSPACE/build_linux.log"
-            echo "::endgroup::"
-            replay verify-wpe-platform
-            replay verify-glibc
-            replay bundle-wpe
-            replay verify-wpe-runtime
-            cp -r "$FLUTTER_BUILD_DIR"/bundle/* /work/app/
-            touch /work/app/portable.marker
-            ' || {
-            echo "::error::the application did not build from $OTZARIA_REPO@$OTZARIA_SHA — see the output above"
-            exit 1
-          }
-          for required in otzaria otzaria.bin lib/libWPEInjectedBundle.so portable.marker; do
-            [ -f "$WORK/app/$required" ] || {
-              echo "::error::the application build left no app/$required — this is not the WPE-bundled layout the index is built with"
-              exit 1
-            }
+      - name: Verify the running application and inspect locked compatibility metadata
+        run: |
+          set -euo pipefail
+          . .github/scripts/bounded_docker_run.sh
+          # Only these small source metadata files are read. No checkout, pub get,
+          # build hook, Flutter or Cargo command can replace the released binary.
+          for file in pubspec.yaml pubspec.lock lib/data/constants/database_constants.dart; do
+            mkdir -p "$(dirname "$WORK/otzaria-src/$file")"
+            timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/contents/$file?ref=$OTZARIA_SHA" \
+              -H 'Accept: application/vnd.github.raw' > "$WORK/otzaria-src/$file"
           done
+          CODEC=lib/migration/database/line_content_codec.dart
+          mkdir -p "$(dirname "$WORK/otzaria-src/$CODEC")"
+          if ! timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/contents/$CODEC?ref=$OTZARIA_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$WORK/otzaria-src/$CODEC" 2>"$WORK/codec-fetch.log"; then
+            if grep -q 'HTTP 404' "$WORK/codec-fetch.log"; then
+              rm -f "$WORK/otzaria-src/$CODEC"
+            else
+              cat "$WORK/codec-fetch.log" >&2; exit 1
+            fi
+          fi
+          bounded_run 120 metadata-plan --rm --network none \
+            -v "$WORK":/work:ro -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            python3 /scripts/released_app_identity.py plan --source /work/otzaria-src > "$WORK/app-source-plan.json"
+          case "$(jq -r .engine.source "$WORK/app-source-plan.json")" in
+            hosted)
+              timeout --kill-after=30 5m curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+                "$(jq -r .engine.archiveUrl "$WORK/app-source-plan.json")" -o "$WORK/engine.tar.gz"
+              ENGINE_ARGS=(--engine-archive /work/engine.tar.gz) ;;
+            git)
+              git init --bare -q "$WORK/engine-git"
+              timeout --kill-after=30 5m git -C "$WORK/engine-git" fetch --depth 1 --no-tags \
+                "$(jq -r .engine.repository "$WORK/app-source-plan.json")" \
+                "$(jq -r .engine.commit "$WORK/app-source-plan.json"):refs/heads/locked"
+              git -C "$WORK/engine-git" symbolic-ref HEAD refs/heads/locked
+              ENGINE_ARGS=(--engine-git /work/engine-git) ;;
+            *) echo "::error::no immutable engine source metadata"; exit 1 ;;
+          esac
+          bounded_run 300 app-info --rm --network none -e HOME=/work/data \
+            -v "$WORK":/work -v "$WORK/app":/work/app:ro \
+            -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            bash /scripts/with_xvfb.sh /work/app/otzaria info app --out=/work/app-info.json
+          bounded_run 300 app-help --rm --network none -e HOME=/work/data \
+            -v "$WORK":/work -v "$WORK/app":/work/app:ro \
+            -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            bash /scripts/with_xvfb.sh /work/app/otzaria build-release-index --help
+          bounded_run 120 app-identity --rm --network none \
+            -v "$WORK":/work:ro -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            python3 /scripts/released_app_identity.py inspect --source /work/otzaria-src --source-sha "$OTZARIA_SHA" \
+              "${ENGINE_ARGS[@]}" --bundle /work/app --runtime-info /work/app-info.json > "$WORK/app-identity.json"
+          sudo chown -R "$(id -u):$(id -g)" "$WORK/data" "$WORK/app-info.json"
 
       - name: Read the search engine version the index will be built with
         id: engine
         run: |
           set -euo pipefail
-          # The application commits its pubspec.lock and its build runs `flutter pub get
-          # --enforce-lockfile`, so this is the lock of the revision as committed.
-          LOCK="$WORK/otzaria-src/pubspec.lock"
-          [ -f "$LOCK" ] || { echo "::error::the application build resolved no pubspec.lock"; exit 1; }
-          VERSION=$(awk '
-            $1 == "otzaria_search_engine:" { found = 1; next }
-            found && $1 == "version:" { gsub(/"/, "", $2); print $2; exit }
-          ' "$LOCK")
-          [ -n "$VERSION" ] || {
-            echo "::error::pubspec.lock of the application build pins no otzaria_search_engine version"
-            exit 1
-          }
+          # Expected native version is read from the locked Cargo manifest and
+          # confirmed against the actual generated index before publication.
+          VERSION=$(jq -er .searchEngineVersion "$WORK/app-identity.json")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "otzaria_search_engine $VERSION"
-          # The index the engine writes, from its own source (app_index_identity.py): the
-          # package version alone does not say it (a git pin of 7.5.3 writes schema 12).
+          # Exact format/schema from locked engine source; the output sidecar must agree.
           IDENTITY="$WORK/app-identity.json"
           FORMAT=$(jq -r '.indexFormat // empty' "$IDENTITY")
           SCHEMA=$(jq -r '.indexSchemaVersion // empty' "$IDENTITY")
           printf '%s' "$SCHEMA" | grep -Eq '^[1-9][0-9]*$' && [ -n "$FORMAT" ] || {
             echo "::error::the application's search engine states no index format and schema"; exit 1; }
           echo "index $FORMAT $SCHEMA, application $(jq -r .appVersion "$IDENTITY")"
-          # The slot: the names every application release reads for the released application,
-          # otherwise this schema's candidate names, which never replace the released ones.
-          case "$CHANNEL" in
-            released) STEM=otzaria-library-index ;;
-            candidate) STEM="otzaria-library-index-s$SCHEMA" ;;
-            *) echo "::error::the gate named no channel ('$CHANNEL')"; exit 1 ;;
-          esac
+          [ "$CHANNEL" = released ] || { echo "::error::only published application releases may index"; exit 1; }
+          STEM=otzaria-library-index
           {
             echo "INDEX_ARCHIVE=$STEM.tar.zst"
             echo "PROVENANCE_ASSET=$STEM.provenance.json"
@@ -857,6 +587,8 @@ jobs:
             echo "::error::release $RELEASE_TAG publishes no sha256 digest for $DB_ASSET"
             exit 1
           }
+          [ "$EXPECTED" = "$EXPECTED_DB_SHA" ] || {
+            echo "::error::the released database changed after the gate pinned its digest"; exit 1; }
           # This includes app files, split parts, local reassembly and extraction.
           # It is a liveness signal, not downloaded bytes or network throughput.
           watch_growth() {
@@ -936,8 +668,7 @@ jobs:
           ls -l "$WORK/books/seforim.db"
           # An application ref that cannot read this DB would index garbage (zstd
           # frames of a DB with zstd_dict, or a newer schema) instead of failing.
-          READABLE=$(sed -n 's/.*static const int readableDbSchemaVersion = \([0-9]*\);.*/\1/p' \
-            "$WORK/otzaria-src/lib/data/constants/database_constants.dart")
+          READABLE=$(jq -er .readableDbSchemaVersion "$WORK/app-identity.json")
           read -r DB_SCHEMA DB_COMPRESSED < <(python3 -c 'import sqlite3, sys
           c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
           row = c.execute("SELECT value FROM schema_meta WHERE key = ?", ("db_schema_version",)).fetchone()
@@ -948,7 +679,7 @@ jobs:
             echo "::error::$DB_ASSET is db schema $DB_SCHEMA but the application ref reads up to ${READABLE:-5}"
             exit 1
           }
-          if [ "$DB_COMPRESSED" = 1 ] && [ ! -f "$WORK/otzaria-src/lib/migration/database/line_content_codec.dart" ]; then
+          if [ "$DB_COMPRESSED" = 1 ] && [ "$(jq -r .lineContentCodec "$WORK/app-identity.json")" != true ]; then
             echo "::error::$DB_ASSET keeps line text compressed (zstd_dict) but the application ref has no LineContentCodec"
             exit 1
           fi
@@ -1028,7 +759,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "$VOLUMES bundled volumes in place (name-set $VOLUMES_DIGEST, archive $SHA)"
 
-      - name: Build the index inside the image the binary was compiled in
+      - name: Build the index with the verified published application
         run: |
           set -euo pipefail
           # What the library tree must look like for the index to be both
@@ -1043,87 +774,24 @@ jobs:
           # shellcheck source=.github/scripts/bounded_docker_run.sh
           . .github/scripts/bounded_docker_run.sh
 
-          # xvfb-run is not used, on purpose. It brings the display up by
-          # forking Xvfb and blocking in `wait` until Xvfb raises SIGUSR1 at it
-          # (line 168 of /usr/bin/xvfb-run); when that signal does not arrive
-          # the wrapper waits forever, with no output, no exit code and no
-          # ceiling of its own. On this runner that is not hypothetical — it is
-          # every failure this step has had:
-          #
-          #   34845248197  xvfb-run -a <binary>   silent for 2h06m
-          #   34871116986  xvfb-run -a true       silent for 2h07m
-          #   34886226177  xvfb-run -a true       silent until killed at 150s
-          #
-          # and it is intermittent, which is worse: the same command exited 0
-          # in a second in probe run 34885339600. Xvfb itself is healthy here
-          # and starts in well under a second. So the display is brought up
-          # directly and waited for on a condition that is actually observable
-          # — its socket — with Xvfb's own log printed if it does not appear.
-          # Nothing is retried and nothing is guessed: either /tmp/.X11-unix/X99
-          # exists within 20 seconds or the step fails and says why.
-          XVFB='
-          Xvfb :99 -screen 0 1280x1024x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
-          xvfb=$!
-          for _ in $(seq 1 200); do
-            [ -e /tmp/.X11-unix/X99 ] && break
-            kill -0 "$xvfb" 2>/dev/null || {
-              echo "Xvfb exited before it created its socket:"; cat /tmp/xvfb.log; exit 1; }
-            sleep 0.1
-          done
-          [ -e /tmp/.X11-unix/X99 ] || {
-            echo "Xvfb did not create /tmp/.X11-unix/X99 within 20 seconds:"
-            cat /tmp/xvfb.log; exit 1; }
-          # The socket is created early (CreateWellKnownSockets) and the server
-          # can still die afterwards — on a missing font, a screen it cannot
-          # initialise. Without this the binary would report an opaque "cannot
-          # open display" and /tmp/xvfb.log, the only thing that says why,
-          # would never be printed.
-          kill -0 "$xvfb" 2>/dev/null || {
-            echo "Xvfb created its socket and then exited:"
-            cat /tmp/xvfb.log; exit 1; }
-          export DISPLAY=:99
-          '
-          # Every bound is --kill-after as well. `timeout 120` alone was
-          # useless against a hung container: it SIGTERMs the docker client,
-          # which forwards the signal and then waits on a container that is not
-          # listening, so the bound never fires. Nothing here caps memory — no
-          # --memory, no --cpus, no --shm-size — so the build takes whatever
-          # the host has and grows with it when the host's RAM grows.
-          bounded_run 120 display --rm "$BUILDER_IMAGE" \
-            bash -euo pipefail -c "$XVFB"'
-            echo "display :99 is up"
-            ' || {
-            echo "::error::Xvfb cannot bring up a display inside $BUILDER_IMAGE — see the output above"
-            exit 1
-          }
-          bounded_run 300 help --rm \
-            -e HOME=/work/data \
-            -v "$WORK":/work \
-            -w /work \
-            "$BUILDER_IMAGE" \
-            bash -euo pipefail -c "$XVFB"'
-            /work/app/otzaria build-release-index --help
-            ' || {
-            echo "::error::the application binary cannot start under X in $BUILDER_IMAGE — see the output above"
-            exit 1
-          }
-
           # Measured: 7,405 books indexed in 4m35s in run 34779834547. The
           # ceiling is two orders of magnitude above that on purpose — it is
           # there to turn a hang into a loud failure with a readable log, not to
           # bound honest work.
-          bounded_run 60m index --rm \
+          bounded_run 60m index --rm --network none \
             -e HOME=/work/data \
-            -v "$WORK":/work \
-            -w /work \
-            "$BUILDER_IMAGE" \
-            bash -euo pipefail -c "$XVFB"'
-            /work/app/otzaria build-release-index \
-              --library /work/books \
-              --index /work/index \
-              --data /work/data
-            ' \
+            -v "$WORK":/work -v "$WORK/app":/work/app:ro \
+            -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro \
+            -w /work "$BUILDER_IMAGE" \
+            bash /scripts/with_xvfb.sh /work/app/otzaria build-release-index \
+              --library /work/books --index /work/index --data /work/data \
             2>&1 | tee "$WORK/index-build.log"
+          # The binary itself writes this sidecar. Missing/wrong metadata fails
+          # before an archive or provenance can be published.
+          bounded_run 120 index-identity --rm --network none \
+            -v "$WORK":/work:ro -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            python3 /scripts/released_app_identity.py verify-index \
+              --identity /work/app-identity.json --metadata /work/index/otzaria_index_meta.json
 
           # Everything the container wrote is root-owned; hand the whole work
           # tree back so the packing steps and the cleanup need no sudo of their
@@ -1268,6 +936,7 @@ jobs:
             --arg otzariaReleaseTag "$OTZARIA_RELEASE_TAG" \
             --arg channel "$CHANNEL" \
             --slurpfile app "$WORK/app-identity.json" \
+            --slurpfile releasedApp "$WORK/released-app.json" \
             --arg builderRunId "$GITHUB_RUN_ID" \
             --arg builtAt "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             '{
@@ -1298,6 +967,7 @@ jobs:
                 sha: $otzariaSha,
                 runId: (if $otzariaRunId == "" then null else $otzariaRunId end),
                 appVersion: $app[0].appVersion,
+                releasedApp: ($releasedApp[0] + {runtimeApp: $app[0].runtimeApp, sourceExpectation: $app[0].sourceExpectation}),
                 releaseTag: (if $channel == "released" and $otzariaReleaseTag != "" then $otzariaReleaseTag else null end)
               },
               builtBy: {repository: "Otzaria/SeforimLibrary", runId: $builderRunId},

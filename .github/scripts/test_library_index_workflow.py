@@ -31,6 +31,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -56,6 +57,29 @@ ORT_NUGET = SCRIPTS / "onnxruntime_from_nuget.py"
 # ("Compute release tag"); the snapshot and hand-off releases it also publishes
 # are named lines-snapshot-sha256-* and pipeline-result-*.
 DATABASE_TAG = re.compile(r"^v[0-9]+-[0-9]{14}$")
+
+
+def published_app_fixture(payload=b"tiny published DEB fixture", architecture="x86_64", change_manifest=None, change_release=None):
+    import released_app_bundle as bundle
+    arch = bundle.ARCHITECTURES[architecture][0]
+    asset = {"id": 101, "name": "otzaria-linux.deb", "size": len(payload),
+             "digest": "sha256:" + hashlib.sha256(payload).hexdigest(), "state": "uploaded"}
+    manifest = {"schemaVersion": 1, "releaseTag": "0.9.98.3+809", "releaseVersion": "0.9.98",
+                "components": [{"id": "otzaria-linux-deb-" + arch, "type": "application", "origin": "built",
+                                "platform": "linux", "architecture": arch, "packageFormat": "deb",
+                                "assets": [{"kind": "single", "repository": "Otzaria/otzaria",
+                                            "releaseTag": "0.9.98.3+809", "name": asset["name"],
+                                            "size": asset["size"], "sha256": asset["digest"][7:]}]}]}
+    if change_manifest:
+        change_manifest(manifest)
+    raw = json.dumps(manifest).encode()
+    release = {"id": 809, "tag_name": "0.9.98.3+809", "draft": False, "prerelease": False,
+               "published_at": "2026-11-02T21:54:17Z", "target_commitish": "4" * 40,
+               "assets": [asset, {"id": 102, "name": bundle.MANIFEST, "size": len(raw),
+                                  "digest": "sha256:" + hashlib.sha256(raw).hexdigest(), "state": "uploaded"}]}
+    if change_release:
+        change_release(release)
+    return release, raw
 
 
 def steps_of(job):
@@ -97,7 +121,6 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         cls.doc = yaml.safe_load(cls.text)
         cls.gate = cls.doc["jobs"]["gate"]
         cls.index = cls.doc["jobs"]["index"]
-        cls.promote = cls.doc["jobs"]["promote"]
         cls.release = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
         cls.bounded = BOUNDED.read_text(encoding="utf-8")
 
@@ -127,17 +150,11 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
 
     def test_the_heavy_job_runs_only_behind_the_gate(self):
         self.assertEqual(self.index["needs"], "gate")
-        # Only a run whose index is not stored yet holds the database runner.
         self.assertEqual(self.index["if"], "needs.gate.outputs.action == 'build'")
-        self.assertEqual(self.promote["needs"], "gate")
-        self.assertEqual(self.promote["if"], "needs.gate.outputs.action == 'promote'")
         self.assertEqual(self.gate["runs-on"], "ubuntu-latest")
-        self.assertEqual(self.promote["runs-on"], "ubuntu-latest")
-        for name in ("Checkout SeforimLibrary", "Resolve the application revision to build",
-                     "Choose the build recipe of that revision", "Decide whether the index is stored already",
-                     "Record the release, revision and channel of this run", "Upload the record of this run"):
-            step = next(s for s in steps_of(self.gate) if s.get("name") == name)
-            self.assertEqual(step["if"], "steps.classify.outputs.proceed == 'true'", name)
+        self.assertNotIn("promote", self.doc["jobs"])
+        for step in steps_of(self.gate)[1:]:
+            self.assertEqual(step["if"], "steps.classify.outputs.proceed == 'true'", step.get("name"))
 
     def test_a_mistyped_manual_tag_fails_instead_of_skipping(self):
         # A dispatch that silently decided "not a database release" would
@@ -245,7 +262,7 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
     def test_the_display_is_brought_up_on_an_observable_condition(self):
         # Comments are stripped: this asserts on what runs, and the step's
         # comments name the wrapper they exist to explain the absence of.
-        run = executed(self.index)
+        run = executed(self.index) + "\n" + "\n".join(line for line in (SCRIPTS / "with_xvfb.sh").read_text().splitlines() if not line.lstrip().startswith("#"))
         # xvfb-run blocks in `wait` for a SIGUSR1 from Xvfb and has no ceiling
         # of its own, so when that signal does not arrive it is silent forever:
         # runs 34845248197 (2h06m), 34871116986 (2h07m) and 34886226177 (killed
@@ -289,11 +306,9 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         # The gate's reads of both repositories are bounded one by one.
         gate = executed(self.gate)
         reads = [line for line in gate.splitlines() if "gh api " in line]
-        self.assertGreaterEqual(len(reads), 8)
+        self.assertGreaterEqual(len(reads), 6)
         for line in reads:
             self.assertIn("timeout --kill-after=30 5m gh api", line)
-        self.assertIn("timeout --kill-after=60 25m python3 .github/scripts/library_index_slots.py promote",
-                      executed(self.promote))
         # curl's --retry does not fire for a connection that stays open and
         # stops transferring; only a speed floor ends that.
         self.assertIn("--speed-limit", run)
@@ -374,7 +389,7 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         # follows cannot be proxied, so the container outlives the step.
         self.assertIn("--cidfile", self.bounded)
         self.assertIn("docker rm -f", self.bounded)
-        self.assertEqual(run.count(". .github/scripts/bounded_docker_run.sh"), 2)
+        self.assertEqual(run.count(". .github/scripts/bounded_docker_run.sh"), 3)
         self.assertIn("build-release-index --help", run)
         self.assertLessEqual(self.index["timeout-minutes"], 180)
 
@@ -391,180 +406,136 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         # The external catalogue is a separate screen and no part of the tree.
         self.assertNotIn("otzar-HB_catalog", run)
 
-    def test_the_application_is_built_for_the_runner_architecture(self):
-        # An x86_64 build on the ARM host is an exec format error; it is built
-        # natively, so the gate has no architecture left to choose.
-        run = body(self.index)
-        self.assertIn('case "$(uname -m)" in', run)
-        self.assertNotIn("raw_artifact", self.text)
+    def test_the_released_application_is_selected_for_the_runner_architecture(self):
+        run = executed(self.index)
+        self.assertIn('APP_ARCH=$(uname -m)', run)
+        self.assertIn('--arch "$APP_ARCH"', run)
+        self.assertIn('released_app_bundle.py extract', run)
         self.assertNotIn("RAW_ARTIFACT", self.text)
 
-    def test_the_application_is_built_from_an_exact_revision(self):
-        # No dependency on the application's CI artifacts: its source is built here.
+    def test_the_application_is_taken_from_the_pinned_published_release(self):
         inputs = self.doc[True]["workflow_dispatch"]["inputs"]
-        # Kept for the application's own auto-dispatch, which sends it (a 422 otherwise).
         self.assertEqual(inputs["otzaria_run_id"]["default"], "")
         self.assertEqual(inputs["otzaria_ref"]["default"], "")
-        self.assertIn("release-triggered run builds", inputs["otzaria_ref"]["description"])
+        self.assertIn("Published application release tag", inputs["otzaria_ref"]["description"])
         self.assertIn("releases/latest", inputs["otzaria_ref"]["description"])
-        # Empty means the latest database release; the application dispatches without one.
         self.assertEqual((inputs["release_tag"]["required"], inputs["release_tag"]["default"]), (False, ""))
-        gate = executed(self.gate)
-        self.assertNotIn('REF="${REF:-dev}"', gate)
-        self.assertIn('REF="$RELEASE"', gate)
-        self.assertIn('gh api "repos/$OTZARIA_REPO/releases/latest"', gate)
+        self.assertEqual(self.doc["run-name"], "library-index ${{ github.event.release.tag_name || inputs.release_tag }}")
         run = executed(self.index)
+        self.assertIn('releases/$OTZARIA_RELEASE_ID', run)
+        self.assertIn('releases/assets/$ASSET_ID', run)
+        self.assertIn('--live-release', run)
         self.assertNotIn("gh run download", run)
-        self.assertIn('fetch --depth 1 --no-tags', run)
-        self.assertIn('rev-parse HEAD)" = "$OTZARIA_SHA"', run)
+        self.assertNotIn("extract_app_build_steps.py", run)
         self.assertEqual(self.index["env"]["OTZARIA_SHA"], "${{ needs.gate.outputs.otzaria_sha }}")
-        # The build replays the checked-out workflow's own steps.
-        self.assertIn("/scripts/extract_app_build_steps.py", run)
-        self.assertIn(".github/workflows/build-and-announce.yml", run)
-        # The vectors parse this title; it must stay `library-index <tag>`.
-        self.assertEqual(self.doc["run-name"],
-                         "library-index ${{ github.event.release.tag_name || inputs.release_tag }}")
+        saved = next(step for step in steps_of(self.gate) if step.get("name") == "Preserve the pinned application release descriptors")
+        loaded = next(step for step in steps_of(self.index) if step.get("name") == "Read the pinned application release descriptors")
+        self.assertEqual(saved["with"]["name"], loaded["with"]["name"])
 
     RELEASED_TARGET, RELEASED_TAG_SHA, RELEASE = "4" * 40, "5" * 40, "0.9.98.3+809"
 
     def resolve(self, ref="", run_id="", run=None, branches=None, commits=None, latest=True):
-        """Run the gate's resolve step against a fake `gh`; returns (rc, outputs, log)."""
-        step = [s for s in steps_of(self.gate)
-                if s.get("name") == "Resolve the application revision to build"][0]
-        release = latest if isinstance(latest, dict) else (
-            {"tag_name": self.RELEASE, "target_commitish": self.RELEASED_TARGET} if latest else None)
+        """Execute the actual gate against published-release and immutable-asset fixtures."""
+        step = next(s for s in steps_of(self.gate) if s.get("id") == "otzaria")
+        payload = b"published app fixture"
+        asset = {"id": 101, "name": "otzaria-linux.deb", "size": len(payload), "state": "uploaded",
+                 "digest": "sha256:" + hashlib.sha256(payload).hexdigest()}
+        manifest = {"schemaVersion": 1, "releaseTag": self.RELEASE, "releaseVersion": "0.9.98", "components": [{
+            "id": "otzaria-linux-deb-x64", "type": "application", "origin": "built", "platform": "linux",
+            "architecture": "x64", "packageFormat": "deb", "assets": [{"kind": "single", "repository": "Otzaria/otzaria",
+            "releaseTag": self.RELEASE, "name": asset["name"], "size": asset["size"], "sha256": asset["digest"][7:]}]}]}
+        raw = json.dumps(manifest)
+        tagged = {"id": 809, "tag_name": self.RELEASE, "target_commitish": self.RELEASED_TARGET,
+                  "draft": False, "prerelease": False, "published_at": "2026-11-02T21:54:17Z", "assets": [asset, {
+                  "id": 102, "name": "otzaria-release-manifest.json", "size": len(raw.encode()), "state": "uploaded",
+                  "digest": "sha256:" + hashlib.sha256(raw.encode()).hexdigest()}]}
+        current = {**tagged, **latest} if isinstance(latest, dict) else (tagged if latest else None)
         commits = {"0.9.98.3%2B809": self.RELEASED_TAG_SHA, **(commits or {})}
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "fixtures.json").write_text(json.dumps(
-                {"run": run, "branches": branches or {}, "commits": commits, "latest": release}))
+            fixtures = {"run": run, "commits": commits, "latest": current, "tagged": tagged, "manifest": raw}
+            (tmp / "fixtures.json").write_text(json.dumps(fixtures))
             fake = tmp / "gh"
             fake.write_text(f"""#!{sys.executable}
 import json, sys
 f = json.load(open({str(tmp / "fixtures.json")!r}))
-path = sys.argv[2]
+path = next(a for a in sys.argv if a.startswith("repos/"))
 if path.endswith("/releases/latest") and f["latest"] is not None:
     print(json.dumps(f["latest"])); sys.exit(0)
+if path.endswith("/releases/tags/0.9.98.3%2B809"):
+    print(json.dumps(f["tagged"])); sys.exit(0)
+if path.endswith("/releases/assets/102"):
+    print(f["manifest"], end=""); sys.exit(0)
 if "/actions/runs/" in path and f["run"] is not None:
     print(json.dumps(f["run"])); sys.exit(0)
-for kind, key in (("/branches/", "branches"), ("/commits/", "commits")):
-    if kind in path and path.split(kind, 1)[1] in f[key]:
-        print(f[key][path.split(kind, 1)[1]]); sys.exit(0)
+if "/commits/" in path and path.split("/commits/", 1)[1] in f["commits"]:
+    print(f["commits"][path.split("/commits/", 1)[1]]); sys.exit(0)
 sys.exit(1)
 """)
             fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
             out = tmp / "out"
             out.write_text("")
             env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp),
-                       GITHUB_OUTPUT=str(out), OTZARIA_REPO="Otzaria/otzaria",
+                       GITHUB_OUTPUT=str(out), OTZARIA_REPO="Otzaria/otzaria", RUNNER_SELECTION="local",
                        OTZARIA_REF_INPUT=ref, OTZARIA_RUN_ID=run_id)
-            done = subprocess.run(["bash", "-c", step["run"]], env=env,
+            done = subprocess.run(["bash", "-c", step["run"]], env=env, cwd=SCRIPTS.parent.parent,
                                   capture_output=True, text=True)
             outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
             return done.returncode, outputs, done.stdout + done.stderr
 
-    def candidate(self, sha, ref):
-        return {"sha": sha, "ref": ref, "channel": "candidate", "release_tag": "",
-                "released_shas": f"{self.RELEASED_TARGET} {self.RELEASED_TAG_SHA}"}
 
-    def released(self, sha, ref):
-        return dict(self.candidate(sha, ref), channel="released", release_tag=self.RELEASE)
 
-    def test_a_pinned_run_builds_exactly_its_commit_or_fails(self):
-        sha, other = "a" * 40, "b" * 40
-        run = {"head_sha": sha, "head_branch": "dev",
+    def released(self, sha=None):
+        sha = sha or self.RELEASED_TARGET
+        return {"sha": sha, "ref": self.RELEASE, "channel": "released", "release_tag": self.RELEASE,
+                "release_id": "809", "released_shas": sha}
+
+    def test_a_legacy_run_must_match_the_selected_published_application(self):
+        run = {"head_sha": self.RELEASED_TARGET, "head_branch": "dev",
                "head_repository": {"full_name": "Otzaria/otzaria"}}
-        # The application's own dispatch: run id plus its branch. Not released: a candidate.
-        rc, out, _ = self.resolve(ref="dev", run_id="42", run=run)
-        self.assertEqual((rc, out), (0, self.candidate(sha, "dev")))
-        self.assertEqual(self.resolve(run_id="42", run=run)[1], self.candidate(sha, "dev"))
-        self.assertEqual(self.resolve(ref=sha, run_id="42", run=run)[1]["sha"], sha)
-        for ref in ("main", other):
-            rc, _, log = self.resolve(ref=ref, run_id="42", run=run)
-            self.assertEqual(rc, 1, ref)
-            self.assertIn("::error::run 42 built", log)
-        fork = dict(run, head_repository={"full_name": "someone/otzaria"})
-        self.assertIn("not Otzaria/otzaria", self.resolve(run_id="42", run=fork)[2])
-        self.assertEqual(self.resolve(run_id="4x2", run=run)[0], 1)
-        self.assertEqual(self.resolve(run_id="42")[0], 1)
-        # The run of the released build is the released application.
-        built = dict(run, head_sha=self.RELEASED_TARGET)
-        self.assertEqual(self.resolve(ref="dev", run_id="7", run=built)[1],
-                         self.released(self.RELEASED_TARGET, "dev"))
+        rc, out, log = self.resolve(ref=self.RELEASE, run_id="42", run=run)
+        self.assertEqual((rc, out), (0, self.released()), log)
+        for altered in (dict(run, head_sha="a" * 40), dict(run, head_repository={"full_name": "other/app"})):
+            self.assertNotEqual(self.resolve(ref=self.RELEASE, run_id="42", run=altered)[0], 0)
+        self.assertNotEqual(self.resolve(ref="dev", run_id="42", run=run)[0], 0)
+        self.assertNotEqual(self.resolve(run_id="4x2", run=run)[0], 0)
+        self.assertNotEqual(self.resolve(run_id="42")[0], 0)
 
-    def test_without_a_run_the_ref_is_resolved_exactly(self):
-        sha = "c" * 40
-        self.assertEqual(self.resolve(ref="dev", branches={"dev": sha})[1], self.candidate(sha, "dev"))
-        self.assertEqual(self.resolve(ref=sha, commits={sha: sha})[1]["sha"], sha)
-        self.assertEqual(self.resolve(ref="nope", branches={"dev": sha})[0], 1)
-        self.assertEqual(self.resolve(ref="bad ref$")[0], 1)
-        self.assertEqual(self.resolve(ref="a;b")[0], 1)
-        # A release tag, `+` and all, through the commits endpoint, URL-encoded.
-        self.assertEqual(self.resolve(ref=self.RELEASE)[1],
-                         self.released(self.RELEASED_TAG_SHA, self.RELEASE))
-        self.assertEqual(self.resolve(ref="0.9.98.2+807", commits={"0.9.98.2%2B807": sha})[1],
-                         self.candidate(sha, "0.9.98.2+807"))
-        # Either released revision is released.
-        self.assertEqual(self.resolve(ref=self.RELEASED_TARGET, commits={self.RELEASED_TARGET: self.RELEASED_TARGET})[1],
-                         self.released(self.RELEASED_TARGET, self.RELEASED_TARGET))
+    def test_an_explicit_published_tag_does_not_follow_latest_or_accept_branches(self):
+        rc, out, log = self.resolve(ref=self.RELEASE, latest=False)
+        self.assertEqual((rc, out), (0, self.released()), log)
+        for ref in ("dev", "nope", "bad ref$", "a;b", "a" * 40):
+            self.assertNotEqual(self.resolve(ref=ref)[0], 0, ref)
+        for sha in (self.RELEASED_TARGET, self.RELEASED_TAG_SHA):
+            rc, out, log = self.resolve(ref=sha)
+            self.assertEqual((rc, out), (0, self.released()), log)
 
-    def test_by_default_the_released_application_is_built_never_dev(self):
-        # Empty otzaria_ref (every release-triggered run): the build commit of releases/latest.
-        rc, out, log = self.resolve(branches={"dev": "c" * 40})
-        self.assertEqual((rc, out), (0, self.released(self.RELEASED_TARGET, self.RELEASE)), log)
-        # A release whose target_commitish is a branch name: the commit its tag names.
-        latest = {"tag_name": self.RELEASE, "target_commitish": "dev"}
-        rc, out, _ = self.resolve(latest=latest)
-        self.assertEqual(out, dict(self.released(self.RELEASED_TAG_SHA, self.RELEASE),
-                                   released_shas=self.RELEASED_TAG_SHA))
-        # Without the released application nothing can be classified: refused, never dev.
-        rc, out, log = self.resolve(latest=False, branches={"dev": "c" * 40})
-        self.assertEqual(rc, 1)
-        self.assertIn("which revision is released is unknown", log)
+    def test_default_pins_one_published_release_and_refuses_missing_or_draft(self):
+        rc, out, log = self.resolve()
+        self.assertEqual((rc, out), (0, self.released()), log)
+        rc, out, log = self.resolve(latest={"target_commitish": "dev"})
+        self.assertEqual((rc, out), (0, self.released(self.RELEASED_TAG_SHA)), log)
+        for latest in (False, {"draft": True}, {"prerelease": True}, {"published_at": None}):
+            self.assertNotEqual(self.resolve(latest=latest)[0], 0, latest)
 
-    def test_the_builder_image_pins_its_toolchain(self):
-        env = self.index["env"]
-        for key in ("RUSTUP_SHA256_X86_64", "RUSTUP_SHA256_AARCH64"):
-            self.assertRegex(env[key], r"^[0-9a-f]{64}$", key)
-        for key in ("RUST_VERSION", "RUSTUP_VERSION"):
-            self.assertRegex(env[key], r"^[0-9]+\.[0-9]+\.[0-9]+$", key)
-        # Flutter and WPE are no single set any more: each recipe pins its own.
-        x = self.extractor()
-        for name, recipe in x.RECIPES.items():
-            pins = recipe["pins"]
-            for key in ("FLUTTER_COMMIT", "FLUTTER_BASE_COMMIT"):
-                if key in pins:
-                    self.assertRegex(pins[key], r"^[0-9a-f]{40}$", (name, key))
-            if "FLUTTER_REPOSITORY" in pins:
-                self.assertRegex(pins["FLUTTER_REPOSITORY"], r"^https://github\.com/[^/]+/flutter\.git$")
-            for key in ("FLUTTER_SHA256_X86_64", "WPE_SHA256_X86_64", "WPE_SHA256_AARCH64"):
-                if key in pins:
-                    self.assertRegex(pins[key], r"^[0-9a-f]{64}$", (name, key))
-            for key in ("FLUTTER_VERSION", "WPE_VERSION"):
-                self.assertRegex(pins[key], r"^[0-9]+\.[0-9]+\.[0-9]+$", (name, key))
-        run = body(self.index)
-        # cargokit runs `rustup run stable`; anything but the pinned toolchain
-        # under that name would make it download whatever stable is today.
-        self.assertIn('"$RUSTUP_HOME/toolchains/stable-$APP_ARCH-unknown-linux-gnu"', run)
-        # rustup, WPE, and the stock Flutter archive.
-        self.assertEqual(run.count("sha256sum -c -"), 3)
+    def test_runtime_image_and_workflow_have_no_application_compiler_or_sdk(self):
+        run = executed(self.index)
+        dockerfile = run.split("<<'DOCKERFILE'\n", 1)[1].split("\nDOCKERFILE", 1)[0]
+        self.assertIn("FROM debian:bookworm-slim", dockerfile)
+        for forbidden in ("flutter", "rustup", "cargo", "build-essential", "clang", "cmake", "-dev", "openjdk"):
+            self.assertNotIn(forbidden, dockerfile)
+        for forbidden in ("flutter build", "flutter pub", "cargo build", "replay pub-deps", "bundle_wpe.sh"):
+            self.assertNotIn(forbidden, run)
+        self.assertIn("libgtk-3-0", dockerfile)
+        self.assertIn("libharfbuzz-icu0", dockerfile)
+        self.assertIn("python3-yaml", dockerfile)
 
-    def test_the_toolchain_pins_are_the_gate_outputs_of_the_revision_recipe(self):
-        # No global pin set: each one comes from the recipe the revision names, through the gate.
-        x = self.extractor()
-        env = self.index["env"]
-        outputs = self.gate["outputs"]
-        self.assertEqual(env["RECIPE"], "${{ needs.gate.outputs.recipe }}")
-        self.assertEqual(outputs["recipe"], "${{ steps.recipe.outputs.RECIPE }}")
-        self.assertEqual(env["BUILDER_IMAGE"], "otzaria-index-builder:bookworm-3-${{ needs.gate.outputs.recipe }}")
-        for key in x.PIN_KEYS:
-            self.assertEqual(env[key], "${{ needs.gate.outputs.%s }}" % key.lower(), key)
-            self.assertEqual(outputs[key.lower()], "${{ steps.recipe.outputs.%s }}" % key, key)
-        recipe = next(s for s in steps_of(self.gate) if s.get("name") == "Choose the build recipe of that revision")
-        self.assertEqual(recipe["id"], "recipe")
-        self.assertIn('extract_app_build_steps.py --recipe "$app/.github/workflows/build-and-announce.yml"',
-                      recipe["run"])
-        self.assertIn('contents/.github/workflows/build-and-announce.yml?ref=$OTZARIA_SHA', recipe["run"])
+    def test_release_identity_crosses_the_job_boundary_without_latest_lookup(self):
+        self.assertEqual(self.index["env"]["OTZARIA_RELEASE_ID"], "${{ needs.gate.outputs.otzaria_release_id }}")
+        self.assertEqual(self.gate["outputs"]["otzaria_release_id"], "${{ steps.otzaria.outputs.release_id }}")
+        self.assertNotIn("recipe", self.gate["outputs"])
+        self.assertNotIn("releases/latest", next(s["run"] for s in steps_of(self.index)
+                                                if s.get("name") == "Download and verify the published application binary"))
 
     def test_the_recipe_is_read_from_the_revision_workflow(self):
         x = self.extractor()
@@ -591,89 +562,34 @@ sys.exit(1)
                 self.assertEqual(done.returncode, 1)
                 self.assertIn("which no recipe of the index build knows", done.stderr)
 
-    def test_the_builder_image_installs_the_flutter_the_application_pins(self):
-        # Each recipe's Flutter, exactly as the pins name it: the stock release archive (x86_64,
-        # by digest) or a clone of the tag (aarch64) for legacy; for the fork, the revision its
-        # .github/otzaria-sdk.json pins, verified against the upstream release tag, on both arches.
-        run = executed(self.index)
-        dockerfile = run.split("<<'DOCKERFILE'\n", 1)[1].split("\nDOCKERFILE", 1)[0]
-        self.assertIn('case "$FLUTTER_RECIPE:$APP_ARCH" in', dockerfile)
-        legacy = dockerfile.split("legacy:x86_64)", 1)[1].split("fork:*)", 1)[0]
-        fork = dockerfile.split("fork:*)", 1)[1].split("esac", 1)[0]
-        for fragment in (
-            "flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz",
-            'echo "$FLUTTER_SHA256_X86_64  /tmp/flutter.tar.xz" | sha256sum -c -',
-            "legacy:aarch64)",
-            'git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git /opt/flutter',
-        ):
-            self.assertIn(fragment, legacy)
-        for fragment in (
-            'git -C /opt/flutter remote add origin "$FLUTTER_REPOSITORY"',
-            'fetch -q --no-tags --depth=64 origin "$FLUTTER_COMMIT"',
-            '"+refs/tags/$FLUTTER_VERSION:refs/tags/$FLUTTER_VERSION"',
-            '[ "$(git -C /opt/flutter rev-parse "refs/tags/$FLUTTER_VERSION^{commit}")" = "$FLUTTER_BASE_COMMIT" ]',
-            'merge-base --is-ancestor "$FLUTTER_BASE_COMMIT" "$FLUTTER_COMMIT"',
-        ):
-            self.assertIn(fragment, fork)
-        self.assertIn("unsupported Flutter recipe", dockerfile)
-        # Whatever the recipe, the image holds exactly the pinned revision.
-        self.assertIn('[ "$(git -C /opt/flutter rev-parse HEAD)" = "$FLUTTER_COMMIT" ]',
-                      dockerfile.split("esac", 1)[1])
-        x = self.extractor()
-        self.assertIn('--build-arg FLUTTER_RECIPE="$RECIPE"', run)
-        for key in x.PIN_KEYS:
-            if key.startswith("FLUTTER_"):
-                self.assertIn(f"--build-arg {key}", run)
-                self.assertIn(f"ARG {key}", dockerfile)
-            # The extraction inside the image checks the image's pins against the recipe.
-            self.assertIn(f"-e {key}", run)
+    def test_runtime_identity_is_checked_before_the_database_and_output_before_publication(self):
+        steps = steps_of(self.index)
+        names = [s.get("name") for s in steps]
+        inspect = "Verify the running application and inspect locked compatibility metadata"
+        self.assertLess(names.index(inspect), names.index("Download the released database"))
+        run = next(s["run"] for s in steps if s.get("name") == inspect)
+        self.assertIn("info app --out=/work/app-info.json", run)
+        self.assertIn("--runtime-info /work/app-info.json", run)
+        build = next(s["run"] for s in steps if s.get("name") == "Build the index with the verified published application")
+        self.assertIn("released_app_identity.py verify-index", build)
+        self.assertIn("--metadata /work/index/otzaria_index_meta.json", build)
+        self.assertLess(names.index("Build the index with the verified published application"), names.index("Pack, describe and split the index"))
 
-    def test_the_sqlite_hook_cache_is_warmed_as_the_setup_action_does(self):
-        # The last step of setup-flutter (pinned by fingerprint in the fork recipe), before pub get;
-        # only for a revision whose recipe runs it (the extractor says which, in recipe.env).
-        run = executed(self.index)
-        build = run[run.index("/scripts/extract_app_build_steps.py"):]
-        self.assertIn(". /work/app-steps/recipe.env", build)
-        self.assertIn('if [ "$PREPARE_SQLITE" = true ]; then', build)
-        self.assertIn("python3 tool/ci/prepare_sqlite.py", build)
-        self.assertLess(build.index(". /work/app-steps/recipe.env"), build.index("python3 tool/ci/prepare_sqlite.py"))
-        self.assertLess(build.index("python3 tool/ci/prepare_sqlite.py"), build.index("replay pub-deps"))
-        x = self.extractor()
-        self.assertEqual({n: r["prepare_sqlite"] for n, r in x.RECIPES.items()}, {"legacy": False, "fork": True})
+    def test_the_db_producer_dispatch_pins_its_own_verified_release_tag(self):
+        jobs = self.release["jobs"]
+        self.assertEqual(jobs["build-and-release"]["outputs"]["release_tag"], "${{ steps.publish.outputs.release_tag }}")
+        self.assertEqual(jobs["reuse-result"]["outputs"]["release_tag"], "${{ needs.reconcile.outputs.release_tag }}")
+        step = jobs["dispatch-library-index"]["steps"][0]
+        self.assertEqual(step["env"]["RELEASE_TAG"], "${{ needs.build-and-release.outputs.release_tag || needs.reuse-result.outputs.release_tag }}")
+        self.assertIn('-f release_tag="$RELEASE_TAG"', step["run"])
+        self.assertIn('^v[0-9]+-[0-9]{14}$', step["run"])
+        self.assertNotIn("releases/latest", step["run"])
 
-    def test_the_drift_check_reads_what_the_extractor_reads(self):
-        drift = yaml.safe_load((WORKFLOWS / "index-app-build-drift.yml").read_text(encoding="utf-8"))
-        job = drift["jobs"]["check"]
-        run = body(job)
-        self.assertIn("extract_app_build_steps.py --inputs", run)
-        self.assertIn('"$app/.github/workflows/build-and-announce.yml"', run)
-        x = self.extractor()
-        self.assertEqual(x.WORKFLOW, ".github/workflows/build-and-announce.yml")
-        # The pins are the revision's recipe's, as the index build builds its image from them.
-        self.assertIn("extract_app_build_steps.py --recipe", run)
-        self.assertNotIn('["jobs"]["index"]["env"]', run)
-        inputs = subprocess.run([sys.executable, str(EXTRACT), "--inputs"],
-                                capture_output=True, text=True, check=True).stdout.split()
-        self.assertEqual(inputs, x.inputs())
-        self.assertEqual(set(inputs), {x.WORKFLOW, x.SDK_MANIFEST, *(f for r in x.RECIPES.values() for f in r["files"])})
+    def test_source_build_recipe_alerts_are_retired(self):
+        self.assertFalse((WORKFLOWS / "index-app-build-drift.yml").exists())
+        self.assertNotIn("extract_app_build_steps.py", executed(self.gate) + executed(self.index))
 
-    def test_the_drift_check_blocks_on_the_released_application_and_warns_on_dev(self):
-        drift = yaml.safe_load((WORKFLOWS / "index-app-build-drift.yml").read_text(encoding="utf-8"))
-        job = drift["jobs"]["check"]
-        targets = {e["target"]: e for e in job["strategy"]["matrix"]["include"]}
-        self.assertEqual(set(targets), {"released", "dev"})
-        self.assertTrue(targets["released"]["blocking"])
-        self.assertFalse(targets["dev"]["blocking"])
-        # #160's title stays the blocking one; dev's warning has its own issue.
-        self.assertEqual(targets["released"]["issue"], "Index build: the application build_linux drifted")
-        self.assertNotEqual(targets["dev"]["issue"], targets["released"]["issue"])
-        self.assertEqual(job["continue-on-error"], "${{ !matrix.blocking }}")
-        self.assertFalse(job["strategy"]["fail-fast"])
-        self.assertEqual(job["env"]["ISSUE_TITLE"], "${{ matrix.issue }}")
-        run = body(job)
-        self.assertIn("gh api repos/Otzaria/otzaria/releases/latest", run)
-        self.assertIn(".target_commitish", run)
-        self.assertIn("gh api repos/Otzaria/otzaria/commits/dev --jq .sha", run)
+
 
     def extractor(self):
         spec = importlib.util.spec_from_file_location("extract_app_build_steps", EXTRACT)
@@ -1045,17 +961,17 @@ sys.exit(1)
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 x.runs_for_raw(condition, "x86_64")
 
-    def test_the_container_env_mirrors_the_application_job_env(self):
-        x = self.extractor()
-        run = body(self.index)
-        for key in ("PKG_CONFIG_PATH", "LD_LIBRARY_PATH", "LIBRARY_PATH"):
-            self.assertIn(f"-e {key}={x.JOB_ENV[key]} ", run)
-        self.assertIn('-e FLUTTER_BUILD_DIR="build/linux/$FLUTTER_ARCH/release"', run)
-        self.assertIn('-e JAVA_HOME="/usr/lib/jvm/java-17-openjdk-$JDK_ARCH"', run)
-        self.assertIn("x86_64) FLUTTER_ARCH=x64; JDK_ARCH=amd64 ;;", run)
-        self.assertIn("aarch64) FLUTTER_ARCH=arm64; JDK_ARCH=arm64 ;;", run)
-        for key, value in x.FLUTTER_BUILD_ENV.items():
-            self.assertIn(f"{key}={value}", run)
+    def test_runtime_uses_isolated_home_and_unchanged_released_entrypoint(self):
+        run = executed(self.index)
+        self.assertIn("-e HOME=/work/data", run)
+        self.assertIn("bash /scripts/with_xvfb.sh /work/app/otzaria build-release-index", run)
+        invocations = [command for command in commands(self.index) if command.startswith((
+            "bounded_run 300 app-info", "bounded_run 300 app-help", "bounded_run 60m index"))]
+        self.assertEqual(len(invocations), 3)
+        for command in invocations:
+            self.assertIn('-v "$WORK/app":/work/app:ro', command)
+        for build_env in ("PKG_CONFIG_PATH", "FLUTTER_BUILD_DIR", "JAVA_HOME", "RUSTUP_HOME"):
+            self.assertNotIn(build_env, run)
 
     def test_the_image_trusts_what_the_runner_trusts(self):
         # NetFree intercepts TLS on the database runner; its root is in the host store.
@@ -1064,16 +980,15 @@ sys.exit(1)
         dockerfile = run.split("<<'DOCKERFILE'\n", 1)[1].split("\nDOCKERFILE", 1)[0]
         copy = dockerfile.index("COPY host-ca-bundle.crt")
         self.assertLess(dockerfile.index("ca-certificates curl"), copy)
-        self.assertLess(copy, dockerfile.index("https://"))
         self.assertLess(copy, dockerfile.index("update-ca-certificates"))
         for var in ("SSL_CERT_FILE", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO",
-                    "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "PIP_CERT"):
+                    "REQUESTS_CA_BUNDLE"):
             self.assertIn(f"{var}=/etc/ssl/certs/ca-certificates.crt", dockerfile)
         # A dedicated context: never the work directory with the database in it.
-        self.assertIn('CONTEXT="$WORK/builder-context"', run)
+        self.assertIn('CONTEXT="$WORK/runtime-context"', run)
         self.assertIn('-t "$BUILDER_IMAGE" "$CONTEXT"', run)
         self.assertNotIn('- < "$WORK/Dockerfile"', run)
-        self.assertIn("is missing or holds no certificate", run)
+        self.assertIn("has no certificate", run)
 
     def test_only_a_fired_bound_is_reported_as_one(self):
         def bounded(docker_rc, present):
@@ -1160,16 +1075,14 @@ exit 0
         )
         self.assertLess(expand, check)
 
-    def test_the_provenance_pins_the_engine_that_built_the_index(self):
-        run = body(self.index)
-        # The index schema is the search engine's; an index built by another
-        # engine reaches the user as one the application rejects and rebuilds.
-        self.assertIn("otzaria_search_engine:", run)
+    def test_the_provenance_binds_actual_binary_and_confirmed_engine(self):
+        run = executed(self.index)
+        self.assertIn('VERSION=$(jq -er .searchEngineVersion "$WORK/app-identity.json")', run)
         self.assertIn("searchEngineVersion: $searchEngineVersion", run)
-        # The lockfile this build's own pub get resolved; the app commits none.
-        self.assertIn('LOCK="$WORK/otzaria-src/pubspec.lock"', run)
         self.assertIn("sha: $otzariaSha", run)
-        self.assertIn('runId: (if $otzariaRunId == "" then null else $otzariaRunId end)', run)
+        self.assertIn("releasedApp: ($releasedApp[0] +", run)
+        self.assertIn("runtimeApp: $app[0].runtimeApp", run)
+        self.assertIn("sourceExpectation: $app[0].sourceExpectation", run)
 
     def test_nothing_caps_the_memory_the_build_may_use(self):
         # Comments are stripped first: this asserts on what is executed, and
@@ -1264,10 +1177,10 @@ exit 0
         # otzaria_ref is a dispatch input and git permits `"` and `$` in a ref
         # name. Interpolated into a command line on a runner whose environment
         # holds PIPELINE_TOKEN, that is a shell injection.
-        for job in (self.gate, self.promote, self.index):
+        for job in (self.gate, self.index):
             for step in steps_of(job):
                 self.assertNotIn("${{", step.get("run", ""), step.get("name"))
-        resolve = next(s for s in steps_of(self.gate) if s.get("name") == "Resolve the application revision to build")
+        resolve = next(s for s in steps_of(self.gate) if s.get("name") == "Pin an already published application release")
         self.assertEqual(resolve["env"]["OTZARIA_REF_INPUT"], "${{ inputs.otzaria_ref }}")
         self.assertEqual(self.index["env"]["OTZARIA_REF"], "${{ needs.gate.outputs.otzaria_ref }}")
         self.assertEqual(self.index["env"]["OTZARIA_SHA"], "${{ needs.gate.outputs.otzaria_sha }}")
@@ -1277,7 +1190,6 @@ exit 0
         self.assertEqual(
             self.index["env"]["GH_TOKEN"], "${{ secrets.PIPELINE_TOKEN }}"
         )
-        self.assertEqual(self.promote["env"]["GH_TOKEN"], "${{ secrets.PIPELINE_TOKEN }}")
         self.assertEqual(self.gate["env"]["GH_TOKEN"], "${{ github.token }}")
         self.assertEqual(self.gate["permissions"], {"contents": "read"})
 
@@ -1300,25 +1212,18 @@ exit 0
             return done.returncode, dict(l.split("=", 1) for l in env_file.read_text().splitlines()), \
                 done.stdout + done.stderr
 
-    def test_a_candidate_never_takes_the_released_names(self):
-        identity = {"indexFormat": "otzaria-search-index", "indexSchemaVersion": 12, "appVersion": "0.9.98+99803"}
+    def test_unpublished_candidate_channels_are_rejected(self):
+        identity = {"indexFormat": "otzaria-search-index", "indexSchemaVersion": 10,
+                    "appVersion": "0.9.98+99803", "searchEngineVersion": "7.0.1"}
         rc, env, log = self.engine_step("released", identity)
         self.assertEqual(rc, 0, log)
         self.assertEqual((env["INDEX_ARCHIVE"], env["PROVENANCE_ASSET"]),
                          ("otzaria-library-index.tar.zst", "otzaria-library-index.provenance.json"))
-        rc, env, log = self.engine_step("candidate", identity)
-        self.assertEqual(rc, 0, log)
-        self.assertEqual((env["INDEX_ARCHIVE"], env["PROVENANCE_ASSET"]),
-                         ("otzaria-library-index-s12.tar.zst", "otzaria-library-index-s12.provenance.json"))
-        self.assertEqual(self.engine_step("", identity)[0], 1)
-        self.assertEqual(self.engine_step("candidate", dict(identity, indexSchemaVersion=None))[0], 1)
-        # The names come from the step, not from a job-level default a step could shadow.
+        for channel in ("candidate", ""):
+            self.assertNotEqual(self.engine_step(channel, identity)[0], 0)
+        self.assertEqual(self.engine_step("released", dict(identity, indexSchemaVersion=None))[0], 1)
         self.assertNotIn("INDEX_ARCHIVE", self.index["env"])
         self.assertNotIn("PROVENANCE_ASSET", self.index["env"])
-        # A rerun that changes shape cleans its own slot's stale assets, never another slot's.
-        attach = next(s for s in steps_of(self.index) if s.get("name") == "Attach the index to the library release")
-        self.assertIn("select(startswith(env.INDEX_ARCHIVE))", attach["run"])
-        self.assertFalse("otzaria-library-index-s12.tar.zst".startswith("otzaria-library-index.tar.zst"))
 
     def test_the_provenance_only_adds_fields(self):
         run = body(self.index)
@@ -1329,9 +1234,8 @@ exit 0
                       'releaseTag: (if $channel == "released" and $otzariaReleaseTag != "" then $otzariaReleaseTag else null end)',
                       "schemaVersion: 1,", "repository: $otzariaRepository", "ref: $otzariaRef"):
             self.assertIn(field, run)
-        self.assertIn('python3 /scripts/app_index_identity.py . > /work/app-identity.json', run)
-        build = run[run.index("/scripts/extract_app_build_steps.py"):]
-        self.assertLess(build.index("replay pub-deps"), build.index("app_index_identity.py"))
+        self.assertIn("python3 /scripts/released_app_identity.py inspect", run)
+        self.assertIn("releasedApp: ($releasedApp[0] +", run)
         # The vectors read only the released index: a candidate feeds them nothing.
         for name in ("Prepare an authenticated vector source catalog when available",
                      "Retain verified local inputs for the vector build"):
@@ -1463,6 +1367,62 @@ class LibraryIndexSlotsTest(unittest.TestCase):
         self.assertEqual(self.decide("released", RELEASED), {"action": "skip", "slot": "legacy"})
         # Either released revision is the released application.
         self.assertEqual(self.decide("released", TAG_COMMIT), {"action": "skip", "slot": "legacy"})
+
+    def published_decision(self, release, manifest):
+        release_path, manifest_path = self.root / "app-release.json", self.root / "app-manifest.json"
+        release_path.write_text(json.dumps(release))
+        manifest_path.write_bytes(manifest)
+        done = self.slots("decide", "--channel", "released", "--target-sha", RELEASED,
+                          "--app-release", str(release_path), "--app-manifest", str(manifest_path))
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return dict(line.split("=", 1) for line in done.stdout.splitlines())
+
+    def set_published_receipt(self, receipt):
+        asset = next(a for a in self.assets if a["name"] == "otzaria-library-index.provenance.json")
+        provenance = json.loads(asset["content"])
+        provenance["otzaria"].update(releasedApp=receipt, releaseTag="0.9.98.3+809")
+        data = json.dumps(provenance)
+        asset.update(content=data, size=len(data), digest="sha256:" + hashlib.sha256(data.encode()).hexdigest())
+
+    def test_published_binary_contract_rebuilds_source_only_indexes_and_never_promotes_them(self):
+        release, manifest = published_app_fixture(change_release=lambda r: r.update(target_commitish=RELEASED))
+        self.store("otzaria-library-index", RELEASED, channel="released")
+        self.store("otzaria-library-index-s12", RELEASED)
+        self.assertEqual(self.published_decision(release, manifest), {"action": "build", "slot": "legacy"})
+
+    def test_published_binary_reuse_requires_exact_asset_and_runtime_proof(self):
+        import released_app_bundle as bundle
+        release, manifest = published_app_fixture(change_release=lambda r: r.update(target_commitish=RELEASED))
+        receipt = {**bundle.selection(release, manifest, "x86_64"),
+                   "runtimeApp": {"fullVersion": "0.9.98+99803"}, "sourceExpectation": {"sha": RELEASED}}
+        self.store("otzaria-library-index", RELEASED, channel="released")
+        self.set_published_receipt(receipt)
+        self.assertEqual(self.published_decision(release, manifest), {"action": "skip", "slot": "legacy"})
+        changes = [lambda r: r.update(releaseId=810), lambda r: r.update(releaseTag="different"),
+                   lambda r: r.update(architecture="aarch64"), lambda r: r["asset"].update(id=103),
+                   lambda r: r["asset"].update(size=True), lambda r: r["asset"].update(sha256="f" * 64),
+                   lambda r: r["runtimeApp"].update(fullVersion="0.9.98.3+809"),
+                   lambda r: r["sourceExpectation"].update(sha="a" * 40), lambda r: r.pop("runtimeApp")]
+        for change in changes:
+            altered = json.loads(json.dumps(receipt))
+            change(altered)
+            self.set_published_receipt(altered)
+            self.assertEqual(self.published_decision(release, manifest)["action"], "build")
+
+    def test_later_release_manifest_additions_keep_binary_reuse_but_asset_replacement_does_not(self):
+        import released_app_bundle as bundle
+        release, manifest = published_app_fixture(change_release=lambda r: r.update(target_commitish=RELEASED))
+        receipt = {**bundle.selection(release, manifest, "x86_64"),
+                   "runtimeApp": {"fullVersion": "0.9.98+99803"}, "sourceExpectation": {"sha": RELEASED}}
+        self.store("otzaria-library-index", RELEASED, channel="released")
+        self.set_published_receipt(receipt)
+        value = json.loads(manifest)
+        value["components"].append({"id": "later-library-index", "type": "search-index"})
+        updated = json.dumps(value).encode()
+        release["assets"][1].update(id=202, size=len(updated), digest="sha256:" + hashlib.sha256(updated).hexdigest())
+        self.assertEqual(self.published_decision(release, updated)["action"], "skip")
+        release["assets"][0]["id"] += 1
+        self.assertEqual(self.published_decision(release, updated)["action"], "build")
 
     def test_a_stored_index_counts_only_when_it_verifies(self):
         cases = {
@@ -1686,18 +1646,12 @@ class OnnxRuntimeFromNugetTest(unittest.TestCase):
         self.assertEqual(after["onnxruntime.cmake"], "# own\n")
 
     @unittest.skipIf(yaml is None, "PyYAML unavailable on this runner")
-    def test_the_build_overlays_it_before_anything_configures(self):
-        doc = yaml.safe_load(INDEX.read_text(encoding="utf-8"))
-        index = doc["jobs"]["index"]
-        self.assertRegex(index["env"]["ORT_NUGET_SHA"], r"^[0-9a-f]{40}$")
-        step = [s for s in steps_of(index) if s.get("name") == "Build the application from that revision"][0]
-        run = step["run"]
-        self.assertIn("https://raw.githubusercontent.com/$OTZARIA_REPO/$ORT_NUGET_SHA/tool/onnxruntime/$file", run)
-        self.assertIn("--speed-limit", run.split("raw.githubusercontent.com", 1)[0].rsplit("curl", 1)[1])
-        overlay = run.index("python3 /scripts/onnxruntime_from_nuget.py . /work/ort-nuget")
-        self.assertLess(run.index("rev-parse HEAD)"), overlay)
-        self.assertLess(overlay, run.index("replay wpe-script"))
-        self.assertLess(overlay, run.index("flutter build linux"))
+    def test_published_bundle_native_libraries_are_not_replaced(self):
+        index = yaml.safe_load(INDEX.read_text())["jobs"]["index"]
+        run = executed(index)
+        self.assertNotIn("onnxruntime_from_nuget.py", run)
+        self.assertNotIn("ORT_NUGET_SHA", index["env"])
+        self.assertIn("released_app_bundle.py extract", run)
 
 
 @unittest.skipIf(yaml is None or os.name == "nt", "needs PyYAML and the Linux/POSIX cache tools")
@@ -1724,6 +1678,7 @@ class IndexArchiveCacheTest(unittest.TestCase):
         self.bin.mkdir()
         self.env = dict(os.environ, INPUT_CACHE_DIR=str(self.cache), RELEASE_TAG="v43-20261212161059",
                         GITHUB_REPOSITORY="Otzaria/SeforimLibrary", FIXTURE_ROOT=str(self.tmp),
+                        EXPECTED_DB_SHA="f" * 64 if wrong_digest else self.digest,
                         FULL_DB_SPLIT_THRESHOLD="100" if split else "1000000", FULL_DB_PART_SIZE="700",
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         # GNU flags used on the runner also work in this fixture on macOS.
@@ -1840,6 +1795,16 @@ else:
         self.assertEqual(output, "")
         self.assertFalse((self.cache / ("f" * 64 + ".blob")).exists())
 
+    def test_gate_pinned_database_digest_is_required_before_archive_lookup_or_download(self):
+        for split in (False, True):
+            self.prepare(split=split, cache_state="valid")
+            self.env["EXPECTED_DB_SHA"] = "a" * 64
+            done, downloads, output = self.run_archive()
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn("changed after the gate pinned", done.stdout)
+            self.assertFalse(any(name == self.name or ".part-" in name for name in downloads))
+            self.assertEqual(output, "")
+
     def change_manifest(self, change):
         path = self.assets / (self.name + ".manifest.json")
         manifest = json.loads(path.read_bytes())
@@ -1920,6 +1885,338 @@ else:
                 self.assertIn("::error::", done.stderr)
                 self.assertTrue(all(name.endswith(".manifest.json") for name in downloads), downloads)
                 self.assertEqual(output, "")
+
+
+class ReleasedAppBundleTest(unittest.TestCase):
+    """Published descriptors and real tar payloads, with no source compilation."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("released_app_bundle", SCRIPTS / "released_app_bundle.py")
+        cls.bundle = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.bundle)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.payload = b"tiny published DEB fixture"
+        self.deb = self.tmp / "app.deb"
+        self.deb.write_bytes(self.payload)
+
+    def published(self, architecture="x86_64", change_manifest=None, change_release=None):
+        return published_app_fixture(self.payload, architecture, change_manifest, change_release)
+
+    @staticmethod
+    def regular(name, data, mode=0o644):
+        member = tarfile.TarInfo(name)
+        member.mode = mode
+        member.size = len(data)
+        return member, data
+
+    @staticmethod
+    def link(name, target, kind=tarfile.SYMTYPE):
+        member = tarfile.TarInfo(name)
+        member.type = kind
+        member.linkname = target
+        member.mode = 0o777 if kind == tarfile.SYMTYPE else 0o644
+        return member, b""
+
+    def entries(self, machine=62, prefix="./opt/otzaria/"):
+        elf = bytearray(64)
+        elf[:6] = b"\x7fELF\x02\x01"
+        elf[18:20] = machine.to_bytes(2, "little")
+        result = []
+        for name in self.bundle.REQUIRED:
+            data = b"#!/bin/sh\nexec ./otzaria.bin\n" if name == "otzaria" else bytes(elf)
+            if name.endswith("version.json"):
+                data = b'{"version":"0.9.98","build_number":"99803"}'
+            mode = 0o755 if name in ("otzaria", "otzaria.bin", "lib/WPEWebProcess", "lib/WPENetworkProcess") else 0o644
+            result.append(self.regular(prefix + name, data, mode))
+        return result
+
+    def archive(self, entries):
+        path = self.tmp / "data.tar"
+        with tarfile.open(path, "w") as stream:
+            for member, data in entries:
+                stream.addfile(member, io.BytesIO(data) if member.isfile() else None)
+        return path
+
+    def test_selects_exact_published_deb_for_each_supported_architecture(self):
+        for architecture in ("x86_64", "aarch64"):
+            with self.subTest(architecture=architecture):
+                release, raw = self.published(architecture)
+                value = self.bundle.selection(release, raw, architecture)
+                self.assertEqual(value["asset"]["id"], 101)
+                self.assertEqual(value["asset"]["sha256"], hashlib.sha256(self.payload).hexdigest())
+                self.assertEqual(value["releaseTag"], "0.9.98.3+809")
+                self.assertEqual(value["releaseVersion"], "0.9.98")
+                self.assertEqual(value["architecture"], architecture)
+                self.bundle.verify_archive(self.deb, value["asset"])
+
+    def test_refuses_unpublished_prerelease_or_ambiguous_assets(self):
+        changes = {"draft": lambda r: r.update(draft=True), "prerelease": lambda r: r.update(prerelease=True),
+                   "unpublished": lambda r: r.update(published_at=None),
+                   "pending asset": lambda r: r["assets"][0].update(state="new"),
+                   "missing digest": lambda r: r["assets"][0].pop("digest"),
+                   "duplicate asset": lambda r: r["assets"].append(r["assets"][0]),
+                   "wrong size": lambda r: r["assets"][0].update(size=1000),
+                   "wrong digest": lambda r: r["assets"][0].update(digest="sha256:" + "0" * 64)}
+        for description, change in changes.items():
+            with self.subTest(invalid=description), self.assertRaises(ValueError):
+                release, raw = self.published(change_release=change)
+                self.bundle.selection(release, raw, "x86_64")
+
+    def test_refuses_manifest_drift_wrong_release_and_wrong_component(self):
+        changes = {"schema type": lambda m: m.update(schemaVersion=True),
+                   "release": lambda m: m.update(releaseTag="another-tag"),
+                   "component missing": lambda m: m.update(components=[]),
+                   "component duplicate": lambda m: m["components"].append(m["components"][0]),
+                   "wrong arch": lambda m: m["components"][0].update(architecture="arm64"),
+                   "wrong repo": lambda m: m["components"][0]["assets"][0].update(repository="elsewhere/app"),
+                   "wrong asset tag": lambda m: m["components"][0]["assets"][0].update(releaseTag="other"),
+                   "unsafe basename": lambda m: m["components"][0]["assets"][0].update(name="../app.deb"),
+                   "wrong descriptor": lambda m: m["components"][0]["assets"][0].update(sha256="0" * 64)}
+        for description, change in changes.items():
+            with self.subTest(invalid=description), self.assertRaises(ValueError):
+                release, raw = self.published(change_manifest=change)
+                self.bundle.selection(release, raw, "x86_64")
+        release, raw = self.published()
+        with self.assertRaisesRegex(ValueError, "manifest bytes differ"):
+            self.bundle.selection(release, raw + b" ", "x86_64")
+        with self.assertRaises(ValueError):
+            self.bundle.load_json('{"schemaVersion":1,"schemaVersion":1}')
+
+    def test_archive_bytes_must_match_both_size_and_digest(self):
+        release, raw = self.published()
+        expected = self.bundle.selection(release, raw, "x86_64")["asset"]
+        for data in (b"short", b"x" * len(self.payload)):
+            with self.subTest(bytes=len(data)), self.assertRaises(ValueError):
+                self.deb.write_bytes(data)
+                self.bundle.verify_archive(self.deb, expected)
+
+    def test_live_release_allows_metadata_additions_but_refuses_binary_replacement(self):
+        release, raw = self.published()
+        selected = self.bundle.selection(release, raw, "x86_64")
+        release["assets"][1].update(id=202, size=123, digest="sha256:" + "f" * 64)
+        release["assets"].append({"name": "later-index.json"})
+        self.bundle.verify_live_release(release, selected)
+        for change in (lambda r: r.update(id=810), lambda r: r.update(draft=True),
+                       lambda r: r["assets"][0].update(id=201),
+                       lambda r: r["assets"][0].update(state="new"),
+                       lambda r: r["assets"].append(r["assets"][0])):
+            altered = json.loads(json.dumps(release))
+            change(altered)
+            with self.assertRaises(ValueError):
+                self.bundle.verify_live_release(altered, selected)
+
+    def test_extracts_only_released_application_preserving_modes_and_links(self):
+        entries = self.entries() + [self.regular("./usr/share/doc/otzaria/copyright", b"outside app"),
+                                    self.link("./opt/otzaria/lib/alias.so", "libapp.so"),
+                                    self.link("./opt/otzaria/lib/hard.so", "./opt/otzaria/lib/libapp.so", tarfile.LNKTYPE)]
+        output = self.tmp / "app"
+        prefix = self.bundle.extract_application(self.archive(entries), output, "x86_64")
+        self.assertEqual(prefix, "opt/otzaria")
+        self.assertFalse((output / "usr").exists())
+        self.assertEqual((output / "otzaria").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((output / "lib/alias.so").readlink(), Path("libapp.so"))
+        self.assertEqual((output / "lib/hard.so").read_bytes(), (output / "lib/libapp.so").read_bytes())
+        for name in self.bundle.REQUIRED:
+            self.assertTrue((output / name).is_file())
+
+    def test_refuses_unsafe_paths_links_duplicate_entries_and_devices(self):
+        device = tarfile.TarInfo("./opt/otzaria/device")
+        device.type = tarfile.CHRTYPE
+        invalid = [self.regular("../../outside", b"bad"),
+                   self.regular("/absolute", b"bad"),
+                   self.link("./opt/otzaria/link", "../../outside"),
+                   self.link("./opt/otzaria/link", "/etc/passwd"),
+                   self.link("./opt/otzaria/link", "link"),
+                   self.link("./opt/otzaria/lib", "."),
+                   self.link("./opt/otzaria/link", "./etc/passwd", tarfile.LNKTYPE),
+                   self.regular("./opt/otzaria/otzaria", b"duplicate"),
+                   (device, b"")]
+        for member in invalid:
+            with self.subTest(path=member[0].name), self.assertRaises(ValueError):
+                self.bundle.extract_application(self.archive(self.entries() + [member]), self.tmp / "app", "x86_64")
+            self.assertFalse((self.tmp / "app").exists())
+            self.assertEqual(list(self.tmp.glob(".released-app-*")), [])
+
+    def test_wrong_elf_architecture_fails_without_leaving_partial_app(self):
+        with self.assertRaisesRegex(ValueError, "ELF architecture"):
+            self.bundle.extract_application(self.archive(self.entries(machine=183)), self.tmp / "app", "x86_64")
+        self.assertFalse((self.tmp / "app").exists())
+        self.assertEqual(list(self.tmp.glob(".released-app-*")), [])
+        self.bundle.extract_application(self.archive(self.entries(machine=183)), self.tmp / "arm-app", "aarch64")
+        self.assertTrue((self.tmp / "arm-app/otzaria.bin").is_file())
+
+    def test_missing_ambiguous_or_non_executable_bundle_is_refused(self):
+        not_executable = self.entries()
+        not_executable[0][0].mode = 0o644
+        for entries in (self.entries()[:-1], self.entries() + self.entries(prefix="opt/another/"), not_executable):
+            with self.subTest(entries=len(entries)), self.assertRaises(ValueError):
+                self.bundle.extract_application(self.archive(entries), self.tmp / "app", "x86_64")
+            self.assertFalse((self.tmp / "app").exists())
+
+
+@unittest.skipUnless(yaml, "PyYAML is required to inspect the released lock")
+class ReleasedAppIdentityTest(unittest.TestCase):
+    """A published executable is checked against metadata, never rebuilt from it."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("released_app_identity", SCRIPTS / "released_app_identity.py")
+        cls.released = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.released)
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.source = self.tmp / "source"
+        self.source.mkdir()
+        (self.source / "pubspec.yaml").write_text("name: otzaria\nversion: 0.9.98+99803\nflutter:\n  assets:\n    - assets/semantic/meivin-qa491-onnx/model.json\n")
+        constants = self.source / "lib/data/constants/database_constants.dart"
+        constants.parent.mkdir(parents=True)
+        constants.write_text("static const int readableDbSchemaVersion = 7;\n")
+        codec = self.source / "lib/migration/database/line_content_codec.dart"
+        codec.parent.mkdir(parents=True)
+        codec.write_text("class LineContentCodec {}\n")
+        self.sources = {"rust/Cargo.toml": '[package]\nname = "search_engine"\nversion = "7.0.1"\n',
+                        "rust/src/api/search_engine.rs": 'const INDEX_FORMAT: &str = "otzaria-search-index";\n'
+                        'const INDEX_SCHEMA_VERSION: u32 = 10;\nconst MIN_READABLE_SCHEMA_VERSION: u32 = 10;\n'
+                        'const LINE_TEXT_VERSION: u32 = 4;\n'}
+        self.archive = self.tmp / "engine.tar.gz"
+        self.make_archive()
+        self.lock = {"packages": {"otzaria_search_engine": {"source": "hosted", "version": "7.0.1", "description": {
+            "name": "otzaria_search_engine", "url": "https://pub.dev", "sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest()}}}}
+        self.write_lock()
+        self.bundle = self.tmp / "app"
+        model = self.bundle / "data/flutter_assets/assets/semantic/meivin-qa491-onnx/model.json"
+        model.parent.mkdir(parents=True)
+        self.model = {"family_id": "otzaria/Meivin-Embed-QA491-native256", "chunking_identity": 2685558872390372738}
+        model.write_text(json.dumps(self.model))
+        self.runtime = {"topic": "app", "app": {"version": "0.9.98", "buildNumber": "99803",
+                                                "fullVersion": "0.9.98+99803", "platform": "linux"}}
+        self.sha = "4" * 40
+
+    def make_archive(self, omit=None, duplicate=False):
+        with tarfile.open(self.archive, "w:gz") as archive:
+            for name, source in self.sources.items():
+                if name == omit:
+                    continue
+                data = source.encode()
+                member = tarfile.TarInfo(name)
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+                if duplicate:
+                    archive.addfile(member, io.BytesIO(data))
+
+    def write_lock(self):
+        (self.source / "pubspec.lock").write_text(yaml.safe_dump(self.lock))
+
+    def actual_identity(self):
+        plan = self.released.source_plan(self.source)
+        sources = self.released.engine_sources(plan, archive=self.archive)
+        return self.released.identity(plan, sources, self.bundle, self.runtime, self.sha)
+
+    def test_actual_release_version_is_separate_from_tag_and_native_engine_is_verified(self):
+        identity = self.actual_identity()
+        self.assertEqual(identity["appVersion"], "0.9.98+99803")
+        self.assertEqual(identity["searchEngineVersion"], "7.0.1")
+        self.assertEqual(identity["indexSchemaVersion"], 10)
+        self.assertEqual(identity["lineTextVersion"], 4)
+        self.assertEqual(identity["readableDbSchemaVersion"], 7)
+        self.assertNotIn("buildCommit", identity["runtimeApp"])
+        self.assertEqual(identity["semanticModels"]["meivin-qa491-onnx"]["chunkingIdentity"], "2685558872390372738")
+        self.runtime["app"]["buildCommit"] = self.sha[:12]
+        self.assertEqual(self.actual_identity()["runtimeApp"]["buildCommit"], self.sha[:12])
+
+    def test_runtime_wrong_version_platform_or_reported_commit_is_refused(self):
+        changes = (("fullVersion", "0.9.98.3+809"), ("platform", "windows"), ("buildCommit", "5" * 12),
+                   ("buildCommit", ""), ("buildCommit", True))
+        original = dict(self.runtime["app"])
+        for key, value in changes:
+            self.runtime["app"] = {**original, key: value}
+            with self.subTest(field=key, value=value), self.assertRaises(ValueError):
+                self.actual_identity()
+
+    def test_locked_engine_archive_hash_and_required_source_shape_are_enforced(self):
+        plan = self.released.source_plan(self.source)
+        self.archive.write_bytes(self.archive.read_bytes() + b"drift")
+        with self.assertRaisesRegex(ValueError, "differs from the released source lock"):
+            self.released.engine_sources(plan, archive=self.archive)
+        for omit, duplicate in (("rust/Cargo.toml", False), (None, True)):
+            self.make_archive(omit=omit, duplicate=duplicate)
+            plan["engine"]["archiveSha256"] = hashlib.sha256(self.archive.read_bytes()).hexdigest()
+            with self.subTest(omit=omit, duplicate=duplicate), self.assertRaises(ValueError):
+                self.released.engine_sources(plan, archive=self.archive)
+
+    def test_unpinned_or_unsupported_engine_lock_is_refused(self):
+        original = json.loads(json.dumps(self.lock))
+        mutations = [lambda p: p.update(source="path"), lambda p: p["description"].pop("sha256"),
+                     lambda p: p["description"].update(sha256="branch"),
+                     lambda p: p["description"].update(url="https://another.example"),
+                     lambda p: p["description"].update(url=True), lambda p: p.update(version="../../other")]
+        for change in mutations:
+            self.lock = json.loads(json.dumps(original))
+            change(self.lock["packages"]["otzaria_search_engine"])
+            self.write_lock()
+            with self.assertRaises(ValueError):
+                self.released.source_plan(self.source)
+        (self.source / "pubspec.yaml").write_text("version: 0.9.98+99803\nversion: 0.9.98+99803\n")
+        with self.assertRaisesRegex(ValueError, "duplicate YAML"):
+            self.released.source_plan(self.source)
+
+    def test_git_engine_reads_exact_committed_objects_not_dirty_worktree(self):
+        engine = self.tmp / "engine"
+        engine.mkdir()
+        for name, source in self.sources.items():
+            path = engine / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(engine), *args], text=True).strip()
+        git("init", "-q")
+        git("add", ".")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "locked fixture")
+        sha = git("rev-parse", "HEAD")
+        self.lock["packages"]["otzaria_search_engine"].update(source="git", description={
+            "url": "https://github.com/Otzaria/otzaria_search_engine.git", "resolved-ref": sha, "path": "."})
+        self.write_lock()
+        plan = self.released.source_plan(self.source)
+        (engine / "rust/Cargo.toml").write_text("dirty worktree must not be read")
+        self.assertEqual(self.released.engine_sources(plan, git_root=engine), self.sources)
+        plan["engine"]["commit"] = "0" * 40
+        with self.assertRaisesRegex(ValueError, "checkout differs"):
+            self.released.engine_sources(plan, git_root=engine)
+
+    def test_semantic_identity_is_from_binary_assets_and_catalog_conflicts_fail(self):
+        semantic = self.bundle / "data/flutter_assets/assets/semantic"
+        catalog = {"profiles": [{"id": "additional-model", "identityJson": json.dumps(self.model),
+                                 "vectorReleasePrefix": "vectors-model"}]}
+        (semantic / "catalog.json").write_text(json.dumps(catalog))
+        identity = self.actual_identity()
+        self.assertIn("additional-model", identity["requiredSemanticModels"])
+        self.assertEqual(identity["semanticModels"]["additional-model"]["releasePrefix"], "vectors-model")
+        catalog["profiles"][0].update(id="meivin-qa491-onnx", identityJson=json.dumps({**self.model, "chunking_identity": 2}))
+        (semantic / "catalog.json").write_text(json.dumps(catalog))
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            self.actual_identity()
+
+    def test_missing_declared_semantic_assets_are_not_silently_recorded_as_empty(self):
+        shutil.rmtree(self.bundle / "data/flutter_assets/assets/semantic")
+        with self.assertRaisesRegex(ValueError, "declares semantic assets"):
+            self.actual_identity()
+
+    def test_emitted_index_metadata_must_confirm_exact_native_engine_and_schema(self):
+        identity = self.actual_identity()
+        actual = {"format": "otzaria-search-index", "schema_version": 10, "engine_version": "7.0.1", "line_text_version": 4}
+        self.released.verify_index(identity, actual)
+        for field, value in (("format", "other"), ("schema_version", 11), ("engine_version", "7.0.0"),
+                             ("line_text_version", 3), ("schema_version", True), ("line_text_version", None)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.released.verify_index(identity, {**actual, field: value})
+        with self.assertRaises(ValueError):
+            self.released.verify_index(identity, {})
 
 
 if __name__ == "__main__":
