@@ -83,7 +83,6 @@ internal object DibburHamatchilLinks {
 
     private val TAG = Regex("<[^>]*>")
     private val POINTS = Regex("[\u0591-\u05C7]")
-    private val NON_WORD = Regex("[^\u05D0-\u05EA\"' ]")
     private val SPACED_DASH = Regex("\\s[-\u2013\u2014]\\s")
     private val DAF_HEADING = Regex(
         "^\\(?\\s*דף\\s+([\u05D0-\u05EA\"']+?)\\s*(?:([.:])|ע\"([אב])|עמוד\\s+([אב]))\\s*\\)?\\s*[.:]?\\s*$",
@@ -143,10 +142,23 @@ internal object DibburHamatchilLinks {
     private fun plain(content: String): String =
         content.replace(TAG, "").replace(POINTS, "").replace('״', '"').replace('׳', '\'').trim()
 
-    private fun words(text: String): List<String> =
-        text.replace(NON_WORD, " ").split(' ').filter { it.isNotEmpty() }
-            .map { it.replace("\"", "").replace("'", "") }
-            .filter { it.isNotEmpty() }
+    /**
+     * The Hebrew words of [text]: letters only, quote marks inside a word dropped (`ד"ה` is
+     * `דה`), anything else a break between words.
+     */
+    private fun words(text: String): List<String> {
+        val out = ArrayList<String>()
+        val word = StringBuilder()
+        for (ch in text) {
+            when {
+                ch in '\u05D0'..'\u05EA' -> word.append(ch)
+                ch == '"' || ch == '\'' -> {}
+                word.isNotEmpty() -> { out += word.toString(); word.setLength(0) }
+            }
+        }
+        if (word.isNotEmpty()) out += word.toString()
+        return out
+    }
 
     /** [text] without the labels it opens with. */
     private fun unlabelled(text: String): String {
@@ -156,7 +168,8 @@ internal object DibburHamatchilLinks {
     }
 
     /** A word without ו and י, so that plene and defective spellings meet. */
-    private fun defective(word: String): String = word.replace("ו", "").replace("י", "")
+    private fun defective(word: String): String =
+        if (word.indexOf('ו') < 0 && word.indexOf('י') < 0) word else word.filter { it != 'ו' && it != 'י' }
 
     /** [defective], with a closing ן read as ם (`מקדשין`, `מקדשים`) and ת as ה (`עולת`, `עולה`). */
     private fun form(word: String): String = defective(word).let {
@@ -575,27 +588,41 @@ internal object DibburHamatchilLinks {
         return null
     }
 
+    /**
+     * A tractate's Tosafot and Rashi read once for all the books on it: their comments by amud
+     * and the words of each line, as [align] weighs them. Not shared between threads.
+     */
+    class Commentaries(tosafot: List<CommentaryLine>, rashi: List<CommentaryLine>) {
+        internal val byCommentary = mapOf(
+            Commentary.TOSAFOT to commentsByDaf(tosafot),
+            Commentary.RASHI to commentsByDaf(rashi),
+        )
+        private val contentOf = mapOf(
+            Commentary.TOSAFOT to tosafot.associate { it.lineIndex to it.content },
+            Commentary.RASHI to rashi.associate { it.lineIndex to it.content },
+        )
+        private val wordSets = HashMap<Pair<Commentary, Int>, Set<String>>()
+        private val openingSets = HashMap<Pair<Commentary, Int>, Set<String>>()
+
+        internal fun commentWords(kind: Commentary, index: Int): Set<String> = wordSets.getOrPut(kind to index) {
+            words(plain(contentOf.getValue(kind)[index].orEmpty())).toHashSet()
+        }
+
+        internal fun openingWords(kind: Commentary, index: Int): Set<String> = openingSets.getOrPut(kind to index) {
+            words(plain(contentOf.getValue(kind)[index].orEmpty())).take(OPENING_WORDS).map(::defective).toHashSet()
+        }
+    }
+
     fun align(
         book: List<BookLine>,
         tosafot: List<CommentaryLine>,
         rashi: List<CommentaryLine>,
-    ): List<Match> {
-        val byCommentary = mapOf(
-            Commentary.TOSAFOT to commentsByDaf(tosafot),
-            Commentary.RASHI to commentsByDaf(rashi),
-        )
-        val wordsOf = mapOf(
-            Commentary.TOSAFOT to tosafot.associate { it.lineIndex to it.content },
-            Commentary.RASHI to rashi.associate { it.lineIndex to it.content },
-        )
-        val wordSets = HashMap<Pair<Commentary, Int>, Set<String>>()
-        fun commentWords(kind: Commentary, index: Int): Set<String> = wordSets.getOrPut(kind to index) {
-            words(plain(wordsOf.getValue(kind)[index].orEmpty())).toHashSet()
-        }
-        val openingSets = HashMap<Pair<Commentary, Int>, Set<String>>()
-        fun openingWords(kind: Commentary, index: Int): Set<String> = openingSets.getOrPut(kind to index) {
-            words(plain(wordsOf.getValue(kind)[index].orEmpty())).take(OPENING_WORDS).map(::defective).toHashSet()
-        }
+    ): List<Match> = align(book, Commentaries(tosafot, rashi))
+
+    fun align(book: List<BookLine>, commentaries: Commentaries): List<Match> {
+        val byCommentary = commentaries.byCommentary
+        fun commentWords(kind: Commentary, index: Int) = commentaries.commentWords(kind, index)
+        fun openingWords(kind: Commentary, index: Int) = commentaries.openingWords(kind, index)
 
         /**
          * A `בד"ה` paragraph names its commentary only through the last marker. When the

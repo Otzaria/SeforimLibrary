@@ -2224,13 +2224,16 @@ class DatabaseGenerator(
             fun inputOf(kind: DibburHamatchilLinks.Commentary) = commentaryLines[kind].orEmpty().map {
                 DibburHamatchilLinks.CommentaryLine(it.lineIndex, it.heRef, it.content)
             }
-            val tosafot = inputOf(DibburHamatchilLinks.Commentary.TOSAFOT)
-            val rashi = inputOf(DibburHamatchilLinks.Commentary.RASHI)
+            // Read once for all the tractate's books.
+            val prepared = DibburHamatchilLinks.Commentaries(
+                inputOf(DibburHamatchilLinks.Commentary.TOSAFOT),
+                inputOf(DibburHamatchilLinks.Commentary.RASHI),
+            )
             for (book in tractateBooks.sortedBy { it.id }) {
                 if (book.totalLines <= 0) continue
                 val lines = repository.getLines(book.id, 0, book.totalLines - 1)
                 val matches = DibburHamatchilLinks.align(
-                    lines.map { DibburHamatchilLinks.BookLine(it.lineIndex, it.content) }, tosafot, rashi,
+                    lines.map { DibburHamatchilLinks.BookLine(it.lineIndex, it.content) }, prepared,
                 )
                 if (matches.isEmpty()) continue
                 val lineIdByIndex = lines.associate { it.lineIndex to it.id }
