@@ -161,12 +161,44 @@ class AssetOwnershipTest(unittest.TestCase):
         release = Release()
         release.add("library-changes.md", b"# changes\n")
         release.attach_index(split=True)
+        provenance = release.get("otzaria-library-index.provenance.json")
+        self.assertNotIn("seforimDbUncompressedBytes", json.loads(release.blobs[provenance["id"]]))
         self.assert_ok(release, "9 DB, 4 index, 1 announcement")
 
     def test_whole_index_with_catalog_over_a_whole_db(self):
         release = Release(split_db=False)
         release.attach_index(split=False, catalog=True)
         self.assert_ok(release, "7 DB, 3 index, 0 announcement")
+
+    def test_index_accepts_the_current_producers_uncompressed_db_size(self):
+        for stem, split, size in (("otzaria-library-index", True, 1),
+                                  ("otzaria-library-index", False, 2**36),
+                                  ("otzaria-library-index-s12", True, 2**36)):
+            with self.subTest(stem=stem, split=split, size=size):
+                release = Release()
+                release.attach_index(stem=stem, split=split, extra={"seforimDbUncompressedBytes": size})
+                self.assert_ok(release, f"9 DB, {4 if split else 2} index, 0 announcement")
+
+    def test_index_rejects_an_invalid_uncompressed_db_size(self):
+        for size in (True, False, 0, -1, "1", 1.0, None, [], {}):
+            with self.subTest(size=size):
+                release = Release()
+                release.attach_index(extra={"seforimDbUncompressedBytes": size})
+                self.assert_refused(release, "seforimDbUncompressedBytes is not a positive integer")
+
+    def test_uncompressed_db_size_does_not_replace_the_archive_binding(self):
+        release = Release()
+        release.attach_index(db_sha="e" * 64, extra={"seforimDbUncompressedBytes": 2**36})
+        self.assert_refused(release, "field seforimDbZstSha256")
+
+    def test_uncompressed_db_size_does_not_allow_foreign_assets_or_keys(self):
+        release = Release()
+        release.attach_index(extra={"seforimDbUncompressedBytes": 2**36})
+        release.add("otzaria-library-index.extra", b"x")
+        self.assert_refused(release, "assets no contract owns: otzaria-library-index.extra")
+        release = Release()
+        release.attach_index(extra={"seforimDbUncompressedBytes": 2**36, "unknownField": 1})
+        self.assert_refused(release, "has an unknown key set")
 
     def test_missing_changed_or_duplicate_db_assets_still_fail(self):
         missing = Release()
@@ -276,7 +308,7 @@ class AssetOwnershipTest(unittest.TestCase):
         self.assertIn('echo "INDEX_ARCHIVE=$STEM.tar.zst"', index)
         self.assertIn('echo "PROVENANCE_ASSET=$STEM.provenance.json"', index)
         verifier = SCRIPT.read_text(encoding="utf-8")
-        for key in ("libraryReleaseTag", "seforimDbZstSha256", "indexArchive", "indexArchiveSha256",
+        for key in ("libraryReleaseTag", "seforimDbZstSha256", "seforimDbUncompressedBytes", "indexArchive", "indexArchiveSha256",
                     "indexUncompressedBytes", "catalogueBooks", "indexSegments", "talmudBavliSha256",
                     "talmudVolumesDigest", "talmudVolumes", "includesPdfBooks", "searchEngineVersion",
                     "otzaria", "builtBy", "builtAt", "indexFormat", "indexSchemaVersion",
