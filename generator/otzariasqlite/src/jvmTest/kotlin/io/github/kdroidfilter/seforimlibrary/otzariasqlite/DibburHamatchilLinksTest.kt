@@ -1386,6 +1386,113 @@ class DibburHamatchilLinksTest {
         assertEquals(emptyList(), DibburHamatchilLinks.align(book, tosafot, emptyList()))
     }
 
+    // חמדת שלמה על יבמות 35-36, under `דף ו:`, and Tosafot's comments on ה: to ו: (lines 58-69 of the v42 DB).
+    private val chemdatShlomoTosafot = listOf(
+            CommentaryLine(58, "תוספות על יבמות, ה:, יג, א", "כולכם חייבין בכבודי - מאני ה' דסיפא דקרא קדריש וא\"ת ומנלן דקאי טפי אשבתות מכבוד אב ואם וכן בסמוך גבי מקדש וי\"ל דכבוד הקב"),
+            CommentaryLine(59, "תוספות על יבמות, ה:, יד, א", "טעמא דכתב רחמנא את שבתותי תשמורו הא לאו הכי דחי - פירוש דמהכא ילפינן דבעלמא דחי דלא איצטריך הכא למכתב דלא דחי דמהיכא תיתי דמפסח ומילה ותמיד לא אתי דמה לכבוד אב ואם שכן הכשר מצוה וא\"ת אי בעלמא דחי א\"כ קרא דכלאים בציצית למה לי ויש לומר דאיצטריך לכדרבא ולתנא דבי רבי ישמעאל נמי איצטריך דלא נדרוש הכנף מין כנף דוקא צמר לצמר ופשתים לפשתים ועוד ס\"ד דלא לידחי עשה דציצית לאו דכלאים שאין שוה בנשים למ\"ד נשים פטורות מציצית ולעיל דהוה בעי למילף מעשה דמצורע דלידחי עשה את ל\"ת (ועשה) משמע דבעי למילף מהתם אפילו כלאים בציצית:"),
+            CommentaryLine(61, "תוספות על יבמות, ו., ב, א", "ניגמר מהכא דלא דחי - משמע דאי איירי בשחיטה ובישול ניחא ותימה דמנא ליה לתנא לאוקמי קרא בשחיטה ובישול לאשמועינן דבעלמא דחי אדרבה נוקמה בלאו דמחמר ונגמר "),
+            CommentaryLine(62, "תוספות על יבמות, ו., ג, א", "והא תנא בעלמא קאי ולא קפריך - קשה דמשמע דאי איירי בשחיטה ובישול ניחא ליה ואדרבה כ\"ש דקשה טפי דהיכי יליף דהיטמא ולא תחזיר"),
+            CommentaryLine(64, "תוספות על יבמות, ו., יב, א", "יכול יתיירא אדם מבית המקדש - גבי אביו לא הוצרך לומר כן דפשיטא שלא ישתחוה לו לשם אלהות אבל גבי המקדש "),
+            CommentaryLine(66, "תוספות על יבמות, ו:, ז, א", "מושבות דכתב רחמנא למה לי - והא דדרשינן בפ\"ק דשבת (דף כ.) בכל מושבות אי אתה מבעיר אבל אתה מבעיר במדורת בית המוקד היינו מש"),
+            CommentaryLine(67, "תוספות על יבמות, ו:, י, א", " או אינו אלא אפילו בשבת. משום מה לי חומרא רבה מה לי חומרא זוטא הקשה ה\"ר יהודה כהן היכא בעי לאוקמי רב"),
+            CommentaryLine(68, "תוספות על יבמות, ו:, יב, א", "טעמא דכתב רחמנא לא תבערו הא לאו הכי דחי - בסמוך מוכח דלא בעי למימר השתא מדאיצטריך לא תבערו לאסור מכלל דבעלמא דחי דמפרש דאי לאו לא תבערו ה\"א דלידחי כמו בכלאים בציצית דמה לי חומרא רבה ומה לי חומרא זוטא ואיצטריך לא תבערו לגופיה א\"נ השתא נמי מדאצטריך כדלעיל ואין חושש על או אינו:"),
+            CommentaryLine(69, "תוספות על יבמות, ו:, יג, א", "לא רבי יוסי - ואו אינו דקאמר משום דשבת עשה ול\"ת (וה\"ק או אינו אלא אפי' מיתת ב\"ד) א\"נ משום דשאני לאוי דשבת דחמירי:"),
+    )
+
+    @Test
+    fun aQuoteHeldByACommentOpeningAlikeTwoAmudsBackMovesTheParagraphThere() {
+        // חמדת שלמה על יבמות 35 under `דף ו:`: `תוס' ד"ה טעמא דכתב רחמנא ולתנא דבר"י נמי איצטריך כו' ועוד ס"ד דלא
+        // לידחי עשה דציצית לאו דכלאים …` quotes Tosafot 59 on ה:, `טעמא דכתב רחמנא את שבתותי תשמורו`, which goes on
+        // `ולתנא דבי רבי ישמעאל נמי איצטריך … ועוד ס"ד דלא לידחי עשה דציצית לאו דכלאים`, not ו:'s 68, `טעמא דכתב רחמנא
+        // לא תבערו`, which opens with the same three words and has only `נמי` and `דלא`. The quote begins in 59 once
+        // `דבר"י` is read out as it spells it.
+        val book = listOf(
+            BookLine(34, "דף ו:"),
+            BookLine(35, "תוס' ד\"ה טעמא דכתב רחמנא ולתנא דבר\"י נמי איצטריך כו' ועוד ס\"ד דלא לידחי עשה דציצית לאו דכלאים שאינו שוה בנשים כו' מכאן קש' על מ\"ש בס' כפות תמרים."),
+        )
+        assertEquals(listOf(Match(35, TOSAFOT, 59)), DibburHamatchilLinks.align(book, chemdatShlomoTosafot, emptyList()))
+    }
+
+    @Test
+    fun aCommentOpeningAlikeTwoAmudsBackHoldingTheQuoteButNotWhereItBeginsLeavesTheParagraphUnlinked() {
+        // As חמדת שלמה 35, but the quote opens with words of his own: 59 holds what follows `כו'`, so 68 is refuted,
+        // and the opening alike is no reason to move there.
+        val book = listOf(
+            BookLine(34, "דף ו:"),
+            BookLine(35, "תוס' ד\"ה טעמא דכתב רחמנא וקשה לי טובא כו' ועוד ס\"ד דלא לידחי עשה דציצית לאו דכלאים שאינו שוה בנשים כו' מכאן קש' על מ\"ש בס' כפות תמרים."),
+        )
+        assertEquals(emptyList(), DibburHamatchilLinks.align(book, chemdatShlomoTosafot, emptyList()))
+    }
+
+    // רש"י על נדה לה: (lines 1732-1747 of the v42 DB).
+    private val niddahRashi = listOf(
+            CommentaryLine(1732, "רש\"י על נדה, לה:, יז, ב", "<b><b></b><i></i>וסיפא לקולא</b> - דכיון דלא פסקה לא נסתם מעין טהור:"),
+            CommentaryLine(1733, "רש\"י על נדה, לה:, יט, א", "<b><b></b><i></i>קס\"ד דפסקה</b> - יום או שנים לאחר שבועים ומשום הכי מטמא לח ויבש דממעין טמא בא והתורה לא טהרתו לב\"ה אלא ביומי וטבילה:"),
+            CommentaryLine(1734, "רש\"י על נדה, לה:, יט, ב", "<b><b></b><i></i>אלא ללוי</b> - הא ממעין טהור אתא דכי פסקה נסתם הטמא:"),
+            CommentaryLine(1741, "רש\"י על נדה, לה:, כג, א", "<b><b></b><i></i>ומודים ביולדת בזוב שמטמאה</b> - ואוקימנא כשעברו ימי לידתה ולא ספרה אחריהן ז' נקיים וקס\"ד הכא נמי דפסקה אחר שבועים ומשום הכי מטמא דממעיין טמא אתו והתורה לא טהרתו עד שתשב ז' נקיים כדין זבה:"),
+            CommentaryLine(1744, "רש\"י על נדה, לה:, כו, ב", "<b><b></b><i></i>דהני מילי</b> - דהוי דם טוהר לאחר ימי לידה ביולדת גרידתא אבל ביולדת בזוב דבעיא ספורים כל זמן שלא ספרה הוי דמה כדם זיבה דהא מחד מעין אתי ותורה לא טהרתו עד שתספור כדכתיב ואחר תטהר אחר אחר לכולן:"),
+            CommentaryLine(1746, "רש\"י על נדה, לה:, כח, א", "<b><b></b><i></i>לרבות שמטמאה את בועלה כנדה ולרבות את הלילות כימים</b> - דלא תימא ימים כתיב:"),
+            CommentaryLine(1747, "רש\"י על נדה, לה:, כח, ב", "<b><b></b><i></i>משום הכי בעיא</b> - הפסקה שבעה נקיים דממעין דמים טמאים אתי והתורה לא טהרתו עד שתספור שבעה נקיים כדכתיב דותה תטמא:"),
+    )
+
+    @Test
+    fun aNoteInBracketsIsNoPartOfTheDibburOrTheQuote() {
+        // איזהו מקומן על נדה 4725: `ד"ה משום הכי - [הפתחי נדה והר"ש מדעסוי כתבו שהוא דיבור חדש, וכן משמע במהרש"א].
+        // והתורה לא טהרתו לב"ה אלא ביומי וטבילה` is the `ומשום הכי` inside Rashi 1733, `קס"ד דפסקה`, which his edition
+        // prints as a dibbur of its own: the note is read past, and the quote, not 1747's two words `משום הכי`, decides.
+        val book = listOf(
+            BookLine(4700, "דף לה:"),
+            BookLine(4722, "<h3>רש\"י</h3>"),
+            BookLine(4724, "<b><big>ד\"ה</big> קס\"ד דפסקה - יום או שנים -</b> עי' בדברינו בגמ' ד\"ה קא ס\"ד דפסקה."),
+            BookLine(4725, "<b><big>ד\"ה</big> משום הכי -</b> [הפתחי נדה והר\"ש מדעסוי כתבו שהוא דיבור חדש, וכן משמע במהרש\"א]. <b>והתורה לא טהרתו לב\"ה אלא ביומי וטבילה -</b> נראה דקאמר הכי לפי המסקנא, דהא השתא אכתי לא אסיק אדעתיה דפליגי ביומי או ביומי וטבילה - מהרש\"א עי\"ש."),
+        )
+        assertEquals(listOf(Match(4724, RASHI, 1733), Match(4725, RASHI, 1733)), DibburHamatchilLinks.align(book, emptyList(), niddahRashi))
+    }
+
+    @Test
+    fun aBracketWithoutWordsOfHisOwnIsReadAsTheQuote() {
+        // Brackets may hold the words he quotes (or corrects): without `כתבו`, `משמע`, `עי'` … they are read.
+        val book = listOf(
+            BookLine(4700, "דף לה:"),
+            BookLine(4722, "<h3>רש\"י</h3>"),
+            BookLine(4725, "ד\"ה משום הכי - [והתורה לא טהרתו לב\"ה אלא ביומי וטבילה] נראה דקאמר הכי לפי המסקנא."),
+        )
+        assertEquals(listOf(Match(4725, RASHI, 1733)), DibburHamatchilLinks.align(book, emptyList(), niddahRashi))
+    }
+
+    @Test
+    fun aBaDOnTheLastCommentOfTheAmudIsNotTakenToOneOfTwoCommentsOfTheNextHoldingItAlike() {
+        // Both comments of ב: have a dibbur of their own and all four quoted words; no quoted pair is one's alone. The
+        // next amud's first comment is no continuation of the chain's: it is weighed as the second is, and they tie.
+        val book = listOf(
+            BookLine(0, "<h2>דף ב.</h2>"),
+            BookLine(1, "תוס' ד\"ה הלכה."),
+            BookLine(2, "בא\"ד אמירת תפילה בכוונה מועילה."),
+        )
+        val tosafot = listOf(
+            CommentaryLine(1, "תוספות על ברכות, ב., א, א", "הלכה - כמה מילים אחרות בלבד"),
+            CommentaryLine(2, "תוספות על ברכות, ב:, א, א", "ראשון - אמירת תפילה בכוונה מועילה"),
+            CommentaryLine(3, "תוספות על ברכות, ב:, ב, א", "שני - אמירת תפילה בכוונה מועילה"),
+        )
+        assertEquals(listOf(Match(1, TOSAFOT, 1)), DibburHamatchilLinks.align(book, tosafot, emptyList()))
+    }
+
+    @Test
+    fun aBaDFollowsALineContinuingItsCommentOverThePage() {
+        // Sefaria prints the end of `הלכה` as a line of ב: without a dibbur of its own: the בא"ד goes on into it.
+        val book = listOf(
+            BookLine(0, "<h2>דף ב.</h2>"),
+            BookLine(1, "תוס' ד\"ה הלכה."),
+            BookLine(2, "בא\"ד אמירת תפילה בכוונה מועילה."),
+        )
+        val tosafot = listOf(
+            CommentaryLine(1, "תוספות על ברכות, ב., א, א", "הלכה - כמה מילים אחרות בלבד"),
+            CommentaryLine(2, "תוספות על ברכות, ב:, א, א", "אמירת תפילה בכוונה מועילה לקבלת בקשה"),
+            CommentaryLine(3, "תוספות על ברכות, ב:, ב, א", "שני - אמירת תפילה בכוונה מועילה"),
+        )
+        assertEquals(listOf(Match(1, TOSAFOT, 1), Match(2, TOSAFOT, 2)), DibburHamatchilLinks.align(book, tosafot, emptyList()))
+    }
+
     @Test
     fun generatorAddsOnlyLinksTheBookDoesNotHave() = runBlocking {
         val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
