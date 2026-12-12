@@ -253,8 +253,17 @@ class FullDbEarlyTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         cached = self.tmp / "cache" / (digest + ".blob")
         self.assertNotEqual((staged / NAME).stat().st_ino, cached.stat().st_ino)
+        # Exact index extraction: stream a readonly cache-linked archive, then
+        # unlink the work copy separately. No zstd --rm or input chmod is needed.
+        expanded = self.tmp / "expanded.db"
+        with expanded.open("wb") as target:
+            subprocess.run(["zstd", "-d", "-c", "--long=31", "--memory=2048MB",
+                            str(self.tmp / "consumer.db.zst")], stdout=target, check=True)
+        self.assertEqual(expanded.read_bytes(), self.db.read_bytes())
+        (self.tmp / "consumer.db.zst").unlink()
         shutil.rmtree(self.tmp / "full-db")
         self.assertEqual(hashlib.sha256(cached.read_bytes()).hexdigest(), digest)
+        self.assertEqual(cached.stat().st_mode & 0o777, 0o444)
 
     def test_unavailable_cache_does_not_fail_the_verified_producer(self):
         (self.tmp / "cache").write_text("not a cache directory")

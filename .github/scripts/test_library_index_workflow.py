@@ -1709,7 +1709,8 @@ class IndexArchiveCacheTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         scripts = self.tmp / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("input_cache.py", "db_asset_names.sh", "split_release_asset.sh", "assemble_split_asset.sh"):
+        for name in ("input_cache.py", "db_asset_names.sh", "split_release_asset.sh", "assemble_split_asset.sh",
+                     "verify_full_db_manifest.py"):
             shutil.copyfile(SCRIPTS / name, scripts / name)
         self.name = "seforim-schema7.db.zst"
         self.payload = bytes(range(256)) * 4 + b"tiny exact DB archive"
@@ -1838,6 +1839,87 @@ else:
         self.assertIn("but the release publishes", done.stdout)
         self.assertEqual(output, "")
         self.assertFalse((self.cache / ("f" * 64 + ".blob")).exists())
+
+    def change_manifest(self, change):
+        path = self.assets / (self.name + ".manifest.json")
+        manifest = json.loads(path.read_bytes())
+        change(manifest)
+        data = json.dumps(manifest).encode()
+        path.write_bytes(data)
+        metadata = json.loads((self.tmp / "release.json").read_bytes())
+        for asset in metadata["assets"]:
+            if asset["name"] == path.name:
+                asset.update(size=len(data), digest="sha256:" + hashlib.sha256(data).hexdigest())
+        (self.tmp / "release.json").write_text(json.dumps(metadata))
+
+    def test_warm_cache_does_not_skip_manifest_schema_layout_or_size_checks(self):
+        changes = {
+            "archive identity": lambda m: m.update(archive="another.db.zst"),
+            "schema type": lambda m: m.update(schemaVersion=True),
+            "empty parts": lambda m: m.update(parts=[]),
+            "unsafe name": lambda m: m["parts"][0].update(name="../escape"),
+            "part order": lambda m: m["parts"].reverse(),
+            "total size": lambda m: m.update(size=m["size"] + 1),
+            "part size type": lambda m: m["parts"][0].update(size=True),
+            "part size limit": lambda m: m.update(partSizeLimit=1),
+            "invalid part limit": lambda m: m.update(partSizeLimit=False),
+            "invalid host limit": lambda m: m.update(githubAssetLimit=0),
+        }
+        for description, change in changes.items():
+            with self.subTest(invalid=description):
+                self.prepare(split=True, cache_state="valid")
+                self.change_manifest(change)
+                done, downloads, output = self.run_archive()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("::error::", done.stderr)
+                self.assertTrue(all(name.endswith(".manifest.json") for name in downloads), downloads)
+                self.assertEqual(output, "")
+
+    def test_warm_cache_proves_each_declared_part_against_local_archive_bytes(self):
+        self.prepare(split=True, cache_state="valid")
+        self.change_manifest(lambda m: m["parts"][0].update(sha256="0" * 64))
+        metadata = json.loads((self.tmp / "release.json").read_bytes())
+        for asset in metadata["assets"]:
+            if asset["name"] == self.name + ".part-000":
+                asset["digest"] = "sha256:" + "0" * 64
+        (self.tmp / "release.json").write_text(json.dumps(metadata))
+        done, downloads, output = self.run_archive()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("cached archive bytes differ from part", done.stderr)
+        self.assertTrue(all(name.endswith(".manifest.json") for name in downloads), downloads)
+        self.assertEqual(output, "")
+
+    def test_warm_cache_requires_the_published_manifest_and_part_descriptors(self):
+        for suffix in (".manifest.json", ".part-000"):
+            with self.subTest(suffix=suffix):
+                self.prepare(split=True, cache_state="valid")
+                metadata = json.loads((self.tmp / "release.json").read_bytes())
+                for asset in metadata["assets"]:
+                    if asset["name"] == self.name + suffix:
+                        asset["digest"] = "sha256:" + "0" * 64
+                (self.tmp / "release.json").write_text(json.dumps(metadata))
+                done, downloads, output = self.run_archive()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("release descriptor differs", done.stderr)
+                self.assertEqual(output, "")
+
+    def test_warm_cache_rejects_missing_duplicate_or_unlisted_release_parts(self):
+        for invalid in ("missing", "duplicate", "unlisted"):
+            with self.subTest(invalid=invalid):
+                self.prepare(split=True, cache_state="valid")
+                metadata = json.loads((self.tmp / "release.json").read_bytes())
+                part = next(a for a in metadata["assets"] if a["name"] == self.name + ".part-000")
+                if invalid == "missing":
+                    metadata["assets"].remove(part)
+                else:
+                    metadata["assets"].append(dict(part, name=part["name"] if invalid == "duplicate"
+                                                    else self.name + ".part-999"))
+                (self.tmp / "release.json").write_text(json.dumps(metadata))
+                done, downloads, output = self.run_archive()
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("::error::", done.stderr)
+                self.assertTrue(all(name.endswith(".manifest.json") for name in downloads), downloads)
+                self.assertEqual(output, "")
 
 
 if __name__ == "__main__":

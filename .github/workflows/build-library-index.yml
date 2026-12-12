@@ -847,7 +847,10 @@ jobs:
           # Above the GitHub limit the DB ships in parts; their manifest carries the whole's digest.
           SPLIT_MANIFEST=$(jq -r "$FULL_DB_ASSET_JQ | .manifest // empty" "$WORK/release.json")
           if [ -n "$SPLIT_MANIFEST" ]; then
-            EXPECTED=$(split_full_db_meta "$RELEASE_TAG" "$DB_ASSET" "$GITHUB_REPOSITORY" | cut -f2)
+            timeout --kill-after=30 5m gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$SPLIT_MANIFEST" -O "$WORK/full-db.manifest.json"
+            EXPECTED=$(python3 .github/scripts/verify_full_db_manifest.py --name "$DB_ASSET" \
+              --manifest "$WORK/full-db.manifest.json" --release "$WORK/release.json")
           fi
           EXPECTED="${EXPECTED#sha256:}"
           printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$' || {
@@ -881,6 +884,13 @@ jobs:
               rm -f "$WORK/seforim.db.zst"  # discard any failed cross-filesystem copy
               ;;
           esac
+          if [ "$CACHE_HIT" = true ] && [ -n "$SPLIT_MANIFEST" ]; then
+            # A warm cache must prove the same part bytes/order/size as a download.
+            # Hash local ranges; never skip manifest validation or redownload the parts.
+            timeout --kill-after=5 180 python3 .github/scripts/verify_full_db_manifest.py --name "$DB_ASSET" \
+              --manifest "$WORK/full-db.manifest.json" --release "$WORK/release.json" \
+              --archive "$WORK/seforim.db.zst" >/dev/null
+          fi
           if [ "$CACHE_HIT" != true ]; then
             watch_growth downloading & WATCH=$!
             disown "$WATCH" 2>/dev/null || true
