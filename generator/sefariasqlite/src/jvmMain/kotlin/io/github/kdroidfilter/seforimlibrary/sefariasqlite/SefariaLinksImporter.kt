@@ -994,7 +994,7 @@ internal class SefariaLinksImporter(
 
     /**
      * Demote dependant-typed links whose source and target books live in
-     * incompatible corpora.
+     * incompatible corpora, then handles citations from other Bavli tractates using declared bases.
      *
      * Sefaria categorises every book under a top-level corpus
      * (`תנ״ך` / `תלמוד` / `משנה` / `הלכה` / `חסידות` / `קבלה` / `מוסר` /
@@ -1045,17 +1045,17 @@ internal class SefariaLinksImporter(
         // DROP IF EXISTS guards on both ends keep it out of the shipped DB.
         repository.executeRawQuery("DROP TABLE IF EXISTS _book_corpus")
         repository.executeRawQuery(
-            "CREATE TABLE _book_corpus (bookId INTEGER PRIMARY KEY NOT NULL, corpus TEXT) WITHOUT ROWID"
+            "CREATE TABLE _book_corpus (bookId INTEGER PRIMARY KEY NOT NULL, corpus TEXT, rootTitle TEXT NOT NULL) WITHOUT ROWID"
         )
         // Tag by the true root (parentId IS NULL): by title, מדרש>הלכה books were tagged הלכה.
         // flattenTalmudCategories renamed "תלמוד" → "תלמוד בבלי"/"תלמוד ירושלמי";
         // map both back to "תלמוד" or every Talmud book gets a NULL corpus.
         repository.executeRawQuery(
             """
-            INSERT INTO _book_corpus (bookId, corpus)
+            INSERT INTO _book_corpus (bookId, corpus, rootTitle)
             SELECT b.id,
                    CASE WHEN c.title IN ('תלמוד בבלי','תלמוד ירושלמי') THEN 'תלמוד'
-                        ELSE c.title END AS corpus
+                        ELSE c.title END AS corpus, c.title
             FROM book b
             JOIN category_closure cc ON cc.descendantId = b.categoryId
             JOIN category c ON c.id = cc.ancestorId AND c.parentId IS NULL
@@ -1110,126 +1110,83 @@ internal class SefariaLinksImporter(
               )
             """.trimIndent()
         )
-        // A dependant that declares its base(s) is not a commentary on another base book that only
-        // cites it (Otzaria/otzaria#6577). A grand-base (the Talmud under Ran → Rif) is kept.
-        val notOwnBase = """
-              AND EXISTS (SELECT 1 FROM book_base_text own WHERE own.bookId = link.targetBookId)
-              AND NOT EXISTS (
-                SELECT 1 FROM book_base_text own
-                WHERE own.bookId = link.targetBookId AND own.baseBookId = link.sourceBookId
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM book_base_text own
-                JOIN book_base_text grand ON grand.bookId = own.baseBookId
-                WHERE own.bookId = link.targetBookId AND grand.baseBookId = link.sourceBookId
-              )"""
-        // Talmud: Rif Pesachim linked from Bava Batra. Kept: a book that never links to its declared
-        // base (Maharsha's Aggadot on Keritot is declared on Chullin).
-        retypeAsRelated(
-            dependantTypes,
-            """
-            AND EXISTS (
-              SELECT 1
-              FROM book sb JOIN book tb
-                ON sb.id = link.sourceBookId AND tb.id = link.targetBookId
-              JOIN _book_corpus sc ON sc.bookId = sb.id
-              JOIN _book_corpus tc ON tc.bookId = tb.id
-              WHERE sb.sourceId = 1 AND tb.sourceId = 1
-                AND sb.isBaseBook = 1
-                AND sc.corpus = 'תלמוד' AND tc.corpus = 'תלמוד'
-            )
-            $notOwnBase
-            AND EXISTS (
-              SELECT 1 FROM link toBase
-              JOIN book_base_text own ON own.baseBookId = toBase.sourceBookId
-              WHERE toBase.targetBookId = link.targetBookId AND own.bookId = link.targetBookId
-            )
-            """.trimIndent(),
-        )
-        // Tanakh: Isaiah and Psalms cited inside Lekach Tov, declared on the Torah. Demoted only when
-        // every link of the pair lands on a line its declared base already links to; Pardes Yosef on
-        // Exodus and Chamdat Yamim's haftarot have lines no declared base reaches, so they stay.
-        val anchoredToDeclaredBase = """
-              EXISTS (
-                SELECT 1 FROM link o
-                JOIN book_base_text own ON own.baseBookId = o.sourceBookId
-                WHERE o.targetLineId = %s.targetLineId AND own.bookId = %s.targetBookId
-              )"""
-        retypeAsRelated(
-            dependantTypes,
-            """
-            AND EXISTS (
-              SELECT 1
-              FROM book sb JOIN book tb
-                ON sb.id = link.sourceBookId AND tb.id = link.targetBookId
-              JOIN _book_corpus sc ON sc.bookId = sb.id
-              WHERE sb.sourceId = 1 AND tb.sourceId = 1
-                AND sb.isBaseBook = 1 AND sc.corpus = 'תנ״ך'
-            )
-            $notOwnBase
-            AND ${anchoredToDeclaredBase.format("link", "link")}
-            AND NOT EXISTS (
-              SELECT 1 FROM link pair
-              WHERE pair.sourceBookId = link.sourceBookId AND pair.targetBookId = link.targetBookId
-                AND pair.connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
-                AND NOT ${anchoredToDeclaredBase.format("pair", "pair")}
-            )
-            """.trimIndent(),
-        )
-        // Halakha, Mishnah and the rest: the Tur inside Turei Zahav on Choshen Mishpat, a mishnah inside
-        // Rif Shabbat. The foreign book must supply under half of what the declared bases do, so a
-        // dependant that really covers two books (Malbim on Leviticus and the Sifra) keeps both.
-        // Talmud and Tanakh sources have their own rules above.
-        retypeAsRelated(
-            dependantTypes,
-            """
-            AND EXISTS (
-              SELECT 1 FROM book sb JOIN book tb
-                ON sb.id = link.sourceBookId AND tb.id = link.targetBookId
-              WHERE sb.sourceId = 1 AND tb.sourceId = 1 AND sb.isBaseBook = 1
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM _book_corpus sc WHERE sc.bookId = link.sourceBookId AND sc.corpus = 'תנ״ך'
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM _book_corpus sc JOIN _book_corpus tc ON tc.bookId = link.targetBookId
-              WHERE sc.bookId = link.sourceBookId AND sc.corpus = 'תלמוד' AND tc.corpus = 'תלמוד'
-            )
-            $notOwnBase
-            AND (
-              SELECT COUNT(*) FROM link pair
-              WHERE pair.sourceBookId = link.sourceBookId AND pair.targetBookId = link.targetBookId
-                AND pair.connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
-            ) * 2 < (
-              SELECT COUNT(*) FROM link o
-              JOIN book_base_text own ON own.baseBookId = o.sourceBookId
-              WHERE o.targetBookId = link.targetBookId AND own.bookId = link.targetBookId
-            )
-            AND EXISTS (
-              SELECT 1 FROM link toBase
-              JOIN book_base_text own ON own.baseBookId = toBase.sourceBookId
-              WHERE toBase.targetBookId = link.targetBookId AND own.bookId = link.targetBookId
-            )
-            """.trimIndent(),
-        )
+        demoteOtherBavliTractateLinks(dependantTypes)
         repository.executeRawQuery("DROP TABLE IF EXISTS _book_corpus")
         repository.executeRawQuery("DROP TABLE IF EXISTS _kept_base_edge")
     }
 
-    /** Retypes dependant links with provenance 0 (not kept as a primary-base edge) matching [extra] to RELATED. */
-    private suspend fun retypeAsRelated(dependantTypes: String, extra: String) {
-        repository.executeRawQuery(
-            """
-            UPDATE link SET connectionTypeId = (SELECT id FROM connection_type WHERE name='RELATED' LIMIT 1)
-            WHERE baseProvenance = 0
-              AND connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
-              AND NOT EXISTS (
-                SELECT 1 FROM _kept_base_edge k
-                WHERE k.baseBookId = link.sourceBookId AND k.depBookId = link.targetBookId
-              )
-            $extra
-            """.trimIndent()
-        )
+    /**
+     * A Bavli commentary linked from another Bavli tractate is a cross-reference, rather than a
+     * commentator on that tractate (Otzaria/otzaria#6577). Require a dependant link from a declared base:
+     * some Sefaria base metadata is wrong (e.g. Maharsha on Keritot declares Chullin).
+     *
+     * Keep own bases, grand-bases, density-selected bases and explicit provenance. Do not extend this
+     * to Tanakh/Halakha: a missing declared base, overlapping target lines or fewer links does not
+     * establish that a book only cites the other base (e.g. Turei Zahav directly explains the Tur).
+     * Bavli/Yerushalmi parallels are also outside this rule.
+     *
+     * Classify book pairs once. There are no per-link pair counts or repeated coverage scans.
+     * As with _book_corpus, the staging table is shared across pooled JDBC connections and removed
+     * before returning; it is not part of the published schema.
+     */
+    private suspend fun demoteOtherBavliTractateLinks(dependantTypes: String) {
+        repository.executeRawQuery("DROP TABLE IF EXISTS _foreign_bavli_pair")
+        try {
+            repository.executeRawQuery(
+                "CREATE TABLE _foreign_bavli_pair (sourceBookId INTEGER NOT NULL, targetBookId INTEGER NOT NULL, " +
+                    "PRIMARY KEY (sourceBookId, targetBookId)) WITHOUT ROWID"
+            )
+            repository.executeRawQuery(
+                """
+                INSERT INTO _foreign_bavli_pair (sourceBookId, targetBookId)
+                SELECT DISTINCT l.sourceBookId, l.targetBookId
+                FROM link l
+                WHERE l.sourceBookId IN (
+                    SELECT b.id FROM book b JOIN _book_corpus c ON c.bookId = b.id
+                    WHERE b.sourceId = 1 AND b.isBaseBook = 1 AND c.rootTitle = 'תלמוד בבלי'
+                )
+                  AND l.targetBookId IN (
+                    SELECT b.id FROM book b JOIN _book_corpus c ON c.bookId = b.id
+                    WHERE b.sourceId = 1 AND c.rootTitle = 'תלמוד בבלי'
+                  )
+                  AND l.baseProvenance = 0
+                  AND l.connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
+                """.trimIndent()
+            )
+            repository.executeRawQuery(
+                """
+                DELETE FROM _foreign_bavli_pair AS p
+                WHERE EXISTS (
+                    SELECT 1 FROM _kept_base_edge k
+                    WHERE k.baseBookId = p.sourceBookId AND k.depBookId = p.targetBookId
+                ) OR EXISTS (
+                    SELECT 1 FROM book_base_text own
+                    WHERE own.bookId = p.targetBookId AND own.baseBookId = p.sourceBookId
+                ) OR EXISTS (
+                    SELECT 1 FROM book_base_text own
+                    JOIN book_base_text grand ON grand.bookId = own.baseBookId
+                    WHERE own.bookId = p.targetBookId AND grand.baseBookId = p.sourceBookId
+                ) OR NOT EXISTS (
+                    SELECT 1 FROM link toBase
+                    JOIN book_base_text own ON own.baseBookId = toBase.sourceBookId
+                    WHERE toBase.targetBookId = p.targetBookId AND own.bookId = p.targetBookId
+                      AND toBase.connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
+                )
+                """.trimIndent()
+            )
+            repository.executeRawQuery(
+                """
+                UPDATE link SET connectionTypeId = (SELECT id FROM connection_type WHERE name = 'RELATED' LIMIT 1)
+                WHERE baseProvenance = 0
+                  AND connectionTypeId IN (SELECT id FROM connection_type WHERE name IN ($dependantTypes))
+                  AND (sourceBookId, targetBookId) IN (
+                      SELECT sourceBookId, targetBookId FROM _foreign_bavli_pair
+                  )
+                """.trimIndent()
+            )
+        } finally {
+            repository.executeRawQuery("DROP TABLE IF EXISTS _foreign_bavli_pair")
+        }
     }
 
     suspend fun updateBookHasLinks() {

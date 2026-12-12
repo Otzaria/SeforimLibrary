@@ -202,145 +202,151 @@ class CrossCorpusDemotionTest {
         assertEquals("COMMENTARY", typeOf(keritot, maharshaKeritot), "a commentary never linked to its declared base is kept")
     }
 
-    // Otzaria/otzaria#6577: verses cited inside Lekach Tov are not commentary on those books.
+    // Real v43 regression: Taz CM 10:1 opens "בטור ואל ישים חילוק בין דין קטן וכו׳ יש להקשות".
+    // Its 316 Tur links versus 1,751 declared SA links do not make those explanations citations.
     @Test
-    fun tanakhBookCitedInDeclaredOtherBaseIsDemotedOnlyWhenEveryLinkOfThePairIsAnchored() = runBlocking {
-        val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
-        SeforimDb.Schema.create(driver)
-        val repo = SeforimRepository(":memory:", driver)
-        val bindings = IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo)
-        ConnectionType.values().forEach { bindings.upsertConnectionType(it.name) }
+    fun incompleteBaseMetadataAndUnequalCoverageDoNotDemoteOtherCorpora() = runBlocking {
+        Fixture.create().use { f ->
+            val halakha = f.root("הלכה")
+            val tanakh = f.root("תנ״ך")
+            val sa = f.book("שולחן ערוך חושן משפט", halakha, base = true)
+            val tur = f.book("טור חושן משפט", halakha, base = true)
+            val taz = f.book("טורי זהב על שולחן ערוך חושן משפט", halakha)
+            f.repo.insertBookBaseText(taz, sa)
+            (0..2).forEach { f.link(sa, taz, it, it) }
+            f.link(tur, taz) // One versus three; target line also reached from its declared base.
 
-        val sourceId = repo.insertSource("Sefaria")
-        val tanakhRoot = repo.insertCategory(Category(0, null, "תנ״ך", level = 0, order = 1))
-        repo.rebuildCategoryClosure()
-
-        fun book(id: Long, title: String, base: Boolean) = Book(
-            id = id, categoryId = tanakhRoot, sourceId = sourceId, title = title, heRef = title,
-            authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
-            heShortDesc = null, notesContent = null, order = id.toFloat(), topics = emptyList(),
-            isBaseBook = base, totalLines = 2, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
-        )
-        val genesis = 1L
-        val exodus = 2L
-        val isaiah = 3L
-        val psalms = 4L
-        val lekachTov = 5L
-        val pardesYosef = 6L
-        listOf(
-            genesis to "בראשית", exodus to "שמות", isaiah to "ישעיהו", psalms to "תהילים",
-            lekachTov to "מדרש לקח טוב", pardesYosef to "פרדס יוסף",
-        ).forEach { (id, title) -> repo.insertBook(book(id, title, id <= psalms)) }
-        // Two lines per book: id = book * 10 + lineIndex.
-        (1L..6L).forEach { bid ->
-            repo.insertLinesBatch(
-                (0..1).map { Line(id = bid * 10 + it, bookId = bid, lineIndex = it, content = "c$bid$it", heRef = "r$bid$it") },
-            )
+            // Malbim on Leviticus Behar 13:1 also interprets Exodus 23:11 on the same line.
+            val leviticus = f.book("ויקרא", tanakh, base = true)
+            val exodus = f.book("שמות", tanakh, base = true)
+            val malbim = f.book("מלבי״ם על ויקרא", tanakh)
+            f.repo.insertBookBaseText(malbim, leviticus)
+            f.link(leviticus, malbim)
+            f.link(exodus, malbim)
+            f.demote()
+            assertEquals("COMMENTARY", f.typeOf(tur, taz))
+            assertEquals("COMMENTARY", f.typeOf(exodus, malbim))
         }
-        repo.insertBookBaseText(lekachTov, genesis)
-        repo.insertBookBaseText(pardesYosef, genesis)
-
-        fun link(src: Long, srcLine: Int, tgt: Long, tgtLine: Int) = Link(
-            sourceBookId = src, targetBookId = tgt, sourceLineId = src * 10 + srcLine, targetLineId = tgt * 10 + tgtLine,
-            targetLineIndex = tgtLine, connectionType = ConnectionType.COMMENTARY, baseProvenance = 0,
-        )
-        // Lekach Tov: both lines are reached by its declared base, so the Isaiah citations are noise.
-        repo.insertLink(link(genesis, 0, lekachTov, 0))
-        repo.insertLink(link(genesis, 1, lekachTov, 1))
-        repo.insertLink(link(isaiah, 0, lekachTov, 0))
-        repo.insertLink(link(isaiah, 1, lekachTov, 1))
-        // Psalms into Pardes Yosef: one link on an anchored line, one on a line no declared base
-        // reaches. The pair is mixed, so both stay.
-        repo.insertLink(link(psalms, 0, pardesYosef, 0))
-        repo.insertLink(link(psalms, 1, pardesYosef, 1))
-        // Pardes Yosef: its Exodus part is reached only by Exodus, so that is its real commentary.
-        repo.insertLink(link(genesis, 0, pardesYosef, 0))
-        repo.insertLink(link(exodus, 0, pardesYosef, 1))
-
-        SefariaLinksImporter(repo, bindings, Logger.withTag("CrossCorpusDemotionTest"))
-            .demoteCrossCorpusDependantLinks()
-
-        fun typeOf(src: Long, srcLine: Int, tgt: Long): String {
-            val conn: Connection = driver.getConnection()
-            conn.createStatement().use { st ->
-                st.executeQuery(
-                    "SELECT ct.name FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId " +
-                        "WHERE l.sourceLineId = ${src * 10 + srcLine} AND l.targetBookId = $tgt",
-                ).use { rs -> return if (rs.next()) rs.getString(1) else "MISSING" }
-            }
-        }
-
-        assertEquals("RELATED", typeOf(isaiah, 0, lekachTov), "Isaiah only cites Lekach Tov")
-        assertEquals("RELATED", typeOf(isaiah, 1, lekachTov), "Isaiah only cites Lekach Tov")
-        assertEquals("COMMENTARY", typeOf(genesis, 0, lekachTov), "declared base keeps its commentary")
-        assertEquals("COMMENTARY", typeOf(exodus, 0, pardesYosef), "a line only the other base reaches is real commentary")
-        assertEquals("COMMENTARY", typeOf(genesis, 0, pardesYosef), "declared base keeps its commentary")
-        assertEquals("COMMENTARY", typeOf(psalms, 0, pardesYosef), "a mixed pair is not proven a citation")
-        assertEquals("COMMENTARY", typeOf(psalms, 1, pardesYosef), "a mixed pair is not proven a citation")
     }
 
-    // Otzaria/otzaria#6577: the Tur quoted inside Turei Zahav is not a base of it.
     @Test
-    fun halakhaBaseBookSupplyingUnderHalfOfTheDeclaredBaseLinksIsDemoted() = runBlocking {
+    fun foreignTractateRulePreservesProtectedLinksAndIsIdempotent() = runBlocking {
+        Fixture.create().use { f ->
+            val bavli = f.root("תלמוד בבלי")
+            val yerushalmi = f.root("תלמוד ירושלמי")
+            val own = f.book("פסחים", bavli, base = true)
+            val foreign = f.book("בבא בתרא", bavli, base = true)
+            val parallel = f.book("ירושלמי פסחים", yerushalmi, base = true)
+            val dependant = f.book("רי״ף פסחים", bavli)
+            val kept = f.book("פירוש שנשמר לפי צפיפות", bavli)
+            val noMetadata = f.book("פירוש ללא בסיס מוצהר", bavli)
+            val incorrectMetadata = f.book("פירוש עם בסיס שגוי שמצוטט בלבד", bavli)
+            f.repo.insertBookBaseText(incorrectMetadata, own)
+            f.link(own, incorrectMetadata, type = ConnectionType.REFERENCE)
+            f.link(foreign, incorrectMetadata)
+            val nonBase = f.book("פירוש מצטט", bavli)
+            val otherSource = f.repo.insertSource("Otzaria")
+            val otzaria = f.book("פירוש מאוצריא", bavli, source = otherSource)
+            val otzariaBase = f.book("ספר בסיס מאוצריא", bavli, base = true, source = otherSource)
+            listOf(dependant, kept, otzaria).forEach {
+                f.repo.insertBookBaseText(it, own)
+                f.link(own, it)
+            }
+            f.link(foreign, dependant)
+            f.link(foreign, dependant, 1, 1, provenance = 1)
+            f.link(foreign, dependant, 2, 2, type = ConnectionType.REFERENCE)
+            f.link(foreign, kept)
+            f.link(foreign, noMetadata)
+            f.link(foreign, otzaria)
+            f.link(otzariaBase, dependant)
+            f.link(nonBase, dependant)
+            f.link(parallel, dependant)
+            val keptEdges = setOf(foreign to kept)
+            repeat(2) {
+                f.demote(keptEdges)
+                assertEquals("RELATED", f.typeOf(foreign, dependant))
+                assertEquals("COMMENTARY", f.typeOf(foreign, dependant, 1))
+                assertEquals("REFERENCE", f.typeOf(foreign, dependant, 2))
+                assertEquals("COMMENTARY", f.typeOf(foreign, kept))
+                assertEquals("COMMENTARY", f.typeOf(foreign, noMetadata))
+                assertEquals("COMMENTARY", f.typeOf(foreign, incorrectMetadata))
+                assertEquals("COMMENTARY", f.typeOf(foreign, otzaria))
+                assertEquals("COMMENTARY", f.typeOf(otzariaBase, dependant))
+                assertEquals("COMMENTARY", f.typeOf(nonBase, dependant))
+                assertEquals("COMMENTARY", f.typeOf(parallel, dependant))
+                f.driver.getConnection().createStatement().use { st ->
+                    st.executeQuery("SELECT count(*) FROM sqlite_master WHERE name IN " +
+                        "('_foreign_bavli_pair', '_book_corpus', '_kept_base_edge')").use { rs ->
+                        rs.next()
+                        assertEquals(0, rs.getInt(1), "staging tables must not remain in the shipped database")
+                    }
+                }
+            }
+        }
+    }
+
+    private class Fixture private constructor() : AutoCloseable {
         val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
-        SeforimDb.Schema.create(driver)
         val repo = SeforimRepository(":memory:", driver)
         val bindings = IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo)
-        ConnectionType.values().forEach { bindings.upsertConnectionType(it.name) }
+        var source = 0L
+            private set
+        private var nextBook = 1L
 
-        val sourceId = repo.insertSource("Sefaria")
-        val halakhaRoot = repo.insertCategory(Category(0, null, "הלכה", level = 0, order = 1))
-        repo.rebuildCategoryClosure()
-
-        fun book(id: Long, title: String, base: Boolean) = Book(
-            id = id, categoryId = halakhaRoot, sourceId = sourceId, title = title, heRef = title,
-            authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
-            heShortDesc = null, notesContent = null, order = id.toFloat(), topics = emptyList(),
-            isBaseBook = base, totalLines = 4, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
-        )
-        val shulchanArukh = 1L
-        val tur = 2L
-        val tureiZahav = 3L
-        val beitYosef = 4L
-        val partner = 5L
-        listOf(
-            shulchanArukh to "שולחן ערוך", tur to "טור", tureiZahav to "טורי זהב",
-            beitYosef to "בית יוסף", partner to "פירוש על שני ספרים",
-        ).forEach { (id, title) -> repo.insertBook(book(id, title, id != beitYosef && id != tureiZahav && id != partner)) }
-        (1L..5L).forEach { bid ->
-            repo.insertLinesBatch(
-                (0..3).map { Line(id = bid * 10 + it, bookId = bid, lineIndex = it, content = "c$bid$it", heRef = "r$bid$it") },
-            )
-        }
-        repo.insertBookBaseText(tureiZahav, shulchanArukh)
-        repo.insertBookBaseText(partner, shulchanArukh)
-
-        fun link(src: Long, srcLine: Int, tgt: Long, tgtLine: Int) = Link(
-            sourceBookId = src, targetBookId = tgt, sourceLineId = src * 10 + srcLine, targetLineId = tgt * 10 + tgtLine,
-            targetLineIndex = tgtLine, connectionType = ConnectionType.COMMENTARY, baseProvenance = 0,
-        )
-        (0..2).forEach { repo.insertLink(link(shulchanArukh, it, tureiZahav, it)) }
-        repo.insertLink(link(tur, 0, tureiZahav, 0)) // 1 of 3 base links: a citation — must demote
-        repo.insertLink(link(beitYosef, 0, tureiZahav, 1)) // not a base book — must stay
-        repo.insertLink(link(shulchanArukh, 0, partner, 0))
-        repo.insertLink(link(tur, 0, partner, 1)) // as many links as the declared base: covers both — must stay
-
-        SefariaLinksImporter(repo, bindings, Logger.withTag("CrossCorpusDemotionTest"))
-            .demoteCrossCorpusDependantLinks()
-
-        fun typeOf(src: Long, tgt: Long, tgtLine: Int): String {
-            val conn: Connection = driver.getConnection()
-            conn.createStatement().use { st ->
-                st.executeQuery(
-                    "SELECT ct.name FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId " +
-                        "WHERE l.sourceBookId = $src AND l.targetBookId = $tgt AND l.targetLineId = ${tgt * 10 + tgtLine}",
-                ).use { rs -> return if (rs.next()) rs.getString(1) else "MISSING" }
+        companion object {
+            suspend fun create(): Fixture = Fixture().also { fixture ->
+                fixture.source = fixture.repo.insertSource("Sefaria")
+                ConnectionType.values().forEach { fixture.bindings.upsertConnectionType(it.name) }
             }
         }
 
-        assertEquals("RELATED", typeOf(tur, tureiZahav, 0), "the Tur only cited by Turei Zahav")
-        assertEquals("COMMENTARY", typeOf(shulchanArukh, tureiZahav, 0), "declared base keeps its commentary")
-        assertEquals("COMMENTARY", typeOf(beitYosef, tureiZahav, 1), "a commentary source is a chain, not a citation")
-        assertEquals("COMMENTARY", typeOf(tur, partner, 1), "a source as strong as the declared base is real commentary")
+        suspend fun root(title: String): Long {
+            val id = repo.insertCategory(Category(0, null, title, level = 0, order = 1))
+            repo.rebuildCategoryClosure()
+            return id
+        }
+
+        suspend fun book(title: String, category: Long, base: Boolean = false, source: Long = this.source): Long {
+            val id = nextBook++
+            repo.insertBook(Book(
+                id = id, categoryId = category, sourceId = source, title = title, heRef = title,
+                authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
+                heShortDesc = null, notesContent = null, order = id.toFloat(), topics = emptyList(),
+                isBaseBook = base, totalLines = 3, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
+            ))
+            repo.insertLinesBatch((0..2).map {
+                Line(id = id * 10 + it, bookId = id, lineIndex = it, content = title, heRef = "$title $it")
+            })
+            return id
+        }
+
+        suspend fun link(
+            src: Long,
+            tgt: Long,
+            srcLine: Int = 0,
+            tgtLine: Int = 0,
+            provenance: Int = 0,
+            type: ConnectionType = ConnectionType.COMMENTARY,
+        ) {
+            repo.insertLink(Link(
+                sourceBookId = src, targetBookId = tgt, sourceLineId = src * 10 + srcLine,
+                targetLineId = tgt * 10 + tgtLine, targetLineIndex = tgtLine,
+                connectionType = type, baseProvenance = provenance,
+            ))
+        }
+
+        suspend fun demote(kept: Set<Pair<Long, Long>> = emptySet()) =
+            SefariaLinksImporter(repo, bindings, Logger.withTag("CrossCorpusDemotionTest"))
+                .demoteCrossCorpusDependantLinks(kept)
+
+        fun typeOf(src: Long, tgt: Long, srcLine: Int = 0): String =
+            driver.getConnection().createStatement().use { st ->
+                st.executeQuery(
+                    "SELECT ct.name FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId " +
+                        "WHERE l.sourceBookId = $src AND l.targetBookId = $tgt AND l.sourceLineId = ${src * 10 + srcLine}"
+                ).use { rs -> if (rs.next()) rs.getString(1) else "MISSING" }
+            }
+
+        override fun close() = driver.close()
     }
 }
