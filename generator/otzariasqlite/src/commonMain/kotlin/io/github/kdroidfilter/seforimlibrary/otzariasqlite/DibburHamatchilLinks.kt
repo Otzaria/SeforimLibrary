@@ -595,7 +595,8 @@ internal object DibburHamatchilLinks {
      * [found] told apart by [decide], contested by [rivals] that open with the dibbur only once an
      * abbreviation is read out or a word is spelled a letter apart: a rival is taken on the
      * evidence [decide] weighs; without it, what [found] alone gives stays, unless a rival holds
-     * pairs of words quoted in a row and it none (not in a correction, `כצ"ל`).
+     * pairs of words quoted in a row and it none (not in a correction, `כצ"ל`), or a rival a letter
+     * apart that the quote favours holds more of its start: then none.
      */
     private fun contest(
         found: List<Found>,
@@ -625,7 +626,15 @@ internal object DibburHamatchilLinks {
         // They open alike but for the spelling or an abbreviation: the opening tells them not apart.
         decide(found + rivals, comments, readings, near, dAbbr, byOpening = false)
             // A rival a letter apart is taken on two pairs of quoted words, or on the closing words.
-            ?.let { w -> if (w.index in loose) decide(found + rivals, comments, readings, near.unbounded(), dAbbr, byOpening = false) else w }
+            ?.let { w ->
+                if (w.index !in loose) w
+                else decide(found + rivals, comments, readings, near.unbounded(), dAbbr, byOpening = false)
+                    // Short of that, a rival holding more of the quote's start than the comment named
+                    // leaves the paragraph unlinked: the named one is not restored, not even by a
+                    // correction (צאן קדשים על זבחים 1152, `רש"י ד"ה יחזור הכשר כו' ובפרק ראשון שנינו כו'
+                    // כצ"ל`, quotes Rashi's `יחזיר לכשר - … ובפרק [ראשון] … שנינן`, not `יחזור הכשר ויקבל`).
+                    ?: if (leading(w) > anchored) return null else null
+            }
             // Not when the quote opens with more words of the comment the dibbur names (צאן קדשים על
             // מנחות 3418, `ד"ה ופטר חמור כו' טומאת נבילת ל"א …`, ends Rashi's `ופטר חמור` and moves
             // the next line's `ל"א` into it).
