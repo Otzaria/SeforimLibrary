@@ -878,6 +878,9 @@ jobs:
               echo "::error::the portability check did not complete (exit $GREP_RC) — refusing to publish an index whose portability is unproven"
               exit 1 ;;
           esac
+          # The app installer recognizes this empty marker. Include it here so
+          # later app publication can retain these exact compressed index bytes.
+          touch "$WORK/index/.otzaria_prebuilt_index"
           echo "INDEX_BYTES=$(du -sb "$WORK/index" | cut -f1)" >> "$GITHUB_ENV"
           echo "Catalogue of ${CATALOGUE:-an unreported number of} books indexed into $(du -sh "$WORK/index" | cut -f1)"
 

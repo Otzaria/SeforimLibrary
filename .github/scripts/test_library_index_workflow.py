@@ -1121,6 +1121,9 @@ exit 0
 
     def test_assets_are_split_below_the_github_limit_and_reuploadable(self):
         run = body(self.index)
+        marker = 'touch "$WORK/index/.otzaria_prebuilt_index"'
+        self.assertLess(run.index(marker), run.index('echo "INDEX_BYTES='))
+        self.assertLess(run.index(marker), run.index('tar -C "$WORK" -cf - index'))
         self.assertIn("split_release_asset.sh", run)
         self.assertIn('-le "$PART_SIZE"', run)
         self.assertIn("--clobber", run)
