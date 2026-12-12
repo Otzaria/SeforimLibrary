@@ -9,6 +9,8 @@ import textwrap
 import unittest
 from pathlib import Path
 
+import yaml
+
 SCRIPT = Path(__file__).with_name("verify_release_asset_ownership.py")
 WORKFLOW = Path(__file__).parents[1] / "workflows" / "manual-generate-release.yml"
 INDEX_WORKFLOW = Path(__file__).parents[1] / "workflows" / "build-library-index.yml"
@@ -301,12 +303,25 @@ class AssetOwnershipTest(unittest.TestCase):
         release.add("otzaria-library-index-s12.tar.zst", b"stray")
         self.assert_refused(release, "assets no contract owns: otzaria-library-index-s12.tar.zst")
 
-    def test_the_contract_mirrors_the_index_workflow_names(self):
+    def test_index_workflow_emits_names_owned_by_the_release_contract(self):
         index = INDEX_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("released) STEM=otzaria-library-index ;;", index)
-        self.assertIn('candidate) STEM="otzaria-library-index-s$SCHEMA" ;;', index)
-        self.assertIn('echo "INDEX_ARCHIVE=$STEM.tar.zst"', index)
-        self.assertIn('echo "PROVENANCE_ASSET=$STEM.provenance.json"', index)
+        steps = yaml.safe_load(index)["jobs"]["index"]["steps"]
+        engine = next(step["run"] for step in steps if step.get("id") == "engine")
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            (work / "app-identity.json").write_text(json.dumps({
+                "searchEngineVersion": "7.0.1", "indexFormat": "otzaria-search-index",
+                "indexSchemaVersion": 10, "appVersion": "0.9.98+99803",
+            }), encoding="utf-8")
+            result = subprocess.run(["bash", "-euo", "pipefail", "-c", engine],
+                                    cwd=work, capture_output=True, text=True, timeout=30,
+                                    env={"PATH": os.environ["PATH"], "WORK": str(work),
+                                         "CHANNEL": "released", "GITHUB_ENV": str(work / "env"),
+                                         "GITHUB_OUTPUT": str(work / "outputs")})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            emitted = dict(line.split("=", 1) for line in (work / "env").read_text().splitlines())
+            self.assertEqual(emitted["INDEX_ARCHIVE"], "otzaria-library-index.tar.zst")
+            self.assertEqual(emitted["PROVENANCE_ASSET"], "otzaria-library-index.provenance.json")
         verifier = SCRIPT.read_text(encoding="utf-8")
         for key in ("libraryReleaseTag", "seforimDbZstSha256", "seforimDbUncompressedBytes", "indexArchive", "indexArchiveSha256",
                     "indexUncompressedBytes", "catalogueBooks", "indexSegments", "talmudBavliSha256",
