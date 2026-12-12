@@ -914,6 +914,13 @@ internal object DibburHamatchilLinks {
             while (n < q.size && q[n].isNotEmpty() && longestRun(q.subList(0, n + 1), c.text) == n + 1) n++
             return if (n >= 2) n else 0
         }
+        // A short quote is too weak to move the link, but three opening words held only
+        // by a same-head rival are enough to abstain when the named comment holds no pair.
+        if (most == 3 && mine == 0 && opensQuote(rival) >= 3 &&
+            here.bare.size >= 2 && rival.bare.size >= 2 &&
+            here.bare.take(2).map(::form) == rival.bare.take(2).map(::form) &&
+            scored.drop(1).none { it.second >= 3 }
+        ) return Followed(null, contradicted = true)
         if (most < NEIGHBOUR_RUN || most < maxOf(mine + PAIR_MARGIN, 2 * mine)) return null
         if (2 * most < quote.count { it.isNotEmpty() } && opensQuote(rival) < NEIGHBOUR_RUN) return null
         if (opensQuote(here) > opensQuote(rival)) return null
