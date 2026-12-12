@@ -27,6 +27,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -346,6 +347,9 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         self.assertIn("watch_growth downloading", run)
         self.assertIn("watch_growth expanding", run)
         self.assertIn("while sleep 30; do", run)
+        self.assertIn("workspace apparent size", run)
+        self.assertIn("not network throughput", run)
+        self.assertNotIn("$rate KiB/s", run)
         # A reporter that outlived its step would keep writing into the next.
         self.assertIn(
             """trap 'kill "${WATCH:-}" 2>/dev/null || true' EXIT""", run
@@ -1694,6 +1698,146 @@ class OnnxRuntimeFromNugetTest(unittest.TestCase):
         self.assertLess(run.index("rev-parse HEAD)"), overlay)
         self.assertLess(overlay, run.index("replay wpe-script"))
         self.assertLess(overlay, run.index("flutter build linux"))
+
+
+@unittest.skipIf(yaml is None or os.name == "nt", "needs PyYAML and the Linux/POSIX cache tools")
+class IndexArchiveCacheTest(unittest.TestCase):
+    """Execute the workflow's real archive preparation with tiny offline release assets."""
+
+    def prepare(self, *, split=False, cache_state="missing", wrong_digest=False):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        scripts = self.tmp / ".github" / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("input_cache.py", "db_asset_names.sh", "split_release_asset.sh", "assemble_split_asset.sh"):
+            shutil.copyfile(SCRIPTS / name, scripts / name)
+        self.name = "seforim-schema7.db.zst"
+        self.payload = bytes(range(256)) * 4 + b"tiny exact DB archive"
+        archive = self.tmp / self.name
+        archive.write_bytes(self.payload)
+        self.digest = hashlib.sha256(self.payload).hexdigest()
+        self.assets = self.tmp / "assets"
+        self.assets.mkdir()
+        self.cache = self.tmp / "cache"
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.env = dict(os.environ, INPUT_CACHE_DIR=str(self.cache), RELEASE_TAG="v43-20261212161059",
+                        GITHUB_REPOSITORY="Otzaria/SeforimLibrary", FIXTURE_ROOT=str(self.tmp),
+                        FULL_DB_SPLIT_THRESHOLD="100" if split else "1000000", FULL_DB_PART_SIZE="700",
+                        PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
+        # GNU flags used on the runner also work in this fixture on macOS.
+        for command in ("stat", "du"):
+            if sys.platform == "darwin" and shutil.which("g" + command):
+                (self.bin / command).symlink_to(shutil.which("g" + command))
+        # The monitor's 30-second sleep is not part of the download contract.
+        (self.bin / "sleep").write_text("#!/bin/sh\nexit 1\n")
+        (self.bin / "sleep").chmod(0o755)
+        staged = subprocess.run(
+            ["bash", "-c", '. "$1"; stage_full_db "$2" "$3"', "_",
+             str(scripts / "db_asset_names.sh"), str(archive), str(self.assets)],
+            env=self.env, capture_output=True, text=True,
+        )
+        self.assertEqual(staged.returncode, 0, staged.stdout + staged.stderr)
+        metadata = {"assets": [{"name": path.name, "size": path.stat().st_size,
+                                "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}
+                               for path in self.assets.iterdir()]}
+        if wrong_digest:
+            self.assertFalse(split)
+            metadata["assets"][0]["digest"] = "sha256:" + "f" * 64
+        (self.tmp / "release.json").write_text(json.dumps(metadata))
+        if cache_state == "unavailable":
+            self.cache.write_text("not a directory")
+        elif cache_state in ("valid", "corrupt"):
+            self.cache.mkdir()
+            (self.cache / (self.digest + ".blob")).write_bytes(
+                self.payload if cache_state == "valid" else b"corrupt cached bytes")
+        gh = self.bin / "gh"
+        gh.write_text(f"#!{sys.executable}\n" + r'''
+import os, shutil, sys
+from pathlib import Path
+root = Path(os.environ["FIXTURE_ROOT"])
+args = sys.argv[1:]
+if args[0] == "api":
+    sys.stdout.write((root / "release.json").read_text())
+    raise SystemExit(0)
+if args[:2] != ["release", "download"]:
+    raise SystemExit("unexpected gh invocation")
+def option(*names):
+    for name in names:
+        if name in args:
+            return args[args.index(name) + 1]
+    return None
+name = option("--pattern", "-p")
+source = root / "assets" / name
+if not source.is_file():
+    raise SystemExit("no assets match the file pattern " + name)
+with (root / "downloads.log").open("a") as stream:
+    stream.write(name + "\n")
+output = option("-O")
+if output == "-":
+    sys.stdout.buffer.write(source.read_bytes())
+else:
+    target = Path(output) if output else Path(option("--dir")) / name
+    shutil.copyfile(source, target)
+''')
+        gh.chmod(0o755)
+        doc = yaml.safe_load(INDEX.read_text())
+        step = next(s for s in doc["jobs"]["index"]["steps"] if s.get("name") == "Download the released database")
+        self.script = step["run"].split("# --long=31", 1)[0]
+
+    def run_archive(self):
+        work = self.tmp / "work"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir()
+        (self.tmp / "downloads.log").write_text("")
+        output = self.tmp / "output"
+        output.write_text("")
+        done = subprocess.run(["bash", "-c", self.script], cwd=self.tmp,
+                              env=dict(self.env, WORK=str(work), GITHUB_OUTPUT=str(output)),
+                              capture_output=True, text=True, timeout=15)
+        downloads = (self.tmp / "downloads.log").read_text().splitlines()
+        return done, downloads, output.read_text()
+
+    def test_whole_and_split_downloads_populate_reusable_verified_cache(self):
+        for split in (False, True):
+            with self.subTest(split=split):
+                self.prepare(split=split)
+                done, downloads, output = self.run_archive()
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertTrue(any(name == self.name or ".part-" in name for name in downloads))
+                self.assertEqual((self.cache / (self.digest + ".blob")).read_bytes(), self.payload)
+                done, downloads, output = self.run_archive()
+                self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+                self.assertTrue(all(name.endswith(".manifest.json") for name in downloads), downloads)
+                self.assertIn("verified cache hit: true", done.stdout)
+                self.assertEqual(output, f"seforim_db_zst_sha256={self.digest}\n")
+
+    def test_corrupt_cache_is_evicted_and_redownloaded(self):
+        self.prepare(cache_state="corrupt")
+        done, downloads, _ = self.run_archive()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(downloads, [self.name])
+        self.assertIn("evicted, downloading again", done.stdout)
+        self.assertEqual((self.cache / (self.digest + ".blob")).read_bytes(), self.payload)
+
+    def test_unavailable_cache_preserves_the_verified_download(self):
+        self.prepare(cache_state="unavailable")
+        done, downloads, output = self.run_archive()
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(downloads, [self.name])
+        self.assertIn("cache lookup unavailable", done.stdout)
+        self.assertIn("cache store unavailable", done.stdout)
+        self.assertEqual(output, f"seforim_db_zst_sha256={self.digest}\n")
+
+    def test_cached_bytes_cannot_override_the_published_digest(self):
+        self.prepare(cache_state="valid", wrong_digest=True)
+        done, downloads, output = self.run_archive()
+        self.assertNotEqual(done.returncode, 0)
+        self.assertEqual(downloads, [self.name])
+        self.assertIn("but the release publishes", done.stdout)
+        self.assertEqual(output, "")
+        self.assertFalse((self.cache / ("f" * 64 + ".blob")).exists())
 
 
 if __name__ == "__main__":
