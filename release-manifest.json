@@ -16,6 +16,19 @@
         "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/build_provenance.json"
       },
       {
+        "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871056703",
+        "contentType": "text/markdown; charset=utf-8",
+        "createdAt": "2026-12-12T17:24:34Z",
+        "digest": "sha256:6892f3a40187116fc8a800d48e8a37cda19419d9c73ea342bd0c1b1d0fa7ab9d",
+        "id": "RA_kwDOQ6kTXM4z60U_",
+        "label": "",
+        "name": "library-changes.md",
+        "size": 40327,
+        "state": "uploaded",
+        "updatedAt": "2026-12-12T17:24:34Z",
+        "url": "https://github.com/Otzaria/SeforimLibrary/releases/download/v43-20261212161059/library-changes.md"
+      },
+      {
         "apiUrl": "https://api.github.com/repos/Otzaria/SeforimLibrary/releases/assets/871026202",
         "contentType": "application/json",
         "createdAt": "2026-12-12T17:15:04Z",
