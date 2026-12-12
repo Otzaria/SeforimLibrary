@@ -7,8 +7,8 @@ import java.nio.file.Paths
 import java.sql.DriverManager
 
 /**
- * Fills base-side `link_anchor` rows from commentary dibburim (see [buildDibburMatchedAnchors]) —
- * `:generator-common:buildDibburAnchors`.
+ * Fills base-side `link_anchor` rows from commentary dibburim (see [buildDibburMatchedAnchors]) and
+ * from quotations that set the marker (see [buildQuotedMarkerAnchors]) — `:generator-common:buildDibburAnchors`.
  *
  * Required system property: `dbPath`.
  */
@@ -22,5 +22,6 @@ fun main() {
 
     DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
         buildDibburMatchedAnchors(conn, logger)
+        buildQuotedMarkerAnchors(conn, logger)
     }
 }
