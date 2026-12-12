@@ -51,11 +51,20 @@ package io.github.kdroidfilter.seforimlibrary.otzariasqlite
  *   words (`. פי' …`, `, ע' …`); a word a letter apart needs two pairs or the closing words,
  *   and none is taken from a comment whose words the quote opens with. Without evidence the
  *   match stays, unless a contester holds quoted pairs and it none.
- * - The dibbur names the comment, but the quote proves it: when the comment holds neither two
- *   of the words quoted after the dibbur in a row nor two of them at all, and the comment next
- *   to it holds four in a row, the paragraph links to that one (איזהו מקומן על יומא 2759, `ד"ה
- *   תמיד קרב - והא כראב"י היא …`, quotes Rashi's `עצמו` after `מתני' תמיד קרב`). A dibbur read
- *   into its comment's body, or with the next one (`הד"א`), stays. The other commentary (below)
+ * - The dibbur names the comment, but the quote proves it. Another comment of the amud (or the
+ *   last of the amud before, the first of the amud after) holding the quote, up to his own words
+ *   or his first sentence, clearly better refutes it, whatever few words it shares: a pair no
+ *   other comment of the commentary has, the quote's first words, half of it and twice what the
+ *   comment named holds (אור הישר על גיטין 514, `תוד"ה המפקיר עבדו. התם כיון דאין היורשין
+ *   רשאין …`, is Tosafot's `כל המשחרר עבדו`). The paragraph moves there when that comment holds
+ *   where the quote begins and no other comes close; otherwise it is not linked. A quote opening
+ *   in the comment named and going on in the next, a label he writes (`ה"ג`), a correction
+ *   (`כצ"ל`) of words the comment holds, `הד"א` and a `הס"ד` on its last word keep it.
+ *   Otherwise, when the comment holds neither two of the words quoted after the dibbur in a row
+ *   nor two of them at all, and the comment next to it holds four in a row, the paragraph links
+ *   to that one (איזהו מקומן על יומא 2759, `ד"ה תמיד קרב - והא כראב"י היא …`, quotes Rashi's
+ *   `עצמו` after `מתני' תמיד קרב`). A dibbur read into its comment's body, or with the next one
+ *   (`הד"א`), stays. The other commentary (below)
  *   is weighed against both lines together (איזהו מקומן על חולין 22340, `ד"ה סלקא דעתך - השתא
  *   דאתית להכי לא גרסינן`, is Rashi's line `השתא דאתית להכי לא גרסינן` after `סלקא דעתך`).
  * - A line that is only a label and a few words (`מתני' שילוח הקן:`) heads the comments after
@@ -704,32 +713,67 @@ internal object DibburHamatchilLinks {
     }
 
     /**
-     * [found], or the comment next to it that holds the words the Acharon quotes after the
-     * dibbur ([after]) when [found] does not: איזהו מקומן על יומא 2759, `ד"ה תמיד קרב - והא
-     * כראב"י היא דלית ליה חד להעלות מכבש למזבח`, quotes Rashi's `עצמו`, the comment after
-     * `מתני' תמיד קרב`. The neighbour must hold [NEIGHBOUR_RUN] quoted words in a row, and
-     * [found] not [holdsQuote]. With no such neighbour, the one comment of the amud, or of the
-     * amud before or after ([adjacent]), whose opening holds the dibbur's words and that holds
-     * them so: a comment quoting the dibbur in its body (צאן קדשים על מנחות 1772, `ד"ה סימנא
-     * בעלמא כו' דביום חינוך הוו בה ששה מבוקרים`, is Rashi's `ה"ג תנא בעלמא קאי - סימנא בעלמא
-     * נקט …`, not `סימנא בעלמא - שלא תטעה בגירסא`), or Tosafot's comment printed on the amud
-     * before the Acharon's heading (ברכת הזבח על זבחים 3650, `תוס' ד"ה חטאת העוף כו' הא לא משמע
-     * מבנין אב` under `דף צ:`, is Tosafot's צ. `חטאת העוף לעולת בהמה`, not צ: `חטאת העוף ועולת
-     * בהמה`).
+     * What a paragraph quotes after its dibbur, for [placeOfQuote]: its words ([after]), how many
+     * of them stand before his own words or the end of his first sentence ([bound]: `, ע' …`,
+     * `. פי' …`, `כו'. ור"ל …`), whether `הס"ד` closes it ([closed]), whether it is a correction
+     * ([corrected], `כצ"ל`) and whether he reads the dibbur with the next ([joined], `הד"א`).
+     */
+    private class Said(
+        val after: List<String>,
+        val bound: Int = Int.MAX_VALUE,
+        val closed: Boolean = false,
+        val corrected: Boolean = false,
+        val joined: Boolean = false,
+    )
+
+    /**
+     * [found], another comment of the amud holding what the Acharon quotes after the dibbur
+     * ([said]), or null when one does and none can be told to be the comment he means.
+     *
+     * First the quote is weighed against the whole amud ([refuted]), with the last comment of the
+     * amud before and the first of the amud after ([around]): two quoted words, or two generic
+     * ones (`התם`, `משום`), do not keep [found] while another comment holds the quote clearly
+     * better (אור הישר על גיטין 514, `תוד"ה המפקיר עבדו. התם כיון דאין היורשין רשאין להשתעבד בה
+     * משום מצוה …`, is Tosafot's `כל המשחרר עבדו`, not `המפקיר עבדו`, which has `התם` and `משום`;
+     * בית אהרן על גיטין 425, `ד"ה לשום עבד ישתעבד לרבו ראשון דשני לא קנה דמידע ידע`, is Rashi's
+     * `ישתעבד לרבו ראשון`, two lines past `לשום עבד אמאי ישתעבד`). A label the Acharon writes and
+     * the comment opens with ([named], `ה"ג כלי שרת`) names it: what follows is the version.
+     *
+     * Then, as before, the comment next to it that holds the words when [found] does not:
+     * איזהו מקומן על יומא 2759, `ד"ה תמיד קרב - והא כראב"י היא דלית ליה חד להעלות מכבש למזבח`,
+     * quotes Rashi's `עצמו`, the comment after `מתני' תמיד קרב`. The neighbour must hold
+     * [NEIGHBOUR_RUN] quoted words in a row, and [found] not [holdsQuote]. With no such
+     * neighbour, the one comment of the amud, or of the amud before or after ([adjacent]), whose
+     * opening holds the dibbur's words and that holds them so: a comment quoting the dibbur in its
+     * body (צאן קדשים על מנחות 1772, `ד"ה סימנא בעלמא כו' דביום חינוך הוו בה ששה מבוקרים`, is
+     * Rashi's `ה"ג תנא בעלמא קאי - סימנא בעלמא נקט …`, not `סימנא בעלמא - שלא תטעה בגירסא`), or
+     * Tosafot's comment printed on the amud before the Acharon's heading (ברכת הזבח על זבחים 3650,
+     * `תוס' ד"ה חטאת העוף כו' הא לא משמע מבנין אב` under `דף צ:`, is Tosafot's צ. `חטאת העוף
+     * לעולת בהמה`, not צ: `חטאת העוף ועולת בהמה`). A comment the amud refutes is not kept for
+     * want of another.
      */
     private fun placeOfQuote(
         found: Found,
-        after: List<String>,
+        said: Said,
         comments: List<Comment>,
         dibbur: Dibbur,
         adjacent: List<Comment>,
-    ): Found {
+        around: List<Comment>,
+        named: Boolean,
+        holders: (String) -> Int,
+    ): Found? {
+        val after = said.after
         val at = comments.indexOfFirst { it.index == found.index }
         val quote = after.take(NEIGHBOUR_QUOTE_WORDS).map { if (it in ETC) "" else form(it) }
-        if (at < 0 || quote.count { it.isNotEmpty() } < NEIGHBOUR_RUN || holdsQuote(comments[at], after, quote)) return found
+        if (at < 0 || quote.count { it.isNotEmpty() } < NEIGHBOUR_RUN) return found
+        val refuted = if (named) null else refuted(around.indexOfFirst { it.index == found.index }, said, around, holders)
+        refuted?.index?.let { return Found(it, found.bare, found.size) }
+        // Refuted, it is not kept for want of a comment to move to.
+        val kept = found.takeIf { refuted == null }
+        if (kept != null && holdsQuote(comments[at], after, quote)) return found
         val near = listOfNotNull(comments.getOrNull(at - 1), comments.getOrNull(at + 1))
             .filter { longestRun(quote, it.text) >= NEIGHBOUR_RUN }
-        if (near.isNotEmpty()) return near.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: found
+        if (near.isNotEmpty()) return near.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: kept
         val written = (if (found.bare) dibbur.bare else dibbur.words).take(found.size)
         val d = written.map(::form)
         // Its dibbur's words stand in its opening: a comment that quotes them (`ה"ג תנא בעלמא קאי -
@@ -740,8 +784,91 @@ internal object DibburHamatchilLinks {
         }
         val there = (comments.filterIndexed { n, _ -> n !in at - 1..at + 1 } + adjacent)
             .filter { names(it) && longestRun(quote, it.text) >= NEIGHBOUR_RUN }
-        return there.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: found
+        return there.singleOrNull()?.let { Found(it.index, found.bare, found.size) } ?: kept
     }
+
+    /**
+     * Whether another comment of [comments] holds what a paragraph naming the comment at [at]
+     * quotes ([said], up to his own words) so much better that the paragraph cannot mean it:
+     * null when it does not; the comment holding it when it is plain which one; otherwise
+     * [Followed.contradicted], and the paragraph is not linked.
+     *
+     * The comment named is read with the lines continuing it (no ` - ` of their own), and with
+     * the next dibbur when he reads the two as one (`הד"א`). Another comment refutes it when it
+     * holds, in pairs of words quoted in a row, [NEIGHBOUR_RUN] words at least, half the quote
+     * (or opens with [NEIGHBOUR_RUN] of its words), [PAIR_MARGIN] more than the comment named and
+     * twice as many; holds the first words of the quote, or of a part of it after a `כו'`; and
+     * holds a quoted pair no other comment of the commentary holds (אור הישר על סנהדרין 734, `ד"ה
+     * בני קטורה אותם ששה לבדם ולא זרעם`, is Rashi's `לרבות בני קטורה`, not `בני קטורה - אותן ששה
+     * …`; איזהו מקומן על שבת 9923, `דרוק לאו בר אכילה הוא אלא בליעה`, is `ואביי`, not `דסבור
+     * שומן`, which has `לא` and `הא` once `לאו` and `הוא` are written defectively). Words common
+     * in the commentary prove nothing (קובץ שיטות קמאי על מנחות 5889, `תוד"ה אימא עון יוצא. תימה
+     * אמאי לא פריך מעון זר …`, stays with `אימא עון יוצא` against `וא"ת ואמאי לא פריך מעון טריפה`).
+     *
+     * The comment named stays when the quote opens with more of its words than of the other's, or
+     * opens in it and goes on in the other (אור הישר על יבמות 928, `ד"ה והא רבה הוא דאמר בפ'
+     * בתרא כל בדאורייתא …`, reads Rashi's `והא רבה הוא דאמר - בפרק בתרא` on into the next line);
+     * when `הס"ד` closes the quote on its last word; and, in a correction (`כצ"ל`), when it holds
+     * the quoted words [holdsQuote] asks for: he corrects it (קרן אורה על נזיר 287).
+     *
+     * The paragraph moves to the other comment when that one holds the first words of the quote
+     * and no third comment comes within [PAIR_MARGIN] of it (ברכת הזבח על זבחים 2070, `ד"ה לכפר
+     * כו' לדבר אחר כקדשים אלא כחולין כו' כצ"ל`, is Rashi's `למעוטי מנותר`, which says it; ברכת
+     * הזבח על מעילה 253, `ד"ה אלא מעתה כו' וא"כ דקרא יתירא הוא …`, Tosafot's `והא תניא מסלתה`,
+     * the first comment on the next amud). Otherwise it is not linked (ברכת הזבח על מנחות 2032,
+     * `ד"ה מתיב ר' זירא כו' ל"א פי' הקונטרס כו' ומיהו קשיא הכא …`, quotes Tosafot's `ת"ל וערך
+     * עליה העולה` after its first words).
+     */
+    private fun refuted(at: Int, said: Said, comments: List<Comment>, holders: (String) -> Int): Followed? {
+        val words = said.after.take(minOf(said.bound, NEIGHBOUR_QUOTE_WORDS))
+        val quote = words.map { if (it in ETC) "" else form(it) }
+        if (at < 0 || quote.count { it.isNotEmpty() } < NEIGHBOUR_RUN) return null
+        var end = at + 1
+        while (end < comments.size && comments[end].continuation) end++
+        if (said.joined && end < comments.size) {
+            end++
+            while (end < comments.size && comments[end].continuation) end++
+        }
+        val here = joinedComment(comments.subList(at, end))
+        if (said.corrected && holdsQuote(here, words, quote)) return null
+        val last = words.lastOrNull { it !in ETC }?.let(::form)
+        if (said.closed && last != null && here.text.lastOrNull() == last) return null
+        val mine = coverage(quote, here)
+        val scored = comments.indices.filter { it !in at until end }.map { it to coverage(quote, comments[it]) }
+            .sortedByDescending { it.second }
+        val (best, most) = scored.firstOrNull() ?: return null
+        val rival = comments[best]
+        fun opensQuote(c: Comment): Int {
+            val q = quote.dropWhile { it.isEmpty() }
+            var n = 0
+            while (n < q.size && q[n].isNotEmpty() && longestRun(q.subList(0, n + 1), c.text) == n + 1) n++
+            return if (n >= 2) n else 0
+        }
+        if (most < NEIGHBOUR_RUN || most < maxOf(mine + PAIR_MARGIN, 2 * mine)) return null
+        if (2 * most < quote.count { it.isNotEmpty() } && opensQuote(rival) < NEIGHBOUR_RUN) return null
+        if (opensQuote(here) > opensQuote(rival)) return null
+        val pairs = quote.indices.filter { it + 1 < quote.size && quote[it].isNotEmpty() && quote[it + 1].isNotEmpty() }
+        fun pair(i: Int) = "${quote[i]} ${quote[i + 1]}"
+        // The first two pairs of the quote, or of a part of it after `כו'`.
+        val opening = quote.indices.filter { it == 0 || quote[it - 1].isEmpty() }.flatMap { s -> pairs.filter { it in s until s + 2 } }
+        if (opening.none { pair(it) in rival.pairs }) return null
+        val start = pairs.take(2).any { pair(it) in rival.pairs }
+        if (!start && pairs.take(2).any { pair(it) in here.pairs }) return null
+        if (pairs.none { pair(it) in rival.pairs && pair(it) !in here.pairs && holders(pair(it)) <= 1 }) return null
+        val second = scored.getOrNull(1)?.second ?: 0
+        return if (start && most >= second + PAIR_MARGIN) Followed(rival.index) else Followed(null, contradicted = true)
+    }
+
+    private val SENTENCE_END = Regex("[.:]")
+
+    /**
+     * How many words (`ד"ה` aside) of [rest] stand before the end of the first sentence that
+     * goes on past the [dropped] words of the dibbur with a word of its own (`כו'.` alone ends no
+     * sentence): what a quote after the dibbur is weighed by.
+     */
+    private fun sentenceEnd(rest: String, dropped: Int): Int =
+        SENTENCE_END.findAll(rest).map { m -> words(rest.substring(0, m.range.first)).filter { it != "דה" } }
+            .firstOrNull { said -> said.drop(dropped).any { it !in ETC } }?.size ?: Int.MAX_VALUE
 
     /** How many of the [quote]d words stand in [c] with the word before or after them in the quote. */
     private fun coverage(quote: List<String>, c: Comment): Int {
@@ -908,6 +1035,16 @@ internal object DibburHamatchilLinks {
         private val wordSets = HashMap<Pair<Commentary, Int>, Set<String>>()
         private val openingSets = HashMap<Pair<Commentary, Int>, Set<String>>()
 
+        private val pairHolders = HashMap<Pair<Commentary, String>, Int>()
+
+        /** How many comments of [kind] hold the two words of [pair] (`a b`, in [form]) in a row. */
+        internal fun holders(kind: Commentary, pair: String): Int = pairHolders.getOrPut(kind to pair) {
+            val (a, b) = pair.split(' ')
+            byCommentary.getValue(kind).values.sumOf { comments ->
+                comments.count { c -> (0 until c.text.size - 1).any { j -> c.text[j] == a && c.text[j + 1] == b } }
+            }
+        }
+
         internal fun commentWords(kind: Commentary, index: Int): Set<String> = wordSets.getOrPut(kind to index) {
             words(plain(contentOf.getValue(kind)[index].orEmpty())).toHashSet()
         }
@@ -931,6 +1068,21 @@ internal object DibburHamatchilLinks {
             val at = order.indexOf(amud)
             if (at < 0) return emptyList()
             return listOfNotNull(order.getOrNull(at - 1), order.getOrNull(at + 1)).flatMap { byCommentary.getValue(kind)[it].orEmpty() }
+        }
+        /**
+         * The comments of [amud] with the last comment of the amud before and the first of the amud
+         * after (and the lines continuing the amud's last comment before it): a comment printed
+         * across the amud's edge.
+         */
+        fun around(kind: Commentary, amud: String): List<Comment> {
+            val order = commentaries.amuds.getValue(kind)
+            val byDaf = byCommentary.getValue(kind)
+            val at = order.indexOf(amud)
+            if (at < 0) return byDaf[amud].orEmpty()
+            val before = order.getOrNull(at - 1)?.let { byDaf[it] }?.lastOrNull()
+            val next = order.getOrNull(at + 1)?.let { byDaf[it] }.orEmpty()
+            val lead = next.indexOfFirst { !it.continuation }
+            return listOfNotNull(before) + byDaf[amud].orEmpty() + (if (lead < 0) next else next.subList(0, lead + 1))
         }
         fun commentWords(kind: Commentary, index: Int) = commentaries.commentWords(kind, index)
         fun openingWords(kind: Commentary, index: Int) = commentaries.openingWords(kind, index)
@@ -1065,7 +1217,15 @@ internal object DibburHamatchilLinks {
                         val own = comments.first { it.index == found.index }.let { if (found.bare) it.bare else it.words }
                         // A dibbur read on into the comment's body, or read with the next (`הד"א`), stays.
                         val stays = own.size < found.size || quoteEnd(rest.orEmpty())?.value?.removePrefix("ו") == ONE_DIBBUR
-                        found to (if (stays) found else placeOfQuote(found, said.drop(found.size + if (found.bare) label else 0), comments, dibbur, adjacent(commentary, amud)))
+                        val dropped = found.size + if (found.bare) label else 0
+                        val bound = minOf(quote.own, sentenceEnd(rest.orEmpty(), dropped)).let { if (it == Int.MAX_VALUE) it else maxOf(it - dropped, 0) }
+                        val placed = if (stays) found else placeOfQuote(
+                            found,
+                            Said(said.drop(dropped), bound, end?.value?.removePrefix("ו") == "הס\"ד", quote.corrected, quote.joined),
+                            comments, dibbur, adjacent(commentary, amud), around(commentary, amud),
+                            named = !found.bare && dibbur.labelled,
+                        ) { pair -> commentaries.holders(commentary, pair) }
+                        placed?.let { found to it }
                     }
                     // The other commentary is weighed against the comment the dibbur names and the
                     // line its quote moves on to, together (איזהו מקומן על חולין 22340).
