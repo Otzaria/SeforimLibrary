@@ -9,6 +9,7 @@ import io.github.kdroidfilter.seforimlibrary.common.db.SEFORIM_DB_PAGE_SIZE_PRAG
 import io.github.kdroidfilter.seforimlibrary.common.fordb.BOOK_RENAMES_FILE
 import io.github.kdroidfilter.seforimlibrary.common.fordb.TITLE_ACRONYMS_FILE
 import io.github.kdroidfilter.seforimlibrary.common.fordb.forDbArchiveFiles
+import io.github.kdroidfilter.seforimlibrary.common.fordb.normalizeEraCategoryOrderInDatabase
 import io.github.kdroidfilter.seforimlibrary.common.fordb.parseBookTitleRenames
 import io.github.kdroidfilter.seforimlibrary.common.fordb.renameBookTitlesInDatabase
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
@@ -287,6 +288,8 @@ fun main(args: Array<String>) = runBlocking {
                     reconcileRenamedBookAcronyms(connection, bookIds, Paths.get(acronymDbPath))
                 },
             )
+            // Era folders made by book_moves.csv or an Otzaria folder have no order yet.
+            normalizeEraCategoryOrderInDatabase(DbPublish.candidatePath(publishedDbPath), logger)
             DbPublish.publishPreparedPair(
                 databaseTarget = publishedDbPath,
                 buildStateTarget = buildStatePath,
