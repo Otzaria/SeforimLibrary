@@ -130,6 +130,43 @@ class FixedPageGateTest(unittest.TestCase):
         self.assertEqual(verdict["previousReadyByDatabase"], {str(self.previous): ["one"], str(stable): ["one", "two"]})
         self.assertEqual(verdict["unapproved"], ["two"])
 
+    def set_required(self, path, edition_id, value):
+        self.execute(path, f"UPDATE fixed_page_edition SET recipeJson=json_set(recipeJson,"
+                           f"'$.reviewedArtifact.requiredRenderer',{json.dumps(value)}) WHERE id='{edition_id}'")
+
+    def test_a_raised_renderer_requirement_warns_without_failing(self):
+        self.assertEqual(gate.ready_requirements(self.previous), {"one": "0.2.0", "two": "0.2.0"})
+        self.set_required(self.current, "two", "0.10.0")
+        code, output = self.run_gate()
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::fixed-page edition two now needs renderer 0.10.0 (was 0.2.0", output)
+        self.assertNotIn("edition one now needs", output)
+        verdict = gate.evaluate([self.previous], self.current, set())
+        self.assertEqual(verdict["rendererRaised"], [
+            {"editionId": "two", "previous": "0.2.0", "current": "0.10.0", "database": str(self.previous)}])
+
+    def test_an_equal_or_lower_requirement_does_not_warn(self):
+        self.set_required(self.previous, "one", "0.9.0")
+        self.set_required(self.current, "one", "0.9.0")
+        self.set_required(self.previous, "two", "0.10.0")
+        self.set_required(self.current, "two", "0.9.0")
+        code, output = self.run_gate()
+        self.assertEqual(code, 0)
+        self.assertNotIn("needs renderer", output)
+
+    def test_a_requirement_that_becomes_unreadable_warns(self):
+        self.execute(self.current, "UPDATE fixed_page_edition SET recipeJson="
+                                   "json_remove(recipeJson,'$.reviewedArtifact.requiredRenderer') WHERE id='one'")
+        code, output = self.run_gate()
+        self.assertEqual(code, 0)
+        self.assertIn("edition one now has no valid requiredRenderer (None) (was 0.2.0", output)
+
+    def test_a_previous_release_without_requirements_does_not_warn(self):
+        self.execute(self.previous, "UPDATE fixed_page_edition SET recipeJson="
+                                    "json_remove(recipeJson,'$.reviewedArtifact.requiredRenderer')")
+        self.set_required(self.current, "one", "0.9.0")
+        self.assertEqual(gate.evaluate([self.previous], self.current, set())["rendererRaised"], [])
+
     def test_previous_release_without_fixed_pages_passes(self):
         self.execute(self.previous, "DROP TABLE fixed_page_page", "DROP TABLE fixed_page_dependency",
                      "DROP TABLE fixed_page_edition")

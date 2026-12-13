@@ -3,12 +3,14 @@
 Readiness is the reader's own predicate, applied to every database. --previous-db
 may be repeated (for example the latest release and the latest stable release);
 an edition ready in any of them must be ready now, unless it is named in
---allow-regression. Standard library only.
+--allow-regression. A ready edition whose requiredRenderer rose is only a warning:
+older clients hide it, but newer ones still show it. Standard library only.
 Exit status: 0 pass, 1 unapproved regression, 2 invalid input.
 """
 import argparse
 import json
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -27,6 +29,8 @@ READY_EDITION = """
       OR CAST(b.contentHash AS TEXT)<>d.contentHash))
 """
 TABLES = ("fixed_page_edition", "fixed_page_dependency", "book")
+REQUIRED_RENDERER = "json_extract(e.recipeJson,'$.reviewedArtifact.requiredRenderer')"
+VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 
 
 class GateError(Exception):
@@ -35,6 +39,11 @@ class GateError(Exception):
 
 def ready_editions(path):
     """IDs of the editions the reader would show; none for a database without fixed pages."""
+    return set(ready_requirements(path))
+
+
+def ready_requirements(path):
+    """{edition ID: requiredRenderer or None} for the editions the reader would show."""
     if not Path(path).is_file():
         raise GateError(f"database {path} does not exist")
     try:
@@ -45,10 +54,10 @@ def ready_editions(path):
         present = {row[0] for row in db.execute(
             "SELECT name FROM sqlite_master WHERE type='table' AND name IN (?,?,?)", TABLES)}
         if "fixed_page_edition" not in present:
-            return set()
+            return {}
         if present != set(TABLES):
             raise GateError(f"{path} has fixed-page editions without {sorted(set(TABLES) - present)}")
-        return {row[0] for row in db.execute(f"SELECT e.id FROM fixed_page_edition e WHERE {READY_EDITION}")}
+        return dict(db.execute(f"SELECT e.id,{REQUIRED_RENDERER} FROM fixed_page_edition e WHERE {READY_EDITION}"))
     except sqlite3.Error as error:
         raise GateError(f"cannot read fixed-page editions from {path}: {error}") from error
     finally:
@@ -64,12 +73,29 @@ def parse_allowed(value):
     return set(allowed)
 
 
+def version(value):
+    match = VERSION.fullmatch(value) if isinstance(value, str) else None
+    return tuple(map(int, match.groups())) if match else None
+
+
+def renderer_raised(by_database, current):
+    """Editions still ready whose requirement rose (or became unreadable) since a previous release."""
+    raised = []
+    for path, editions in by_database.items():
+        for edition_id in sorted(editions.keys() & current.keys()):
+            before, now = editions[edition_id], current[edition_id]
+            if version(before) is not None and (version(now) is None or version(now) > version(before)):
+                raised.append({"editionId": edition_id, "previous": before, "current": now, "database": path})
+    return raised
+
+
 def evaluate(previous_dbs, current_db, allowed):
     if isinstance(previous_dbs, (str, Path)):
         previous_dbs = [previous_dbs]
-    by_database = {str(path): ready_editions(path) for path in previous_dbs}
+    by_database = {str(path): ready_requirements(path) for path in previous_dbs}
     previous = set().union(*by_database.values())
-    current = ready_editions(current_db)
+    current_requirements = ready_requirements(current_db)
+    current = set(current_requirements)
     lost = previous - current
     return {
         "previousReadyByDatabase": {path: sorted(ready) for path, ready in by_database.items()},
@@ -79,6 +105,7 @@ def evaluate(previous_dbs, current_db, allowed):
         "allowed": sorted(lost & allowed),
         "unapproved": sorted(lost - allowed),
         "unusedAllowances": sorted(allowed - lost),
+        "rendererRaised": renderer_raised(by_database, current_requirements),
     }
 
 
@@ -103,6 +130,11 @@ def main(argv=None):
           f"{len(result['currentReady'])} ready now, {len(result['regressed'])} no longer ready")
     for edition in result["allowed"]:
         print(f"::warning::fixed-page edition {edition} is no longer ready (allowed by --allow-regression)")
+    for raised in result["rendererRaised"]:
+        now = (f"needs renderer {raised['current']}" if version(raised["current"])
+               else f"has no valid requiredRenderer ({raised['current']!r})")
+        print(f"::warning::fixed-page edition {raised['editionId']} now {now} "
+              f"(was {raised['previous']} in {raised['database']}); older clients will hide it")
     for edition in result["unusedAllowances"]:
         print(f"::notice::--allow-regression names {edition}, which did not regress")
     for edition in result["unapproved"]:
