@@ -7,7 +7,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 
-private const val LATEST_API = "https://api.github.com/repos/kdroidFilter/SeforimMagicIndexer/releases/latest"
+private const val LATEST_API = "https://api.github.com/repos/Otzaria/SeforimMagicIndexer/releases/latest"
 private const val USER_AGENT = "SeforimLibrary-DownloadLexicalDb/1.0"
 
 /**
@@ -49,9 +49,10 @@ private fun downloadLatestLexicalDb(outDb: Path, logger: Logger) {
     // Fetch release info from GitHub API
     val body = OptimizedHttpClient.fetchJson(LATEST_API, USER_AGENT, logger)
 
-    val regex = Regex(""""browser_download_url"\s*:\s*"([^"]+/lexical\.db)"""")
+    // In the Otzaria fork lexical.db is frozen for old app versions; lexical-v2.db is the current dictionary.
+    val regex = Regex(""""browser_download_url"\s*:\s*"([^"]+/lexical-v2\.db)"""")
     val dbUrl = regex.findAll(body).map { it.groupValues[1] }.firstOrNull()
-        ?: throw IllegalStateException("No lexical.db asset found in latest SeforimMagicIndexer release")
+        ?: throw IllegalStateException("No lexical-v2.db asset found in latest SeforimMagicIndexer release")
 
     logger.i { "Downloading lexical.db from $dbUrl" }
 

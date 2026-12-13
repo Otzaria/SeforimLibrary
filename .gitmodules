@@ -3,4 +3,4 @@
 	url = https://github.com/kdroidFilter/HebMorph.git
 [submodule "SeforimMagicIndexer"]
 	path = SeforimMagicIndexer
-	url = https://github.com/kdroidFilter/SeforimMagicIndexer
+	url = https://github.com/Otzaria/SeforimMagicIndexer
