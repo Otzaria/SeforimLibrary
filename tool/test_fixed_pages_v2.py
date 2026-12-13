@@ -2,6 +2,7 @@
 import contextlib
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -360,6 +361,74 @@ class FormatTwoTest(unittest.TestCase):
             element["runs"] = [[text, flags] + ([None] if text.strip(" ") else []) for text, flags, *_ in element["runs"]]
         record["payload"]["srcs"], record["coverage"] = [], []
         self.verify(record)
+
+    # ── anchor words ──────────────────────────────────────────────────────────
+    def test_source_words_follow_the_daf_format_contract(self):
+        cases = [
+            ("tag inside a word", "כ<b>ל</b> מצות", ["כל", "מצות"]),
+            ("block tags separate", "כל<br>מצות<p>שבתורה</p><h2>א</h2>", ["כל", "מצות", "שבתורה", "א"]),
+            ("nbsp entity", "כל&nbsp;מצות", ["כל", "מצות"]),
+            ("other entities", "a&amp;b &lt;c&gt;", ["a&b", "<c>"]),
+            ("U+0085", "כל\u0085מצות", ["כל", "מצות"]),
+            ("U+001C is not a space", "כל\u001cמצות", ["כל\u001cמצות"]),
+            ("maqaf joins", "על־פי התורה", ["על־פי", "התורה"]),
+            ("standalone dash", "כל - מצות", ["כל", "-", "מצות"]),
+        ]
+        for name, content, words in cases:
+            with self.subTest(name):
+                self.assertEqual(fp.source_words(content), words)
+
+    def anchored(self, content, text, first, count):
+        """Line 1 of the Rambam holds `content`; the page anchors one run to it."""
+        self.db.execute("UPDATE line SET content=? WHERE id=1002", (content,))
+        record = self.record()
+        record["payload"]["els"][0]["runs"][4] = [text, [], [1, first, count]]
+        record["coverage"][0] = source(101, RAMBAM, 0, ["כל מצות שבתורה", content])
+        return record
+
+    def test_anchor_must_fit_the_line_words(self):
+        self.verify(self.anchored("כי<i>צד</i>&nbsp;מתודין - על־פי", "על־פי", 3, 1))
+        record = self.anchored("כיצד&nbsp;מתודין - על־פי", "על פי", 3, 2)
+        with self.assertRaisesRegex(ValueError, r"Page הלכות תשובה א, element 0, run 4, line 1 of .*: "
+                                                r"anchor words 3\.\.4 exceed the line's 4 words"):
+            self.verify(record)
+
+    def test_anchor_words_are_counted_in_compressed_lines(self):
+        data = self.db.execute("SELECT dict FROM zstd_dict").fetchone()[0]
+        frame = zstandard.ZstdCompressor(dict_data=zstandard.ZstdCompressionDict(data)).compress("כיצד מתודין".encode())
+        self.db.execute("UPDATE line SET content=? WHERE id=1002", (frame,))
+        self.verify(self.record())
+        record = self.record()
+        record["payload"]["els"][0]["runs"][4][2] = [1, 1, 2]
+        with self.assertRaisesRegex(ValueError, "exceed the line's 2 words"):
+            self.verify(record)
+
+    def test_anchor_to_a_missing_line_fails(self):
+        verified = set()
+        fp.verify_page_v2(self.db, self.record(), {101, 102}, verified, fp.SourceInputs(self.db))
+        self.db.execute("DELETE FROM line WHERE id=1002")
+        with self.assertRaisesRegex(ValueError, "element 0, run 4, line 1 of .*: the anchored source line does not exist"):
+            fp.verify_page_v2(self.db, self.record(), {101, 102}, verified, fp.SourceInputs(self.db))
+
+    def test_out_of_range_anchor_fails_the_import(self):
+        record = self.record()
+        record["payload"]["els"][1]["runs"][0][2] = [2, 1, 2]
+        self.artifact([record])
+        with self.assertRaisesRegex(ValueError, "element 1, run 0, line 0 of .*exceed the line's 2 words"):
+            self.sync()
+        self.assertEqual(self.pages(self.db), 0)
+
+    def test_run_text_check_only_warns(self):
+        record = self.anchored("כִּיצַד מִתְוַדִּין", "כיצד מתודינ", 0, 2)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.verify(record)
+            with mock.patch.object(fp.SourceInputs, "check_run_text", True):
+                self.verify(record)
+                record["payload"]["els"][0]["runs"][4][0] = "כיצד מתודה"
+                self.verify(record)
+        self.assertEqual(output.getvalue().count("::warning::"), 1)
+        self.assertIn("run 4, line 1", output.getvalue())
 
 
 if __name__ == "__main__":

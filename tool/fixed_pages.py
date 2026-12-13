@@ -6,6 +6,7 @@ library inputs; all published rows travel inside seforim.db and its normal delta
 import argparse
 import base64
 import hashlib
+import html
 import json
 from pathlib import Path
 import sqlite3
@@ -45,8 +46,15 @@ RENDERER_BASE = (0, 2, 0)
 # Page payload v2 adds diagrams; an element with a diagram requires it.
 PAYLOAD_VERSIONS = (1, 2)
 DIAGRAM_CLASS = "diagram"
-BLANK_TEXT = re.compile("[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029"
-                        "\u202F\u205F\u3000\uFEFF]*")
+# Dart's isSpaceUnit set; Python's str.split would also split on U+001C-U+001F.
+SPACE_UNITS = "\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"
+BLANK_TEXT = re.compile(f"[{SPACE_UNITS}]*")
+# A run anchor counts words in its source line as DAF-FORMAT.md defines them.
+WORD = re.compile(f"[^{SPACE_UNITS}]+")
+BLOCK_TAG = re.compile(r"<\s*/?\s*(?:br|p|div|li|h[1-6])\b[^>]*>", re.IGNORECASE)
+TAG = re.compile(r"<[^>]*>")
+NIKUD = re.compile("[\u0591-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]")
+FINALS = str.maketrans("ךםןףץ", "כמנפצ")
 SURROGATE = re.compile("[\ud800-\udfff]")
 
 
@@ -67,12 +75,15 @@ def ensure_schema(db):
 
 class SourceInputs:
     """Readers and Zstd contexts for one SQLite snapshot."""
+    # --check-run-text: warn when an anchored run's text differs from the words it names.
+    check_run_text = False
 
     def __init__(self, db):
         self.db = db
         self.tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         self._shapes = {}
         self._decompressors = {}
+        self._words = {}
         self._zstd = None
         if "line_content" in self.tables:
             self.line_text = "lc.content"
@@ -124,6 +135,23 @@ class SourceInputs:
             f"SELECT l.lineIndex,{self.line_text} FROM line l {self.line_join} "
             f"WHERE {where} ORDER BY l.lineIndex,l.id", args)
         return [[index, self.decode(text)] for index, text in rows]
+
+    def words(self, book_id, line):
+        """The words of one source line, or None when the line does not exist."""
+        key = book_id, line
+        if key not in self._words:
+            rows = self.lines(book_id, line, line)
+            self._words[key] = source_words(rows[0][1]) if rows else None
+        return self._words[key]
+
+
+def source_words(content):
+    """Tags vanish, block tags become a space; then entities are decoded and whitespace splits words."""
+    return WORD.findall(html.unescape(TAG.sub("", BLOCK_TAG.sub(" ", content))))
+
+
+def comparable_text(words):
+    return NIKUD.sub("", " ".join(words)).translate(FINALS)
 
 
 # Every selector is scoped to the official book(s) the recipe declares. Lookup
@@ -592,7 +620,8 @@ def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, e
                 raise ValueError("Duplicate or overlapping covered source ranges")
         ranges.append(source)
     used = set()
-    for _, _, run in runs:
+    inputs = inputs or SourceInputs(db)
+    for element_index, run_index, run in runs:
         anchor = run_classification(run, sources)
         if anchor is None or anchor == "unrestricted":
             continue
@@ -602,6 +631,15 @@ def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, e
         if match is None:
             raise ValueError("An anchored run lies outside the page's covered sources")
         used.add(match)
+        where = f"Page {key[0]} {key[1]}, element {element_index}, run {run_index}, line {line} of {title!r}"
+        words = inputs.words(ranges[match]["bookId"], line)
+        if words is None:
+            raise ValueError(f"{where}: the anchored source line does not exist")
+        first, count = run[2][1], run[2][2]
+        if first + count > len(words):
+            raise ValueError(f"{where}: anchor words {first}..{first + count - 1} exceed the line's {len(words)} words")
+        if inputs.check_run_text and comparable_text(WORD.findall(run[0])) != comparable_text(words[first:first + count]):
+            print(f"::warning::{where}: run text differs from its anchored words")
     if len(used) != len(ranges):
         raise ValueError("Extraneous source coverage")
     return canonical(payload)
@@ -1032,7 +1070,10 @@ def main():
     parser.add_argument("--font-dir", type=Path,
                         help="Directory holding the embedFonts files; defaults to fonts/ beside the registry")
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--check-run-text", action="store_true",
+                        help="Warn when an anchored run's text differs from the source words it names")
     args = parser.parse_args()
+    SourceInputs.check_run_text = args.check_run_text
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
         report = sync(db, args.registry, args.registry.parent, args.previous_registry, args.artifact_dir,
