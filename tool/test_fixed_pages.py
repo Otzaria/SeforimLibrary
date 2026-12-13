@@ -63,7 +63,7 @@ class FixedPagesTest(unittest.TestCase):
         """)
         self.spec = {
             "id": "rambam-teshuva", "title": "רמב״ם עם מפרשיו", "books": [101, 102],
-            "recipe": {"generator": "sha-generator", "rules": {"rev": 1}, "renderer": "sha-renderer", "fonts": {"vilna": "sha-font"}, "width": 600},
+            "recipe": {"generator": "sha-generator", "rules": {"rev": 1}, "renderer": "0.9.0+sha-renderer", "fonts": {"vilna": "sha-font"}, "width": 600},
             "artifact": "reviewed.json",
         }
         self.registry = {"editions": [self.spec]}
@@ -140,7 +140,7 @@ class FixedPagesTest(unittest.TestCase):
     def test_recipe_changes_invalidate_without_source_change(self):
         self.artifact()
         self.sync()
-        for key, value in [("renderer", "next-renderer"), ("fonts", {"vilna": "next-font"}), ("rules", {"rev": 2}), ("width", 601)]:
+        for key, value in [("renderer", "0.9.0+next-renderer"), ("fonts", {"vilna": "next-font"}), ("rules", {"rev": 2}), ("width", 601)]:
             with self.subTest(key=key):
                 spec = copy.deepcopy(self.spec)
                 spec["recipe"][key] = value

@@ -60,7 +60,7 @@ class ReleaseCheckout:
                 CREATE TABLE line(id INTEGER PRIMARY KEY,bookId INTEGER,lineIndex INTEGER,content TEXT);
             """)
         self.spec = {"id": "edition", "title": "מהדורה", "books": [102],
-                     "recipe": {"generator": "g1", "rules": {"rev": 1}, "renderer": "r1", "fonts": {"f": "1"}}}
+                     "recipe": {"generator": "g1", "rules": {"rev": 1}, "renderer": "0.9.0", "fonts": {"f": "1"}}}
         self.git("init", "--quiet")
         self.git("config", "user.name", "Fixed page fixture")
         self.git("config", "user.email", "fixture@example.invalid")

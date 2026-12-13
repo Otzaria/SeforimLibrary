@@ -64,7 +64,7 @@ class FormatTwoTest(unittest.TestCase):
         self.db = self.connect(self.base / "seforim.db")
         self.spec = {
             "id": "rambam-teshuva", "title": "רמב״ם עם מפרשיו", "books": [101, 102], "formatVersion": 2,
-            "recipe": {"generator": "g", "rules": {"rev": 1}, "renderer": "r", "fonts": {"f": "1"}, "contract": 3},
+            "recipe": {"generator": "g", "rules": {"rev": 1}, "renderer": "0.9.0", "fonts": {"f": "1"}, "contract": 3},
             "artifact": "reviewed.json",
         }
         self.registry = {"editions": [self.spec]}
@@ -168,7 +168,7 @@ class FormatTwoTest(unittest.TestCase):
 
     def test_format_1_and_2_editions_share_a_database(self):
         legacy = {"id": "legacy", "title": "ישן", "books": [101], "artifact": "legacy.json",
-                  "recipe": {"generator": "g", "rules": {"rev": 1}, "renderer": "r", "fonts": {"f": "1"}}}
+                  "recipe": {"generator": "g", "rules": {"rev": 1}, "renderer": "0.9.0", "fonts": {"f": "1"}}}
         text = "כל מצות שבתורה"
         record = {"payload": {"v": 1, "tract": "ישן", "page": "א", "w": 1, "h": 1, "boldEm": 1, "leadEm": 1,
                               "els": [{"c": ["line"], "runs": [[text, [], [0, 0]]]}]},
@@ -233,6 +233,26 @@ class FormatTwoTest(unittest.TestCase):
         self.artifact([self.record(), empty])
         self.assertFalse(self.sync()[0]["needsBuild"])
         self.assertEqual(self.db.execute("SELECT coverageJson FROM fixed_page_page WHERE page='ב'").fetchone(), ("[]",))
+
+    def test_diagram_and_element_track_pages_record_their_renderer(self):
+        record = self.record()
+        record["payload"]["v"] = 2
+        record["payload"]["els"][1]["track"] = 0
+        record["payload"]["els"].append({
+            "c": ["diagram"], "l": 10, "t": 10, "w": 20, "h": 10, "runs": [["איור", [], None]],
+            "diagram": {"w": 8, "h": 1, "bits": "8A==", "source": "scan:1a"}})
+        self.spec["recipe"]["renderer"] = "0.8.0"
+        self.artifact([record])
+        with self.assertRaisesRegex(ValueError, "need renderer 0.9.0, but its recipe pins 0.8.0"):
+            self.sync()
+        self.assertEqual(self.pages(self.db), 0)
+        self.spec["recipe"]["renderer"] = "0.9.0"
+        self.artifact([record])
+        self.assertFalse(self.sync()[0]["needsBuild"])
+        self.assertEqual(self.db.execute("SELECT json_extract(recipeJson,'$.reviewedArtifact.requiredRenderer') "
+                                         "FROM fixed_page_edition").fetchone(), ("0.9.0",))
+        frame = self.db.execute("SELECT payload FROM fixed_page_page").fetchone()[0]
+        self.assertEqual(json.loads(self.decode(frame))["v"], 2)
 
     # ── dictionary and encoder ────────────────────────────────────────────────
     def test_dictionary_is_required_and_must_be_the_approved_one(self):

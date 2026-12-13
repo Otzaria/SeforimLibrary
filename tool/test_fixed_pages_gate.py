@@ -43,7 +43,7 @@ class FixedPageGateTest(unittest.TestCase):
 
     def spec(self, edition_id, book, text, title):
         return {"id": edition_id, "title": edition_id, "books": [book],
-                "recipe": {"generator": "g", "rules": {"r": 1}, "renderer": "r", "fonts": {"f": "1"}, "contract": 3},
+                "recipe": {"generator": "g", "rules": {"r": 1}, "renderer": "0.9.0", "fonts": {"f": "1"}, "contract": 3},
                 "artifact": f"{edition_id}.json", "_page": (book, text, title)}
 
     def sync(self, path, registry=None):

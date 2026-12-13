@@ -4,6 +4,7 @@ The layout generator is deliberately external. Recipes and reviewed artifacts ar
 library inputs; all published rows travel inside seforim.db and its normal deltas.
 """
 import argparse
+import base64
 import hashlib
 import json
 from pathlib import Path
@@ -37,6 +38,16 @@ INT64 = 1 << 63
 # An embedded font is named by its file name without the extension, as pages name it in `fonts`.
 FONT_FILE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.(?:ttf|otf)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# recipe.renderer pins a tzurat_hadaf release; an optional +revision names an exact build of it.
+RENDERER_PIN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z.-]+)?")
+# The oldest renderer this importer describes: page v1 with `srcs` and run sources.
+RENDERER_BASE = (0, 2, 0)
+# Page payload v2 adds diagrams; an element with a diagram requires it.
+PAYLOAD_VERSIONS = (1, 2)
+DIAGRAM_CLASS = "diagram"
+BLANK_TEXT = re.compile("[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029"
+                        "\u202F\u205F\u3000\uFEFF]*")
+SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def canonical(value):
@@ -247,6 +258,18 @@ def recipe_contract(recipe):
     return contract
 
 
+def renderer_version(value):
+    """The (major, minor, patch) of a recipe.renderer pin."""
+    match = RENDERER_PIN.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("Recipe renderer must be a tzurat_hadaf release: MAJOR.MINOR.PATCH with an optional +revision")
+    return tuple(int(part) for part in match.groups())
+
+
+def version_text(version):
+    return ".".join(map(str, version))
+
+
 def validate_recipe(spec):
     ids = spec["books"]
     if (not isinstance(ids, list) or not ids or any(type(v) is not int or v <= 0 for v in ids)
@@ -255,6 +278,7 @@ def validate_recipe(spec):
     recipe = spec["recipe"]
     if not isinstance(recipe, dict) or not all(recipe.get(k) for k in ("generator", "rules", "renderer", "fonts")):
         raise ValueError("Recipe must pin generator, rules, renderer and fonts")
+    renderer_version(recipe["renderer"])
     recipe_contract(recipe)
     return canonical({"recipe": recipe, "books": ids})
 
@@ -304,7 +328,7 @@ def page_run_hashes(payload, allow_empty=False):
 
 def page_runs(payload, allow_empty=False):
     """Validate a DafPage payload and return (element, run, run) for every run."""
-    if type(payload.get("v")) is not int or payload["v"] != 1:
+    if type(payload.get("v")) is not int or payload["v"] not in PAYLOAD_VERSIONS:
         raise ValueError("Unsupported page format")
     for key in ("tract", "page"):
         if not isinstance(payload.get(key), str) or not payload[key]:
@@ -317,6 +341,10 @@ def page_runs(payload, allow_empty=False):
         value = payload.get(key)
         if not finite_number(value) or value <= 0:
             raise ValueError("Invalid page typography")
+    for key in ("stretch", "rashiEm", "track"):
+        if key in payload and not finite_number(payload[key]):
+            raise ValueError(f"Invalid page typography: {key}")
+    validate_fonts(payload.get("fonts"), "page")
     elements = payload.get("els")
     if not isinstance(elements, list) or not (elements or allow_empty):
         raise ValueError("Empty or malformed page")
@@ -328,7 +356,7 @@ def page_runs(payload, allow_empty=False):
         classes = element.get("c")
         if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes):
             raise ValueError("Invalid element classes")
-        for field in ("r", "l", "t", "w", "h", "fs", "dw", "bw", "df", "ink"):
+        for field in ("r", "l", "t", "w", "h", "fs", "dw", "bw", "df", "ink", "track"):
             value = element.get(field)
             if value is not None and not finite_number(value):
                 raise ValueError(f"Invalid element geometry: {field}")
@@ -341,6 +369,7 @@ def page_runs(payload, allow_empty=False):
             # Dart's native JSON decoder returns a double outside signed int64.
             if value is not None and (type(value) is not int or not -(1 << 63) <= value < (1 << 63)):
                 raise ValueError(f"Invalid element integer metadata: {field}")
+        validate_fonts(element.get("fonts"), f"element {element_index}")
         runs = element.get("runs")
         if not isinstance(runs, list):
             raise ValueError("Invalid element runs")
@@ -351,7 +380,94 @@ def page_runs(payload, allow_empty=False):
             if not isinstance(text, str) or not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
                 raise ValueError("Invalid text run text or flags")
             runs_out.append((element_index, run_index, run))
+        if DIAGRAM_CLASS in classes or "diagram" in element:
+            if payload["v"] != 2:
+                raise ValueError("Diagrams require page payload v2")
+            validate_diagram(element)
+    diagrams = [element["diagram"] for element in elements if "diagram" in element]
+    if (len(diagrams) > 16 or sum(d["w"] * d["h"] for d in diagrams) > 1048576
+            or sum(diagram_spans(d) for d in diagrams) > 32768):
+        raise ValueError("Page diagram budget exceeded")
     return runs_out
+
+
+def validate_fonts(fonts, where):
+    if fonts is not None and (not isinstance(fonts, dict)
+                              or not all(isinstance(v, str) and v for v in fonts.values())):
+        raise ValueError(f"Invalid {where} fonts")
+
+
+def validate_diagram(element):
+    """The renderer's diagram rules (tzurat_hadaf 0.8.0 DafDiagram.parse), so a stored page always draws."""
+    classes, runs = element["c"], element["runs"]
+    if (DIAGRAM_CLASS not in classes or any(c in classes for c in ("line", "head", "header"))
+            or not runs or all(BLANK_TEXT.fullmatch(run[0]) for run in runs)):
+        raise ValueError("A diagram requires its own class and alternative text")
+    placement = [element.get(key) for key in ("l", "t", "w", "h")]
+    if (not all(finite_number(v) and 0 <= v <= 100 for v in placement) or not placement[2] or not placement[3]
+            or placement[0] + placement[2] > 100 or placement[1] + placement[3] > 100):
+        raise ValueError("Invalid diagram placement")
+    diagram = element.get("diagram")
+    if not isinstance(diagram, dict):
+        raise ValueError("Invalid diagram")
+    width, height, encoded, source = (diagram.get(k) for k in ("w", "h", "bits", "source"))
+    if (type(width) is not int or type(height) is not int or not 1 <= width <= 1024 or not 1 <= height <= 1024
+            or width * height > 262144):
+        raise ValueError("Invalid diagram dimensions")
+    length = (width + 7) // 8 * height
+    if (not isinstance(encoded, str) or len(encoded) != (length + 2) // 3 * 4 or not isinstance(source, str)
+            or BLANK_TEXT.fullmatch(source) or SURROGATE.search(source)
+            or len(source.encode("utf-16-le")) > 2 * 2048):
+        raise ValueError("Invalid diagram data or source")
+    try:
+        bits = base64.b64decode(encoded, validate=True)
+    except ValueError as error:
+        raise ValueError("Invalid diagram base64") from error
+    if len(bits) != length or base64.b64encode(bits).decode() != encoded:
+        raise ValueError("Invalid diagram byte length")
+    padding = -width % 8
+    stride = (width + 7) // 8
+    if padding and any(bits[(y + 1) * stride - 1] & ((1 << padding) - 1) for y in range(height)):
+        raise ValueError("Nonzero diagram row padding")
+    if diagram_spans(diagram) > 8192:
+        raise ValueError("Diagram span budget exceeded")
+
+
+def diagram_spans(diagram):
+    """Runs of ink pixels, counted per row, as the renderer budgets them."""
+    stride = (diagram["w"] + 7) // 8
+    bits = base64.b64decode(diagram["bits"])
+    spans = 0
+    for y in range(diagram["h"]):
+        row = int.from_bytes(bits[y * stride:(y + 1) * stride], "big")
+        spans += (row & ~(row >> 1)).bit_count()
+    return spans
+
+
+def required_renderer(payload):
+    """The oldest tzurat_hadaf release that draws a validated page as laid out.
+
+    An older renderer fails a v2 page and silently ignores the other keys; a key at its default counts as absent.
+    """
+    need = [RENDERER_BASE]
+    if payload["v"] == 2:
+        need.append((0, 8, 0))
+    if payload.get("stretch", 1) != 1:
+        need.append((0, 4, 0))
+    if payload.get("fonts"):
+        need.append((0, 5, 0))
+    if payload.get("rashiEm", 1) != 1:
+        need.append((0, 6, 0))
+    if payload.get("track", 0) != 0:
+        need.append((0, 7, 0))
+    for element in payload["els"]:
+        if element.get("fonts"):
+            need.append((0, 7, 0))
+        if element.get("track") is not None:
+            need.append((0, 9, 0))
+        if any("rashi" in run[1] for run in element["runs"]):
+            need.append((0, 3, 0))
+    return max(need)
 
 
 def verify_source(db, source, source_ids, verified_sources, inputs):
@@ -712,9 +828,11 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     orders = {}
     verified_sources = set()
     empty_seen = set()
+    renderer = RENDERER_BASE
     for record in pages:
         verify = verify_page if encoder is None else verify_page_v2
         payload = verify(db, record, current_hashes, verified_sources, inputs, empty_pages)
+        renderer = max(renderer, required_renderer(record["payload"]))
         key = (record["payload"]["tract"], record["payload"]["page"])
         if key in seen:
             raise sqlite3.IntegrityError(f"Duplicate page {key!r} in edition {edition_id!r}")
@@ -746,6 +864,7 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
         ON CONFLICT(editionId,bookId) DO UPDATE SET contentHash=excluded.contentHash
         WHERE contentHash IS NOT excluded.contentHash
     """, ((edition_id, book, str(value)) for book, value in current_hashes.items()))
+    return renderer
 
 
 def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None, encoders=None):
@@ -805,7 +924,7 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
             raise ValueError("Artifact leaves registry directory")
     if path is not None:
         # A changed empty-page declaration requires the pages to be verified again.
-        can_reuse = (ready and isinstance(receipt, dict)
+        can_reuse = (ready and isinstance(receipt, dict) and "requiredRenderer" in receipt
                      and receipt.get("emptyPages", []) == empty_receipt)
         artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None)
         if artifact is not None:
@@ -835,7 +954,13 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
             if "payload" not in encoders:
                 encoders["payload"] = PayloadEncoder(db)
             encoder = encoders["payload"]
-        import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages, encoder)
+        required = import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages, encoder)
+        if required > renderer_version(recipe["recipe"]["renderer"]):
+            raise ValueError(f"Pages of edition {edition_id} need renderer {version_text(required)}, "
+                             f"but its recipe pins {recipe['recipe']['renderer']}")
+        # Clients hide an edition whose pages need a newer renderer than their own.
+        receipt["requiredRenderer"] = version_text(required)
+        store_edition(db, edition_id, title, recipe, state, state, format_version)
         ready = True
     return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
 
