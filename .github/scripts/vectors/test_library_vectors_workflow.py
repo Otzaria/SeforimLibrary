@@ -1235,9 +1235,10 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertEqual(len([c for c in calls if "cli warehouse-add" in c]),1)
         self.assertTrue(json.loads((fw/"release/validation.json").read_text())["passed"])
 
-    def test_cold_run_capacity_failure_stops_before_any_inference_or_publication(self):
-        # Exercise the real preflight calculations with a small, known free-space
-        # allowance. Input/plan admission still probes the real test filesystem.
+    def test_cold_run_capacity_admits_peak_and_stops_shortage_before_inference(self):
+        # Exercise the real preflight with space below the largest stage and
+        # space above it but below the full-run forecast. Other admission checks
+        # still probe the real test filesystem.
         control=self.root/"bin/control-python"
         control.write_text("#!"+sys.executable+"\n"+r'''
 import os,runpy,shutil,sys
@@ -1246,29 +1247,40 @@ args=sys.argv[1:]
 if args and Path(args[0]).name=='capacity.py' and '--stage' in args and args[args.index('--stage')+1]=='preflight':
     with open(os.environ['CALLS'],'a') as log: log.write('capacity preflight\n')
     original=shutil.disk_usage
-    shutil.disk_usage=lambda path: original(path)._replace(free=64*1024*1024)
+    shutil.disk_usage=lambda path: original(path)._replace(free=int(os.environ['PREFLIGHT_FREE_BYTES']))
     sys.argv=args; sys.path.insert(0,str(Path(args[0]).parent))
     runpy.run_path(args[0],run_name='__main__')
 else:
     os.execv(sys.executable,[sys.executable,*args])
 ''')
         control.chmod(0o755)
-        p,calls=self.run_driver(mode="base",TO_EMBED=5,args=("--family",LEGACY),
-                                VECTORS_CONTROL_PYTHON=control)
-        self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
-        fw=self.state/"work"/TAG/LEGACY
-        estimate=json.loads((fw/"estimate.json").read_text())
-        self.assertEqual((estimate["schema_version"],estimate["vectors_to_embed"],estimate["dimension"]),(1,5,2))
-        report=json.loads((fw/"capacity-preflight.json").read_text())
-        self.assertEqual(report["stage"],"preflight")
-        self.assertFalse(report["passed"])
-        self.assertEqual(report["additional_bytes"],report["budgets"]["work_bytes"]+report["budgets"]["state_bytes"])
-        self.assertTrue(report["checks"])
-        self.assertTrue(all(c["free_bytes"]==64*1024*1024 and not c["passed"] for c in report["checks"]))
-        self.assertLess(self.index_of(calls,"cli estimate"),self.index_of(calls,"capacity preflight"))
-        self.assertFalse(any("embed_worker.py" in c or "cli embed-shard" in c or "cli warehouse-add" in c
-                             or "cli assemble" in c or "gh release create" in c for c in calls))
-        self.assertFalse(list((fw/"shards").iterdir()))
+        for free_bytes, passed in ((1024*1024, False), (64*1024*1024, True)):
+            with self.subTest(free_bytes=free_bytes):
+                self.reset_execution(ledger=True)
+                p,calls=self.run_driver(mode="base",TO_EMBED=5,args=("--family",LEGACY),
+                                        VECTORS_CONTROL_PYTHON=control,PREFLIGHT_FREE_BYTES=free_bytes)
+                self.assertEqual(p.returncode==0,passed,p.stdout+p.stderr)
+                fw=self.state/"work"/TAG/LEGACY
+                estimate=json.loads((fw/"estimate.json").read_text())
+                self.assertEqual((estimate["schema_version"],estimate["vectors_to_embed"],estimate["dimension"]),(1,5,2))
+                report=json.loads((fw/"capacity-preflight.json").read_text())
+                self.assertEqual(report["stage"],"preflight")
+                self.assertEqual(report["passed"],passed)
+                self.assertEqual(report["additional_bytes"],sum(report["admission"].values()))
+                self.assertLess(report["additional_bytes"],report["budgets"]["work_bytes"]+report["budgets"]["state_bytes"])
+                self.assertTrue(report["checks"])
+                self.assertTrue(all(c["free_bytes"]==free_bytes and c["passed"]==passed for c in report["checks"]))
+                self.assertLess(self.index_of(calls,"cli estimate"),self.index_of(calls,"capacity preflight"))
+                if passed:
+                    self.assertLess(report["additional_bytes"],free_bytes)
+                    self.assertLess(free_bytes,report["budgets"]["work_bytes"]+report["budgets"]["state_bytes"])
+                    self.assertTrue(any("cli assemble" in c for c in calls))
+                    self.assertTrue(any("gh release create" in c for c in calls))
+                else:
+                    self.assertGreater(report["additional_bytes"],free_bytes)
+                    self.assertFalse(any("embed_worker.py" in c or "cli embed-shard" in c or "cli warehouse-add" in c
+                                         or "cli assemble" in c or "gh release create" in c for c in calls))
+                    self.assertFalse(list((fw/"shards").iterdir()))
 
     def test_unqualified_profile_pilots_after_a_bounded_commit_before_remaining_inference(self):
         p,calls=self.run_driver(TO_EMBED=1100,args=("--family",LEGACY),VECTORS_RETRIEVAL_PILOT="auto")
