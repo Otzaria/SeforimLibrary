@@ -1238,6 +1238,8 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
     def test_cold_run_capacity_failure_stops_before_any_inference_or_publication(self):
         # Exercise the real preflight calculations with a small, known free-space
         # allowance. Input/plan admission still probes the real test filesystem.
+        # Preflight admits the largest single stage, so the allowance must be
+        # smaller than any one stage, not only smaller than the sum of them all.
         control=self.root/"bin/control-python"
         control.write_text("#!"+sys.executable+"\n"+r'''
 import os,runpy,shutil,sys
@@ -1246,7 +1248,7 @@ args=sys.argv[1:]
 if args and Path(args[0]).name=='capacity.py' and '--stage' in args and args[args.index('--stage')+1]=='preflight':
     with open(os.environ['CALLS'],'a') as log: log.write('capacity preflight\n')
     original=shutil.disk_usage
-    shutil.disk_usage=lambda path: original(path)._replace(free=64*1024*1024)
+    shutil.disk_usage=lambda path: original(path)._replace(free=1024*1024)
     sys.argv=args; sys.path.insert(0,str(Path(args[0]).parent))
     runpy.run_path(args[0],run_name='__main__')
 else:
@@ -1262,9 +1264,9 @@ else:
         report=json.loads((fw/"capacity-preflight.json").read_text())
         self.assertEqual(report["stage"],"preflight")
         self.assertFalse(report["passed"])
-        self.assertEqual(report["additional_bytes"],report["budgets"]["work_bytes"]+report["budgets"]["state_bytes"])
+        self.assertEqual(report["additional_bytes"],report["admission"]["work_bytes"]+report["admission"]["state_bytes"])
         self.assertTrue(report["checks"])
-        self.assertTrue(all(c["free_bytes"]==64*1024*1024 and not c["passed"] for c in report["checks"]))
+        self.assertTrue(all(c["free_bytes"]==1024*1024 and not c["passed"] for c in report["checks"]))
         self.assertLess(self.index_of(calls,"cli estimate"),self.index_of(calls,"capacity preflight"))
         self.assertFalse(any("embed_worker.py" in c or "cli embed-shard" in c or "cli warehouse-add" in c
                              or "cli assemble" in c or "gh release create" in c for c in calls))
