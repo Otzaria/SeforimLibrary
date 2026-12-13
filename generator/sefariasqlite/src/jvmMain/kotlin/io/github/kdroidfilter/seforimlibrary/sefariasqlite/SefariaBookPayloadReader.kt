@@ -229,6 +229,8 @@ internal class SefariaBookPayloadReader(
     internal class BookHeader(
         val textPath: Path,
         val preferredPath: Path?,
+        /** All declared files, in order; [preferredPath] is the first. */
+        val preferredPaths: List<Path>,
         val textJson: JsonObject,
         val textElement: JsonElement,
         val schemaPath: Path,
@@ -264,13 +266,20 @@ internal class SefariaBookPayloadReader(
         schemaLookup: Map<String, Path>
     ): BookHeader? {
         val mergedJson = json.parseToJsonElement(textPath.readText()).jsonObject
-        val preferredPath = preferredVersions.resolve(
+        val preferredPaths = preferredVersions.resolve(
             mergedPath = textPath,
             enTitle = mergedJson["title"]?.stringOrNull(),
             heTitle = mergedJson["heTitle"]?.stringOrNull(),
         )
-        val textJson = preferredPath
-            ?.let { json.parseToJsonElement(it.readText()).jsonObject }
+        val preferredPath = preferredPaths.firstOrNull()
+        // The first declared file is the book's text (and its metadata); every
+        // later file fills only the addresses the earlier ones leave empty.
+        val textJson = preferredPaths
+            .map { json.parseToJsonElement(it.readText()).jsonObject }
+            .reduceOrNull { primary, fill ->
+                val text = mergeVersionTexts(primary["text"], fill["text"])
+                if (text == null) primary else JsonObject(primary + ("text" to text))
+            }
             ?: mergedJson
         val fileTitle = textJson["title"]?.stringOrNull()
         val fileHeTitle = textJson["heTitle"]?.stringOrNull()
@@ -370,6 +379,7 @@ internal class SefariaBookPayloadReader(
         return BookHeader(
             textPath = textPath,
             preferredPath = preferredPath,
+            preferredPaths = preferredPaths,
             textJson = textJson,
             textElement = textElement,
             schemaPath = schemaPath,
@@ -465,7 +475,7 @@ internal class SefariaBookPayloadReader(
             versionsMeta = header.versionsMeta,
             sourceDirPath = textPath.parent?.toString(),
             schemaFilePath = header.schemaPath.toString(),
-            preferredVersionFileName = header.preferredPath?.fileName?.name,
+            preferredVersionFileNames = header.preferredPaths.map { it.fileName.name },
             categoriesEn = header.categoriesEn,
             boldDashDibburim = SefariaTalmudDibburBold.appliesTo(header.categoriesEn, header.dependence, lines),
             isReferenceWork = header.isReferenceWork,
