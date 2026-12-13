@@ -5,6 +5,7 @@ import io.github.kdroidfilter.seforimlibrary.sefariasqlite.BookPayload
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.RefEntry
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaAuthorCanonicalNames
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaAuthorTitles
+import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaBaseTextCorrections
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaBookPayloadReader
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.filterBlacklistedPayloads
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.findDatabaseExportRoot
@@ -102,6 +103,8 @@ internal class SefariaCorpusIndex private constructor(
                 corpusJson,
                 logger,
                 SefariaAuthorTitles.load(dbRoot, corpusJson, logger),
+                // The corrected base decides which tractate name the text drops, as in the importer.
+                baseTextCorrections = SefariaBaseTextCorrections.load(SefariaCorpusIndex::class.java.classLoader),
             )
             val authorNames by lazy { SefariaAuthorCanonicalNames.load(logger) }
             val schemaLookup = reader.buildSchemaLookup(schemaDir)

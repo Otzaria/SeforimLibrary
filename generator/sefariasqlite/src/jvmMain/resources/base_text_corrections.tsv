@@ -1,0 +1,38 @@
+# Reviewed corrections to Sefaria's `base_text_titles` (see SefariaBaseTextCorrections.kt).
+# Columns (tab-separated): book title, add|remove, base title. Both titles are Sefaria English index titles.
+# The corrected list is the book's declaration for the whole import: book_base_text, baseProvenance,
+# link orientation and the QA expectation (scripts/qa/common.py) all read it.
+# A new entry needs evidence that Sefaria's own text and links contradict the declaration.
+# Verified against seforim.db v43 and live Sefaria on 2026-12-13.
+
+# The index declares Chullin. Every commentary link of the book is to Keritot (9 of its 19 lines,
+# e.g. Keritot 5b:6 -> Chidushei Agadot on Keritot 5b:1); none is to Chullin.
+# https://www.sefaria.org/Chidushei_Agadot_on_Keritot.5b.1
+Chidushei Agadot on Keritot	remove	Chullin
+Chidushei Agadot on Keritot	add	Keritot
+
+# The index declares only Genesis, but the book has "ספר שמות" and "ספר ויקרא" parts:
+# 1,061 of its lines are commentary-linked to Exodus and 881 to Leviticus (912 to Genesis).
+# https://www.sefaria.org/Pardes_Yosef%2C_Exodus.1.1
+Pardes Yosef	add	Exodus
+Pardes Yosef	add	Leviticus
+
+# HaTorah VeHaMitzvah on Leviticus explains the Sifra alongside the verses:
+# 1,897 of its 3,852 lines are commentary-linked to Sifra (1,840 to Leviticus); Sefaria types both
+# links of Vayikra 1:1 (to Sifra and to Leviticus 1:1) as commentary.
+# https://www.sefaria.org/Malbim_on_Leviticus%2C_Vayikra.1.1
+Malbim on Leviticus	add	Sifra
+
+# The Taz on Choshen Mishpat comments on the Tur itself ("בטור אין פי' ..." on 1:1):
+# 316 lines are commentary-linked to the Tur, 266 of them to no Shulchan Arukh seif.
+# https://www.sefaria.org/Turei_Zahav_on_Shulchan_Arukh%2C_Choshen_Mishpat.1.1
+Turei Zahav on Shulchan Arukh, Choshen Mishpat	add	Tur
+
+# The index lists Ibn Ezra on the other four books, but not on Exodus. Ibn Ezra's long and short
+# commentaries on Exodus carry this book's inline tags (6,511 and 2,890) and commentary links.
+# https://www.sefaria.org/Ibn_Ezra_HaKatzar_on_Exodus.1.7.1
+Mechokekei Yehudah; Yahel Ohr	add	Ibn Ezra on Exodus
+Mechokekei Yehudah; Yahel Ohr	add	Ibn Ezra HaKatzar on Exodus
+# Same omission; 871 and 246 inline tags.
+Mechokekei Yehudah; Karnei Ohr	add	Ibn Ezra on Exodus
+Mechokekei Yehudah; Karnei Ohr	add	Ibn Ezra HaKatzar on Exodus
