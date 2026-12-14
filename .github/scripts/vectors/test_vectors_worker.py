@@ -604,6 +604,21 @@ class Reimplementation(unittest.TestCase):
         self.assertTrue(np.allclose(np.linalg.norm(batched, axis=1), 1, atol=1e-5))
         self.assertEqual(batched.shape, (5, 16))
 
+    def test_daas_keeps_the_fp32_projection_and_uses_tokens_beyond_256(self):
+        import torch_bert as tb
+        from torch_daas import DaasTorch
+        weights = self.weights(hidden=24, out=256)
+        weights["pos"] = np.tile(weights["pos"], (8, 1))
+        del weights["proj_ln"]
+        net = DaasTorch(weights, mode="fp32", device="cpu", heads=12)
+        net.release_unused_weights()
+        rows = [[1, 2], [1] * 256 + [2] * 256, [1] * 512]
+        got = tb.embed_id_lists(net, rows, 8192, 64)
+        self.assertEqual(got.shape, (3, 256))
+        self.assertFalse(np.allclose(got[1], got[2]))
+        self.assertTrue(np.allclose(np.linalg.norm(got, axis=1), 1, atol=1e-5))
+        self.assertTrue(np.allclose(got[0], tb.embed_id_lists(net, rows[:1])[0], atol=1e-5))
+
     def test_batches_are_sorted_by_length_and_fit_the_token_budget(self):
         import torch_bert as tb
         lengths = [5, 300, 17, 64, 1, 256, 33]

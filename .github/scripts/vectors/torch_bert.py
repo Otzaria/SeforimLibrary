@@ -32,7 +32,7 @@ ROLES = {
 }
 
 
-def load_weights(path: str) -> dict:
+def load_weights(path: str, *, daas=False) -> dict:
     """The fp32 graph's initializers, arranged per layer (the MatMul weights found by the
     output names of the nodes that consume them)."""
     import onnx
@@ -47,13 +47,16 @@ def load_weights(path: str) -> dict:
             raise ValueError(f"{out_name} is produced by {n.op_type}, not MatMul: not the fp32 graph")
         return inits[n.input[1]]
 
-    # The reviewed exports differ only in the outer module's namespace.
-    prefixes = [p for p in ("encoder.", "") if p + "backbone.embeddings.word_embeddings.weight" in inits]
-    if len(prefixes) != 1:
-        raise ValueError("expected exactly one supported fp32 BERT namespace")
-    outer = prefixes[0]
-    node_prefix = "/" + outer.replace(".", "/")
-    p = outer + "backbone."
+    # Daas exports the BERT backbone directly and has no Meivin projection.
+    if daas:
+        p, node_prefix = "encoder.", "/"
+    else:
+        prefixes = [p for p in ("encoder.", "") if p + "backbone.embeddings.word_embeddings.weight" in inits]
+        if len(prefixes) != 1:
+            raise ValueError("expected exactly one supported fp32 BERT namespace")
+        outer = prefixes[0]
+        node_prefix = "/" + outer.replace(".", "/")
+        p = outer + "backbone."
     W = {
         "word": inits[p + "embeddings.word_embeddings.weight"],
         "pos": inits[p + "embeddings.position_embeddings.weight"],
@@ -61,9 +64,10 @@ def load_weights(path: str) -> dict:
         "emb_ln": (inits[p + "embeddings.LayerNorm.weight"], inits[p + "embeddings.LayerNorm.bias"]),
         "layers": [],
     }
+    layers = "/encoder/" if daas else node_prefix + "backbone/encoder/"
     i = 0
-    while f"{node_prefix}backbone/encoder/layer.{i}/attention/self/query/MatMul_output_0" in by_out:
-        lp, ip = f"{node_prefix}backbone/encoder/layer.{i}/", p + f"encoder.layer.{i}."
+    while f"{layers}layer.{i}/attention/self/query/MatMul_output_0" in by_out:
+        lp, ip = f"{layers}layer.{i}/", p + f"encoder.layer.{i}."
         layer = {r: {"w": matmul(lp + role + "/MatMul_output_0"),
                      "b": inits[ip + role.replace("/", ".") + ".bias"]} for r, role in ROLES.items()}
         layer["ln1"] = (inits[ip + "attention.output.LayerNorm.weight"], inits[ip + "attention.output.LayerNorm.bias"])
@@ -76,11 +80,17 @@ def load_weights(path: str) -> dict:
                        if (match := re.fullmatch(re.escape(p) + r"encoder\.layer\.(\d+)\.attention\.self\.query\.bias", name))}
     if declared_layers != set(range(i)):
         raise ValueError("the fp32 BERT graph has an incomplete or non-contiguous attention stack")
-    W["proj"] = matmul(node_prefix + "projection/MatMul_output_0")
-    W["proj_ln"] = (inits[outer + "projection_norm.weight"], inits[outer + "projection_norm.bias"])
+    if daas:
+        W["proj"] = inits["otzaria_compact_projection_v1_weights"]
+        if (i != 12 or W["word"].shape != (128000, 768) or W["pos"].shape[0] < 512
+                or W["proj"].shape != (768, 256) or not np.isfinite(W["proj"]).all()):
+            raise ValueError("unexpected Daas encoder or P256 projection")
+    else:
+        W["proj"] = matmul(node_prefix + "projection/MatMul_output_0")
+        W["proj_ln"] = (inits[outer + "projection_norm.weight"], inits[outer + "projection_norm.bias"])
     for n in m.graph.node:
         if n.op_type == "LayerNormalization":
-            expected = 1e-5 if n.output[0] == node_prefix + "projection_norm/LayerNormalization_output_0" else 1e-12
+            expected = 1e-5 if not daas and n.output[0] == node_prefix + "projection_norm/LayerNormalization_output_0" else 1e-12
             eps = next((a.f for a in n.attribute if a.name == "epsilon"), 1e-5)
             if not np.isclose(eps, expected, rtol=1e-6, atol=0):
                 raise ValueError(f"{n.output[0]} has unsupported LayerNorm epsilon {eps}")
@@ -115,6 +125,9 @@ class MeivinTorch:
             L["ln1"] = tuple(t(x) for x in layer["ln1"])
             L["ln2"] = tuple(t(x) for x in layer["ln2"])
             self.layers.append(L)
+        self._init_projection(W, t)
+
+    def _init_projection(self, W, t):
         self.proj = {"w": t(W["proj"])}
         self.proj["wh"] = self.proj["w"].half()
         self.proj_ln = tuple(t(x) for x in W["proj_ln"])
@@ -133,7 +146,7 @@ class MeivinTorch:
                 value = layer[role].pop(key, None)
                 if value is not None:
                     released += value.numel() * value.element_size()
-        value = self.proj.pop(key, None)
+        value = self.proj.pop(key, None) if self.proj is not None else None
         if value is not None:
             released += value.numel() * value.element_size()
         self._fixed_mode = self.mode
@@ -184,6 +197,9 @@ class MeivinTorch:
             x2 = torch.nn.functional.layer_norm(o, (D,), *Lp["ln2"], eps=1e-12)
         m = maskb.to(torch.float32)[:, :, None]
         pooled = (x2.view(B, L, D) * m).sum(1) / torch.clamp(m.sum(1), min=1.0)
+        return self._project(pooled)
+
+    def _project(self, pooled):
         pr = self._mm(pooled, self.proj)
         pr = torch.nn.functional.layer_norm(pr, (self.dim,), *self.proj_ln, eps=1e-5)
         n = torch.linalg.vector_norm(pr, dim=1, keepdim=True)
