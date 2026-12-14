@@ -13,6 +13,8 @@ The upstream pins remain in [pins.env](../pins.env). [manifest.json](manifest.js
 
 The pinned sidecar already includes upstream [PR #36, `scan_many`](https://github.com/Otzaria/otzaria-semantic-search/pull/36), merged as [`fff4b0ae7cf3e044a5d26312e89f36e09ed93cc0`](https://github.com/Otzaria/otzaria-semantic-search/commit/fff4b0ae7cf3e044a5d26312e89f36e09ed93cc0). The patch retains the coordinated planner/validator optimizations without duplicating that implementation. Preserve upstream license/copyright notices when updating or upstreaming the patches. The plugin reads index schemas 10–12, and both dependencies include the frozen Daas normalization contract.
 
+Daas P256 uses the v41 `rot-head-source-norm-v1` encoder with its pinned full-width 256 i8 rotation. Assembly preserves the rotated norm via the existing scale. The identity preflight, pilot, release manifest, and G1/G5/G8 verification use the same policy. Other families retain their historical encoding.
+
 Additional sidecar changes are:
 
 - `src/distribution/gates.rs`: exact reference `top_k_many`, bounded query tiles, retained worker scope, competitive heap cutoff and ordered parallel G5 checks.

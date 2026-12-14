@@ -64,7 +64,7 @@ index 9f9e533..8bfb39b 100644
      /// is not short, and only past the threshold; the same plan decides the same way twice.
      #[test]
 diff --git a/src/distribution/assemble.rs b/src/distribution/assemble.rs
-index 46d034d..c6d3f73 100644
+index 46d034d..33153c5 100644
 --- a/src/distribution/assemble.rs
 +++ b/src/distribution/assemble.rs
 @@ -36,8 +36,10 @@ use crate::distribution::plan::{EmbedManifest, Plan, PlanRecords, EMBED_MANIFEST
@@ -80,7 +80,14 @@ index 46d034d..c6d3f73 100644
  use crate::semantic::oxv::reader::Segment;
  use crate::semantic::oxv::writer::{SegmentBuilder, SegmentSpec, VectorSink, WrittenSegment};
  use crate::semantic::segment_set::{ReleaseFile, ReleaseManifest};
-@@ -107,10 +109,28 @@ pub struct AssembleReport {
+@@ -103,14 +105,38 @@ pub struct AssembleReport {
+     pub alias_min_cosine: Option<f64>,
+ }
+
++const DAAS_P256: &str = "otzaria/Daas-P256-v1";
++const SOURCE_NORM: &str = "rot-head-source-norm-v1";
++
+ /// The identity a release built from a plan declares: the plan's, with the codec's name as
  /// its `store.vector_precision` and the format it is written in as its
  /// `store.store_format_version`.
  pub fn release_identity(plan_identity: &IndexVersion, codec: &Codec) -> IndexVersion {
@@ -108,11 +115,45 @@ index 46d034d..c6d3f73 100644
 -    identity
 +    identity.store.vector_precision = codec_name.to_string();
 +    identity.store.store_format_version = format;
++    if identity.model.family_id == DAAS_P256 && codec_name == ROT_I8I4_NAME {
++        identity.store.vector_normalization = Some(SOURCE_NORM.into());
++    }
 +    Ok(identity)
  }
  
  /// Refuse a release in a format that stores `key_len` bytes of a key when two distinct keys
-@@ -624,9 +644,10 @@ fn write_vectors(
+@@ -385,7 +411,7 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
+         );
+     }
+
+-    let codec = match (kept_epoch, &request.epoch) {
++    let mut codec = match (kept_epoch, &request.epoch) {
+         (Some(codec), _) => codec,
+         (None, EpochChoice::New(CodecSpec::I8SymDim { clip_q })) => {
+             calibrate_i8_sym_dim(warehouse, &slot_records, *clip_q)?
+@@ -404,6 +430,9 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
+     };
+     let identity = release_identity(&plan.manifest.identity, &codec);
+     identity.validate_complete()?;
++    if identity.store.vector_normalization.as_deref() == Some(SOURCE_NORM) {
++        codec.preserve_rotated_norm().map_err(malformed)?;
++    }
+     builder
+         .set_codec(codec.clone(), identity.identity_digest())
+         .map_err(io_error("the codec".to_string()))?;
+@@ -431,6 +460,11 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
+         "keyVersion": identity.text.key_version,
+     }));
+     manifest.built_by = request.built_by.clone();
++    manifest.vector_encoding = identity
++        .store
++        .vector_normalization
++        .as_ref()
++        .map(|algorithm| serde_json::json!({ "algorithm": algorithm }));
+     IndexPackage::write(out, &manifest.package())?;
+     Segment::open(&path)?;
+     let json = manifest.to_json();
+@@ -624,9 +658,10 @@ fn write_vectors(
          for (record, at) in &order {
              warehouse.vector(*record, &mut window[at * dim..][..dim]);
          }
@@ -127,13 +168,76 @@ index 46d034d..c6d3f73 100644
      sink.finish()
  }
 diff --git a/src/distribution/assemble_tests.rs b/src/distribution/assemble_tests.rs
-index 4e5740f..7b97b45 100644
+index 4e5740f..28f2896 100644
 --- a/src/distribution/assemble_tests.rs
 +++ b/src/distribution/assemble_tests.rs
-@@ -175,6 +175,24 @@ impl Machine {
+@@ -175,6 +175,87 @@ impl Machine {
  
  const NEW: EpochChoice = EpochChoice::New(CodecSpec::I8SymVec);
  
++#[test]
++fn daas_full_width_replays_source_norm_in_parallel_and_g8() {
++    let mut machine = Machine::new("daas-source-norm");
++    machine.model.family_id = "otzaria/Daas-P256-v1".into();
++    machine.warehouse = machine.dir.join("daas-warehouse");
++    Warehouse::create(
++        &machine.warehouse,
++        WarehouseIdentity::of(&machine.model, &machine.package),
++    )
++    .unwrap();
++    let dim = machine.model.embedding_dim as usize;
++    let mut rotation = vec![0.0; dim * dim];
++    for i in 0..dim {
++        rotation[i * dim + i] = 1.0;
++    }
++    let codec = Codec::rot_i8i4(dim, dim, 0, vec![1.0; dim], vec![], vec![], rotation).unwrap();
++    let indexes: Vec<_> = (0..1203).collect();
++    let plan = machine.plan("plan", 1, &[(A, &indexes)], None);
++    let built = machine.assemble(
++        &plan,
++        PackageKind::Base,
++        None,
++        EpochChoice::Given(codec.clone()),
++        "base",
++    );
++    assert_eq!(
++        built
++            .manifest
++            .identity
++            .store
++            .vector_normalization
++            .as_deref(),
++        Some("rot-head-source-norm-v1")
++    );
++    assert_eq!(
++        built.manifest.vector_encoding,
++        Some(serde_json::json!({"algorithm":"rot-head-source-norm-v1"}))
++    );
++    let segment = Segment::open(&built.out_dir.join(SEGMENT_FILE)).unwrap();
++    let warehouse = Warehouse::open_snapshot(&machine.warehouse).unwrap();
++    let mut original = vec![0.0; dim];
++    let mut decoded = vec![0.0; dim];
++    let energy = |v: &[f32]| v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>();
++    for slot in 0..segment.slot_count() {
++        let key = segment.key(slot);
++        warehouse.vector(
++            warehouse
++                .find_key_prefix(&key.0[..segment.key_len()])
++                .unwrap(),
++            &mut original,
++        );
++        codec.decode(
++            segment.vector(slot),
++            segment.vector_scale(slot),
++            &mut decoded,
++        );
++        assert!((energy(&original) - energy(&decoded)).abs() < 1e-6);
++    }
++    drop(warehouse);
++    let report = machine.verify(&plan, "base", None);
++    assert!(report.passed(), "{report:?}");
++}
++
 +#[test]
 +fn parallel_content_check_preserves_every_counter_and_sample_bit() {
 +    let machine = Machine::new("parallel-content");
@@ -143,11 +247,11 @@ index 4e5740f..7b97b45 100644
 +    let segment = Segment::open(&built.out_dir.join(SEGMENT_FILE)).unwrap();
 +    let warehouse = Warehouse::open_snapshot(&machine.warehouse).unwrap();
 +    assert!(segment.slot_count() > 1024);
-+    let serial = content_pass(&segment, &warehouse, 37, None, 1);
++    let serial = content_pass(&segment, segment.codec(), &warehouse, 37, None, 1);
 +    for threads in [0, 2, 8, usize::MAX] {
 +        assert_eq!(
 +            serial,
-+            content_pass(&segment, &warehouse, 37, None, threads)
++            content_pass(&segment, segment.codec(), &warehouse, 37, None, threads)
 +        );
 +    }
 +}
@@ -155,7 +259,7 @@ index 4e5740f..7b97b45 100644
  fn v1() -> Vec<(&'static str, &'static [usize])> {
      // Text 2 twice in one book; text 1 in two books.
      vec![(A, &[1, 2, 3, 2, 4]), (B, &[5, 1, 6, 7]), (C, &[8, 11])]
-@@ -1022,6 +1040,227 @@ fn the_exact_reference_finds_a_vector_itself() {
+@@ -1022,6 +1103,227 @@ fn the_exact_reference_finds_a_vector_itself() {
      assert_eq!(recall(&keys[..1], &keys), 1.0 / 3.0);
  }
  
@@ -383,7 +487,7 @@ index 4e5740f..7b97b45 100644
  /// A vector bit flipped after a base was assembled: assembly, the gates and G6's exact
  /// reference refuse the warehouse, naming the batch.
  #[test]
-@@ -1819,6 +2058,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
+@@ -1819,6 +2121,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
      assert_eq!((base.alias_records, base.alias_keys), (2, 2));
      assert!(base.alias_min_cosine.unwrap() > 0.99);
      assert_eq!(base.ledger.alias_threshold, Some(0.99));
@@ -560,7 +664,7 @@ index 0000000..814dfbf
 +    requested.min(available).max(1)
 +}
 diff --git a/src/distribution/gates.rs b/src/distribution/gates.rs
-index 1d435e3..f2c1a81 100644
+index 1d435e3..3bfa6ed 100644
 --- a/src/distribution/gates.rs
 +++ b/src/distribution/gates.rs
 @@ -31,6 +31,7 @@ use crate::semantic::segment_set::{
@@ -571,7 +675,31 @@ index 1d435e3..f2c1a81 100644
  use std::cmp::Reverse;
  use std::collections::BinaryHeap;
  use std::path::{Path, PathBuf};
-@@ -147,6 +148,7 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -142,11 +143,31 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+     let alias_threshold = Ledger::open(dir, Some(manifest.to_library_version))
+         .ok()
+         .and_then(|ledger| ledger.manifest.alias_threshold);
++    let expected =
++        super::assemble::release_identity(&request.plan.manifest.identity, segment.codec());
++    let encoding = expected
++        .store
++        .vector_normalization
++        .as_ref()
++        .map(|algorithm| serde_json::json!({ "algorithm": algorithm }));
++    if manifest.vector_encoding != encoding
++        || manifest.identity.store.vector_normalization != expected.store.vector_normalization
++    {
++        return Err(malformed(
++            "release vector normalization differs from the plan",
++        ));
++    }
++    let mut encoder = segment.codec().clone();
++    if encoding.is_some() {
++        encoder.preserve_rotated_norm().map_err(malformed)?;
++    }
+     let content = content_pass(
+         &segment,
++        &encoder,
          request.warehouse,
          request.samples,
          alias_threshold,
@@ -579,7 +707,7 @@ index 1d435e3..f2c1a81 100644
      );
      let gates = vec![
          g1(&manifest, &segment, &content),
-@@ -164,7 +166,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -164,7 +185,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
  
  /// What one pass over every slot found: each slot's codes against its warehouse vector's
  /// encoding, the clipped components, and the cosines of the sample.
@@ -589,19 +717,20 @@ index 1d435e3..f2c1a81 100644
      slots: u64,
      tombstones: u64,
      foreign: u64,
-@@ -180,23 +183,21 @@ struct Content {
+@@ -180,23 +202,21 @@ struct Content {
      alias_min: Option<f64>,
  }
  
 -fn content_pass(
 +pub(super) fn content_pass(
      segment: &Segment,
++    codec: &Codec,
      warehouse: &Warehouse,
      samples: usize,
      alias_threshold: Option<f32>,
 +    threads: usize,
  ) -> Content {
-     let codec = segment.codec();
+-    let codec = segment.codec();
      let dim = codec.dim();
      let slots = segment.slot_count();
      let step = (slots as usize).div_ceil(samples.max(1)).max(1);
@@ -619,7 +748,7 @@ index 1d435e3..f2c1a81 100644
          without_vector: 0,
          mismatched: 0,
          bad_scales: 0,
-@@ -206,29 +207,71 @@ fn content_pass(
+@@ -206,29 +226,71 @@ fn content_pass(
          alias_faults: 0,
          alias_min: None,
      };
@@ -711,7 +840,16 @@ index 1d435e3..f2c1a81 100644
      let width = segment.key_len();
      for row in segment.occurrences().filter(|row| row.is_alias()) {
          content.aliases += 1;
-@@ -792,45 +835,112 @@ impl<'a> ExactReference<'a> {
+@@ -315,6 +377,8 @@ fn g1(manifest: &ReleaseManifest, segment: &Segment, content: &Content) -> Gate
+     let components = content.slots * codec.clippable_components() as u64;
+     let clip = if !codec.can_clip() {
+         "no clipping in this codec".to_string()
++    } else if content.slots > 0 && components == 0 {
++        "no tail components to clip".to_string()
+     } else if components == 0 {
+         "no component to clip: the segment ships no vector".to_string()
+     } else {
+@@ -792,45 +856,112 @@ impl<'a> ExactReference<'a> {
          self.entries.is_empty()
      }
  
@@ -1144,6 +1282,66 @@ index e1df908..5181c63 100644
          .unwrap_or_else(|error| exit_with("Could not open the warehouse", error));
      print_verified(&warehouse);
      let previous = parse_arg(args, "--previous").map(|dir| {
+diff --git a/src/semantic/oxv/codec.rs b/src/semantic/oxv/codec.rs
+index 1910653..ae3a282 100644
+--- a/src/semantic/oxv/codec.rs
++++ b/src/semantic/oxv/codec.rs
+@@ -146,6 +146,8 @@ enum CodecKind {
+ /// The parameters of `rot192-i8i4`.
+ #[derive(Debug, Clone, PartialEq)]
+ pub(crate) struct Rotated {
++    // Build-only. The decoder and the serialized rotation parameters stay unchanged.
++    preserve_norm: bool,
+     pub head: usize,
+     pub tail: usize,
+     /// Each head component's spread: it is quantized as `y / scale`, so every head
+@@ -331,6 +333,7 @@ impl Codec {
+         Ok(Self::with_params(
+             dim,
+             CodecKind::RotI8I4(Box::new(Rotated {
++                preserve_norm: false,
+                 head,
+                 tail,
+                 scale: scale.into_boxed_slice(),
+@@ -554,6 +557,17 @@ impl Codec {
+         }
+     }
+
++    /// Enable the v41 source-norm encoder only on an all-i8, full-width rotation.
++    pub(crate) fn preserve_rotated_norm(&mut self) -> Result<(), String> {
++        match &mut self.kind {
++            CodecKind::RotI8I4(r) if r.tail == 0 && r.head == self.dim => {
++                r.preserve_norm = true;
++                Ok(())
++            }
++            _ => Err("Daas P256 requires a full-width rotation without a 4-bit tail".into()),
++        }
++    }
++
+     /// The codec's name, which is what a store identity declares as `vector_precision`.
+     pub fn name(&self) -> &'static str {
+         codec_name(self.id()).expect("an implemented codec has a name")
+@@ -648,6 +662,20 @@ impl Codec {
+                         0
+                     };
+                 }
++                // rot-head-source-norm-v1, specialized to a zero-length tail.
++                // Match v41 rounding: energy of the f32 rotation and decoded f32
++                // components in f64, with a single f32 multiplier on the scale.
++                let scale = if rotated.preserve_norm && scale > 0.0 {
++                    let source: f64 = y.iter().map(|v| f64::from(*v as f32).powi(2)).sum();
++                    let decoded: f64 = head
++                        .iter()
++                        .zip(rotated.scale.iter())
++                        .map(|(q, s)| f64::from(f32::from(*q as i8) * scale * s).powi(2))
++                        .sum();
++                    scale * ((source / decoded).sqrt() as f32)
++                } else {
++                    scale
++                };
+                 let mut clipped = 0;
+                 for (j, byte) in packed.iter_mut().enumerate() {
+                     let mut nibbles = [0u8; 2];
 diff --git a/src/semantic/oxv/tests.rs b/src/semantic/oxv/tests.rs
 index c2f91de..a958d57 100644
 --- a/src/semantic/oxv/tests.rs

@@ -71,8 +71,8 @@ def parse_args(argv=None):
     ap.add_argument("--cpu-ipc-batch", type=int, default=8,
                     help="independent one-text graph calls transported together; NOT inference batching")
     ap.add_argument("--exact-cpu", action="store_true",
-                    help="Meivin: run the exact ONNX CPU graph instead of the Torch backend")
-    ap.add_argument("--model-kind", default="meivin", choices=("meivin", "pardesqa491"))
+                    help="Run the exact ONNX CPU graph instead of the Torch backend")
+    ap.add_argument("--model-kind", default="meivin", choices=("meivin", "pardesqa491", "daasp256"))
     ap.add_argument("--audit-tokens", action="store_true")
     ap.add_argument("--sequential-plan-read", action="store_true",
                     help="diagnostic fallback; production defaults to the SHA-verified sparse reader")
@@ -102,8 +102,8 @@ def parse_args(argv=None):
         ap.error("--try-sdpa requires --autotune qualification")
     if a.exact_cpu and a.device != "cpu":
         ap.error("--exact-cpu requires --device cpu")
-    if a.autotune and (a.model_kind != "meivin" or not a.device.startswith("cuda")):
-        ap.error("autotuning is supported only by the Meivin GPU worker")
+    if a.autotune and (a.model_kind == "pardesqa491" or not a.device.startswith("cuda")):
+        ap.error("autotuning is supported only by Meivin and Daas GPU workers")
     return a
 
 
@@ -186,6 +186,13 @@ def _run(a, metrics):
         return 0
     worker_session.check_space(checks)
     compact = a.model_kind == "pardesqa491"
+    daas = a.model_kind == "daasp256"
+    cap = 512 if daas or compact else MAX_TOKENS
+    if daas:
+        expected = json.loads((HERE / "models/daas-p256-e4l8-v2/model.json").read_text())
+        if (any(plan["model"].get(k) != v for k, v in expected.items() if k != "query_packages")
+                or package not in expected["query_packages"] or package["quantization"] != "fp32"):
+            raise vector_shard.ContractError("Daas P256 requires its pinned FP32 passage package and model")
     exact_cpu = compact or a.exact_cpu
     golden_doc = json.loads(GOLDEN_TEXTS.read_text(encoding="utf-8"))
     golden_cases = golden_doc["cases"]
@@ -202,6 +209,8 @@ def _run(a, metrics):
     sources = ("embed_worker.py", "vector_shard.py", "plan_reader.py", "worker_session.py",
                "worker_metrics.py", "reference.py", "onnx_cpu_worker.py", "torch_bert.py",
                "gpu_autotune.py", "model_package.py")
+    if daas:
+        sources += ("torch_daas.py", "models/daas-p256-e4l8-v2/model.json")
     inputs = worker_session.ImmutableInputs([a.plan / vector_shard.EMBED_PLAN_FILE,
                                             a.plan / vector_shard.EMBED_MANIFEST_FILE,
                                             GOLDEN_TEXTS, *[HERE / name for name in sources]])
@@ -226,9 +235,9 @@ def _run(a, metrics):
                 graph_sha = model_package.file_entry(root, a.graph)[2]
                 if compact and graph_sha != COMPACT_GRAPH_SHA:
                     raise vector_shard.ContractError("Wrong compact Pardes graph")
-                dim, cap = (384, 512) if compact else (plan["model"]["embedding_dim"], MAX_TOKENS)
+                dim = 384 if compact else plan["model"]["embedding_dim"]
                 if not compact and package["quantization"] != "fp32":
-                    raise vector_shard.ContractError("Meivin exact CPU requires its fp32 passage package")
+                    raise vector_shard.ContractError("Exact CPU requires its fp32 passage package")
                 model_package.check_family(root, a.graph, plan["model"], package, dim, POOLING, cap)
             with metrics.phase("tokenizer_load"):
                 tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), cap)
@@ -251,12 +260,16 @@ def _run(a, metrics):
             if hasattr(torch, "set_num_threads"):
                 torch.set_num_threads(1)
             with metrics.phase("tokenizer_load"):
-                tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), MAX_TOKENS)
+                tok = reference.load_tokenizer(str(root / model_package.TOKENIZER_FILE), cap)
             with metrics.phase("gpu_model_load"):
-                model = torch_bert.MeivinTorch(torch_bert.load_weights(str(graph)), mode=a.mode, device=a.device)
+                if daas:
+                    import torch_daas
+                    model = torch_daas.create(str(graph), mode=a.mode, device=a.device)
+                else:
+                    model = torch_bert.MeivinTorch(torch_bert.load_weights(str(graph)), mode=a.mode, device=a.device)
             metrics.add("model_loads", 1)
             with metrics.phase("package_contract"):
-                model_package.check_family(root, a.graph, plan["model"], package, model.dim, POOLING, MAX_TOKENS)
+                model_package.check_family(root, a.graph, plan["model"], package, model.dim, POOLING, cap)
             procs, _, budget = process_budget(a.parity_procs or 4, 1, graph.stat().st_size, a.cpu_memory_mib)
             with metrics.phase("parity_sample_read_tokenize"):
                 positions = vector_shard.sample_positions(plan["plan_sha256"], plan["records"],
@@ -287,7 +300,7 @@ def _run(a, metrics):
                     tuning = gpu_autotune.tune(model, tune_ids, str(graph), package, a.plan.parent / ".gpu-autotune",
                                               log, tune_reference,
                                               baseline=(a.mode, a.token_budget, a.max_batch, "eager"),
-                                              max_tokens=MAX_TOKENS, try_sdpa=a.try_sdpa)
+                                              max_tokens=cap, try_sdpa=a.try_sdpa)
                 a.mode, a.token_budget, a.max_batch, _ = tuning["selected"]["config"]
             if hasattr(model, "release_unused_weights"):
                 metrics.add("unused_weight_bytes_released", model.release_unused_weights())
