@@ -65,12 +65,18 @@ case "$PRERELEASE" in true|false) ;; *) echo "::error::LIBRARY_VECTORS_PRERELEAS
 # The families built: <name>, <release prefix>, <codec> ("" for the sidecar's) and <alias
 # threshold> ("" for none), in FAMILY_CONFIGS's order
 NAMES=(); PREFIXES=(); CODECS=(); THRESHOLDS=()
-for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-}; do
+# On-request families: opt-in ones, and catalog ones the released application does not
+# require (their model ships in no released application yet).
+ON_REQUEST_FAMILY_CONFIGS=""
+for family in ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
+  [[ " $FAMILY_CONFIGS " == *" $family "* ]] || ON_REQUEST_FAMILY_CONFIGS="$ON_REQUEST_FAMILY_CONFIGS $family"
+done
+for family in $FAMILY_CONFIGS $ON_REQUEST_FAMILY_CONFIGS; do
   IFS=: read -r config prefix codec threshold extra <<< "$family"
   name=${config##*/}
   [ -z "$extra" ] || { echo "::error::FAMILY_CONFIGS entry '$family' has fields past <alias threshold>"; exit 64; }
-  # Opt-in families are built only by name; automatic runs and `all` keep released families.
-  if [[ " ${OPT_IN_FAMILY_CONFIGS:-} " == *" $family "* ]] && [ "${#WANTED[@]}" -eq 0 ]; then continue; fi
+  # On-request families are built only by name; automatic runs and `all` keep released families.
+  if [[ " $ON_REQUEST_FAMILY_CONFIGS " == *" $family "* ]] && [ "${#WANTED[@]}" -eq 0 ]; then continue; fi
   if [ "${#WANTED[@]}" -gt 0 ] && [[ " ${WANTED[*]} " != *" $name "* ]]; then continue; fi
   NAMES+=("$name"); PREFIXES+=("$prefix"); CODECS+=("$codec"); THRESHOLDS+=("$threshold")
 done
@@ -304,10 +310,10 @@ mv "$RUN_CONTEXT.next" "$RUN_CONTEXT"
 # The released application's semantic identity, as the index build recorded it in the stored
 # index's provenance: a family's vectors are built, or skipped as published, only when they are
 # what that application installs (released_app_identity.py). Families of FAMILY_CONFIGS must be
-# bundled by it; an opt-in family is built on request.
+# bundled by it; an on-request family is built on request.
 released_identity() {  # <family> <identity file> <provenance>
   local required=--required recorded
-  [[ " ${OPT_IN_FAMILY_CONFIGS:-} " != *"/$1:"* ]] || required=""
+  [[ " $ON_REQUEST_FAMILY_CONFIGS " != *"/$1:"* ]] || required=""
   recorded=$(jq -r 'if type == "object" then has("semanticModels") or has("channel") else error("not an object") end' "$3") \
     || die "the index provenance is not a JSON object"
   [ -n "$recorded" ] || die "the index provenance is empty"

@@ -100,6 +100,7 @@ ROTATION_KEY = f"{FAMILIES[1][0]}.fp32-4a4a2ae8"   # the windows family's rotati
 CHUNKING_IDENTITY = {"meivin-round2-onnx": 2685558872390372738, "meivin-round2-windows-onnx": 320260894818558297}
 CHUNKING_IDENTITY.update({"meivin-qa491-onnx": 2685558872390372738, "meivin-qa491-windows-onnx": 320260894818558297})
 CHUNKING_IDENTITY["pardesqa491-windows-onnx"] = 13334152532150206612
+CHUNKING_IDENTITY["daas-p256-e4l8-v2"] = 320260894818558297
 CHUNKING_IDENTITY["meivin-qa491-complete-notes-onnx"] = 12470596585207933847
 
 
@@ -941,12 +942,14 @@ class Driver(unittest.TestCase):
         self.write_provenance()
         self.state = r / "state"
         (self.state / "bin").mkdir(parents=True)
-        for name, _ in FIXTURE_FAMILIES + OPT_IN_FAMILIES + [RECOVERY_FAMILY]:
+        for name, _ in FIXTURE_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES + [RECOVERY_FAMILY]:
             family = self.state / "bin" / "families" / name
             family.mkdir(parents=True)
             model = {"family_id": "stub", "chunking_identity": CHUNKING_IDENTITY[name]}
             if name.startswith("meivin-qa491"):
                 model["passage_package_checksum"] = "5f80c47d3310a21fcc0c2f541fbb5732ba254555ef45afc2712cab63c8a33059"
+            if name == "daas-p256-e4l8-v2":
+                model["passage_package_checksum"] = "42ef8fd6b4c75d5fae2831c7b685113809f660d33aba8be1326e0ed674864842"
             if name == "pardesqa491-windows-onnx":
                 model["passage_package_checksum"] = "edb0b74909ef0ae63ddaa1f47e909c18dc1584908a926471636f759e2de43365"
                 model["passage_quantization"] = "int8"
@@ -1489,6 +1492,32 @@ else:
     def test_all_builds_only_current_qa491_families(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=5, args=("--family", "all"), driver=DRIVER)
         self.assert_every_family_is_built_in_order(p, calls)
+
+    def test_a_catalog_family_no_released_application_requires_is_built_only_by_name(self):
+        name, prefix = CATALOG_FAMILIES[0]
+        for mode, args, all_families in [("auto", (), True), ("base", ("--family", "all"), False)]:
+            with self.subTest(mode=mode):
+                self.calls.unlink(missing_ok=True)
+                p, calls = self.run_driver(mode=mode, TO_EMBED=5, args=args, all_families=all_families, driver=DRIVER)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertFalse(any(str(self.model(name)) in c or prefix in c for c in calls))
+        self.calls.unlink(missing_ok=True)
+        p, calls = self.run_driver(mode="base", TO_EMBED=5, args=("--family", name), driver=DRIVER)
+        self.assertNotIn("is not a family of FAMILY_CONFIGS", p.stdout)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
+        self.assertEqual(len(exports), 1)
+        self.assertIn(f"--model {self.model(name)} ", exports[0])
+        self.assertTrue(any(c.startswith(f"gh release edit {prefix}-{TAG} ") for c in calls))
+
+    def test_a_catalog_family_the_released_application_requires_is_built_automatically_once(self):
+        name, prefix = CATALOG_FAMILIES[0]
+        released = " ".join(PIN[key].strip('"') for key in ("FAMILY_CONFIGS", "CATALOG_FAMILY_CONFIGS"))
+        p, calls = self.run_driver(mode="auto", TO_EMBED=5, all_families=True, driver=DRIVER,
+                                   OTZARIA_RELEASED_FAMILY_CONFIGS=released)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
+        self.assertEqual(sum(f"--model {self.model(name)} " in c for c in exports), 1)
 
     def test_removed_families_are_refused_before_export_embedding_or_download(self):
         for name in [LEGACY, WINDOWS, RECOVERY_FAMILY[0]]:
