@@ -76,6 +76,7 @@ class RendererTest(unittest.TestCase):
             ({}, {"c": ["line"], "track": None, "runs": [["ציון", []]]}, "0.2.0"),
             ({}, {"c": ["line"], "track": 0, "runs": [["ציון", []]]}, "0.9.0"),
             ({}, {"c": ["line"], "runs": [["ציון", ["rashi"]]]}, "0.3.0"),
+            ({}, {"c": ["line"], "runs": [["ציון \u2060", []]]}, "0.10.0"),
         ]
         for page_keys, extra, expected in cases:
             with self.subTest(page=page_keys, element=extra):

@@ -403,12 +403,12 @@ class FormatTwoTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exceed the line's 2 words"):
             self.verify(record)
 
-    def test_anchor_to_a_missing_line_fails(self):
-        verified = set()
-        fp.verify_page_v2(self.db, self.record(), {101, 102}, verified, fp.SourceInputs(self.db))
-        self.db.execute("DELETE FROM line WHERE id=1002")
-        with self.assertRaisesRegex(ValueError, "element 0, run 4, line 1 of .*: the anchored source line does not exist"):
-            fp.verify_page_v2(self.db, self.record(), {101, 102}, verified, fp.SourceInputs(self.db))
+    def test_a_run_must_have_as_many_words_as_its_anchor(self):
+        record = self.record()
+        run = record["payload"]["els"][1]["runs"][0]
+        run[2] = [run[2][0], 0, len(fp.WORD.findall(run[0])) + 1]
+        with self.assertRaisesRegex(ValueError, "element 1, run 0, line 0 of .*the run has \\d+ words but its anchor names"):
+            self.verify(record)
 
     def test_out_of_range_anchor_fails_the_import(self):
         record = self.record()

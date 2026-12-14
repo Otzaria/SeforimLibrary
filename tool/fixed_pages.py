@@ -137,11 +137,12 @@ class SourceInputs:
         return [[index, self.decode(text)] for index, text in rows]
 
     def words(self, book_id, line):
-        """The words of one source line, or None when the line does not exist."""
+        """The words of one source line; verify_source has already required the line to exist."""
         key = book_id, line
         if key not in self._words:
-            rows = self.lines(book_id, line, line)
-            self._words[key] = source_words(rows[0][1]) if rows else None
+            if len(self._words) > 4096:
+                self._words.clear()
+            self._words[key] = source_words(self.lines(book_id, line, line)[0][1])
         return self._words[key]
 
 
@@ -495,6 +496,8 @@ def required_renderer(payload):
             need.append((0, 9, 0))
         if any("rashi" in run[1] for run in element["runs"]):
             need.append((0, 3, 0))
+        if any("\u2060" in run[0] for run in element["runs"]):
+            need.append((0, 10, 0))
     return max(need)
 
 
@@ -633,9 +636,9 @@ def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, e
         used.add(match)
         where = f"Page {key[0]} {key[1]}, element {element_index}, run {run_index}, line {line} of {title!r}"
         words = inputs.words(ranges[match]["bookId"], line)
-        if words is None:
-            raise ValueError(f"{where}: the anchored source line does not exist")
         first, count = run[2][1], run[2][2]
+        if count != len(WORD.findall(run[0])):
+            raise ValueError(f"{where}: the run has {len(WORD.findall(run[0]))} words but its anchor names {count}")
         if first + count > len(words):
             raise ValueError(f"{where}: anchor words {first}..{first + count - 1} exceed the line's {len(words)} words")
         if inputs.check_run_text and comparable_text(WORD.findall(run[0])) != comparable_text(words[first:first + count]):
