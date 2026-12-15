@@ -276,20 +276,337 @@ def ensure(request, artifact_id, destination, wait_seconds=0):
         time.sleep(min(15, max(0, deadline - time.monotonic())))
 
 
-def import_reviewed(db_path, registry_path, candidate, request, report_path):
+FAMILY = "mikraot-gedolot"
+REVIEW_METADATA = ("approved-receipt.json", "bundle-manifest.json", "registry.json")
+
+
+def bundle_path(name):
+    """Repository location, under fixed-pages/, of a family bundle file; fonts/ is the shared store."""
+    return name if name.startswith("fonts/") else f"{FAMILY}/{name}"
+
+
+def _json(data):
+    return json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
+
+
+def embedded_fonts(spec):
+    """{font file: pinned SHA-256} of the files an edition ships."""
+    import fixed_pages as fp
+    pins = spec["recipe"]["fonts"]
+    return {file: pins[file] for file, _ in fp.declared_fonts(spec).values()}
+
+
+def validate_bundle_manifest(manifest, data, request, specs):
+    """The bundle's own manifest must describe exactly the reviewed bytes it travels with."""
+    import fixed_pages as fp
+    if manifest.get("version") != 1 or manifest.get("engineCommit") != request["engine"]["sha"]:
+        raise ValueError("Bundle manifest belongs to a different engine or format")
+    listed = manifest.get("files")
+    if not isinstance(listed, dict) or set(listed) != set(data) - {"bundle-manifest.json"}:
+        raise ValueError("Bundle manifest does not list exactly the reviewed files")
+    for name, entry in listed.items():
+        if entry != {"sha256": hashlib.sha256(data[name]).hexdigest(), "size": len(data[name])}:
+            raise ValueError(f"Bundle manifest entry differs from the reviewed file: {name}")
+        if name.startswith("fonts/") and not fp.FONT_FILE.fullmatch(name[len("fonts/"):]):
+            raise ValueError(f"Bundle font path must be fonts/<font file>: {name}")
+    editions = manifest.get("editions")
+    ids = [entry.get("editionId") for entry in editions] if isinstance(editions, list) else None
+    if ids is None or len(set(ids)) != len(ids) or set(ids) != set(specs):
+        raise ValueError("Bundle manifest editions differ from the reviewed registry")
+    for entry in editions:
+        edition = entry["editionId"]
+        artifact = specs[edition]["artifact"]
+        if (entry.get("artifact") != artifact or entry.get("sha256") != listed[artifact]["sha256"]
+                or entry.get("size") != listed[artifact]["size"]
+                or entry.get("inputHash") != request["inputHashes"][edition]):
+            raise ValueError(f"Bundle manifest edition {edition} differs from its reviewed artifact or input")
+
+
+def read_reviewed(candidate, request):
+    """Re-check an unpacked approved candidate byte for byte, including its own manifest."""
     import fixed_pages as fp
     validate_request(request)
-    receipt = json.loads((candidate / "approved-receipt.json").read_text("utf-8"))
-    if receipt["requestId"] != request["requestId"]:
+    receipt_bytes = (candidate / "approved-receipt.json").read_bytes()
+    receipt = _json(receipt_bytes)
+    if receipt.get("requestId") != request["requestId"] or receipt.get("engineCommit") != request["engine"]["sha"]:
         raise ValueError("Candidate approval belongs to a different request")
-    for name, expected in receipt["files"].items():
-        if not safe_name(name) or file_hash(candidate / name) != expected:
+    files = receipt.get("files")
+    if not isinstance(files, dict) or not set(REVIEW_METADATA[1:]) <= set(files):
+        raise ValueError("Reviewed candidate lacks its registry or bundle manifest")
+    present = {path.relative_to(candidate).as_posix() for path in candidate.rglob("*") if path.is_file()}
+    if present != set(files) | {"approved-receipt.json"}:
+        raise ValueError("Reviewed candidate changed before import")
+    data = {}
+    for name, expected in files.items():
+        if not safe_name(name) or name == "approved-receipt.json" or name.startswith("reviews/"):
+            raise ValueError(f"Unexpected reviewed file {name!r}")
+        content = (candidate / name).read_bytes()
+        if hashlib.sha256(content).hexdigest() != expected:
             raise ValueError("Reviewed candidate changed before import")
+        data[name] = content
+    specs = fp.registry_editions(_json(data["registry.json"]))
+    if set(specs) != set(request["editions"]):
+        raise ValueError("Candidate edition set changed before import")
+    shipped = {name for name in data if name.startswith("fonts/")}
+    declared = set()
+    for edition, spec in specs.items():
+        if spec.get("artifact") != f"{edition}.json.zst" or spec["artifact"] not in data:
+            raise ValueError(f"Candidate artifact of {edition} must be {edition}.json.zst inside the bundle")
+        if spec["recipe"].get("generator") != request["engine"]["sha"]:
+            raise ValueError(f"Candidate recipe of {edition} names a different engine commit")
+        for file, pin in embedded_fonts(spec).items():
+            name = f"fonts/{file}"
+            if name not in data or hashlib.sha256(data[name]).hexdigest() != pin:
+                raise ValueError(f"Candidate font {file} of {edition} is missing or differs from its pin")
+            declared.add(name)
+    if shipped != declared:
+        raise ValueError("Candidate ships font files that no reviewed edition declares")
+    artifacts = {spec["artifact"] for spec in specs.values()}
+    for name in data:
+        top = name.split("/", 1)[0]
+        if not (name in REVIEW_METADATA or name in artifacts or name == "LICENSE"
+                or top in ("fonts", "font-licenses")):
+            raise ValueError(f"Reviewed file {name!r} has no place in the public tree")
+    validate_bundle_manifest(_json(data["bundle-manifest.json"]), data, request, specs)
+    return receipt, receipt_bytes, data, specs
+
+
+def _prefixed(spec):
+    return {**spec, "artifact": f"{FAMILY}/{spec['artifact']}"}
+
+
+def _read_optional(path):
+    return path.read_bytes() if path.is_file() else None
+
+
+def load_family(root):
+    """The adopted family registry, its review index and the active registry under fixed-pages/."""
+    import fixed_pages as fp
+    family_dir = root / FAMILY
+    active_list = _json((root / "editions.json").read_bytes())
+    active = fp.registry_editions(active_list)
+    raw_registry = _read_optional(family_dir / "registry.json")
+    family = fp.registry_editions(_json(raw_registry)) if raw_registry is not None else {}
+    raw_manifest = _read_optional(family_dir / "bundle-manifest.json")
+    manifest = _json(raw_manifest) if raw_manifest is not None else None
+    if family and (manifest is None or manifest.get("kind") != "adopted"):
+        raise ValueError("The adopted family registry has no adopted bundle manifest")
+    if manifest is not None and manifest.get("kind") != "adopted":
+        # A candidate-shaped manifest at the family root came from an earlier draft.
+        manifest = None
+    index = manifest["reviews"] if manifest else {}
+    return active_list, active, family, index, manifest
+
+
+def plan_adoption(root, candidate, request):
+    """Compute, without writing, the exact fixed-pages/ changes that adopt a reviewed candidate.
+
+    Returns {"write": {path: bytes}, "delete": [path]} with paths relative to fixed-pages/.
+    Applying the same candidate twice yields an empty plan.
+    """
+    import fixed_pages as fp
+    root = Path(root)
+    receipt, receipt_bytes, data, updates = read_reviewed(Path(candidate), request)
+    lock = _json((root / "private-engine.json").read_bytes())
+    if lock != request["engine"]:
+        raise ValueError("private-engine.json no longer pins the engine that built this candidate")
+    active_list, active, family, index, _ = load_family(root)
+    rid = request["requestId"]
+    for edition, spec in active.items():
+        if not edition.startswith("mikra-") or edition in updates:
+            continue
+        if edition in family:
+            if spec != _prefixed(family[edition]):
+                raise ValueError(f"editions.json and the adopted registry disagree on {edition}")
+        elif "artifact" in spec:
+            raise ValueError(f"editions.json publishes {edition} without reviewed provenance")
+    for edition, spec in updates.items():
+        registered = active.get(edition)
+        if registered is not None and (registered.get("recipe") != spec["recipe"]
+                                       or registered.get("books") != spec["books"]):
+            raise ValueError(f"Registry entry of {edition} changed after its build was requested")
+    if set(index) != set(family):
+        raise ValueError("The adopted bundle manifest does not index every adopted edition")
+    retired = set(family) - set(active) - set(updates)
+    new_family = {k: v for k, v in family.items() if k not in retired} | updates
+    new_index = {k: v for k, v in index.items() if k in new_family and k not in updates} | {k: rid for k in updates}
+    new_active = []
+    for spec in active_list["editions"]:
+        new_active.append(_prefixed(updates[spec["id"]]) if spec["id"] in updates else spec)
+    new_active += [_prefixed(updates[k]) for k in sorted(set(updates) - set(active))]
+    fp.registry_editions({"editions": new_active})
+
+    # One file per font name in the shared store: every edition must agree on its bytes.
+    pins, owners = {}, {}
+    for spec in new_active:
+        for file, sha in embedded_fonts(spec).items():
+            if pins.setdefault(file, sha) != sha:
+                raise ValueError(f"Font {file} is pinned to different bytes by {owners[file]} and {spec['id']}; "
+                                 "fonts/ holds one file per name, so rebuild them together")
+            owners.setdefault(file, spec["id"])
+
+    write, delete = {}, set()
+
+    def put(path, content):
+        if _read_optional(root / path) != content:
+            write[path] = content
+
+    for spec in updates.values():
+        put(bundle_path(spec["artifact"]), data[spec["artifact"]])
+    for edition, spec in family.items():
+        if edition in retired or (edition in updates and updates[edition]["artifact"] != spec["artifact"]):
+            delete.add(bundle_path(spec["artifact"]))
+    for name, content in data.items():
+        if name not in REVIEW_METADATA and name not in {s["artifact"] for s in updates.values()}:
+            put(bundle_path(name), content)
+    old_fonts = {file for spec in family.values() for file in embedded_fonts(spec)}
+    # Files the reviewed font manifest still lists remain conversion inputs.
+    sources = _read_optional(root / FAMILY / "fonts.json")
+    kept = {entry["file"] for entry in _json(sources)["files"]} if sources is not None else set()
+    for file in old_fonts - pins.keys() - kept:
+        if (root / "fonts" / file).is_file():
+            delete.add(f"fonts/{file}")
+    review = f"{FAMILY}/reviews/{rid}"
+    for name in REVIEW_METADATA:
+        put(f"{review}/{name}", receipt_bytes if name == "approved-receipt.json" else data[name])
+    reviews_dir = root / FAMILY / "reviews"
+    if reviews_dir.is_dir():
+        for path in reviews_dir.rglob("*"):
+            if path.is_file() and path.relative_to(reviews_dir).parts[0] not in set(new_index.values()):
+                delete.add(path.relative_to(root).as_posix())
+    # Earlier drafts kept a single receipt at the family root.
+    if (root / FAMILY / "approved-receipt.json").is_file():
+        delete.add(f"{FAMILY}/approved-receipt.json")
+    family_registry = canonical({"editions": [new_family[k] for k in sorted(new_family)]}) + b"\n"
+    put(f"{FAMILY}/registry.json", family_registry)
+    put("editions.json", canonical({"editions": new_active}) + b"\n")
+
+    def final(path):
+        if path in delete:
+            return None
+        return write[path] if path in write else _read_optional(root / path)
+
+    family_fonts = {file for spec in new_family.values() for file in embedded_fonts(spec)}
+    owned = {f"{FAMILY}/registry.json", *(bundle_path(s["artifact"]) for s in new_family.values()),
+             *(f"fonts/{file}" for file in family_fonts), *write}
+    family_dir = root / FAMILY
+    for directory in ("font-licenses", "reviews"):
+        if (family_dir / directory).is_dir():
+            owned.update(p.relative_to(root).as_posix() for p in (family_dir / directory).rglob("*") if p.is_file())
+    if (family_dir / "LICENSE").is_file():
+        owned.add(f"{FAMILY}/LICENSE")
+    listed = {}
+    for path in sorted(owned):
+        content = final(path)
+        if content is None or path == "editions.json" or path == f"{FAMILY}/bundle-manifest.json":
+            continue
+        name = path if path.startswith("fonts/") else path[len(FAMILY) + 1:]
+        listed[name] = {"sha256": hashlib.sha256(content).hexdigest(), "size": len(content)}
+    editions = []
+    for edition in sorted(new_family):
+        source = data["bundle-manifest.json"] if new_index[edition] == rid else final(
+            f"{FAMILY}/reviews/{new_index[edition]}/bundle-manifest.json")
+        if source is None:
+            raise ValueError(f"Review {new_index[edition]} of {edition} is missing")
+        entries = [e for e in _json(source)["editions"] if e["editionId"] == edition]
+        if len(entries) != 1:
+            raise ValueError(f"Review {new_index[edition]} does not describe {edition}")
+        editions.append(entries[0])
+    manifest = {"version": 1, "kind": "adopted", "paths": {"fonts/": "../fonts/"},
+                "privateEngine": lock, "reviews": dict(sorted(new_index.items())),
+                "editions": editions, "files": listed}
+    put(f"{FAMILY}/bundle-manifest.json", canonical(manifest) + b"\n")
+    return {"write": dict(sorted(write.items())), "delete": sorted(delete)}
+
+
+def apply_adoption(root, plan):
+    """Write the planned bytes atomically, then remove stale files and emptied review folders."""
+    root = Path(root)
+    for path, content in plan["write"].items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_name(target.name + ".partial")
+        temporary.write_bytes(content)
+        os.replace(temporary, target)
+    for path in plan["delete"]:
+        (root / path).unlink(missing_ok=True)
+    reviews = root / FAMILY / "reviews"
+    if reviews.is_dir():
+        for directory in sorted((p for p in reviews.rglob("*") if p.is_dir()), reverse=True):
+            if not any(directory.iterdir()):
+                directory.rmdir()
+
+
+def verify_adopted(root):
+    """Check that the adopted family in fixed-pages/ is complete, self-describing and has no orphans."""
+    import fixed_pages as fp
+    root = Path(root)
+    active_list, active, family, index, manifest = load_family(root)
+    family_dir = root / FAMILY
+    published = {k for k, spec in active.items() if k.startswith("mikra-") and "artifact" in spec}
+    if manifest is None:
+        if published or family:
+            raise ValueError("Adopted editions have no adopted bundle manifest")
+        return {"editions": 0, "files": 0}
+    if published != set(family) or any(active[k] != _prefixed(family[k]) for k in family):
+        raise ValueError("editions.json and the adopted registry disagree")
+    if set(manifest["reviews"]) != set(family) or [e["editionId"] for e in manifest["editions"]] != sorted(family):
+        raise ValueError("Adopted bundle manifest does not describe every adopted edition")
+    if manifest.get("paths") != {"fonts/": "../fonts/"}:
+        raise ValueError("Adopted bundle manifest has an unexpected path layout")
+    listed = manifest["files"]
+    for name, entry in listed.items():
+        if not safe_name(name):
+            raise ValueError(f"Unsafe adopted path {name!r}")
+        path = root / bundle_path(name)
+        if not path.is_file() or {"sha256": file_hash(path), "size": path.stat().st_size} != entry:
+            raise ValueError(f"Adopted file differs from the bundle manifest: {name}")
+    actual = set()
+    for path in family_dir.rglob("*"):
+        name = path.relative_to(family_dir).as_posix()
+        # Documentation and R031 reference files beside the bundle are not adopted content.
+        if path.is_file() and (name.endswith(".json.zst") or name in ("registry.json", "LICENSE")
+                               or name.split("/", 1)[0] in ("reviews", "font-licenses")):
+            actual.add(name)
+    expected = {name for name in listed if not name.startswith("fonts/")}
+    if actual != expected:
+        raise ValueError(f"Unlisted or missing adopted files: {sorted(actual ^ expected)}")
+    fonts = {}
+    for spec in family.values():
+        fonts.update(embedded_fonts(spec))
+    if {f"fonts/{file}": sha for file, sha in fonts.items()} != {
+            name: entry["sha256"] for name, entry in listed.items() if name.startswith("fonts/")}:
+        raise ValueError("Adopted font listing differs from the editions' font pins")
+    by_edition = {e["editionId"]: e for e in manifest["editions"]}
+    for edition, rid in manifest["reviews"].items():
+        review = family_dir / "reviews" / rid
+        receipt = _json((review / "approved-receipt.json").read_bytes())
+        if receipt.get("requestId") != rid:
+            raise ValueError(f"Review folder {rid} holds a different approval")
+        for name in REVIEW_METADATA[1:]:
+            if file_hash(review / name) != receipt["files"].get(name):
+                raise ValueError(f"Review {rid} metadata differs from its approval: {name}")
+        spec = fp.registry_editions(_json((review / "registry.json").read_bytes())).get(edition)
+        if spec != family[edition]:
+            raise ValueError(f"Adopted {edition} differs from its reviewed registry entry")
+        entries = [e for e in _json((review / "bundle-manifest.json").read_bytes())["editions"]
+                   if e["editionId"] == edition]
+        if entries != [by_edition[edition]] or receipt["files"].get(spec["artifact"]) != entries[0]["sha256"] \
+                or listed.get(spec["artifact"], {}).get("sha256") != entries[0]["sha256"]:
+            raise ValueError(f"Adopted artifact of {edition} is not the reviewed one")
+        if receipt.get("engineCommit") != spec["recipe"]["generator"]:
+            raise ValueError(f"Adopted {edition} was built by a different engine than its recipe pins")
+    return {"editions": len(family), "files": len(listed)}
+
+
+def import_reviewed(db_path, registry_path, candidate, request, report_path):
+    """Import a reviewed candidate into the release database; persisting it to Git is `persist`."""
+    import fixed_pages as fp
+    # Refuse before touching the database if the candidate could not be adopted consistently.
+    plan_adoption(registry_path.parent, candidate, request)
     current = json.loads(registry_path.read_text("utf-8"))
     additions = json.loads((candidate / "registry.json").read_text("utf-8"))
     existing, updates = fp.registry_editions(current), fp.registry_editions(additions)
-    if set(updates) != set(request["editions"]):
-        raise ValueError("Candidate edition set changed before import")
     merged = {"editions": list((existing | updates).values())}
     db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)
     try:
@@ -307,18 +624,18 @@ def import_reviewed(db_path, registry_path, candidate, request, report_path):
         raise
     finally:
         db.close()
-    # Retain exactly the reviewed public files so the refresh can be committed to Git.
-    for name in receipt["files"]:
-        target = registry_path.parent / (name if name.startswith("fonts/") else f"mikraot-gedolot/{name}")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(candidate / name, target)
-    for spec in updates.values():
-        spec["artifact"] = f"mikraot-gedolot/{spec['artifact']}"
-    registry_path.write_bytes(canonical({"editions": list((existing | updates).values())}) + b"\n")
     report_path.write_bytes(canonical(report) + b"\n")
-    receipt_path = registry_path.parent / "mikraot-gedolot/approved-receipt.json"
-    receipt_path.write_bytes(canonical(receipt) + b"\n")
     return report
+
+
+def persist(root, candidate, request):
+    """Adopt a reviewed candidate into fixed-pages/ so the change can be committed as is."""
+    plan = plan_adoption(root, candidate, request)
+    apply_adoption(root, plan)
+    verify_adopted(root)
+    if plan_adoption(root, candidate, request) != {"write": {}, "delete": []}:
+        raise RuntimeError("Adoption is not idempotent")
+    return plan
 
 
 def main():
@@ -339,6 +656,11 @@ def main():
     p = sub.add_parser("import-reviewed")
     for name in ("db", "registry", "candidate", "request", "report"):
         p.add_argument(f"--{name}", required=True, type=Path)
+    p = sub.add_parser("persist", help="Write a reviewed candidate into fixed-pages/ for a commit")
+    for name in ("root", "candidate", "request"):
+        p.add_argument(f"--{name}", required=True, type=Path)
+    p = sub.add_parser("verify-adopted", help="Check the adopted family under fixed-pages/")
+    p.add_argument("--root", required=True, type=Path)
     args = parser.parse_args()
     if args.command == "prepare":
         request = prepare(args.db, args.registry, args.plan, args.lock, args.output,
@@ -351,9 +673,14 @@ def main():
         request = json.loads(args.request.read_text("utf-8"))
         if not ensure(request, args.artifact_id, args.output, args.wait_seconds):
             parser.exit(PENDING, "Private build/review pending. Resume after approval; no layout was published.\n")
-    else:
+    elif args.command == "import-reviewed":
         import_reviewed(args.db, args.registry, args.candidate,
                         json.loads(args.request.read_text("utf-8")), args.report)
+    elif args.command == "persist":
+        plan = persist(args.root, args.candidate, json.loads(args.request.read_text("utf-8")))
+        print(canonical({"written": sorted(plan["write"]), "deleted": plan["delete"]}).decode("utf-8"))
+    else:
+        print(canonical(verify_adopted(args.root)).decode("utf-8"))
 
 
 if __name__ == "__main__":

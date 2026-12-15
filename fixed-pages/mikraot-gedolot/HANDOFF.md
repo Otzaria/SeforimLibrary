@@ -40,6 +40,12 @@
 * `tool/fixed_pages.py` קורא גם JSON דחוס Zstandard, מגביל גודל מפוענח
   ל־1GiB, דוחה שתי חלופות JSON/Zstd לאותו מזהה, ומחתים את בתים ההעברה.
 
+* `tool/private_fixed_page_engine.py`: `import-reviewed` בודק את
+  `bundle-manifest.json` של המועמד מול הבתים המאושרים ומייבא למסד בלבד;
+  `persist` ו־`verify-adopted` כותבים ובודקים את האימוץ לעץ המאגר (ראו
+  README, שלב 6). `manual-generate-release.yml` יוצר מזה commit ב־worktree
+  נפרד ומעלה patch. ה־workflow לא הורץ; המרשם עדיין ריק.
+
 ## נתוני ביניים מקומיים בלבד
 
 תחת `build/mikraot-gedolot-conversion/` נשמרו:
@@ -59,6 +65,7 @@
   לא היו assertion failures; שלוש שגיאות cleanup בשלושת תתי־המקרים של
   `test_dictionary_is_required_and_must_be_the_approved_one` הן WinError32
   בקובץ SQLite זמני. זו אינה ריצה שעברה. יש להשלים Linux.
+  (תוקן אחר כך: חיבורי SQLite בבדיקות נסגרים לפני מחיקת התיקייה.)
 * `git diff --check` עבר לפני עצירת העבודה.
 
 בדיקות Linux הישנות של commit 509ea3de אינן מכסות את המימוש החדש.

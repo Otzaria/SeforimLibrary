@@ -2433,6 +2433,48 @@ jobs:
             --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json" \
             --report build/fixed-page-build-plan.json
 
+      # The next build starts from the Git registry, so the reviewed registry, artifacts,
+      # fonts and receipts are adopted into fixed-pages/ as one commit. It is built in a
+      # separate worktree (the payload checkout stays at source_commit) and handed over
+      # as a patch for a pull request; nothing is pushed from here.
+      - name: Persist reviewed private layouts as a commit for review
+        if: steps.private_layout_request.outputs.required == 'true'
+        env:
+          REQUEST_ID: ${{ steps.private_layout_request.outputs.request_id }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/fixed-page-adoption-$GITHUB_RUN_ID"
+          tree="$out/tree"
+          rm -rf -- "$out"
+          mkdir -p "$out"
+          trap 'git worktree remove --force "$tree" 2>/dev/null || true; rm -rf -- "$tree"' EXIT
+          git worktree add -q --detach "$tree" HEAD
+          python3 tool/private_fixed_page_engine.py persist --root "$tree/fixed-pages" \
+            --candidate "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" \
+            --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json"
+          python3 tool/private_fixed_page_engine.py verify-adopted --root "$tree/fixed-pages"
+          git -C "$tree" add -A -- fixed-pages
+          if git -C "$tree" diff --cached --quiet; then
+            echo "Reviewed layouts are already in fixed-pages/ at $(git rev-parse HEAD)"
+            exit 0
+          fi
+          git -C "$tree" -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "צורת הדף: אימוץ מקראות גדולות שנבדקו (${REQUEST_ID:0:16})" \
+            -m "בקשה $REQUEST_ID, ריצה $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT."
+          git -C "$tree" format-patch -1 --binary --stdout HEAD > "$out/fixed-page-adoption.patch"
+          git -C "$tree" show --stat --format='%H%n%s' HEAD
+          echo "Apply with: git am fixed-page-adoption.patch (base $(git rev-parse HEAD))"
+
+      - name: Hand over the reviewed layout commit
+        if: steps.private_layout_request.outputs.required == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-page-adoption-${{ steps.private_layout_request.outputs.request_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fixed-page-adoption-${{ github.run_id }}/fixed-page-adoption.patch
+          retention-days: 30
+          if-no-files-found: ignore
+
       # An edition that the previous release, or the latest stable release, served
       # as ready must stay ready, unless this dispatch names it in
       # fixed_page_allow_regression. Each earlier database is the verified anchor
@@ -3270,7 +3312,8 @@ jobs:
           for leftover in \
             "$RUNNER_TEMP/lines-snapshot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.db" \
             "$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            "$RUNNER_TEMP/fixed-page-editions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"; do
+            "$RUNNER_TEMP/fixed-page-editions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            "$RUNNER_TEMP/fixed-page-adoption-${GITHUB_RUN_ID}"; do
             [ -e "$leftover" ] || continue
             echo "removing $(du -sh "$leftover" 2>/dev/null | cut -f1) $leftover"
             rm -rf "$leftover" || true

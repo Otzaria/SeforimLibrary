@@ -104,6 +104,26 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
         self.assertEqual(positions, sorted(positions))
 
+    def test_reviewed_private_layouts_become_a_commit_without_pushing(self):
+        collect = "Request or collect reviewed private layouts"
+        persist = "Persist reviewed private layouts as a commit for review"
+        handover = "Hand over the reviewed layout commit"
+        step = self.step(persist)
+        self.assertIn("if: steps.private_layout_request.outputs.required == 'true'", step)
+        # The release keeps waiting at most 45 minutes, then stops with exit 75 before this step.
+        self.assertIn("--wait-seconds 2700", self.step(collect))
+        self.assertIn('git worktree add -q --detach "$tree" HEAD', step)
+        self.assertIn('private_fixed_page_engine.py persist --root "$tree/fixed-pages"', step)
+        self.assertIn('private_fixed_page_engine.py verify-adopted --root "$tree/fixed-pages"', step)
+        self.assertIn("git -C \"$tree\" add -A -- fixed-pages", step)
+        self.assertIn("format-patch -1 --binary", step)
+        self.assertNotIn("git push", step)
+        self.assertNotIn("gh pr", step)
+        self.assertIn("fixed-page-adoption.patch", self.step(handover))
+        sequence = [collect, persist, handover, "Gate fixed-page readiness against the previous release"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
     def test_fixed_page_artifact_repo_is_optional_pinned_and_part_of_reuse(self):
         if yaml is not None:
             inputs = yaml.safe_load(self.workflow)[True]["workflow_dispatch"]["inputs"]
