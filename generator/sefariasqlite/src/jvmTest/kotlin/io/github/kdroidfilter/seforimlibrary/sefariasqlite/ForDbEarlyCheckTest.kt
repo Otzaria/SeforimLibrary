@@ -47,6 +47,28 @@ class ForDbEarlyCheckTest {
     }
 
     @Test
+    fun `order rows are reported, not failed, and reach paths made by renames and category moves`() {
+        val bound = CategoryTreeBound()
+        bound.add(listOf("מדרש", "מדרש רבה"))
+        bound.add(listOf("הלכה", "ראשונים על השולחן ערוך"))
+        bound.add(listOf("הלכה", "אחרונים"))
+        bound.add(listOf("תנ\"ך"))
+        val renames = listOf(CategoryRename("ראשונים על", "ראשונים", CategoryMatchMode.Prefix))
+        val moves = listOf(CategoryMove("מדרש/מדרש רבה", "הלכה/אחרונים"))
+        val rows = listOf(
+            "$CATEGORY_ORDER_FILE record 2" to "תנ״ך",
+            "$CATEGORY_ORDER_FILE record 3" to "הלכה/ראשונים",
+            "$BOOK_ORDER_FILE record 2 ('א')" to "הלכה/אחרונים/מדרש רבה",
+            "$BOOK_ORDER_FILE record 3 ('ב')" to "מדרש/חסר",
+        )
+        assertEquals(
+            listOf("$BOOK_ORDER_FILE record 3 ('ב'): 'מדרש/חסר'"),
+            bound.unreachableOrderPaths(renames, moves, emptyList(), rows),
+        )
+        assertEquals(emptyList(), bound.unreachableForDbRows(renames, moves, emptyList(), emptyList()))
+    }
+
+    @Test
     fun `renames reach every title they can give, in order and by prefix`() {
         val renames = listOf(
             CategoryRename("ראשונים על", "ראשונים", CategoryMatchMode.Prefix),

@@ -29,6 +29,10 @@ internal object ForDbEarlyCheck {
         val descriptions = parseCategoryDescriptionOverrides(downloadRequiredForDbFile(CATEGORY_DESCRIPTIONS_FILE, logger))
         loadBookNoticeRows(logger)
         downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts)
+        val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder).orEmpty()
+        val categoryOrder = downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder).orEmpty()
+        val orderPaths = categoryOrder.map { "$CATEGORY_ORDER_FILE record ${it.record}" to it.categoryPath } +
+            bookOrder.map { "$BOOK_ORDER_FILE record ${it.record} ('${it.name}')" to it.categoryPath }
 
         val bound = CategoryTreeBound()
         sefariaCategoryPaths.forEach(bound::add)
@@ -37,6 +41,14 @@ internal object ForDbEarlyCheck {
         check(failures.isEmpty()) {
             "ForDB early check FAILED: ${failures.size} row(s) address a category this build cannot create:\n" +
                 failures.joinToString("\n")
+        }
+        // ForDB covers the whole library, so seedAllMetadata skips such an order row; only warn here.
+        val unreachableOrder = bound.unreachableOrderPaths(categoryRenames, categoryMoves, bookMoves, orderPaths)
+        if (unreachableOrder.isNotEmpty()) {
+            logger.w {
+                "ForDB early check: ${unreachableOrder.size} order row(s) address a category this build cannot " +
+                    "create (skipped by seedAllMetadata): ${unreachableOrder.take(20).joinToString()}"
+            }
         }
         logger.i {
             "ForDB early check passed: ${descriptions.size} category descriptions, ${categoryMoves.size} category moves, " +
@@ -93,30 +105,7 @@ internal class CategoryTreeBound {
         bookMoves: List<BookMove>,
         descriptions: List<CategoryDescriptionOverride>,
     ): List<String> {
-        val reachable = HashSet<List<String>>()
-        fun visit(node: Node, prefixes: List<List<String>>) {
-            for (child in node.children.values) {
-                val keys = renamedTitles(child.titles, renames).mapTo(LinkedHashSet(), CategoryLabels::comparable)
-                val next = prefixes.flatMap { prefix -> keys.map { prefix + it } }
-                reachable += next
-                visit(child, next)
-            }
-        }
-        visit(root, listOf(emptyList()))
-        // A category move creates only its destination parent's leaf, like a book move.
-        fun parentReachable(path: List<String>) = path.size == 1 || path.dropLast(1) in reachable
-        for (move in categoryMoves) {
-            val source = keys(move.sourcePath)
-            if (source.isEmpty()) continue
-            val dest = keys(move.destParentPath)
-            if (dest.isNotEmpty() && parentReachable(dest)) reachable += dest
-            reachable += reachable.filter { it.size >= source.size && it.subList(0, source.size) == source }
-                .map { dest + it.drop(source.size - 1) }
-        }
-        // Only a book move's leaf is created; its parents must already exist.
-        bookMoves.forEach { reachable += keys(it.destPath) }
-        size = reachable.size
-
+        val reachable = reachablePaths(renames, categoryMoves, bookMoves)
         val failures = ArrayList<String>()
         for (move in categoryMoves) {
             val source = keys(move.sourcePath)
@@ -143,6 +132,49 @@ internal class CategoryTreeBound {
             }
         }
         return failures
+    }
+
+    /** The labelled category paths of book_order.csv / category_order.csv that no source can create. */
+    fun unreachableOrderPaths(
+        renames: List<CategoryRename>,
+        categoryMoves: List<CategoryMove>,
+        bookMoves: List<BookMove>,
+        orderPaths: List<Pair<String, String>>,
+    ): List<String> {
+        if (orderPaths.isEmpty()) return emptyList()
+        val reachable = reachablePaths(renames, categoryMoves, bookMoves)
+        return orderPaths.filter { (_, path) -> keys(path) !in reachable }.map { (where, path) -> "$where: '$path'" }
+    }
+
+    private fun reachablePaths(
+        renames: List<CategoryRename>,
+        categoryMoves: List<CategoryMove>,
+        bookMoves: List<BookMove>,
+    ): Set<List<String>> {
+        val reachable = HashSet<List<String>>()
+        fun visit(node: Node, prefixes: List<List<String>>) {
+            for (child in node.children.values) {
+                val keys = renamedTitles(child.titles, renames).mapTo(LinkedHashSet(), CategoryLabels::comparable)
+                val next = prefixes.flatMap { prefix -> keys.map { prefix + it } }
+                reachable += next
+                visit(child, next)
+            }
+        }
+        visit(root, listOf(emptyList()))
+        // A category move creates only its destination parent's leaf, like a book move.
+        fun parentReachable(path: List<String>) = path.size == 1 || path.dropLast(1) in reachable
+        for (move in categoryMoves) {
+            val source = keys(move.sourcePath)
+            if (source.isEmpty()) continue
+            val dest = keys(move.destParentPath)
+            if (dest.isNotEmpty() && parentReachable(dest)) reachable += dest
+            reachable += reachable.filter { it.size >= source.size && it.subList(0, source.size) == source }
+                .map { dest + it.drop(source.size - 1) }
+        }
+        // Only a book move's leaf is created; its parents must already exist.
+        bookMoves.forEach { reachable += keys(it.destPath) }
+        size = reachable.size
+        return reachable
     }
 
     private fun keys(path: String): List<String> =
