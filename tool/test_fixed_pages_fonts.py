@@ -35,7 +35,82 @@ class FontTest(unittest.TestCase):
         self.fixture.artifact()
 
     def rows(self):
-        return self.db.execute("SELECT editionId,name,sha256,boldName,data FROM fixed_page_font ORDER BY name").fetchall()
+        return self.db.execute("SELECT f.editionId,f.name,f.sha256,f.boldName,d.data FROM fixed_page_font f JOIN fixed_page_font_data d USING(sha256) ORDER BY f.name").fetchall()
+
+    def blobs(self):
+        return self.db.execute("SELECT sha256,data FROM fixed_page_font_data ORDER BY sha256").fetchall()
+
+    def test_identical_files_share_bytes_across_editions_and_aliases(self):
+        self.fixture.sync()
+        import copy
+        other = copy.deepcopy(self.spec)
+        other['id'] = 'second-edition'
+        other.pop('artifact')
+        for path in self.fonts.iterdir():
+            path.unlink()
+        self.fixture.sync({'editions': [self.spec, other]})
+        self.assertEqual(self.db.execute('SELECT count(*) FROM fixed_page_font').fetchone()[0], 4)
+        self.assertEqual(self.blobs(), sorted([(sha(REGULAR), REGULAR), (sha(BOLD), BOLD)]))
+        self.fixture.sync({'editions': [other]})
+        self.assertEqual(len(self.blobs()), 2)
+        fp.sync(self.db, {'editions': []}, self.fixture.base)
+        self.assertEqual(self.blobs(), [])
+
+    def test_corrupt_shared_bytes_reject_reuse_without_changing_bindings(self):
+        self.fixture.sync()
+        before = self.rows()
+        self.db.execute('UPDATE fixed_page_font_data SET data=? WHERE sha256=?', (b'corrupt', sha(REGULAR)))
+        with self.assertRaisesRegex(ValueError, 'Stored shared font'):
+            self.fixture.sync()
+        self.assertEqual([r[:4] for r in self.rows()], [r[:4] for r in before])
+
+    def test_same_name_can_pin_different_bytes_without_changing_other_editions(self):
+        self.fixture.sync()
+        import copy
+        other = copy.deepcopy(self.spec)
+        other['id'] = 'second-edition'
+        other.pop('artifact')
+        replacement = b'revised-regular'
+        other['recipe']['fonts']['Mekorot-Medium.ttf'] = sha(replacement)
+        (self.fonts / 'Mekorot-Medium.ttf').write_bytes(replacement)
+        self.fixture.sync({'editions': [self.spec, other]})
+        bindings = dict(self.db.execute("SELECT editionId,sha256 FROM fixed_page_font WHERE name='Mekorot-Medium'"))
+        self.assertEqual(bindings, {'rambam-teshuva': sha(REGULAR), 'second-edition': sha(replacement)})
+        self.assertEqual(len(self.blobs()), 3)
+
+    def test_late_failure_rolls_back_successful_legacy_migration(self):
+        self.db.execute('DROP TABLE fixed_page_font')
+        self.db.execute('CREATE TABLE fixed_page_font(editionId TEXT,name TEXT,sha256 TEXT,boldName TEXT,data BLOB)')
+        self.db.execute('INSERT INTO fixed_page_font VALUES(?,?,?,NULL,?)', ('legacy', 'Regular', sha(REGULAR), REGULAR))
+        self.db.commit()
+        before = self.db.execute('SELECT * FROM fixed_page_font').fetchall()
+        (self.fonts / 'Mekorot-Bold.ttf').unlink()
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            self.fixture.sync()
+        self.assertEqual(self.db.execute('SELECT * FROM fixed_page_font').fetchall(), before)
+        self.assertEqual(self.blobs(), [])
+
+    def test_legacy_inline_fonts_migrate_once_and_deduplicate(self):
+        self.db.execute('DROP TABLE fixed_page_font')
+        self.db.execute('CREATE TABLE fixed_page_font(editionId TEXT,name TEXT,sha256 TEXT,boldName TEXT,data BLOB,PRIMARY KEY(editionId,name))')
+        self.db.executemany('INSERT INTO fixed_page_font VALUES(?,?,?,NULL,?)',
+                            [('one', 'Regular', sha(REGULAR), REGULAR), ('two', 'Alias', sha(REGULAR), REGULAR)])
+        fp.ensure_schema(self.db)
+        self.assertNotIn('data', [r[1] for r in self.db.execute('PRAGMA table_info(fixed_page_font)')])
+        self.assertEqual(self.blobs(), [(sha(REGULAR), REGULAR)])
+        self.assertEqual(len(self.rows()), 2)
+        changes = self.db.total_changes
+        fp.ensure_schema(self.db)
+        self.assertEqual(self.db.total_changes, changes)
+
+    def test_corrupt_inline_migration_preserves_original_table(self):
+        self.db.execute('DROP TABLE fixed_page_font')
+        self.db.execute('CREATE TABLE fixed_page_font(editionId TEXT,name TEXT,sha256 TEXT,boldName TEXT,data BLOB)')
+        self.db.execute('INSERT INTO fixed_page_font VALUES(?,?,?,NULL,?)', ('one', 'Regular', sha(REGULAR), b'corrupt'))
+        with self.assertRaisesRegex(ValueError, 'Stored inline font'):
+            fp.ensure_schema(self.db)
+        self.assertIn('data', [r[1] for r in self.db.execute('PRAGMA table_info(fixed_page_font)')])
+        self.assertEqual(self.blobs(), [])
 
     def test_declared_fonts_are_stored_with_their_pinned_hash_and_bold_face(self):
         self.assertFalse(self.fixture.sync()[0]["needsBuild"])

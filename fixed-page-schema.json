@@ -31,7 +31,12 @@
         "editionId",
         "name"
       ],
-      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_font (editionId TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), boldName TEXT CHECK(boldName IS NULL OR boldName<>name), data BLOB NOT NULL, PRIMARY KEY(editionId,name))"
+      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_font (editionId TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), boldName TEXT CHECK(boldName IS NULL OR boldName<>name), PRIMARY KEY(editionId,name))"
+    },
+    {
+      "name": "fixed_page_font_data",
+      "pk": ["sha256"],
+      "ddl": "CREATE TABLE IF NOT EXISTS fixed_page_font_data (sha256 TEXT NOT NULL PRIMARY KEY CHECK(length(sha256)=64), data BLOB NOT NULL)"
     }
   ],
   "indexes": [

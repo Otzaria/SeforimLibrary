@@ -75,8 +75,34 @@ def digest(value):
 def ensure_schema(db):
     for table in SCHEMA["tables"]:
         db.execute(table["ddl"])
+    migrate_inline_fonts(db)
     for statement in SCHEMA["indexes"]:
         db.execute(statement)
+
+
+def migrate_inline_fonts(db):
+    """Upgrade pre-release schema-8 fonts without changing edition pins or page data."""
+    if "data" not in {r[1] for r in db.execute("PRAGMA table_info(fixed_page_font)")}:
+        return
+    db.execute("SAVEPOINT shared_font_migration")
+    try:
+        for expected, data in db.execute("SELECT sha256,data FROM fixed_page_font"):
+            if not isinstance(data, bytes) or hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError("Stored inline font does not match its SHA-256")
+            existing = db.execute("SELECT data FROM fixed_page_font_data WHERE sha256=?", (expected,)).fetchone()
+            if existing is not None and existing[0] != data:
+                raise ValueError("Stored shared font does not match its SHA-256")
+            db.execute("INSERT OR IGNORE INTO fixed_page_font_data VALUES (?,?)", (expected, data))
+        db.execute("ALTER TABLE fixed_page_font RENAME TO fixed_page_font_inline")
+        ddl = next(t["ddl"] for t in SCHEMA["tables"] if t["name"] == "fixed_page_font")
+        db.execute(ddl)
+        db.execute("INSERT INTO fixed_page_font SELECT editionId,name,sha256,boldName FROM fixed_page_font_inline")
+        db.execute("DROP TABLE fixed_page_font_inline")
+    except BaseException:
+        db.execute("ROLLBACK TO shared_font_migration")
+        raise
+    finally:
+        db.execute("RELEASE shared_font_migration")
 
 
 class SourceInputs:
@@ -797,28 +823,33 @@ def declared_fonts(spec):
 
 
 def sync_fonts(db, spec, font_dir):
-    """Stores the edition's declared font files; a stored file with the pinned hash is not read again."""
+    """Bind edition names to immutable shared bytes, deduplicated by content hash."""
     edition_id = spec["id"]
     fonts = declared_fonts(spec)
     pinned = spec["recipe"].get("fonts") or {}
     stored = dict(db.execute("SELECT name,sha256 FROM fixed_page_font WHERE editionId=?", (edition_id,)))
     for name, (file, bold) in fonts.items():
         expected = pinned[file]
+        shared = db.execute("SELECT data FROM fixed_page_font_data WHERE sha256=?", (expected,)).fetchone()
+        if shared is not None:
+            if not isinstance(shared[0], bytes) or hashlib.sha256(shared[0]).hexdigest() != expected:
+                raise ValueError(f"Stored shared font {expected} does not match its SHA-256")
+        else:
+            path = font_dir / file if font_dir is not None else None
+            if path is None or not path.is_file():
+                raise ValueError(f"Font file {file} of edition {edition_id} is missing from {font_dir}")
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise ValueError(f"Font file {file} of edition {edition_id} does not match its recipe pin")
+            db.execute("INSERT INTO fixed_page_font_data VALUES (?,?)", (expected, data))
         if stored.get(name) == expected:
             db.execute("UPDATE fixed_page_font SET boldName=? WHERE editionId=? AND name=? AND boldName IS NOT ?",
                        (bold, edition_id, name, bold))
             continue
-        path = font_dir / file if font_dir is not None else None
-        if path is None or not path.is_file():
-            raise ValueError(f"Font file {file} of edition {edition_id} is missing from {font_dir}")
-        data = path.read_bytes()
-        if hashlib.sha256(data).hexdigest() != expected:
-            raise ValueError(f"Font file {file} of edition {edition_id} does not match its recipe pin")
         db.execute("""
-            INSERT INTO fixed_page_font(editionId,name,sha256,boldName,data) VALUES (?,?,?,?,?)
-            ON CONFLICT(editionId,name) DO UPDATE SET sha256=excluded.sha256, boldName=excluded.boldName,
-                data=excluded.data
-        """, (edition_id, name, expected, bold, data))
+            INSERT INTO fixed_page_font(editionId,name,sha256,boldName) VALUES (?,?,?,?)
+            ON CONFLICT(editionId,name) DO UPDATE SET sha256=excluded.sha256, boldName=excluded.boldName
+        """, (edition_id, name, expected, bold))
     db.executemany("DELETE FROM fixed_page_font WHERE editionId=? AND name=?",
                    ((edition_id, name) for name in stored.keys() - fonts.keys()))
 
@@ -1047,6 +1078,7 @@ def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_d
     db.executemany("DELETE FROM fixed_page_edition WHERE id=?", ((x,) for x in old_ids - specs.keys()))
     # Font rows ride deltas as a snapshot table, outside the edition foreign key.
     db.execute("DELETE FROM fixed_page_font WHERE editionId NOT IN (SELECT id FROM fixed_page_edition)")
+    db.execute("DELETE FROM fixed_page_font_data WHERE sha256 NOT IN (SELECT sha256 FROM fixed_page_font)")
     return report
 
 

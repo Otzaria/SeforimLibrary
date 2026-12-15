@@ -97,8 +97,10 @@ class FixedPageCatalogTest(unittest.TestCase):
         self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('genesis',1,'123')")
         self.conn.execute("INSERT INTO fixed_page_page VALUES ('genesis','א','א',0,?,?,'[]')",
                           (b'page', hashlib.sha256(b'page').hexdigest()))
-        self.conn.execute("INSERT INTO fixed_page_font VALUES ('genesis','font.ttf',?,NULL,?)",
-                          (hashlib.sha256(b'font').hexdigest(), b'font'))
+        font_sha = hashlib.sha256(b'font').hexdigest()
+        self.conn.execute("INSERT INTO fixed_page_font_data (sha256,data) VALUES (?,?)", (font_sha, b'font'))
+        self.conn.execute("INSERT INTO fixed_page_font (editionId,name,sha256,boldName)"
+                          " VALUES ('genesis','font.ttf',?,NULL)", (font_sha,))
         self.conn.commit()
 
     def test_pre_schema8_to_schema8_and_removal(self):
@@ -167,6 +169,58 @@ class FixedPageCatalogTest(unittest.TestCase):
         self.conn.execute("UPDATE fixed_page_page SET rowid=-rowid")
         self.conn.commit()
         self.assertEqual(before, lua.build_catalog(self.path))
+
+    def test_shared_font_bytes_do_not_change_an_existing_edition(self):
+        before = lua.build_catalog(self.path)
+        self.conn.execute("INSERT INTO fixed_page_edition VALUES"
+                          " ('exodus','שמות — צורת הדף',2,'{\"books\":[1]}','h','h')")
+        self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('exodus',1,'123')")
+        self.conn.execute("INSERT INTO fixed_page_page"
+                          " SELECT 'exodus',volume,page,ordinal,payload,payloadSha256,coverageJson"
+                          " FROM fixed_page_page WHERE editionId='genesis'")
+        self.conn.execute("INSERT INTO fixed_page_font"
+                          " SELECT 'exodus',name,sha256,boldName FROM fixed_page_font WHERE editionId='genesis'")
+        self.conn.commit()
+        current = lua.build_catalog(self.path)
+        changes = lua.diff_catalogs(before, current)
+        self.assertEqual([before['fixed_pages'][0]],
+                         [e for e in current['fixed_pages'] if e['id'] == 'genesis'])
+        self.assertEqual(['שמות — צורת הדף'], names(changes['fixed_page_added']))
+        self.assertEqual([], changes['fixed_page_changed'])
+        self.assertEqual((1, 4), self.conn.execute(
+            "SELECT count(*),sum(length(data)) FROM fixed_page_font_data").fetchone())
+
+    def test_legacy_inline_font_storage_has_the_same_catalog_without_reading_blobs(self):
+        before = lua.build_catalog(self.path)
+        self.conn.executescript("""
+            ALTER TABLE fixed_page_font RENAME TO shared_font_binding;
+            CREATE TABLE fixed_page_font (editionId TEXT, name TEXT, sha256 TEXT, boldName TEXT,
+                data BLOB NOT NULL, PRIMARY KEY(editionId,name));
+            INSERT INTO fixed_page_font
+                SELECT b.editionId,b.name,b.sha256,b.boldName,d.data
+                FROM shared_font_binding b JOIN fixed_page_font_data d ON d.sha256=b.sha256;
+            DROP TABLE shared_font_binding;
+            DROP TABLE fixed_page_font_data;
+        """)
+
+        def deny_font_bytes(action, table, column, *_):
+            if action == sqlite3.SQLITE_READ and table == 'fixed_page_font' and column == 'data':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.conn.set_authorizer(deny_font_bytes)
+        self.assertEqual(before['fixed_pages'], lua.fixed_page_editions(self.conn))
+
+    def test_catalog_does_not_read_shared_font_blob_storage(self):
+        before = lua.fixed_page_editions(self.conn)
+
+        def deny_font_bytes(action, table, *_):
+            if action == sqlite3.SQLITE_READ and table == 'fixed_page_font_data':
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        self.conn.set_authorizer(deny_font_bytes)
+        self.assertEqual(before, lua.fixed_page_editions(self.conn))
 
 
 class PreviousTagTest(unittest.TestCase):

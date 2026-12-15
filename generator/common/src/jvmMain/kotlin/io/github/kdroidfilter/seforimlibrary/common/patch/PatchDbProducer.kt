@@ -548,7 +548,11 @@ class PatchDbProducer(
                 add("DROP TABLE IF EXISTS main.\"$name\"")
                 add(createSql)
                 addAll(readIndexSqlForTable(conn, "new", name))
-                if (name == "fixed_page_font") {
+                // Older schema-8 targets kept the bytes on each binding. Keep their
+                // snapshot transport readable, but shared bindings use ordinary SQL.
+                if (name == "fixed_page_font_data" ||
+                    (name == "fixed_page_font" &&
+                        PatchDbSchema.readTableInfo(conn, "new", name).any { it.name == "data" })) {
                     add(snapshotBlobCopy(conn, name))
                 } else {
                     addAll(snapshotInserts(conn, name))

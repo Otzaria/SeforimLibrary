@@ -12,6 +12,7 @@ import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.sql.DriverManager
 import kotlin.test.assertEquals
 import kotlin.test.assertContentEquals
@@ -47,9 +48,15 @@ class SchemaEightPatchTest {
         create(prev, 7)
         create(next, 8)
         connection(next).use { conn ->
-            conn.prepareStatement("INSERT INTO fixed_page_font VALUES ('rambam','Mekorot-Medium',?,NULL,?)").use { ps ->
-                ps.setString(1, "a".repeat(64))
-                ps.setBytes(2, ByteArray(256) { it.toByte() })
+            val bytes = ByteArray(256) { it.toByte() }
+            val sha = sha256(bytes)
+            conn.prepareStatement("INSERT INTO fixed_page_font VALUES ('rambam','Mekorot-Medium',?,NULL)").use { ps ->
+                ps.setString(1, sha)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement("INSERT INTO fixed_page_font_data VALUES (?,?)").use { ps ->
+                ps.setString(1, sha)
+                ps.setBytes(2, bytes)
                 ps.executeUpdate()
             }
         }
@@ -67,8 +74,16 @@ class SchemaEightPatchTest {
             }
             // A realistic font must not expand into a migration longer than the
             // released SQLite driver's SQL limit. Export it for the Dart round trip too.
-            conn.prepareStatement("UPDATE fixed_page_font SET data=? WHERE name='Mekorot-Medium'").use { ps ->
-                ps.setBytes(1, ByteArray(1024 * 1024) { it.toByte() })
+            val bytes = ByteArray(1024 * 1024) { it.toByte() }
+            val sha = sha256(bytes)
+            conn.createStatement().use { it.execute("DELETE FROM fixed_page_font_data") }
+            conn.prepareStatement("INSERT INTO fixed_page_font_data VALUES (?,?)").use { ps ->
+                ps.setString(1, sha)
+                ps.setBytes(2, bytes)
+                ps.executeUpdate()
+            }
+            conn.prepareStatement("UPDATE fixed_page_font SET sha256=? WHERE name='Mekorot-Medium'").use { ps ->
+                ps.setString(1, sha)
                 ps.executeUpdate()
             }
         }
@@ -91,7 +106,7 @@ class SchemaEightPatchTest {
                     st.executeQuery("SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_fixed_page_read_order'").use {
                         assertTrue(it.next(), "Missing page-order index after $name")
                     }
-                    st.executeQuery("SELECT typeof(data),data FROM fixed_page_font WHERE name='Mekorot-Medium'").use {
+                    st.executeQuery("SELECT typeof(data),data FROM fixed_page_font f JOIN fixed_page_font_data d ON d.sha256=f.sha256 WHERE name='Mekorot-Medium'").use {
                         assertTrue(it.next() && it.getString(1) == "blob", "Edition font is missing after $name")
                         val size = if (name == "8to8") 1024 * 1024 else 256
                         assertContentEquals(ByteArray(size) { it.toByte() }, it.getBytes(2))
@@ -110,5 +125,8 @@ class SchemaEightPatchTest {
             }.toString())
         }
     }
+    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes)
+        .joinToString("") { "%02x".format(it) }
+
     private data class Step(val from: Int, val to: Int, val source: Path, val target: Path, val name: String)
 }
