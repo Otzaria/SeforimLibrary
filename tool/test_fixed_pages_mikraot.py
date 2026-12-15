@@ -182,6 +182,28 @@ class ReviewedConversionTest(unittest.TestCase):
         self.assertEqual(fp.input_state(self.fixture.db, spec, {})[0], result["manifest"]["editions"][0]["inputHash"])
         self.assertEqual(fp.input_state(self.fixture.db, updated, {})[0], result["manifest"]["editions"][0]["inputHash"])
 
+    def test_private_build_accepts_a_registry_with_release_pins(self):
+        # prepare hands editions.json as is; its pin is not part of the recipe or the input.
+        first = self.convert()
+        pinned = {k: v for k, v in first["registry"]["editions"][0].items() if k != "artifact"}
+        entry = first["manifest"]["editions"][0]
+        pinned["releaseAsset"] = {"repo": "Otzaria/tzurat-hadaf-editions", "tag": "seed-1",
+                                  "name": pinned["id"] + ".json.zst", "sha256": entry["sha256"],
+                                  "bytes": entry["size"], "decodedSha256": entry["decodedSha256"],
+                                  "inputHash": entry["inputHash"]}
+        fp.release_asset_pin(pinned)
+        self.assertEqual(entry["inputHash"], fp.input_state(self.fixture.db, pinned, {})[0])
+        with mock.patch.object(mg, "DATA", self.fixture.base / "empty-licenses"):
+            result = mg.convert_all(self.fixture.db, self.root, self.fixture.base / "second", "a" * 40,
+                                    font_directory=self.fonts, book_keys=["Genesis"],
+                                    registry={"editions": [pinned]},
+                                    baseline_path=self.baseline, font_manifest_path=self.font_manifest)
+        candidate = result["registry"]["editions"][0]
+        self.assertNotIn("releaseAsset", candidate)
+        self.assertEqual(pinned["id"] + ".json.zst", candidate["artifact"])
+        self.assertEqual(pinned["recipe"], candidate["recipe"])
+        self.assertEqual(entry["inputHash"], result["manifest"]["editions"][0]["inputHash"])
+
     def test_engine_anchors_become_daf_format_words(self):
         # The engine split בְּרֵאשִׁית at its large letter; DAF-FORMAT keeps one word.
         runs = [["בְּ", ["big"], [0, 0, 1]], ["רֵאשִׁית בָּרָא", [], [0, 1, 2]], ["כתב רבינו", [], [1, 0, 2]]]
