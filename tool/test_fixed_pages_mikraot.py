@@ -293,7 +293,7 @@ class AnchorWordsTest(unittest.TestCase):
 
 
 class DeclaredEditionsTest(unittest.TestCase):
-    """fixed-pages/editions.json declares the five books as the weekly run needs them before prepare."""
+    """fixed-pages/editions.json pins the five books to the frozen R031 seed release."""
 
     def test_declarations_match_the_reviewed_r031_recipes(self):
         registry = json.loads((mg.ROOT / "fixed-pages/editions.json").read_text(encoding="utf-8"))
@@ -306,8 +306,13 @@ class DeclaredEditionsTest(unittest.TestCase):
             approved = baseline["books"][key]
             spec = specs[approved["editionId"]]
             with self.subTest(edition=spec["id"]):
-                # Nothing is built or adopted yet: the weekly run reports needsBuild and prepares a request.
-                self.assertEqual({"id", "title", "books", "formatVersion", "recipe", "embedFonts"}, set(spec))
+                # Adopted from the frozen R031 seed: a release asset pin, never an artifact in the tree.
+                self.assertEqual({"id", "title", "books", "formatVersion", "recipe", "embedFonts",
+                                  "productionReceipt", "releaseAsset"}, set(spec))
+                pin = fp.release_asset_pin(spec)
+                self.assertEqual((pin["repo"], pin["tag"], pin["name"]),
+                                 ("Otzaria/tzurat-hadaf-editions", "mikraot-gedolot-r031-1", spec["id"] + ".json.zst"))
+                self.assertEqual(approved["pagesSha256"], spec["productionReceipt"]["pagesSha256"])
                 self.assertTrue(spec["id"].startswith("mikra-"))
                 self.assertTrue(spec["title"].startswith("מקראות גדולות — ספר "))
                 self.assertEqual(1, fp.edition_format(spec))
@@ -325,6 +330,13 @@ class DeclaredEditionsTest(unittest.TestCase):
                 for file, _ in fp.declared_fonts(spec).values():
                     self.assertEqual(spec["recipe"]["fonts"][file],
                                      mg.file_sha256(mg.ROOT / "fixed-pages/fonts" / file))
+
+    def test_adopted_tree_is_the_verified_r031_seed(self):
+        import private_fixed_page_engine as bridge
+        self.assertEqual(bridge.verify_adopted(mg.ROOT / "fixed-pages")["editions"], 5)
+        manifest = json.loads((mg.DATA / "bundle-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(manifest["reviews"].values()), {"frozen-r031-seed"})
+        self.assertEqual(list(mg.DATA.rglob("*.json.zst")), [])
 
 
 if __name__ == "__main__":
