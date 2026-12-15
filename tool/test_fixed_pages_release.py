@@ -1,4 +1,5 @@
 """Exercise the release helper against immutable release tags and fresh databases."""
+import contextlib
 import hashlib
 import json
 import os
@@ -52,7 +53,7 @@ class ReleaseCheckout:
         shutil.copy(ROOT / "fixed-page-schema.json", self.root)
         self.registry = self.root / "fixed-pages/editions.json"
         self.db_path = self.root / "build/seforim.db"
-        with sqlite3.connect(self.db_path) as db:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.executescript("""
                 CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT);
                 INSERT INTO schema_meta VALUES ('db_schema_version','8');
@@ -80,7 +81,7 @@ class ReleaseCheckout:
 
 class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
     def release(self, tag, extra_env=None):
-        result = subprocess.run(["bash", str(SCRIPT), tag], cwd=self.root,
+        result = subprocess.run([shutil.which("bash") or "bash", str(SCRIPT), tag], cwd=self.root,
                                 env={**os.environ, "RUNNER_TEMP": str(self.root / "runner-temp"), **(extra_env or {})},
                                 text=True, capture_output=True)
         self.assertEqual(list((self.root / "runner-temp").iterdir()), [])
@@ -95,7 +96,7 @@ class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
         # A first release or a known tag predating the registry cannot vouch for this ID.
         for tag in ("", "v1-before"):
             with self.subTest(tag=tag):
-                with sqlite3.connect(self.db_path) as db:
+                with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
                     db.execute("DELETE FROM fixed_page_edition")
                 self.assertNotEqual(self.release(tag).returncode, 0)
 
@@ -107,7 +108,7 @@ class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
     def test_importer_failure_fails_the_step_and_leaves_no_report(self):
         report = self.root / "build/fixed-page-build-plan.json"
         report.write_text("[]", encoding="utf-8")
-        with sqlite3.connect(self.db_path) as db:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("UPDATE schema_meta SET value='9'")
         result = self.release("v2-edition")
         self.assertNotEqual(result.returncode, 0)
@@ -124,7 +125,7 @@ class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
 
     def test_artifact_directory_without_an_importer_fails(self):
         (self.root / "tool/fixed_pages.py").unlink()
-        with sqlite3.connect(self.db_path) as db:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("UPDATE schema_meta SET value='7'")
         (self.root / "built").mkdir()
         self.assertEqual(self.release("").returncode, 0)
@@ -135,7 +136,7 @@ class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
     def test_historical_payload_requires_a_readable_pre8_stamp(self):
         (self.root / "tool/fixed_pages.py").unlink()
         self.assertNotEqual(self.release("").returncode, 0)
-        with sqlite3.connect(self.db_path) as db:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("UPDATE schema_meta SET value='7'")
         self.assertEqual(self.release("").returncode, 0)
         self.db_path.unlink()
@@ -162,13 +163,13 @@ class FixedPageReleaseGateTest(ReleaseCheckout, unittest.TestCase):
         # v2-edition served "edition" as ready; v3-latest had already lost it.
         self.archive = self.release_db("v2-edition", ready=True)
         self.release_db("v3-latest", ready=False)
-        with sqlite3.connect(self.db_path) as db:
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             for table in json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))["tables"]:
                 db.execute(table["ddl"])
 
     def release_db(self, tag, ready):
         database = self.root / "runner-temp-previous.db"
-        with sqlite3.connect(database) as db:
+        with contextlib.closing(sqlite3.connect(database)) as db, db:
             db.executescript("""
                 CREATE TABLE book(id INTEGER PRIMARY KEY,title TEXT,contentHash INTEGER);
                 INSERT INTO book VALUES(102,'book',5);

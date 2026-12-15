@@ -264,13 +264,14 @@ class FormatTwoTest(unittest.TestCase):
         }
         for name, (statement, message) in cases.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
-                db = self.connect(Path(directory) / "seforim.db")
-                db.execute(statement)
-                db.commit()
-                self.artifact()
-                with self.assertRaisesRegex(ValueError, message):
-                    self.sync(db)
-                self.assertEqual(self.pages(db), 0)
+                # Close before the directory is removed: Windows cannot delete an open SQLite file.
+                with contextlib.closing(self.connect(Path(directory) / "seforim.db")) as db:
+                    db.execute(statement)
+                    db.commit()
+                    self.artifact()
+                    with self.assertRaisesRegex(ValueError, message):
+                        self.sync(db)
+                    self.assertEqual(self.pages(db), 0)
 
     def test_encoder_version_is_pinned(self):
         self.artifact()

@@ -1,4 +1,5 @@
 """Reviewed Mikraot source subsets and conversion retain the canonical payloads."""
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -33,7 +34,7 @@ class EngineSourceTest(unittest.TestCase):
         self.fixture.sync()
         path = self.fixture.base / "engine.db"
         receipt = mg.export_engine_source(source, self.fixture.registry, path)
-        with sqlite3.connect(path) as subset:
+        with contextlib.closing(sqlite3.connect(path)) as subset, subset:
             self.assertEqual([(101,), (102,)], subset.execute("SELECT id FROM book ORDER BY id").fetchall())
             self.assertEqual([(1, 101, 102)], subset.execute("SELECT * FROM link").fetchall())
             self.assertEqual([(1, 101, 'Version')], subset.execute("SELECT * FROM book_version").fetchall())
