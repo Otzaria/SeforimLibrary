@@ -1,5 +1,6 @@
 """Reviewed Mikraot source subsets and conversion retain the canonical payloads."""
 import contextlib
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -65,19 +66,23 @@ class EngineSourceTest(unittest.TestCase):
 
 
 class ReviewedConversionTest(unittest.TestCase):
-    def setUp(self):
-        self.fixture = fixtures.FixedPagesTest()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
-        self.root = self.fixture.base / "reviewed"
-        self.book = self.root / "Genesis"
-        self.book.mkdir(parents=True)
+    def write_book(self, contents=None, runs=None):
+        """Write a frozen one-page book; `contents` replaces source lines 0, `runs` the anchored runs."""
+        for book_id, content in (contents or {}).items():
+            self.fixture.db.execute("UPDATE line SET content=? WHERE bookId=? AND lineIndex=0", (content, book_id))
         self.record = self.fixture.record()
         payload = self.record["payload"]
         sources = [c["source"] for c in self.record["coverage"]]
+        for source in sources:
+            line = [[0, self.fixture.db.execute("SELECT content FROM line WHERE bookId=? AND lineIndex=0",
+                                                (source["bookId"],)).fetchone()[0]]]
+            source["contentSha256"] = fixtures.source_hash(line)
         payload["srcs"] = [{"ref": str(i), "title": s["title"], "lineIndex": 0} for i, s in enumerate(sources)]
-        for i, run in enumerate(payload["els"][0]["runs"]):
-            run.append([i, 0, len(run[0].split())])
+        if runs is None:
+            for i, run in enumerate(payload["els"][0]["runs"]):
+                run.append([i, 0, len(run[0].split())])
+        else:
+            payload["els"][0]["runs"] = runs
         mg.write_json(self.book / "pages.ndjson", {"ordinal": 0, "payload": payload, "audit": {"private": "not exported"}})
         prepared = {"bookTitle": "בראשית", "streams": [
             {"title": s["title"], "bookId": s["bookId"], "segments": [{"lineIndex": 0, "coverage": s}]}
@@ -93,6 +98,16 @@ class ReviewedConversionTest(unittest.TestCase):
                 "inputSha256": mg.file_sha256(self.book / "source-input.json"),
                 "payloadSequenceSha256": sequence, "requiredRenderer": "0.2.0", "pageWidth": 600,
                 "pageHeight": 900, "approvedTypographySha256": "b" * 64}}})
+        self.sequence = sequence
+
+    def setUp(self):
+        self.fixture = fixtures.FixedPagesTest()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.root = self.fixture.base / "reviewed"
+        self.book = self.root / "Genesis"
+        self.book.mkdir(parents=True)
+        self.write_book()
         self.fonts = self.fixture.base / "fonts"
         self.fonts.mkdir()
         (self.fonts / "Font.ttf").write_bytes(b"font")
@@ -166,6 +181,115 @@ class ReviewedConversionTest(unittest.TestCase):
         self.assertNotEqual(first["manifest"]["editions"][0]["inputHash"], result["manifest"]["editions"][0]["inputHash"])
         self.assertEqual(fp.input_state(self.fixture.db, spec, {})[0], result["manifest"]["editions"][0]["inputHash"])
         self.assertEqual(fp.input_state(self.fixture.db, updated, {})[0], result["manifest"]["editions"][0]["inputHash"])
+
+    def test_engine_anchors_become_daf_format_words(self):
+        # The engine split בְּרֵאשִׁית at its large letter; DAF-FORMAT keeps one word.
+        runs = [["בְּ", ["big"], [0, 0, 1]], ["רֵאשִׁית בָּרָא", [], [0, 1, 2]], ["כתב רבינו", [], [1, 0, 2]]]
+        self.write_book({101: "<big>בְּ</big>רֵאשִׁית בָּרָא"}, runs)
+        result = self.convert()
+        artifact, _ = fp.read_artifact(Path(result["artifactFiles"][0]), None)
+        payload = artifact["pages"][0]["payload"]
+        self.assertEqual([[0, 0, 1], [0, 0, 2], [1, 0, 2]], [run[2] for run in payload["els"][0]["runs"]])
+        stored = copy.deepcopy(payload)
+        frozen = json.loads((self.book / "pages.ndjson").read_text(encoding="utf-8"))["payload"]
+        for run in frozen["els"][0]["runs"]:
+            run[2] = None
+        for run in payload["els"][0]["runs"]:
+            run[2] = None
+        self.assertEqual(frozen, payload)
+        entry = result["manifest"]["editions"][0]
+        self.assertEqual(self.sequence, entry["payloadSequenceSha256"])
+        self.assertNotEqual(self.sequence, entry["artifactPayloadSequenceSha256"])
+        self.assertEqual({"words": "DAF-FORMAT", "anchoredRuns": 3, "changedAnchors": 1}, entry["anchorWords"])
+        coverage = list({item["source"]["bookId"]: item["source"]
+                         for item in artifact["pages"][0]["coverage"]}.values())
+        fp.verify_page_v2(self.fixture.db, {"payload": stored, "coverage": coverage}, {101, 102})
+        engine = json.loads((self.book / "pages.ndjson").read_text(encoding="utf-8"))["payload"]
+        with self.assertRaisesRegex(ValueError, "exceed the line's 2 words"):
+            fp.verify_page_v2(self.fixture.db, {"payload": engine, "coverage": coverage}, {101, 102})
+
+    def test_anchor_beyond_the_line_stops_conversion(self):
+        self.write_book(runs=[["כל מצות שבתורה", [], [0, 1, 3]], ["כתב רבינו", [], [1, 0, 2]]])
+        with self.assertRaisesRegex(mg.AnchorError, "element 0, run 0, line 0 .*exceeds the line's 3 tokens"):
+            self.convert()
+        self.assertEqual([], list((self.fixture.base / "bundle").glob("*.json.zst*")))
+
+    def test_anchor_with_other_text_stops_conversion(self):
+        self.write_book(runs=[["כל מצות", [], [0, 1, 2]], ["כתב רבינו", [], [1, 0, 2]]])
+        with self.assertRaisesRegex(mg.AnchorError, "differs from its anchored words"):
+            self.convert()
+        self.assertEqual([], list((self.fixture.base / "bundle").glob("*.json.zst*")))
+
+
+class AnchorWordsTest(unittest.TestCase):
+    """Each way a tag splits an engine token, mapped onto DAF-FORMAT words."""
+
+    def check(self, content, engine, daf, anchors):
+        words = mg.AnchorWords(content)
+        self.assertEqual(engine, mg.engine_tokens(content))
+        self.assertEqual(daf, words.words)
+        for (first, count), expected in anchors.items():
+            self.assertEqual(expected, words.convert(first, count))
+
+    def test_large_and_small_letters(self):
+        self.check("<big>בְּ</big>רֵאשִׁית בָּרָא", ["בְּ", "רֵאשִׁית", "בָּרָא"], ["בְּרֵאשִׁית", "בָּרָא"],
+                   {(0, 1): (0, 1, 0, 8, False), (1, 2): (0, 2, 3, 0, False), (0, 3): (0, 2, 0, 0, False)})
+        self.check("וַיִּקְרָ<small>א</small> אֶל", ["וַיִּקְרָ", "א", "אֶל"], ["וַיִּקְרָא", "אֶל"],
+                   {(1, 1): (0, 1, 9, 0, False), (2, 1): (1, 1, 0, 0, False)})
+
+    def test_partly_bold_word(self):
+        self.check("<b>וַיֹּא</b>מֶר משה", ["וַיֹּא", "מֶר", "משה"], ["וַיֹּאמֶר", "משה"],
+                   {(0, 2): (0, 1, 0, 0, False), (2, 1): (1, 1, 0, 0, False)})
+
+    def test_superscript_inside_a_word(self):
+        self.check("עמוד<sup>א</sup> שני", ["עמוד", "א", "שני"], ["עמודא", "שני"],
+                   {(1, 2): (0, 2, 4, 0, False)})
+
+    def test_italic_word_with_its_comma(self):
+        self.check("<i>שלום</i>, עולם", ["שלום", ",", "עולם"], ["שלום,", "עולם"],
+                   {(1, 1): (0, 1, 4, 0, False), (2, 1): (1, 1, 0, 0, False)})
+
+    def test_line_breaks(self):
+        # br is a space in both; hr is a space only to the engine.
+        self.check("א<br>ב<hr>ג ד", ["א", "ב", "ג", "ד"], ["א", "בג", "ד"],
+                   {(0, 1): (0, 1, 0, 0, False), (2, 2): (1, 2, 1, 0, False)})
+
+    def test_entities_and_tag_like_text(self):
+        self.check("א&nbsp;ב <מילה> ג", ["א", "ב", "<", "מילה>", "ג"], ["א", "ב", "ג"],
+                   {(1, 1): (1, 1, 0, 0, False), (2, 2): (2, 1, 0, 0, True)})
+
+    def test_anchor_beyond_the_tokens_is_an_error(self):
+        with self.assertRaisesRegex(mg.AnchorError, "exceeds the line's 2 tokens"):
+            mg.AnchorWords("א ב").convert(1, 2)
+
+    def test_other_character_differences_are_errors(self):
+        with mock.patch.object(mg, "engine_tokens", return_value=["א", "x"]):
+            with self.assertRaisesRegex(mg.AnchorError, "disagree"):
+                mg.AnchorWords("א ב")
+
+    def test_reviewed_display_differences(self):
+        words = mg.AnchorWords("(יד) וַיֹּאמֶר {פ} בָּאת? הָאָרֶץ")
+        self.assertIsNone(mg.check_anchor(words, ["וַיֹּאמֶר", [], [0, 1, 1]]))
+        self.assertEqual("punctuation", mg.check_anchor(words, ["יד", [], [0, 0, 1]]))
+        self.assertEqual("punctuation", mg.check_anchor(words, ["באת", [], [0, 3, 1]]))
+        self.assertEqual("punctuation", mg.check_anchor(words, ["הָאָרֶץ:", [], [0, 4, 1]]))
+        self.assertEqual("parasha-marker", mg.check_anchor(words, [" פפפ", [], [0, 2, 1]]))
+        with self.assertRaisesRegex(mg.AnchorError, "differs"):
+            mg.check_anchor(words, ["ססס", [], [0, 2, 1]])
+        with self.assertRaisesRegex(mg.AnchorError, "the run has 2 words but its anchor names 1"):
+            mg.check_anchor(words, ["יד וַיֹּאמֶר", [], [0, 0, 1]])
+        with self.assertRaisesRegex(mg.AnchorError, "exceed the line's 5 words"):
+            mg.check_anchor(words, ["הָאָרֶץ", [], [0, 4, 2]])
+
+    def test_normalized_page_changes_only_anchor_words(self):
+        payload = {"tract": "ת", "page": "א", "srcs": [{"ref": "0", "title": "ס", "lineIndex": 0}],
+                   "els": [{"runs": [["בְּ", ["big"], [0, 0, 1]], ["רֵאשִׁית", [], [0, 1, 1]], [" ", []],
+                                     ["בלי מקור", [], None]]}]}
+        words = mg.AnchorWords("<big>בְּ</big>רֵאשִׁית")
+        normalized, tally = mg.normalize_page_anchors(payload, lambda source: words)
+        self.assertEqual([[0, 0, 1], [0, 0, 1]], [run[2] for run in normalized["els"][0]["runs"][:2]])
+        self.assertEqual([0, 1, 1], payload["els"][0]["runs"][1][2])
+        self.assertEqual({"anchoredRuns": 2, "changedAnchors": 1}, dict(tally))
 
 
 if __name__ == "__main__":

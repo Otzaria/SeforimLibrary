@@ -6,9 +6,13 @@ Public bundles contain only reviewed page artifacts, their recipe, fonts and rec
 from __future__ import annotations
 
 import argparse
+import bisect
+import collections
 import contextlib
 import copy
 import hashlib
+from html.parser import HTMLParser
+import itertools
 import json
 import os
 from pathlib import Path
@@ -172,6 +176,165 @@ def _coverage(input_book):
     return result
 
 
+class _EngineText(HTMLParser):
+    """The private engine's word stream: every text node apart, br and hr as a space."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("br", "hr"):
+            self.parts.append(" ")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+ENGINE_TOKEN = re.compile(r"\S+")
+
+
+def engine_tokens(content):
+    """The engine's token texts in word-ID order; a tag inside a word splits it."""
+    parser = _EngineText()
+    parser.feed(content)
+    parser.close()
+    return [match.group() for part in parser.parts for match in ENGINE_TOKEN.finditer(part)]
+
+
+TAG_LIKE = re.compile(r"<[^>]*>")
+LETTERS = re.compile(r"[^\u05d0-\u05ea0-9A-Za-z]")
+PARASHA_MARKERS = {"{פ}": "פפפ", "{ס}": "ססס"}
+
+
+class AnchorError(ValueError):
+    """A run anchor that cannot be stated in DAF-FORMAT words; conversion stops."""
+
+
+class AnchorWords:
+    """Maps the engine's token IDs of one source line onto DAF-FORMAT words.
+
+    Both tokenizations keep the line's non-space characters in order, so a token
+    is placed by its character offsets. The one known divergence is text that
+    looks like a tag (`<word>`): the engine reads it as text, DAF-FORMAT deletes
+    it. Such characters are dropped from the mapping; any other difference rejects the line.
+    """
+
+    def __init__(self, content):
+        self.words = fp.source_words(content)
+        tokens = engine_tokens(content)
+        engine, daf = "".join(tokens), "".join(self.words)
+        self.dropped = []
+        if engine != daf:
+            self.dropped = [match.span() for match in TAG_LIKE.finditer(engine)]
+            if TAG_LIKE.sub("", engine) != daf:
+                raise AnchorError("Engine tokens and DAF-FORMAT words disagree on the line's characters")
+        self.word_ends = list(itertools.accumulate(len(word) for word in self.words))
+        self.token_ends = list(itertools.accumulate(len(token) for token in tokens))
+        self.token_starts = [end - len(token) for end, token in zip(self.token_ends, tokens)]
+
+    def _daf_offset(self, offset):
+        """The DAF-FORMAT character offset of an engine offset; dropped characters collapse."""
+        shift = 0
+        for start, end in self.dropped:
+            shift += max(0, min(offset, end) - start)
+        return offset - shift
+
+    def word_start(self, index):
+        return self.word_ends[index] - len(self.words[index])
+
+    def convert(self, first, count):
+        """(firstWord, nWords, cut before, cut after, tag-like) in DAF-FORMAT words.
+
+        The words are those that hold the run's first and last characters; the cuts
+        are the characters of those words that lie outside the run. A run made only
+        of tag-like text points to the word at its position, the one that follows it.
+        """
+        if first < 0 or count < 1 or first + count > len(self.token_ends):
+            raise AnchorError(f"engine anchor {first}+{count} exceeds the line's {len(self.token_ends)} tokens")
+        start = self._daf_offset(self.token_starts[first])
+        end = self._daf_offset(self.token_ends[first + count - 1])
+        word_first = bisect.bisect_right(self.word_ends, start)
+        if end <= start:
+            return word_first, 1, 0, 0, True
+        word_last = bisect.bisect_right(self.word_ends, end - 1)
+        return (word_first, word_last - word_first + 1,
+                start - self.word_start(word_first), self.word_ends[word_last] - end, False)
+
+    def text(self, first, count, cut_before=0, cut_after=0):
+        joined = " ".join(self.words[first:first + count])
+        return joined[cut_before:len(joined) - cut_after]
+
+
+def display_difference(run_text, source_text):
+    """The reviewed category of a run whose display differs from its source characters, or None.
+
+    "punctuation": the same letters and digits; the engine drops verse-number
+    parentheses, braces, brackets, ?, ! and ¦, or adds a final colon.
+    "parasha-marker": {פ} or {ס} drawn as פפפ or ססס.
+    """
+    if LETTERS.sub("", fp.comparable_text([run_text])) == LETTERS.sub("", fp.comparable_text([source_text])):
+        return "punctuation"
+    if PARASHA_MARKERS.get(source_text.strip()) == run_text.strip():
+        return "parasha-marker"
+    return None
+
+
+def check_anchor(words, run, cut_before=0, cut_after=0):
+    """verify_page_v2's word checks for one normalized run, then its text as --check-run-text compares it.
+
+    Returns None for an exact match or the display category of a reviewed
+    difference; raises AnchorError otherwise. The run text is compared with the
+    characters its engine tokens span, so a run that starts or ends inside a word
+    (a large letter, a tag inside a word) matches its own part of that word.
+    """
+    first, count = run[2][1], run[2][2]
+    if first + count > len(words.words):
+        raise AnchorError(f"anchor words {first}..{first + count - 1} exceed the line's {len(words.words)} words")
+    run_words = fp.WORD.findall(run[0])
+    if count != len(run_words):
+        raise AnchorError(f"the run has {len(run_words)} words but its anchor names {count}")
+    source = words.text(first, count, cut_before, cut_after)
+    if fp.comparable_text(run_words) == fp.comparable_text([source]):
+        return None
+    category = display_difference(run[0], source)
+    if category is None:
+        raise AnchorError(f"run text {run[0]!r} differs from its anchored words {source!r}")
+    return category
+
+
+def normalize_page_anchors(payload, line_words):
+    """Return a copy of payload whose run anchors count DAF-FORMAT words, and a tally.
+
+    `line_words(source)` gives the AnchorWords of a `srcs` entry. Only the second and
+    third members of each anchor change; text, flags, geometry and srcs stay as they are.
+    The tally counts anchored and changed runs and every reviewed display category.
+    """
+    normalized = copy.deepcopy(payload)
+    sources = normalized.get("srcs", [])
+    tally = collections.Counter()
+    for element_index, element in enumerate(normalized["els"]):
+        for run_index, run in enumerate(element["runs"]):
+            if len(run) != 3 or run[2] is None:
+                continue
+            source_index, first, count = run[2]
+            source = sources[source_index]
+            where = (f"Page {payload['tract']} {payload['page']}, element {element_index}, run {run_index}, "
+                     f"line {source['lineIndex']} of {source['title']!r}")
+            try:
+                words = line_words(source)
+                first_word, word_count, cut_before, cut_after, tag_like = words.convert(first, count)
+                run[2] = [source_index, first_word, word_count]
+                category = "tag-like" if tag_like else check_anchor(words, run, cut_before, cut_after)
+            except AnchorError as error:
+                raise AnchorError(f"{where}: {error}") from None
+            tally["anchoredRuns"] += 1
+            tally["changedAnchors"] += (first_word, word_count) != (first, count)
+            if category:
+                tally[category] += 1
+    return normalized, tally
+
+
 def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     import zstandard
     if zstandard.__version__ != fp.PAYLOAD_ZSTANDARD_VERSION:
@@ -182,7 +345,20 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     del input_book
     source_ids, verified = set(spec["books"]), set()
     inputs = fp.SourceInputs(db)
-    sequence, decoded = hashlib.sha256(), hashlib.sha256()
+    line_cache = {}
+
+    def line_words(source):
+        key = source["title"], source["lineIndex"]
+        if key not in line_cache:
+            if len(line_cache) > 20000:
+                line_cache.clear()
+            book = coverage[key]["bookId"]
+            line_cache[key] = AnchorWords(inputs.lines(book, key[1], key[1])[0][1])
+        return line_cache[key]
+
+    # The reviewed sequence is of the frozen payloads; the artifact's own is recorded beside it.
+    sequence, artifact_sequence, decoded = hashlib.sha256(), hashlib.sha256(), hashlib.sha256()
+    anchors = collections.Counter()
     count, decoded_size, required = 0, 0, (0, 2, 0)
     temporary = destination.with_name(destination.name + ".partial")
     try:
@@ -205,6 +381,11 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                     payload = row["payload"]
                     if row.get("ordinal") != count:
                         raise ValueError("Layout page ordinals are not consecutive from zero")
+                    fp.page_runs(payload)
+                    sequence.update(fp.canonical([payload["tract"], payload["page"], count,
+                                                  fp.digest(fp.canonical(payload))]).encode() + b"\n")
+                    payload, tally = normalize_page_anchors(payload, line_words)
+                    anchors.update(tally)
                     covered = []
                     sources = payload.get("srcs", [])
                     for element_index, element in enumerate(payload["els"]):
@@ -223,8 +404,8 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                             covered.append(item)
                     record = {"payload": payload, "coverage": covered}
                     encoded_payload = fp.verify_page(db, record, source_ids, verified, inputs)
-                    sequence.update(fp.canonical([payload["tract"], payload["page"], count,
-                                                  fp.digest(encoded_payload)]).encode() + b"\n")
+                    artifact_sequence.update(fp.canonical([payload["tract"], payload["page"], count,
+                                                           fp.digest(encoded_payload)]).encode() + b"\n")
                     required = max(required, fp.required_renderer(payload))
                     if count:
                         emit(",")
@@ -239,6 +420,8 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
             raise ValueError("Reviewed pages need a newer renderer than the producer manifest pins")
         os.replace(temporary, destination)
         return {"pageCount": count, "payloadSequenceSha256": sequence.hexdigest(),
+                "artifactPayloadSequenceSha256": artifact_sequence.hexdigest(),
+                "anchorWords": {"words": "DAF-FORMAT", **dict(sorted(anchors.items()))},
                 "requiredRenderer": fp.version_text(required), "decodedSha256": decoded.hexdigest(),
                 "decodedSize": decoded_size, "sha256": file_sha256(destination), "size": destination.stat().st_size}
     finally:
