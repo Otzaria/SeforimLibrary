@@ -25,6 +25,8 @@ internal data class BookCategoryOrderResult(
     val categoryRows: Int,
     val categoriesChanged: Int,
     val unmatched: List<String>,
+    val multipartShelves: Int = 0,
+    val multipartBooks: Int = 0,
 )
 
 /** Parses [BOOK_ORDER_FILE]; a bad header, width, blank field, number or repeated book fails the build. */
@@ -82,8 +84,8 @@ private fun orderIndexOf(raw: String, where: String): Int {
     return value
 }
 
-/** Sets `orderIndex` in one transaction, after generateLines' era normalization (it touches only 999), so these win.
- * A row matching no single category or book is skipped and reported: ForDB covers the whole library. */
+/** Sets `orderIndex` in one transaction, after era normalization (it touches only 999): [planMultipartOrder] first,
+ * then the rows, which win. A row matching no single category or book is skipped and reported. */
 internal fun applyBookCategoryOrder(
     conn: Connection,
     bookRows: List<BookOrderRow>,
@@ -92,7 +94,6 @@ internal fun applyBookCategoryOrder(
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
 ): BookCategoryOrderResult {
-    if (bookRows.isEmpty() && categoryRows.isEmpty()) return BookCategoryOrderResult(0, 0, 0, 0, emptyList())
     val categoryIdsByPath = loadCategoryIdsByPath(conn)
     val books = loadBooks(conn)
     requireForDbUsesDisplayTitles(
@@ -140,17 +141,30 @@ internal fun applyBookCategoryOrder(
         }
     }
 
+    val rowBookIds = bookUpdates.mapTo(HashSet()) { it.first }
+    val categoryPaths = categoryIdsByPath.entries.flatMap { (path, ids) -> ids.map { it to path } }.toMap()
+    val multipart = planMultipartOrder(books, categoryPaths).mapNotNull { shelf ->
+        shelf.copy(updates = shelf.updates.filter { (book, _) -> book.id !in rowBookIds })
+            .takeIf { it.updates.isNotEmpty() }
+    }
+    val multipartUpdates = multipart.flatMap { shelf -> shelf.updates.map { (book, order) -> book.id to order } }
+
     val autoCommit = conn.autoCommit
     conn.autoCommit = false
     try {
+        val multipartBooks = updateOrder(conn, "book", multipartUpdates)
         val categoriesChanged = updateOrder(conn, "category", categoryUpdates)
         val booksChanged = updateOrder(conn, "book", bookUpdates)
         conn.commit()
-        val result =
-            BookCategoryOrderResult(bookRows.size, booksChanged, categoryRows.size, categoriesChanged, unmatched)
+        if (multipart.isNotEmpty()) reportMultipartOrder(multipart, logger)
+        val result = BookCategoryOrderResult(
+            bookRows.size, booksChanged, categoryRows.size, categoriesChanged, unmatched,
+            multipart.size, multipartBooks,
+        )
         logger.i {
             "ForDB order: $CATEGORY_ORDER_FILE rows=${result.categoryRows} changed=$categoriesChanged; " +
-                "$BOOK_ORDER_FILE rows=${result.bookRows} changed=$booksChanged; unmatched=${unmatched.size}"
+                "$BOOK_ORDER_FILE rows=${result.bookRows} changed=$booksChanged; unmatched=${unmatched.size}; " +
+                "multi-part shelves=${multipart.size} books=$multipartBooks"
         }
         return result
     } catch (failure: Throwable) {
@@ -173,11 +187,28 @@ private fun updateOrder(conn: Connection, table: String, updates: List<Pair<Long
         }
     }
 
-private data class BookKey(val id: Long, val categoryId: Long, val title: String)
+private fun reportMultipartOrder(shelves: List<MultipartShelf>, logger: Logger) {
+    val books = shelves.sumOf { it.updates.size }
+    logger.i { "Multi-part order: ${shelves.size} shelf(s), $books book(s) set to canonical part order" }
+    GeneratorReport.write("multipart-order-applied", logger) {
+        put("shelves", shelves.size)
+        put("books", books)
+        putRows(
+            "rows",
+            shelves.flatMap { shelf ->
+                shelf.updates.map { (book, order) ->
+                    mapOf("category" to shelf.categoryPath, "book" to book.title, "orderIndex" to order)
+                }
+            },
+        )
+    }
+}
 
-private fun loadBooks(conn: Connection): List<BookKey> = conn.createStatement().use { st ->
-    st.executeQuery("SELECT id, categoryId, title FROM book").use { rs ->
-        buildList { while (rs.next()) add(BookKey(rs.getLong(1), rs.getLong(2), rs.getString(3).trim())) }
+private fun loadBooks(conn: Connection): List<OrderedBook> = conn.createStatement().use { st ->
+    st.executeQuery("SELECT id, categoryId, title, orderIndex FROM book").use { rs ->
+        buildList {
+            while (rs.next()) add(OrderedBook(rs.getLong(1), rs.getLong(2), rs.getString(3).trim(), rs.getInt(4)))
+        }
     }
 }
 

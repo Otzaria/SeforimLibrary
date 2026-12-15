@@ -84,7 +84,8 @@ class BookCategoryOrderTest {
         }
     }
 
-    /** מדרש (1) → מדרש רבה (2) with three books, אחרונים (3); an unrelated "בראשית" under תנ״ך (4). */
+    /** מדרש (1) → מדרש רבה (2) with three books, אחרונים (3); an unrelated "בראשית" under תנ״ך (4).
+     * The rule orders the shelf by Tanach (802, 804, 806) wherever no row names its book. */
     private fun seed() {
         conn.createStatement().use { st ->
             st.executeUpdate(
@@ -122,8 +123,8 @@ class BookCategoryOrderTest {
         seed()
         val categoryRows = listOf(CategoryOrderRow(2, "מדרש/מדרש רבה", 7), CategoryOrderRow(3, "תנ״ך", 1))
         val first = applyBookCategoryOrder(conn, bookRows, categoryRows, emptyList(), logger)
-        assertEquals(BookCategoryOrderResult(2, 2, 2, 1, emptyList()), first)
-        assertEquals(mapOf(10L to 1, 11L to 2, 12L to 999, 13L to 999), orders("book"))
+        assertEquals(BookCategoryOrderResult(2, 2, 2, 1, emptyList(), 1, 1), first)
+        assertEquals(mapOf(10L to 1, 11L to 2, 12L to 806, 13L to 999), orders("book"))
         assertEquals(mapOf(1L to 5, 2L to 7, 3L to 12, 4L to 1), orders("category"))
         assertTrue(conn.autoCommit)
 
@@ -149,7 +150,7 @@ class BookCategoryOrderTest {
         assertEquals(1, result.categoriesChanged)
         assertEquals(4, result.unmatched.size)
         assertTrue(result.unmatched.all { "record" in it }, result.unmatched.toString())
-        assertEquals(mapOf(10L to 1, 11L to 2, 12L to 999, 13L to 999), orders("book"))
+        assertEquals(mapOf(10L to 1, 11L to 2, 12L to 806, 13L to 999), orders("book"))
         assertEquals(6, orders("category").getValue(1L))
     }
 
@@ -173,7 +174,7 @@ class BookCategoryOrderTest {
         )
         assertEquals(0, result.booksChanged + result.categoriesChanged)
         assertEquals(4, result.unmatched.size)
-        assertEquals(setOf(999), orders("book").values.toSet())
+        assertEquals(listOf(10L, 11L, 12L), orders("book").filterValues { it != 999 }.keys.sorted())
         assertEquals(999, orders("category").getValue(2L))
     }
 
