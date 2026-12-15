@@ -24,6 +24,7 @@ class PrivateEngineTest(unittest.TestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.output = Path(self.directory.name) / "candidate"
+        self.tag = f"fixed-page-input-{self.request['requestId']}"
         self.build_run = self.workflow_run(1, bridge.WORKFLOW)
         self.approval_run = self.workflow_run(2, bridge.APPROVAL_WORKFLOW)
 
@@ -138,19 +139,19 @@ class PrivateEngineTest(unittest.TestCase):
     def test_moved_private_tag_never_dispatches(self):
         with patch.object(bridge, "api", return_value={"sha": "f" * 40}) as api:
             with self.assertRaisesRegex(ValueError, "tag moved"):
-                bridge.ensure(self.request, 20, self.output)
+                bridge.ensure(self.request, self.tag, self.output)
             self.assertEqual(api.call_count, 1)
 
     def test_pending_build_is_reused_without_a_second_dispatch(self):
         run = self.build_run | {"status": "in_progress"}
         with patch.object(bridge, "api", side_effect=[{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": [run]}]) as api:
-            self.assertFalse(bridge.ensure(self.request, 20, self.output))
+            self.assertFalse(bridge.ensure(self.request, self.tag, self.output))
             self.assertEqual(api.call_count, 3)
 
     def test_completed_candidate_without_approval_remains_pending(self):
         with patch.object(bridge, "api", side_effect=[{"sha": "a" * 40}, {"workflow_runs": []},
                           {"workflow_runs": [self.build_run]}, self.build_run, {"artifacts": []}]) as api:
-            self.assertFalse(bridge.ensure(self.request, 20, self.output))
+            self.assertFalse(bridge.ensure(self.request, self.tag, self.output))
             self.assertEqual(api.call_count, 5)
             self.assertFalse(self.output.exists())
 
@@ -160,7 +161,7 @@ class PrivateEngineTest(unittest.TestCase):
         replies = [{"sha": "a" * 40}, {"workflow_runs": [self.approval_run]}, self.approval_run,
                    {"artifacts": [artifact]}, self.bundle(), self.build_run]
         with patch.object(bridge, "api", side_effect=replies) as api:
-            self.assertTrue(bridge.ensure(self.request, 20, self.output))
+            self.assertTrue(bridge.ensure(self.request, self.tag, self.output))
             self.assertIn("/runs/1/attempts/1", api.call_args_list[-1].args[0])
 
     def test_exact_unchanged_layout_is_collected_from_the_build_workflow(self):
@@ -169,15 +170,87 @@ class PrivateEngineTest(unittest.TestCase):
         replies = [{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": [self.build_run]},
                    self.build_run, {"artifacts": [artifact]}, self.bundle(automatic=True)]
         with patch.object(bridge, "api", side_effect=replies):
-            self.assertTrue(bridge.ensure(self.request, 20, self.output))
+            self.assertTrue(bridge.ensure(self.request, self.tag, self.output))
 
     def test_new_request_dispatches_only_the_pinned_tag_with_exact_input_id(self):
         with patch.object(bridge, "api", side_effect=[{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": []}, None]) as api:
-            self.assertFalse(bridge.ensure(self.request, 20, self.output))
+            self.assertFalse(bridge.ensure(self.request, self.tag, self.output))
         payload = api.call_args_list[-1].args[1]
         self.assertEqual(payload["ref"], "engine-r031-v1")
-        self.assertEqual(payload["inputs"]["input_artifact_id"], "20")
+        self.assertEqual(payload["inputs"]["input_release"], self.tag)
+        self.assertNotIn("input_artifact_id", payload["inputs"])
         self.assertEqual(payload["inputs"]["request_id"], self.request["requestId"])
+
+    def test_ensure_reads_only_this_requests_input_release(self):
+        with patch.object(bridge, "api") as api, self.assertRaisesRegex(ValueError, "own input release"):
+            bridge.ensure(self.request, "fixed-page-input-" + "0" * 64, self.output)
+        api.assert_not_called()
+
+
+class InputReleaseTest(unittest.TestCase):
+    """The source snapshot travels as a request-addressed prerelease, never as an Actions artifact."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.input = Path(directory.name) / "input"
+        self.input.mkdir()
+        (self.input / "source.db.zst").write_bytes(b"source")
+        (self.input / "registry.json").write_bytes(b"{}")
+        self.request = {
+            "protocolVersion": 1, "mode": "rebuild", "libraryCommit": "b" * 40,
+            "engine": {"repo": bridge.PRIVATE_REPO, "ref": "engine-r031-v1", "sha": "a" * 40},
+            "requester": {"repo": "Otzaria/SeforimLibrary", "runId": 10, "headSha": "b" * 40},
+            "source": {"file": "source.db.zst", "sha256": hashlib.sha256(b"source").hexdigest(),
+                       "registrySha256": hashlib.sha256(b"{}").hexdigest()},
+            "editions": ["mikra-genesis-complete"], "inputHashes": {"mikra-genesis-complete": "e" * 64},
+        }
+        self.request["requestId"] = bridge.request_id(self.request)
+        (self.input / "request.json").write_bytes(bridge.canonical(self.request) + b"\n")
+        self.tag = bridge.input_tag(self.request)
+        self.digests = {n: "sha256:" + bridge.file_hash(self.input / n) for n in bridge.INPUT_FILES}
+
+    def release(self, assets):
+        return {"prerelease": True, "assets": [{"name": n, "digest": d} for n, d in assets.items()]}
+
+    def test_new_release_is_created_uploaded_and_verified(self):
+        replies = [RuntimeError("HTTP 404: Not Found"), self.release(self.digests)]
+        with patch.object(bridge, "api", side_effect=replies), patch.object(bridge.subprocess, "run") as run:
+            self.assertEqual(bridge.publish_input(self.input, self.request, "Otzaria/SeforimLibrary"), self.tag)
+        create, upload = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(create[:4], ["gh", "release", "create", self.tag])
+        self.assertIn("--prerelease", create)
+        self.assertEqual(sorted(Path(a).name for a in upload[6:]), list(bridge.INPUT_FILES))
+
+    def test_rerun_reuses_an_exact_release_without_writing(self):
+        with patch.object(bridge, "api", return_value=self.release(self.digests)), \
+                patch.object(bridge.subprocess, "run") as run:
+            bridge.publish_input(self.input, self.request, "Otzaria/SeforimLibrary")
+        run.assert_not_called()
+
+    def test_conflicting_or_foreign_release_stops_the_build(self):
+        cases = {"digest": self.release({**self.digests, "source.db.zst": "sha256:" + "0" * 64}),
+                 "extra asset": self.release({**self.digests, "other.bin": "sha256:" + "0" * 64}),
+                 "final release": {**self.release(self.digests), "prerelease": False}}
+        for name, release in cases.items():
+            with self.subTest(name), patch.object(bridge, "api", return_value=release), \
+                    patch.object(bridge.subprocess, "run") as run, self.assertRaises(ValueError):
+                bridge.publish_input(self.input, self.request, "Otzaria/SeforimLibrary")
+            run.assert_not_called()
+
+    def test_handoff_files_must_match_the_request(self):
+        (self.input / "source.db.zst").write_bytes(b"changed")
+        with patch.object(bridge, "api") as api, self.assertRaisesRegex(ValueError, "fingerprint"):
+            bridge.publish_input(self.input, self.request, "Otzaria/SeforimLibrary")
+        api.assert_not_called()
+
+    def test_withdraw_deletes_the_release_and_its_tag_once(self):
+        with patch.object(bridge, "api", side_effect=[self.release(self.digests), RuntimeError("HTTP 404")]), \
+                patch.object(bridge.subprocess, "run") as run:
+            self.assertTrue(bridge.withdraw_input(self.request, "Otzaria/SeforimLibrary"))
+            self.assertFalse(bridge.withdraw_input(self.request, "Otzaria/SeforimLibrary"))
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("--cleanup-tag", run.call_args.args[0])
 
 
 if __name__ == "__main__":

@@ -2406,26 +2406,32 @@ jobs:
           permission-actions: write
           permission-contents: read
 
+      # No Actions artifacts in this workflow: the private engine reads the source subset
+      # from a prerelease named by the request ID, which is removed after adoption.
       - name: Hand source snapshot to the private engine
         if: steps.private_layout_request.outputs.required == 'true'
         id: private_layout_input
-        uses: actions/upload-artifact@v4
-        with:
-          name: fixed-page-input-${{ steps.private_layout_request.outputs.request_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fixed-page-private-input-${{ github.run_id }}/
-          retention-days: 7
-          if-no-files-found: error
+        env:
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          set -euo pipefail
+          # The release credential the preflight verified as writable.
+          if [ "$RELEASE_TOKEN_KIND" = cross-repo ]; then GH_TOKEN="$CROSS_REPO_TOKEN"; else GH_TOKEN="$AUTOMATIC_TOKEN"; fi
+          export GH_TOKEN
+          python3 tool/private_fixed_page_engine.py publish-input \
+            --input "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
       - name: Request or collect reviewed private layouts
         if: steps.private_layout_request.outputs.required == 'true'
         env:
           GH_TOKEN: ${{ steps.private_layout_bot.outputs.token }}
-          INPUT_ARTIFACT_ID: ${{ steps.private_layout_input.outputs.artifact-id }}
+          INPUT_RELEASE: ${{ steps.private_layout_input.outputs.release }}
         run: |
           set -euo pipefail
           python3 tool/private_fixed_page_engine.py ensure \
             --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json" \
-            --artifact-id "$INPUT_ARTIFACT_ID" \
+            --input-release "$INPUT_RELEASE" \
             --output "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" --wait-seconds 2700
           python3 tool/private_fixed_page_engine.py import-reviewed \
             --db build/seforim.db --registry fixed-pages/editions.json \
@@ -2433,47 +2439,80 @@ jobs:
             --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json" \
             --report build/fixed-page-build-plan.json
 
+      - name: Authorize Otzaria Bot to propose the reviewed layouts
+        if: steps.private_layout_request.outputs.required == 'true'
+        id: private_layout_pr_bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: SeforimLibrary
+          permission-contents: write
+          permission-pull-requests: write
+
       # The next build starts from the Git registry, so the reviewed registry, artifacts,
-      # fonts and receipts are adopted into fixed-pages/ as one commit. It is built in a
-      # separate worktree (the payload checkout stays at source_commit) and handed over
-      # as a patch for a pull request; nothing is pushed from here.
-      - name: Persist reviewed private layouts as a commit for review
+      # fonts and receipts are adopted into fixed-pages/ as one commit on a new branch,
+      # proposed as a pull request. The payload checkout itself stays at source_commit.
+      - name: Propose reviewed private layouts as a pull request
         if: steps.private_layout_request.outputs.required == 'true'
         env:
+          BOT_TOKEN: ${{ steps.private_layout_pr_bot.outputs.token }}
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          BOT_SLUG: ${{ steps.private_layout_pr_bot.outputs.app-slug }}
           REQUEST_ID: ${{ steps.private_layout_request.outputs.request_id }}
+          BASE_BRANCH: ${{ github.ref_name }}
+          BASE_REF_TYPE: ${{ github.ref_type }}
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/fixed-page-adoption-$GITHUB_RUN_ID"
-          tree="$out/tree"
-          rm -rf -- "$out"
-          mkdir -p "$out"
+          [[ "$BASE_REF_TYPE" == branch ]] || { echo "::error::reviewed layouts need a branch to propose them to"; exit 1; }
+          [[ "$REQUEST_ID" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::invalid request id"; exit 1; }
+          request="$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json"
+          branch="fixed-pages/mikraot-gedolot-adopt/$REQUEST_ID"
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          # The token reaches git through the environment, never through argv or the log.
+          basic=$(printf 'x-access-token:%s' "$BOT_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if git ls-remote --exit-code --heads "$remote" "refs/heads/$branch" >/dev/null; then
+            echo "::error::branch $branch already exists; review or delete it before adopting request $REQUEST_ID again"
+            exit 1
+          fi
+          git fetch -q --no-tags "$remote" "refs/heads/$BASE_BRANCH"
+          git merge-base --is-ancestor HEAD FETCH_HEAD || {
+            echo "::error::source_commit $(git rev-parse HEAD) is not on $BASE_BRANCH; the pull request would carry unrelated commits"
+            exit 1; }
+          tree="$RUNNER_TEMP/fixed-page-adoption-$GITHUB_RUN_ID"
+          rm -rf -- "$tree"
           trap 'git worktree remove --force "$tree" 2>/dev/null || true; rm -rf -- "$tree"' EXIT
           git worktree add -q --detach "$tree" HEAD
           python3 tool/private_fixed_page_engine.py persist --root "$tree/fixed-pages" \
-            --candidate "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" \
-            --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json"
+            --candidate "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" --request "$request"
           python3 tool/private_fixed_page_engine.py verify-adopted --root "$tree/fixed-pages"
           git -C "$tree" add -A -- fixed-pages
           if git -C "$tree" diff --cached --quiet; then
             echo "Reviewed layouts are already in fixed-pages/ at $(git rev-parse HEAD)"
-            exit 0
+          else
+            bot_id=$(GH_TOKEN="$BOT_TOKEN" gh api "users/${BOT_SLUG}[bot]" --jq .id)
+            git -C "$tree" -c user.name="${BOT_SLUG}[bot]" \
+              -c user.email="${bot_id}+${BOT_SLUG}[bot]@users.noreply.github.com" \
+              commit -q -m "צורת הדף: אימוץ מקראות גדולות שנבדקו (${REQUEST_ID:0:16})" \
+              -m "בקשה $REQUEST_ID, ריצה $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT."
+            git -C "$tree" push -q "$remote" "HEAD:refs/heads/$branch"
+            printf '%s\n' "עימוד מקראות גדולות שנבדק ואושר בבקשה \`$REQUEST_ID\`." "" \
+              "נוצר בריצה $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID, ונבדק ב-\`verify-adopted\`." \
+              > "$RUNNER_TEMP/fixed-page-adoption-pr.md"
+            GH_TOKEN="$BOT_TOKEN" gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" \
+              --title "צורת הדף: אימוץ מקראות גדולות שנבדקו (${REQUEST_ID:0:16})" \
+              --body-file "$RUNNER_TEMP/fixed-page-adoption-pr.md"
           fi
-          git -C "$tree" -c user.name='github-actions[bot]' \
-            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -q -m "צורת הדף: אימוץ מקראות גדולות שנבדקו (${REQUEST_ID:0:16})" \
-            -m "בקשה $REQUEST_ID, ריצה $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT."
-          git -C "$tree" format-patch -1 --binary --stdout HEAD > "$out/fixed-page-adoption.patch"
-          git -C "$tree" show --stat --format='%H%n%s' HEAD
-          echo "Apply with: git am fixed-page-adoption.patch (base $(git rev-parse HEAD))"
-
-      - name: Hand over the reviewed layout commit
-        if: steps.private_layout_request.outputs.required == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: fixed-page-adoption-${{ steps.private_layout_request.outputs.request_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fixed-page-adoption-${{ github.run_id }}/fixed-page-adoption.patch
-          retention-days: 30
-          if-no-files-found: ignore
+          # Adopted or proposed: the source handoff has served its purpose.
+          if [ "$RELEASE_TOKEN_KIND" = cross-repo ]; then GH_TOKEN="$CROSS_REPO_TOKEN"; else GH_TOKEN="$AUTOMATIC_TOKEN"; fi
+          export GH_TOKEN
+          python3 tool/private_fixed_page_engine.py withdraw-input \
+            --request "$request" --repo "$GITHUB_REPOSITORY"
 
       # An edition that the previous release, or the latest stable release, served
       # as ready must stay ready, unless this dispatch names it in

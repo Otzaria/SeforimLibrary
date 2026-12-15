@@ -207,6 +207,81 @@ def unpack_approved(raw, request, destination, *, run, build_run):
     return receipt
 
 
+INPUT_FILES = ("registry.json", "request.json", "source.db.zst")
+
+
+def input_tag(request):
+    return f"fixed-page-input-{request['requestId']}"
+
+
+def input_digests(directory, request):
+    """The exact handoff files, checked against the fingerprints the request already carries."""
+    validate_request(request)
+    present = sorted(p.name for p in directory.iterdir())
+    if present != list(INPUT_FILES):
+        raise ValueError("Unexpected private input files")
+    if _json((directory / "request.json").read_bytes()) != request:
+        raise ValueError("Handoff request differs from the prepared request")
+    digests = {name: file_hash(directory / name) for name in INPUT_FILES}
+    if (digests["source.db.zst"] != request["source"]["sha256"]
+            or digests["registry.json"] != request["source"]["registrySha256"]):
+        raise ValueError("Source snapshot or registry fingerprint mismatch")
+    return digests
+
+
+def _release_assets(repo, tag):
+    try:
+        release = api(f"repos/{repo}/releases/tags/{tag}")
+    except RuntimeError as error:
+        if "HTTP 404" in str(error) or "Not Found" in str(error):
+            return None
+        raise
+    if not release.get("prerelease"):
+        raise ValueError(f"Release {tag} exists but is not a private-input prerelease")
+    return {a["name"]: a.get("digest") for a in release.get("assets", [])}
+
+
+def publish_input(directory, request, repo):
+    """Hand the source snapshot over as an immutable, request-addressed prerelease.
+
+    Weekly builds use no Actions artifacts. A rerun of the same request reuses an exact
+    release and completes a partial one; any differing asset stops the build.
+    """
+    digests = input_digests(Path(directory), request)
+    tag = input_tag(request)
+    assets = _release_assets(repo, tag)
+    if assets is None:
+        subprocess.run(["gh", "release", "create", tag, "--repo", repo, "--prerelease",
+                        "--target", request["requester"]["headSha"],
+                        "--title", f"Fixed-page private input {request['requestId']}",
+                        "--notes", "Source subset for one reviewed private layout build; removed after adoption."],
+                       check=True, stdout=subprocess.DEVNULL, timeout=120)
+        assets = {}
+    if set(assets) - set(INPUT_FILES):
+        raise ValueError(f"Release {tag} holds unexpected assets")
+    for name, digest in assets.items():
+        if digest is not None and digest != "sha256:" + digests[name]:
+            raise ValueError(f"Release {tag} asset {name} differs from this request")
+    missing = [str(Path(directory) / name) for name in INPUT_FILES if name not in assets]
+    if missing:
+        subprocess.run(["gh", "release", "upload", tag, "--repo", repo, *missing],
+                       check=True, stdout=subprocess.DEVNULL, timeout=3600)
+    final = _release_assets(repo, tag) or {}
+    if final != {name: "sha256:" + digests[name] for name in INPUT_FILES}:
+        raise ValueError(f"Release {tag} does not hold exactly this request's input")
+    return tag
+
+
+def withdraw_input(request, repo):
+    """Remove the handoff once its reviewed layouts are adopted; a missing one is fine."""
+    tag = input_tag(request)
+    if _release_assets(repo, tag) is None:
+        return False
+    subprocess.run(["gh", "release", "delete", tag, "--repo", repo, "--cleanup-tag", "--yes"],
+                   check=True, stdout=subprocess.DEVNULL, timeout=120)
+    return True
+
+
 def _approved_artifact(run, request, destination):
     repo = request["engine"]["repo"]
     assets = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
@@ -232,8 +307,10 @@ def _approved_artifact(run, request, destination):
     return True
 
 
-def ensure(request, artifact_id, destination, wait_seconds=0):
+def ensure(request, input_release, destination, wait_seconds=0):
     validate_request(request)
+    if input_release != input_tag(request):
+        raise ValueError("The private build may only read this request's own input release")
     repo, pin = request["engine"]["repo"], request["engine"]["sha"]
     tag = request["engine"]["ref"]
     commit = api(f"repos/{repo}/commits/{tag}")["sha"]
@@ -267,7 +344,7 @@ def ensure(request, artifact_id, destination, wait_seconds=0):
             api(f"repos/{repo}/actions/workflows/{WORKFLOW}/dispatches", {
                 "ref": tag, "inputs": {"request_id": request["requestId"],
                     "requester_run_id": str(request["requester"]["runId"]),
-                    "input_artifact_id": str(artifact_id)},
+                    "input_release": input_release},
             })
             dispatched = True
             print(f"Requested private build {request['requestId']}", flush=True)
@@ -652,9 +729,15 @@ def main():
     p.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID", "0")))
     p.add_argument("--head-sha", required=True)
     p.add_argument("--library-sha", required=True)
+    p = sub.add_parser("publish-input", help="Hand the source snapshot over as a prerelease")
+    p.add_argument("--input", type=Path, required=True)
+    p.add_argument("--repo", default="Otzaria/SeforimLibrary")
+    p = sub.add_parser("withdraw-input", help="Delete the handoff prerelease after adoption")
+    p.add_argument("--request", type=Path, required=True)
+    p.add_argument("--repo", default="Otzaria/SeforimLibrary")
     p = sub.add_parser("ensure")
     p.add_argument("--request", type=Path, required=True)
-    p.add_argument("--artifact-id", type=int, required=True)
+    p.add_argument("--input-release", required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--wait-seconds", type=int, default=0)
     p = sub.add_parser("import-reviewed")
@@ -673,9 +756,16 @@ def main():
             out.write(f"required={'true' if request else 'false'}\n")
             if request:
                 out.write(f"request_id={request['requestId']}\n")
+    elif args.command == "publish-input":
+        request = json.loads((args.input / "request.json").read_text("utf-8"))
+        tag = publish_input(args.input, request, args.repo)
+        with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as out:
+            out.write(f"release={tag}\n")
+    elif args.command == "withdraw-input":
+        withdraw_input(json.loads(args.request.read_text("utf-8")), args.repo)
     elif args.command == "ensure":
         request = json.loads(args.request.read_text("utf-8"))
-        if not ensure(request, args.artifact_id, args.output, args.wait_seconds):
+        if not ensure(request, args.input_release, args.output, args.wait_seconds):
             parser.exit(PENDING, "Private build/review pending. Resume after approval; no layout was published.\n")
     elif args.command == "import-reviewed":
         import_reviewed(args.db, args.registry, args.candidate,

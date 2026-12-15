@@ -104,23 +104,49 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
         self.assertEqual(positions, sorted(positions))
 
-    def test_reviewed_private_layouts_become_a_commit_without_pushing(self):
+    def test_private_layout_input_travels_as_a_request_addressed_prerelease(self):
+        handoff = self.step("Hand source snapshot to the private engine")
+        self.assertIn("private_fixed_page_engine.py publish-input", handoff)
+        self.assertIn('if [ "$RELEASE_TOKEN_KIND" = cross-repo ]', handoff)
+        self.assertNotIn("upload-artifact", handoff)
+        collect = self.step("Request or collect reviewed private layouts")
+        self.assertIn("INPUT_RELEASE: ${{ steps.private_layout_input.outputs.release }}", collect)
+        self.assertIn('--input-release "$INPUT_RELEASE"', collect)
+        # The release keeps waiting at most 45 minutes, then stops with exit 75.
+        self.assertIn("--wait-seconds 2700", collect)
+        self.assertNotIn("artifact-id", collect)
+
+    def test_reviewed_private_layouts_are_proposed_on_a_new_branch(self):
         collect = "Request or collect reviewed private layouts"
-        persist = "Persist reviewed private layouts as a commit for review"
-        handover = "Hand over the reviewed layout commit"
-        step = self.step(persist)
-        self.assertIn("if: steps.private_layout_request.outputs.required == 'true'", step)
-        # The release keeps waiting at most 45 minutes, then stops with exit 75 before this step.
-        self.assertIn("--wait-seconds 2700", self.step(collect))
+        token = "Authorize Otzaria Bot to propose the reviewed layouts"
+        propose = "Propose reviewed private layouts as a pull request"
+        bot = self.step(token)
+        self.assertIn("repositories: SeforimLibrary\n", bot)
+        self.assertIn("permission-contents: write", bot)
+        self.assertIn("permission-pull-requests: write", bot)
+        self.assertNotIn("permission-actions", bot)
+        step = self.step(propose)
+        self.assertIn("BOT_TOKEN: ${{ steps.private_layout_pr_bot.outputs.token }}", step)
+        self.assertIn('branch="fixed-pages/mikraot-gedolot-adopt/$REQUEST_ID"', step)
+        self.assertIn('git ls-remote --exit-code --heads "$remote" "refs/heads/$branch"', step)
+        self.assertIn("already exists", step)
+        self.assertIn('git merge-base --is-ancestor HEAD FETCH_HEAD', step)
         self.assertIn('git worktree add -q --detach "$tree" HEAD', step)
         self.assertIn('private_fixed_page_engine.py persist --root "$tree/fixed-pages"', step)
         self.assertIn('private_fixed_page_engine.py verify-adopted --root "$tree/fixed-pages"', step)
-        self.assertIn("git -C \"$tree\" add -A -- fixed-pages", step)
-        self.assertIn("format-patch -1 --binary", step)
-        self.assertNotIn("git push", step)
-        self.assertNotIn("gh pr", step)
-        self.assertIn("fixed-page-adoption.patch", self.step(handover))
-        sequence = [collect, persist, handover, "Gate fixed-page readiness against the previous release"]
+        self.assertIn('push -q "$remote" "HEAD:refs/heads/$branch"', step)
+        self.assertIn('gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch"', step)
+        self.assertIn("private_fixed_page_engine.py withdraw-input", step)
+        # Never rewrite a branch, and keep the token out of argv and the log.
+        pushes = [line for line in step.splitlines() if " push " in line]
+        self.assertEqual(len(pushes), 1)
+        for forbidden in ("--force", " -f", "+HEAD:", "--mirror", "--delete"):
+            self.assertNotIn(forbidden, pushes[0])
+        self.assertNotIn("set -x", step)
+        self.assertNotIn("x-access-token:$BOT_TOKEN@", step)
+        self.assertIn('echo "::add-mask::$basic"', step)
+        self.assertIn("GIT_CONFIG_VALUE_0", step)
+        sequence = [collect, token, propose, "Gate fixed-page readiness against the previous release"]
         positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
         self.assertEqual(positions, sorted(positions))
 
