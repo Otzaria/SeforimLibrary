@@ -2370,6 +2370,69 @@ jobs:
           FIXED_PAGE_ARTIFACT_DIR: ${{ steps.fixed_page_editions.outputs.dir }}
         run: bash .pipeline-control/.github/scripts/sync_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
 
+      - name: Prepare a pinned private layout rebuild when needed
+        id: private_layout_request
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          CONTROL_SHA: ${{ github.sha }}
+          LIBRARY_SHA: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          if [[ -f tool/private_fixed_page_engine.py && -f fixed-pages/private-engine.json ]]; then
+            python3 -m pip install --disable-pip-version-check --no-deps \
+              --target "$RUNNER_TEMP/fixed-page-python-$GITHUB_RUN_ID" zstandard==0.25.0
+            export PYTHONPATH="$RUNNER_TEMP/fixed-page-python-$GITHUB_RUN_ID${PYTHONPATH:+:$PYTHONPATH}"
+            echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
+            python3 tool/private_fixed_page_engine.py prepare \
+              --db build/seforim.db --registry fixed-pages/editions.json \
+              --plan build/fixed-page-build-plan.json --lock fixed-pages/private-engine.json \
+              --output "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID" \
+              --head-sha "$CONTROL_SHA" --library-sha "$LIBRARY_SHA"
+          else
+            echo 'required=false' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authorize Otzaria Bot for private layout production
+        if: steps.private_layout_request.outputs.required == 'true'
+        id: private_layout_bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: |
+            SeforimLibrary
+            tzurat-hadaf-data
+          permission-actions: write
+          permission-contents: read
+
+      - name: Hand source snapshot to the private engine
+        if: steps.private_layout_request.outputs.required == 'true'
+        id: private_layout_input
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-page-input-${{ steps.private_layout_request.outputs.request_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/fixed-page-private-input-${{ github.run_id }}/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Request or collect reviewed private layouts
+        if: steps.private_layout_request.outputs.required == 'true'
+        env:
+          GH_TOKEN: ${{ steps.private_layout_bot.outputs.token }}
+          INPUT_ARTIFACT_ID: ${{ steps.private_layout_input.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          python3 tool/private_fixed_page_engine.py ensure \
+            --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json" \
+            --artifact-id "$INPUT_ARTIFACT_ID" \
+            --output "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" --wait-seconds 2700
+          python3 tool/private_fixed_page_engine.py import-reviewed \
+            --db build/seforim.db --registry fixed-pages/editions.json \
+            --candidate "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" \
+            --request "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID/request.json" \
+            --report build/fixed-page-build-plan.json
+
       # An edition that the previous release, or the latest stable release, served
       # as ready must stay ready, unless this dispatch names it in
       # fixed_page_allow_regression. Each earlier database is the verified anchor

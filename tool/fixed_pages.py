@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import html
+import io
 import json
 from pathlib import Path
 import sqlite3
@@ -31,6 +32,8 @@ PAYLOAD_ZSTANDARD_VERSION = "0.25.0"
 PAYLOAD_LEVEL = 19
 # The reader's cap for one decoded frame (LineContentCodec.maxLineBytes).
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
+# The outer artifact may contain a whole book, independently of the per-page cap.
+MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
 # Must equal LineContentCompression.DICT_SHA256; a test keeps the two in step.
 LINE_DICTIONARY_SHA256 = "7b08b7c3534c9f9cd0e8f18414b4326aeeb64cfd574cc0f12d83b6f92bd6a396"
 # A format 2 run of only U+0020 spaces (or no text) carries no source classification.
@@ -44,6 +47,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 REDISTRIBUTABLE_FONT_LICENSES = frozenset({
     "OFL-1.1", "Apache-2.0", "MIT", "CC0-1.0", "Ubuntu-font-1.0",
     "GPL-2.0-or-later WITH Font-exception-2.0", "GPL-3.0-or-later WITH Font-exception-2.0",
+    "GPL-2.0-only", "GPL-2.0-only WITH Font-exception-2.0",
 })
 # recipe.renderer pins a tzurat_hadaf release; an optional +revision names an exact build of it.
 RENDERER_PIN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z.-]+)?")
@@ -749,11 +753,15 @@ def declared_empty_pages(spec):
 
 
 def directory_artifact_path(artifact_dir, edition_id):
-    """An artifact directory holds <edition id>.json."""
+    """An artifact directory holds <edition id>.json or its outer Zstd wrapper."""
     if not FILE_ID.fullmatch(edition_id):
         raise ValueError(f"Edition id {edition_id!r} cannot name an artifact file")
     root = artifact_dir.resolve()
-    path = (root / f"{edition_id}.json").resolve()
+    paths = [(root / f"{edition_id}{suffix}").resolve() for suffix in (".json", ".json.zst")]
+    present = [path for path in paths if path.exists()]
+    if len(present) > 1:
+        raise ValueError(f"Multiple artifact files for edition {edition_id!r}")
+    path = present[0] if present else paths[0]
     if not path.is_relative_to(root):
         raise ValueError("Artifact leaves the artifact directory")
     if path.exists() and not path.is_file():
@@ -893,12 +901,30 @@ def read_artifact(path, previous_digest):
             if file_hash.hexdigest() == previous_digest:
                 return None, previous_digest
             stream.seek(0)
-        content = stream.read()
+        file_hash = hashlib.sha256()
+        if path.name.endswith(".json.zst"):
+            import zstandard
+            # Hash the original transport bytes, just like an uncompressed artifact.
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                file_hash.update(block)
+            stream.seek(0)
+            with zstandard.ZstdDecompressor(max_window_size=128 * 1024 * 1024).stream_reader(stream) as reader:
+                decoded = io.BytesIO()
+                while block := reader.read(1024 * 1024):
+                    if decoded.tell() + len(block) > MAX_ARTIFACT_BYTES:
+                        raise ValueError(f"An edition artifact exceeds {MAX_ARTIFACT_BYTES} decoded bytes")
+                    decoded.write(block)
+                content = decoded.getvalue()
+        else:
+            content = stream.read(MAX_ARTIFACT_BYTES + 1)
+            file_hash.update(content)
+        if len(content) > MAX_ARTIFACT_BYTES:
+            raise ValueError(f"An edition artifact exceeds {MAX_ARTIFACT_BYTES} decoded bytes")
     # Bind the new receipt to exactly the bytes being parsed.
     artifact = json.loads(content)
     if not isinstance(artifact, dict):
         raise ValueError("An edition artifact must be an object")
-    return artifact, hashlib.sha256(content).hexdigest()
+    return artifact, file_hash.hexdigest()
 
 
 def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=frozenset(), encoder=None):
@@ -1113,7 +1139,7 @@ def main():
     parser.add_argument("--previous-registry", type=Path,
                         help="Registry from the previous published release, to identify retired source books")
     parser.add_argument("--artifact-dir", type=Path,
-                        help="Pinned artifact directory holding <edition id>.json; takes precedence over the registry")
+                        help="Pinned artifact directory holding <edition id>.json[.zst]; takes precedence over the registry")
     parser.add_argument("--font-dir", type=Path,
                         help="Directory holding the embedFonts files; defaults to fonts/ beside the registry")
     parser.add_argument("--report", required=True, type=Path)
