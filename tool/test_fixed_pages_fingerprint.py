@@ -75,6 +75,7 @@ class SourceFingerprintTest(unittest.TestCase):
         self.db.execute("INSERT INTO book_banner VALUES (1,1)")
         self.db.execute("UPDATE generation SET id=8")
         self.db.execute("UPDATE book_generation SET generationId=8")
+        self.db.execute("UPDATE book SET leadsShelf=1 WHERE id=1")
         self.assertEqual(original, self.fingerprint())
 
     @unittest.skipUnless(zstandard, "requires real zstd")

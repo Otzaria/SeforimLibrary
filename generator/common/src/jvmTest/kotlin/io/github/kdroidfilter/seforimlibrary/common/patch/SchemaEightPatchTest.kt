@@ -29,7 +29,12 @@ class SchemaEightPatchTest {
         connection(path).use { conn ->
             conn.createStatement().use { st ->
                 fixture.getValue("setupSql").jsonArray.forEach { st.execute(it.jsonPrimitive.content) }
-                if (schema == 8) createFixedPageSchema(conn)
+                if (schema == 8) {
+                    createFixedPageSchema(conn)
+                    // Schema 8 adds book.leadsShelf (SCHEMA_8_COLUMNS) to the oracle's book table.
+                    st.execute("ALTER TABLE book ADD COLUMN leadsShelf INTEGER NOT NULL DEFAULT 0")
+                    st.execute("UPDATE book SET leadsShelf = 1 WHERE id = 10")
+                }
                 st.execute("UPDATE schema_meta SET value='$schema' WHERE key='db_version'")
             }
         }
@@ -71,6 +76,8 @@ class SchemaEightPatchTest {
                 st.execute("INSERT INTO fixed_page_page VALUES ('rambam','תשובה','מבוא',0,'introduction','intro-hash','[]')")
                 st.execute("UPDATE fixed_page_edition SET inputHash='new-input',builtInputHash=NULL")
                 st.execute("UPDATE schema_meta SET value='9' WHERE key='db_version'")
+                // leadsShelf flips both ways: book 10 1 -> 0, book 3 0 -> 1.
+                st.execute("UPDATE book SET leadsShelf = CASE id WHEN 10 THEN 0 WHEN 3 THEN 1 ELSE leadsShelf END")
             }
             // A realistic font must not expand into a migration longer than the
             // released SQLite driver's SQL limit. Export it for the Dart round trip too.
@@ -95,6 +102,24 @@ class SchemaEightPatchTest {
             val toVersion = if (name == "8to8") 9 else 8
             PatchDbProducer().produce(source, target, patch, fromVersion, toVersion,
                 fromSchemaVersion=from, toSchemaVersion=to)
+            val addLeads = "ALTER TABLE \"book\" ADD COLUMN \"leadsShelf\" INTEGER NOT NULL DEFAULT 0"
+            val migrations = connection(patch).use { conn ->
+                conn.createStatement().use { st ->
+                    st.executeQuery("SELECT sql FROM migrations ORDER BY version").use { rs ->
+                        buildList { while (rs.next()) add(rs.getString(1)) }
+                    }
+                }
+            }
+            assertEquals(from < 8, addLeads in migrations, "leadsShelf migration in $name: $migrations")
+            val upsertedBooks = connection(patch).use { conn ->
+                conn.createStatement().use { st ->
+                    st.executeQuery("SELECT group_concat(id) FROM (SELECT id FROM upsert_book ORDER BY id)").use {
+                        it.next(); it.getString(1)
+                    }
+                }
+            }
+            // 6/7 -> 8: ADD COLUMN back-fills 0, so only the book with 1 is shipped.
+            assertEquals(if (name == "8to8") "3,10" else "10", upsertedBooks, "upsert_book of $name")
             val fromHash = connection(source).use { LogicalContentHasher.forSchemaVersion(from).compute(it) }
             val toHash = connection(target).use { LogicalContentHasher.forSchemaVersion(to).compute(it) }
             val applied = directory.resolve("$name.applied.db")
@@ -115,6 +140,10 @@ class SchemaEightPatchTest {
                         st.executeQuery("SELECT typeof(payload) FROM fixed_page_page WHERE page='א'").use {
                             assertTrue(it.next() && it.getString(1) == "blob", "Format 2 payload is not a BLOB after $name")
                         }
+                    }
+                    st.executeQuery("SELECT group_concat(id) FROM (SELECT id FROM book WHERE leadsShelf = 1 ORDER BY id)").use {
+                        assertTrue(it.next())
+                        assertEquals(if (name == "8to8") "3" else "10", it.getString(1), "leadsShelf after $name")
                     }
                 }
             }

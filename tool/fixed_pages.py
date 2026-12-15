@@ -354,7 +354,8 @@ def fingerprint(db, book_id, inputs=None):
                 row[position] = inputs.decode(row[position])
             hasher.update(b"R" + canonical(row).encode() + b"\n")
 
-    book_columns = [col for col in inputs.shape("book")[0] if col != "contentHash"]
+    # leadsShelf orders the library shelf only; it never changes a page.
+    book_columns = [col for col in inputs.shape("book")[0] if col not in ("contentHash", "leadsShelf")]
     if db.execute("SELECT 1 FROM book WHERE id=:book", params).fetchone() is None:
         raise ValueError(f"Missing source book {book_id}")
     section("book", book_columns, f"SELECT {','.join(book_columns)} FROM book WHERE id=:book")

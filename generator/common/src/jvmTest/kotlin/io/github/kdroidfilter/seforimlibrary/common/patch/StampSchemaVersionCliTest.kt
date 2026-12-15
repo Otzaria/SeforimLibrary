@@ -1,5 +1,9 @@
 package io.github.kdroidfilter.seforimlibrary.common.patch
 
+import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import io.github.kdroidfilter.seforimlibrary.common.db.BookLeadsShelf
+import io.github.kdroidfilter.seforimlibrary.db.SeforimDb
+import java.nio.file.Files
 import java.sql.DriverManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -136,6 +140,48 @@ class StampSchemaVersionCliTest {
             createFixedPageSchema(conn)
             assertFailsWith<IllegalArgumentException> { stampSchemaVersion(conn, 1, 7) }
             assertEquals("8", meta(conn, "db_schema_version"))
+        }
+    }
+
+    @Test
+    fun `an older stamp drops book leadsShelf`() {
+        fun freshDb() = Files.createTempFile("stamp-leads", ".db").also { db ->
+            JdbcSqliteDriver("jdbc:sqlite:$db").use { SeforimDb.Schema.create(it) }
+            DriverManager.getConnection("jdbc:sqlite:$db").use { splitLineContent(it) }
+        }
+        val legacy = freshDb()
+        try {
+            DriverManager.getConnection("jdbc:sqlite:$legacy").use { conn ->
+                assertTrue(BookLeadsShelf.hasColumn(conn))
+                stampSchemaVersion(conn, dbVersion = 71, dbSchemaVersion = 7)
+                assertTrue(PatchDbSchema.readTableInfo(conn, "main", "book").none { it.name == "leadsShelf" })
+                assertEquals("7", meta(conn, "db_schema_version"))
+            }
+        } finally {
+            Files.deleteIfExists(legacy)
+        }
+    }
+
+    @Test
+    fun `one DB stamped 7 then 8 needs leadsShelf back before the schema 8 stamp`() {
+        // As test_fixed_page_gradle.sh does: the 7 stamp drops the column, and 8 never invents
+        // it empty, since only seedAllMetadata knows its values.
+        val db = Files.createTempFile("stamp-leads-7-8", ".db")
+        try {
+            JdbcSqliteDriver("jdbc:sqlite:$db").use { SeforimDb.Schema.create(it) }
+            DriverManager.getConnection("jdbc:sqlite:$db").use { conn ->
+                splitLineContent(conn)
+                stampSchemaVersion(conn, dbVersion = 71, dbSchemaVersion = 7)
+                val error = assertFailsWith<IllegalArgumentException> { stampSchemaVersion(conn, 81, 8) }
+                assertTrue("book.leadsShelf" in error.message.orEmpty())
+                assertEquals("7", meta(conn, "db_schema_version"))
+                conn.createStatement().use { it.execute("ALTER TABLE book ADD COLUMN leadsShelf INTEGER NOT NULL DEFAULT 0") }
+                stampSchemaVersion(conn, dbVersion = 81, dbSchemaVersion = 8)
+                assertEquals("8", meta(conn, "db_schema_version"))
+                assertTrue(BookLeadsShelf.hasColumn(conn))
+            }
+        } finally {
+            Files.deleteIfExists(db)
         }
     }
 
