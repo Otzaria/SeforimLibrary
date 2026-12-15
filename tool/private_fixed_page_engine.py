@@ -458,6 +458,10 @@ def plan_adoption(root, candidate, request):
             delete.add(bundle_path(spec["artifact"]))
     for name, content in data.items():
         if name not in REVIEW_METADATA and name not in {s["artifact"] for s in updates.values()}:
+            existing = _read_optional(root / bundle_path(name))
+            # License texts are reviewed in this repository; a candidate may add, never rewrite them.
+            if not name.startswith("fonts/") and existing is not None and existing != content:
+                raise ValueError(f"Candidate {name} differs from the reviewed copy in the repository")
             put(bundle_path(name), content)
     old_fonts = {file for spec in family.values() for file in embedded_fonts(spec)}
     # Files the reviewed font manifest still lists remain conversion inputs.

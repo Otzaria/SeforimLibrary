@@ -156,6 +156,14 @@ class AdoptionTest(unittest.TestCase):
                     bridge.persist(self.root, directory, request)
                 self.assertEqual(before, self.snapshot())
 
+    def test_candidate_cannot_rewrite_reviewed_license_texts(self):
+        def change(manifest, files, request):
+            files["LICENSE"] = b"other terms\n"
+            manifest["files"]["LICENSE"] = {"sha256": sha(files["LICENSE"]), "size": len(files["LICENSE"])}
+        directory, request = self.candidate([self.active()[GENESIS]], change=change)
+        with self.assertRaisesRegex(ValueError, "LICENSE differs"):
+            bridge.plan_adoption(self.root, directory, request)
+
     def test_unreviewed_file_in_candidate_is_rejected(self):
         directory, request = self.candidate([self.active()[GENESIS]])
         (directory / "fonts/Extra.ttf").write_bytes(b"x")
