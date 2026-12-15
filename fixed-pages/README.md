@@ -78,12 +78,15 @@ FROM fixed_page_edition e WHERE <תנאי המוכנות>
 
 ```json
 "embedFonts": [
-  {"file": "Mekorot-Medium.ttf", "bold": "Mekorot-Bold.ttf"},
-  {"file": "Mekorot-Bold.ttf"}
+  {"file": "Mekorot-Medium.ttf", "license": "OFL-1.1", "bold": "Mekorot-Bold.ttf"},
+  {"file": "Mekorot-Bold.ttf", "license": "OFL-1.1"}
 ]
 ```
 
 כל קובץ חייב להופיע ב־`recipe.fonts` עם ה־SHA-256 שלו, וקובץ ההדגשה חייב להיות משובץ גם הוא.
+הגופנים מופצים בתוך המסד לכל משתמש, ולכן כל קובץ מצהיר ב־`license` על רישיון שמתיר הפצה, כמזהה SPDX
+מתוך `REDISTRIBUTABLE_FONT_LICENSES` שב־`tool/fixed_pages.py` (למשל `OFL-1.1`, ‏`Apache-2.0`).
+גופן בלי רישיון, או ברישיון אחר, נדחה בייבוא. רישיון נוסף, וגם רשות בכתב, נכנס לרשימה רק אחרי בדיקה.
 ההפניה להדגשה חייבת להתאים לשם הקובץ המלא המשובץ, כולל הסיומת; מעגל הפניות להדגשה נדחה.
 המייבא קורא את הקבצים מ־`--font-dir` (ברירת מחדל: `fonts/` ליד ה־registry) ובודק כל אחד מול ההצמדה שבמתכון.
 קובץ שכבר שמור עם אותו hash אינו נקרא שוב.

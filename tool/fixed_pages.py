@@ -39,6 +39,12 @@ INT64 = 1 << 63
 # An embedded font is named by its file name without the extension, as pages name it in `fonts`.
 FONT_FILE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.(?:ttf|otf)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# Licenses that let the library ship a font file to every user. A font under any other
+# terms, written permission included, is added here only after review.
+REDISTRIBUTABLE_FONT_LICENSES = frozenset({
+    "OFL-1.1", "Apache-2.0", "MIT", "CC0-1.0", "Ubuntu-font-1.0",
+    "GPL-2.0-or-later WITH Font-exception-2.0", "GPL-3.0-or-later WITH Font-exception-2.0",
+})
 # recipe.renderer pins a tzurat_hadaf release; an optional +revision names an exact build of it.
 RENDERER_PIN = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\+[0-9A-Za-z.-]+)?")
 # The oldest renderer this importer describes: page v1 with `srcs` and run sources.
@@ -736,6 +742,7 @@ def declared_fonts(spec):
     """The font files an edition ships, as {face name: (file, bold face name or None)}.
 
     Each file must be pinned in recipe.fonts, so the stored bytes are the ones the layout names.
+    Each file must declare a license that allows the library to ship it to every user.
     embedFonts stays outside the recipe: shipping a font does not change the layout input.
     """
     declared = spec.get("embedFonts", [])
@@ -744,8 +751,13 @@ def declared_fonts(spec):
     pinned = spec["recipe"].get("fonts")
     fonts = {}
     for entry in declared:
-        if not isinstance(entry, dict) or "file" not in entry or not set(entry) <= {"file", "bold"}:
-            raise ValueError("Each embedFonts entry needs a file and an optional bold file")
+        if not isinstance(entry, dict) or "file" not in entry or not set(entry) <= {"file", "bold", "license"}:
+            raise ValueError("Each embedFonts entry needs a file, a license and an optional bold file")
+        license = entry.get("license")
+        if not isinstance(license, str) or license not in REDISTRIBUTABLE_FONT_LICENSES:
+            raise ValueError(f"Embedded font {entry['file']!r} needs a redistributable license "
+                             f"(SPDX: {', '.join(sorted(REDISTRIBUTABLE_FONT_LICENSES))}), "
+                             f"not {license!r}")
         names = []
         for key in ("file", "bold"):
             value = entry.get(key)

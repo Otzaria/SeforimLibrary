@@ -11,6 +11,7 @@ import test_fixed_pages as fixtures
 
 REGULAR = b"\x00\x01\x00\x00regular-font-bytes"
 BOLD = b"\x00\x01\x00\x00bold-font-bytes"
+OFL = "OFL-1.1"
 
 
 def sha(data):
@@ -25,8 +26,8 @@ class FontTest(unittest.TestCase):
         self.db = self.fixture.db
         self.spec = self.fixture.spec
         self.spec["recipe"]["fonts"] = {"Mekorot-Medium.ttf": sha(REGULAR), "Mekorot-Bold.ttf": sha(BOLD)}
-        self.spec["embedFonts"] = [{"file": "Mekorot-Medium.ttf", "bold": "Mekorot-Bold.ttf"},
-                                   {"file": "Mekorot-Bold.ttf"}]
+        self.spec["embedFonts"] = [{"file": "Mekorot-Medium.ttf", "license": OFL, "bold": "Mekorot-Bold.ttf"},
+                                   {"file": "Mekorot-Bold.ttf", "license": OFL}]
         self.fonts = self.fixture.base / "fonts"
         self.fonts.mkdir()
         (self.fonts / "Mekorot-Medium.ttf").write_bytes(REGULAR)
@@ -67,16 +68,30 @@ class FontTest(unittest.TestCase):
         self.assertEqual(self.rows(), [])
 
     def test_declarations_must_be_pinned_and_complete(self):
-        for bad in ([{"file": "Unpinned.ttf"}],
-                    [{"file": "Mekorot-Medium.ttf", "bold": "Mekorot-Bold.ttf"}],
-                    [{"file": "../Mekorot-Bold.ttf"}],
-                    [{"file": "Mekorot-Bold.ttf", "bold": "Mekorot-Bold.ttf"}],
-                    [{"file": "Mekorot-Bold.ttf", "weight": 700}],
-                    {"file": "Mekorot-Bold.ttf"}):
+        for bad in ([{"file": "Unpinned.ttf", "license": OFL}],
+                    [{"file": "Mekorot-Medium.ttf", "license": OFL, "bold": "Mekorot-Bold.ttf"}],
+                    [{"file": "../Mekorot-Bold.ttf", "license": OFL}],
+                    [{"file": "Mekorot-Bold.ttf", "license": OFL, "bold": "Mekorot-Bold.ttf"}],
+                    [{"file": "Mekorot-Bold.ttf", "license": OFL, "weight": 700}],
+                    {"file": "Mekorot-Bold.ttf", "license": OFL}):
             with self.subTest(embedFonts=bad):
                 self.spec["embedFonts"] = bad
                 with self.assertRaises(ValueError):
                     fp.declared_fonts(self.spec)
+
+    def test_a_font_without_a_redistributable_license_is_rejected(self):
+        for license in (None, "", "Proprietary", "LicenseRef-Mekorot", ["OFL-1.1"]):
+            with self.subTest(license=license):
+                if license is None:
+                    self.spec["embedFonts"][0].pop("license", None)
+                else:
+                    self.spec["embedFonts"][0]["license"] = license
+                with self.assertRaisesRegex(ValueError, "needs a redistributable license"):
+                    fp.declared_fonts(self.spec)
+        self.spec["embedFonts"][0]["license"] = "Proprietary"
+        with self.assertRaisesRegex(ValueError, "needs a redistributable license"):
+            self.fixture.sync()
+        self.assertEqual(self.rows(), [])
 
     def test_fonts_do_not_change_the_layout_input(self):
         state = self.fixture.state()
@@ -102,7 +117,7 @@ class FontTest(unittest.TestCase):
     def test_longer_bold_cycles_are_rejected(self):
         self.spec["recipe"]["fonts"]["Third.ttf"] = sha(b"third")
         self.spec["embedFonts"][1]["bold"] = "Third.ttf"
-        self.spec["embedFonts"].append({"file": "Third.ttf", "bold": "Mekorot-Medium.ttf"})
+        self.spec["embedFonts"].append({"file": "Third.ttf", "license": OFL, "bold": "Mekorot-Medium.ttf"})
         with self.assertRaisesRegex(ValueError, "must not form a cycle"):
             fp.declared_fonts(self.spec)
 
@@ -118,7 +133,7 @@ class FontTest(unittest.TestCase):
 
     def test_shared_bold_companion_is_valid(self):
         self.spec["recipe"]["fonts"]["Other.ttf"] = sha(REGULAR)
-        self.spec["embedFonts"].append({"file": "Other.ttf", "bold": "Mekorot-Bold.ttf"})
+        self.spec["embedFonts"].append({"file": "Other.ttf", "license": OFL, "bold": "Mekorot-Bold.ttf"})
         (self.fonts / "Other.ttf").write_bytes(REGULAR)
         self.fixture.artifact()
         self.assertFalse(self.fixture.sync()[0]["needsBuild"])
@@ -126,7 +141,7 @@ class FontTest(unittest.TestCase):
 
     def test_withdrawn_fonts_and_retired_editions_lose_their_rows(self):
         self.fixture.sync()
-        self.spec["embedFonts"] = [{"file": "Mekorot-Bold.ttf"}]
+        self.spec["embedFonts"] = [{"file": "Mekorot-Bold.ttf", "license": OFL}]
         self.fixture.sync()
         self.assertEqual([r[1] for r in self.rows()], ["Mekorot-Bold"])
         self.fixture.sync({"editions": []})
