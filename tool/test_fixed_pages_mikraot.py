@@ -292,5 +292,40 @@ class AnchorWordsTest(unittest.TestCase):
         self.assertEqual({"anchoredRuns": 2, "changedAnchors": 1}, dict(tally))
 
 
+class DeclaredEditionsTest(unittest.TestCase):
+    """fixed-pages/editions.json declares the five books as the weekly run needs them before prepare."""
+
+    def test_declarations_match_the_reviewed_r031_recipes(self):
+        registry = json.loads((mg.ROOT / "fixed-pages/editions.json").read_text(encoding="utf-8"))
+        baseline = json.loads((mg.DATA / "approved-r031.json").read_text(encoding="utf-8"))
+        fonts = json.loads((mg.DATA / "fonts.json").read_text(encoding="utf-8"))["files"]
+        lock = json.loads((mg.ROOT / "fixed-pages/private-engine.json").read_text(encoding="utf-8"))
+        specs = fp.registry_editions(registry)
+        self.assertEqual([baseline["books"][key]["editionId"] for key in mg.BOOKS], list(specs))
+        for key in mg.BOOKS:
+            approved = baseline["books"][key]
+            spec = specs[approved["editionId"]]
+            with self.subTest(edition=spec["id"]):
+                # Nothing is built or adopted yet: the weekly run reports needsBuild and prepares a request.
+                self.assertEqual({"id", "title", "books", "formatVersion", "recipe", "embedFonts"}, set(spec))
+                self.assertTrue(spec["id"].startswith("mikra-"))
+                self.assertTrue(spec["title"].startswith("מקראות גדולות — ספר "))
+                self.assertEqual(1, fp.edition_format(spec))
+                self.assertEqual(sorted(approved["books"]), spec["books"])
+                self.assertTrue({str(book) for book in spec["books"]} <= set(baseline["sourceFingerprints"]))
+                fp.validate_recipe(spec)
+                self.assertEqual({"contract": 3, "generator": lock["sha"],
+                                  "rules": {"approvedTypographySha256": approved["approvedTypographySha256"]},
+                                  "renderer": approved["requiredRenderer"] + "+" + lock["sha"],
+                                  "fonts": {font["file"]: font["sha256"] for font in fonts},
+                                  "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"]},
+                                 spec["recipe"])
+                self.assertEqual([{k: font[k] for k in ("file", "license", "bold") if k in font} for font in fonts],
+                                 spec["embedFonts"])
+                for file, _ in fp.declared_fonts(spec).values():
+                    self.assertEqual(spec["recipe"]["fonts"][file],
+                                     mg.file_sha256(mg.ROOT / "fixed-pages/fonts" / file))
+
+
 if __name__ == "__main__":
     unittest.main()
