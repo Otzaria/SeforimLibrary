@@ -2451,13 +2451,29 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # The next build starts from the Git registry, so the reviewed registry, artifacts,
-      # fonts and receipts are adopted into fixed-pages/ as one commit on a new branch,
-      # proposed as a pull request. The payload checkout itself stays at source_commit.
+      # Reviewed artifacts are never committed: each request publishes one immutable
+      # release in the public editions repository, holding only the editions it rebuilt.
+      # The installation of the bot must include Otzaria/tzurat-hadaf-editions.
+      - name: Authorize Otzaria Bot to publish reviewed layout assets
+        if: steps.private_layout_request.outputs.required == 'true'
+        id: private_layout_assets_bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: tzurat-hadaf-editions
+          permission-contents: write
+
+      # The next build starts from the Git registry, so the reviewed registry, release
+      # asset pins, fonts and receipts are adopted into fixed-pages/ as one commit on a
+      # new branch, proposed as a pull request, after the release holds the pinned assets.
+      # The payload checkout itself stays at source_commit.
       - name: Propose reviewed private layouts as a pull request
         if: steps.private_layout_request.outputs.required == 'true'
         env:
           BOT_TOKEN: ${{ steps.private_layout_pr_bot.outputs.token }}
+          ASSETS_TOKEN: ${{ steps.private_layout_assets_bot.outputs.token }}
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           BOT_SLUG: ${{ steps.private_layout_pr_bot.outputs.app-slug }}
@@ -2485,9 +2501,15 @@ jobs:
             echo "::error::source_commit $(git rev-parse HEAD) is not on $BASE_BRANCH; the pull request would carry unrelated commits"
             exit 1; }
           tree="$RUNNER_TEMP/fixed-page-adoption-$GITHUB_RUN_ID"
-          rm -rf -- "$tree"
-          trap 'git worktree remove --force "$tree" 2>/dev/null || true; rm -rf -- "$tree"' EXIT
+          assets="$RUNNER_TEMP/fixed-page-release-$GITHUB_RUN_ID"
+          rm -rf -- "$tree" "$assets"
+          trap 'git worktree remove --force "$tree" 2>/dev/null || true; rm -rf -- "$tree" "$assets"' EXIT
           git worktree add -q --detach "$tree" HEAD
+          # The release exists, complete and unchanged, before any pin names it.
+          python3 tool/private_fixed_page_engine.py stage-release --root "$tree/fixed-pages" \
+            --candidate "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" --request "$request" --output "$assets"
+          GH_TOKEN="$ASSETS_TOKEN" python3 tool/private_fixed_page_engine.py publish-release \
+            --staging "$assets" --tag "mikraot-gedolot-$REQUEST_ID"
           python3 tool/private_fixed_page_engine.py persist --root "$tree/fixed-pages" \
             --candidate "$RUNNER_TEMP/fixed-page-reviewed-$GITHUB_RUN_ID" --request "$request"
           python3 tool/private_fixed_page_engine.py verify-adopted --root "$tree/fixed-pages"
@@ -3352,7 +3374,8 @@ jobs:
             "$RUNNER_TEMP/lines-snapshot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.db" \
             "$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             "$RUNNER_TEMP/fixed-page-editions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            "$RUNNER_TEMP/fixed-page-adoption-${GITHUB_RUN_ID}"; do
+            "$RUNNER_TEMP/fixed-page-adoption-${GITHUB_RUN_ID}" \
+            "$RUNNER_TEMP/fixed-page-release-${GITHUB_RUN_ID}"; do
             [ -e "$leftover" ] || continue
             echo "removing $(du -sh "$leftover" 2>/dev/null | cut -f1) $leftover"
             rm -rf "$leftover" || true

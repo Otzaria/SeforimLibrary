@@ -150,6 +150,31 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
         self.assertEqual(positions, sorted(positions))
 
+    def test_reviewed_artifacts_are_published_as_a_release_before_they_are_pinned(self):
+        assets = self.step("Authorize Otzaria Bot to publish reviewed layout assets")
+        self.assertIn("repositories: tzurat-hadaf-editions\n", assets)
+        self.assertIn("permission-contents: write", assets)
+        self.assertNotIn("permission-pull-requests", assets)
+        self.assertNotIn("SeforimLibrary", assets)
+        step = self.step("Propose reviewed private layouts as a pull request")
+        self.assertIn("ASSETS_TOKEN: ${{ steps.private_layout_assets_bot.outputs.token }}", step)
+        stage = step.index("private_fixed_page_engine.py stage-release")
+        publish = step.index('GH_TOKEN="$ASSETS_TOKEN" python3 tool/private_fixed_page_engine.py publish-release')
+        persist = step.index("private_fixed_page_engine.py persist")
+        self.assertLess(stage, publish)
+        self.assertLess(publish, persist)
+        self.assertIn('--tag "mikraot-gedolot-$REQUEST_ID"', step)
+        # Artifacts never enter the commit; the step adds only fixed-pages/ text files.
+        self.assertIn('git -C "$tree" add -A -- fixed-pages', step)
+        self.assertIn('rm -rf -- "$tree" "$assets"', step)
+        self.assertIn('"$RUNNER_TEMP/fixed-page-release-${GITHUB_RUN_ID}"',
+                      self.step("Clean run-scoped disk leftovers (workspace persists on self-hosted)"))
+        sequence = ["Authorize Otzaria Bot to propose the reviewed layouts",
+                    "Authorize Otzaria Bot to publish reviewed layout assets",
+                    "Propose reviewed private layouts as a pull request"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
     def test_fixed_page_artifact_repo_is_optional_pinned_and_part_of_reuse(self):
         if yaml is not None:
             inputs = yaml.safe_load(self.workflow)[True]["workflow_dispatch"]["inputs"]

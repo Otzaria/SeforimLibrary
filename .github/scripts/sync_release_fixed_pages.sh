@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run on the release payload checkout, after the last writer of layout inputs.
 # FIXED_PAGE_ARTIFACT_DIR, when set, is the checkout of a pinned artifact repository.
+# Editions whose registry entry pins a releaseAsset are fetched by the payload's
+# tool/fixed_page_release_assets.py and verified against their pins first.
 set -euo pipefail
 db=build/seforim.db
 report=build/fixed-page-build-plan.json
@@ -52,6 +54,24 @@ count=$(python3 -c 'import json; from pathlib import Path; print(len(json.loads(
 if [[ "$count" != 0 ]] && ! python3 -c 'import zstandard; assert zstandard.__version__ == "0.25.0"' 2>/dev/null; then
   python3 -m pip install --disable-pip-version-check --no-deps --target "$work/python" zstandard==0.25.0
   export PYTHONPATH="$work/python${PYTHONPATH:+:$PYTHONPATH}"
+fi
+# Pinned release assets: a missing or altered asset fails the step; an asset built
+# for other inputs is not fetched, and the importer reports that edition as needsBuild.
+pins=$(python3 -c 'import json; from pathlib import Path; print(sum("releaseAsset" in e for e in json.loads(Path("fixed-pages/editions.json").read_text(encoding="utf-8"))["editions"]))')
+if [[ "$pins" != 0 ]]; then
+  if [[ ! -f tool/fixed_page_release_assets.py ]]; then
+    echo "::error::fixed-pages/editions.json pins release assets, but this payload has no release asset fetcher"
+    exit 1
+  fi
+  fetch=(fetch --registry fixed-pages/editions.json --db "$db" --output "$work/release-assets")
+  if [[ -n "$artifact_dir" ]]; then fetch+=(--artifact-dir "$artifact_dir"); fi
+  status=0
+  python3 tool/fixed_page_release_assets.py "${fetch[@]}" || status=$?
+  if [[ "$status" != 0 ]]; then
+    echo "::error::pinned fixed-page release assets could not be fetched and verified (exit $status)"
+    exit "$status"
+  fi
+  args+=(--release-dir "$work/release-assets")
 fi
 # Explicit status check: an importer failure always fails the release step,
 # whatever the caller's errexit context, and never leaves a report behind.

@@ -133,6 +133,73 @@ class FixedPageReleaseTest(ReleaseCheckout, unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("payload has no fixed-page importer", result.stdout)
 
+    def pinned_release(self, stale=False):
+        """Book 102 with one line, an edition pinned to a hosted release asset, and that asset."""
+        sys.path.insert(0, str(ROOT / "tool"))
+        try:
+            import fixed_pages as fp
+            import zstandard
+        finally:
+            sys.path.pop(0)
+        shutil.copy(ROOT / "tool/fixed_page_release_assets.py", self.root / "tool")
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("INSERT INTO book VALUES (102,'ספר',7)")
+            db.execute("INSERT INTO line VALUES (1,102,0,'טקסט')")
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            state = fp.input_state(db, self.spec, {})[0]
+        payload = {"v": 1, "tract": "t", "page": "1", "w": 900, "h": 1273, "boldEm": 1, "leadEm": 1,
+                   "els": [{"c": ["line"], "runs": [["טקסט", []]]}]}
+        coverage = [{"element": 0, "run": 0, "textSha256": fp.digest("טקסט"), "reviewedUnrestricted": True}]
+        decoded = json.dumps({"editionId": "edition", "inputHash": "0" * 64 if stale else state,
+                              "pages": [{"payload": payload, "coverage": coverage}]}).encode()
+        data = zstandard.ZstdCompressor().compress(decoded)
+        pin = {"repo": "Otzaria/editions", "tag": "set-1", "name": "edition.json.zst",
+               "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+               "decodedSha256": hashlib.sha256(decoded).hexdigest(), "inputHash": "0" * 64 if stale else state}
+        hosted = self.root / "hosted"
+        (hosted / "Otzaria/editions/releases/download/set-1").mkdir(parents=True)
+        (hosted / "Otzaria/editions/releases/download/set-1/edition.json.zst").write_bytes(data)
+        self.write_registry([{**self.spec, "releaseAsset": pin}])
+        return pin, {"FIXED_PAGE_RELEASE_BASE_URL": hosted.as_uri()}
+
+    def test_pinned_release_asset_is_fetched_verified_and_imported(self):
+        _, env = self.pinned_release()
+        result = self.release("v2-edition", env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        plan = json.loads((self.root / "build/fixed-page-build-plan.json").read_text())
+        self.assertFalse(plan[0]["needsBuild"])
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 1)
+
+    def test_stale_release_asset_is_not_fetched_and_needs_a_build(self):
+        _, env = self.pinned_release(stale=True)
+        (self.root / "hosted/Otzaria/editions/releases/download/set-1/edition.json.zst").unlink()
+        result = self.release("v2-edition", env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("was built for other inputs", result.stdout)
+        plan = json.loads((self.root / "build/fixed-page-build-plan.json").read_text())
+        self.assertTrue(plan[0]["needsBuild"])
+
+    def test_missing_or_altered_release_asset_fails_the_step(self):
+        pin, env = self.pinned_release()
+        asset = self.root / "hosted/Otzaria/editions/releases/download/set-1/edition.json.zst"
+        data = asset.read_bytes()
+        for name, content in (("altered", data[:-1] + bytes([data[-1] ^ 1])), ("missing", None)):
+            with self.subTest(name):
+                if content is None:
+                    asset.unlink()
+                else:
+                    asset.write_bytes(content)
+                result = self.release("v2-edition", env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("could not be fetched and verified", result.stdout)
+                self.assertFalse((self.root / "build/fixed-page-build-plan.json").exists())
+        (self.root / "tool/fixed_page_release_assets.py").unlink()
+        asset.write_bytes(data)
+        result = self.release("v2-edition", env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no release asset fetcher", result.stdout)
+
     def test_historical_payload_requires_a_readable_pre8_stamp(self):
         (self.root / "tool/fixed_pages.py").unlink()
         self.assertNotEqual(self.release("").returncode, 0)

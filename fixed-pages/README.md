@@ -190,6 +190,31 @@ python3 tool/fixed_pages.py --db build/seforim.db --report build/fixed-page-buil
 ממנו. מהדורה שאין לה קובץ בתיקייה מקבלת `::notice::` ומשתמשת בנכס שבמרשם, אם יש.
 בלי האפשרות הזאת ההתנהגות לא משתנה, ונכס ישן במרשם עדיין מדווח רק כ־`needsBuild`.
 
+### נכס מוצמד בשחרור (`releaseAsset`)
+
+נכס גדול אינו נשמר בעץ. במקום `artifact` המהדורה מצמידה נכס של שחרור GitHub ציבורי,
+שהתג שלו לא משתנה:
+
+```json
+"releaseAsset": {"repo": "Otzaria/tzurat-hadaf-editions", "tag": "mikraot-gedolot-r031-1",
+  "name": "<editionId>.json.zst", "sha256": "...", "bytes": 16138647,
+  "decodedSha256": "...", "inputHash": "..."}
+```
+
+כל שבעת השדות חובה, ואסור לשלב `releaseAsset` עם `artifact`. `sha256` ו־`bytes` הם של הקובץ הדחוס,
+`decodedSha256` של ה־JSON שבתוכו, ו־`inputHash` של חתימת הקלט שהנכס נבנה עבורה. ההצמדה אינה
+חלק מהמתכון ואינה משנה את חתימת הקלט. אין צורך ב־SHA של ה־commit של התג: כל נכס נבדק לפי הבתים שלו.
+
+`tool/fixed_page_release_assets.py fetch --registry ... --db ... --output DIR` מוריד את הנכסים
+(`https://github.com/<repo>/releases/download/<tag>/<name>`, בלי טוקן) ובודק גודל ו־SHA-256.
+נכס שחסר בשחרור או שהבתים שלו שונים מכשיל את הצעד. נכס ש־`inputHash` שלו שונה מחתימת הקלט
+של המסד אינו מורד, והמהדורה מדווחת `needsBuild` כמו נכס ישן במרשם. גם מהדורה ש־`--artifact-dir`
+מספק לה קובץ אינה מורדת: התיקייה קודמת להצמדה. היבואן מקבל את התיקייה ב־`--release-dir`, בודק
+שוב גודל, SHA-256, `decodedSha256` ו־`inputHash`, ומייבא. בלי `--release-dir` (בנייה מקומית)
+מהדורה מוצמדת שומרת את העמודים שכבר במסד, אם הם עדיין תואמים, ואחרת מדווחת `needsBuild`.
+`sync_release_fixed_pages.sh` מריץ את ההורדה לפני היבואן כשבמרשם יש הצמדה כזאת, ונכשל אם
+ב־payload אין את הכלי.
+
 מריצים שוב את אותו כלי אחרי יצירת הנכס. רק נכס שזהות המהדורה וחתימת הקלט שלו תואמות, ושכל עמודיו
 ומקורותיו אומתו, יחליף את העמודים והכיסוי בתוך transaction אחת. שגיאת אימות מבטלת את השינוי.
 

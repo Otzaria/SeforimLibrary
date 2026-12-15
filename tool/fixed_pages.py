@@ -42,6 +42,10 @@ INT64 = 1 << 63
 # An embedded font is named by its file name without the extension, as pages name it in `fonts`.
 FONT_FILE = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]{0,127})\.(?:ttf|otf)")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+# releaseAsset pins an edition artifact to one asset of an immutable public GitHub release.
+RELEASE_PIN_KEYS = frozenset({"repo", "tag", "name", "sha256", "bytes", "decodedSha256", "inputHash"})
+RELEASE_REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
+RELEASE_TAG = re.compile(r"[A-Za-z0-9._-]{1,150}")
 # Licenses that let the library ship a font file to every user. A font under any other
 # terms, written permission included, is added here only after review.
 REDISTRIBUTABLE_FONT_LICENSES = frozenset({
@@ -878,6 +882,25 @@ def registry_editions(registry):
     return editions
 
 
+def release_asset_pin(spec):
+    """The validated releaseAsset of an edition, or None. It excludes an in-tree artifact."""
+    pin = spec.get("releaseAsset")
+    if pin is None:
+        return None
+    if "artifact" in spec:
+        raise ValueError(f"Edition {spec['id']} pins both an artifact path and a release asset")
+    if (not isinstance(pin, dict) or set(pin) != RELEASE_PIN_KEYS
+            or not isinstance(pin["repo"], str) or not RELEASE_REPO.fullmatch(pin["repo"])
+            or not isinstance(pin["tag"], str) or not RELEASE_TAG.fullmatch(pin["tag"])
+            or pin["name"] != f"{spec['id']}.json.zst"
+            or type(pin["bytes"]) is not int or not 0 < pin["bytes"] <= MAX_ARTIFACT_BYTES
+            or not all(isinstance(pin[k], str) and SHA256.fullmatch(pin[k])
+                       for k in ("sha256", "decodedSha256", "inputHash"))):
+        raise ValueError(f"Edition {spec['id']} has an invalid releaseAsset pin: it needs exactly "
+                         f"{', '.join(sorted(RELEASE_PIN_KEYS))}, and name <edition id>.json.zst")
+    return pin
+
+
 def store_edition(db, edition_id, title, recipe, state, built, format_version=DEFAULT_FORMAT):
     # formatVersion describes the stored pages; it changes only when an artifact replaces them.
     db.execute("""
@@ -891,7 +914,7 @@ def store_edition(db, edition_id, title, recipe, state, built, format_version=DE
     """, (edition_id, title, format_version, canonical(recipe), state, built))
 
 
-def read_artifact(path, previous_digest):
+def read_artifact(path, previous_digest, decoded_digest=None):
     """An unchanged artifact needs only a bounded streaming read, even for a whole volume."""
     with path.open("rb") as stream:
         if previous_digest:
@@ -920,6 +943,8 @@ def read_artifact(path, previous_digest):
             file_hash.update(content)
         if len(content) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"An edition artifact exceeds {MAX_ARTIFACT_BYTES} decoded bytes")
+    if decoded_digest is not None and hashlib.sha256(content).hexdigest() != decoded_digest:
+        raise ValueError(f"Decoded artifact {path.name} differs from its pinned decodedSha256")
     # Bind the new receipt to exactly the bytes being parsed.
     artifact = json.loads(content)
     if not isinstance(artifact, dict):
@@ -977,7 +1002,7 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     return renderer
 
 
-def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None, encoders=None):
+def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None, encoders=None, release_dir=None):
     edition_id = spec["id"]
     title = spec.get("title")
     if not isinstance(title, str) or not title:
@@ -988,6 +1013,7 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
     empty_receipt = sorted([tract, page] for tract, page in empty_pages)
     # An artifact from the pinned artifact directory must match; a registry artifact may be stale.
     directory_artifact = directory_artifact_path(artifact_dir, edition_id) if artifact_dir is not None else None
+    pin = release_asset_pin(spec)
     previous = db.execute("SELECT builtInputHash,recipeJson,formatVersion FROM fixed_page_edition WHERE id=?",
                           (edition_id,)).fetchone()
     built, old_recipe = (previous[0], json.loads(previous[1])) if previous else (None, {})
@@ -1028,6 +1054,24 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         built = None
     artifact = None
     path = directory_artifact
+    pinned = path is None and pin is not None
+    if pinned:
+        # A pinned asset built for other inputs is stale, like a registry artifact: the edition needs a build.
+        if pin["inputHash"] != state:
+            print(f"::notice::release asset {pin['repo']}@{pin['tag']}/{pin['name']} was built for other inputs; "
+                  f"{edition_id} needs a build")
+            pinned = False
+        elif release_dir is None:
+            print(f"::notice::no release asset directory; {edition_id} keeps its stored pages, if any")
+            pinned = False
+        else:
+            path = Path(release_dir).resolve() / pin["name"]
+            if not path.is_file():
+                raise ValueError(f"Pinned release asset {pin['name']} of {edition_id} was not fetched")
+            with path.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            if path.stat().st_size != pin["bytes"] or actual != pin["sha256"]:
+                raise ValueError(f"Release asset {pin['name']} differs from its pinned size or SHA-256")
     if path is None and spec.get("artifact"):
         path = (base / spec["artifact"]).resolve()
         if not path.is_relative_to(base.resolve()):
@@ -1036,13 +1080,18 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         # A changed empty-page declaration requires the pages to be verified again.
         can_reuse = (ready and isinstance(receipt, dict) and "requiredRenderer" in receipt
                      and receipt.get("emptyPages", []) == empty_receipt)
-        artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None)
+        artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None,
+                                                pin["decodedSha256"] if pinned else None)
+        if pinned and artifact_hash != pin["sha256"]:
+            raise ValueError(f"Release asset {pin['name']} differs from its pinned SHA-256")
         if artifact is not None:
             if artifact.get("editionId") != edition_id:
                 raise ValueError("Mismatched edition artifact")
             if artifact.get("inputHash") != state:
                 if path == directory_artifact:
                     raise ValueError(f"Artifact directory copy of edition {edition_id} does not match its input state")
+                if pinned:
+                    raise ValueError(f"Release asset {pin['name']} does not carry its pinned inputHash")
                 artifact = None
             elif not isinstance(artifact.get("pages"), list) or not artifact["pages"]:
                 raise ValueError("Empty or malformed edition artifact")
@@ -1075,7 +1124,7 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
     return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
 
 
-def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_dir=None):
+def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_dir=None, release_dir=None):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta'").fetchone():
         raise ValueError("Missing library schema_meta table")
     stamp = db.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()
@@ -1098,7 +1147,7 @@ def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_d
     inputs = SourceInputs(db) if specs else None
     for edition_id, spec in specs.items():
         report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs,
-                                   artifact_dir, encoders))
+                                   artifact_dir, encoders, release_dir))
         sync_fonts(db, spec, base / "fonts" if font_dir is None else font_dir)
     old_ids = {row[0] for row in db.execute("SELECT id FROM fixed_page_edition")}
     db.executemany("DELETE FROM fixed_page_edition WHERE id=?", ((x,) for x in old_ids - specs.keys()))
@@ -1108,10 +1157,12 @@ def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_d
     return report
 
 
-def sync(db, registry, base, previous_registry=None, artifact_dir=None, font_dir=None):
+def sync(db, registry, base, previous_registry=None, artifact_dir=None, font_dir=None, release_dir=None):
     """Read the source snapshot, validate the asset and publish it in a single transaction."""
     if artifact_dir is not None and not Path(artifact_dir).is_dir():
         raise ValueError(f"Artifact directory {artifact_dir} does not exist")
+    if release_dir is not None and not Path(release_dir).is_dir():
+        raise ValueError(f"Release asset directory {release_dir} does not exist")
     artifact_dir = Path(artifact_dir) if artifact_dir is not None else None
     db.execute("PRAGMA foreign_keys=ON")
     if not db.execute("PRAGMA foreign_keys").fetchone()[0]:
@@ -1119,11 +1170,11 @@ def sync(db, registry, base, previous_registry=None, artifact_dir=None, font_dir
     if not db.in_transaction:
         with db:
             db.execute("BEGIN IMMEDIATE")
-            return sync_locked(db, registry, base, previous_registry, artifact_dir, font_dir)
+            return sync_locked(db, registry, base, previous_registry, artifact_dir, font_dir, release_dir)
     # Embedded callers own their outer transaction. A later failure must undo only this import.
     db.execute("SAVEPOINT import_fixed_pages")
     try:
-        report = sync_locked(db, registry, base, previous_registry, artifact_dir, font_dir)
+        report = sync_locked(db, registry, base, previous_registry, artifact_dir, font_dir, release_dir)
     except BaseException:
         db.execute("ROLLBACK TO import_fixed_pages")
         raise
@@ -1140,6 +1191,8 @@ def main():
                         help="Registry from the previous published release, to identify retired source books")
     parser.add_argument("--artifact-dir", type=Path,
                         help="Pinned artifact directory holding <edition id>.json[.zst]; takes precedence over the registry")
+    parser.add_argument("--release-dir", type=Path,
+                        help="Directory of fetched releaseAsset files (tool/fixed_page_release_assets.py fetch)")
     parser.add_argument("--font-dir", type=Path,
                         help="Directory holding the embedFonts files; defaults to fonts/ beside the registry")
     parser.add_argument("--report", required=True, type=Path)
@@ -1150,7 +1203,7 @@ def main():
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
     try:
         report = sync(db, args.registry, args.registry.parent, args.previous_registry, args.artifact_dir,
-                      args.font_dir)
+                      args.font_dir, args.release_dir)
     finally:
         db.close()
     args.report.parent.mkdir(parents=True, exist_ok=True)

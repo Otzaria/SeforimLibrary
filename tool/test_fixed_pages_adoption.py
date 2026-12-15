@@ -7,7 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import zstandard
+
+import fixed_page_release_assets as assets
 import fixed_pages as fp
 import mikraot_gedolot as mg
 import private_fixed_page_engine as bridge
@@ -19,6 +23,10 @@ TOOL = Path(__file__).resolve().parent
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def zst(data):
+    return zstandard.ZstdCompressor().compress(data)
 
 
 def spec_for(edition, engine, font="Font.ttf", font_bytes=b"font", rules=1):
@@ -60,9 +68,10 @@ class AdoptionTest(unittest.TestCase):
         self.counter += 1
         files = {"LICENSE": b"layout license\n", "font-licenses/OFL.txt": b"OFL text\n"}
         editions = []
+        specs = [{k: v for k, v in spec.items() if k != "releaseAsset"} for spec in specs]
         for spec in specs:
             spec = {**spec, "artifact": spec["id"] + ".json.zst"}
-            data = (artifacts or {}).get(spec["id"], f"{spec['id']} build {self.counter}".encode())
+            data = zst((artifacts or {}).get(spec["id"], f"{spec['id']} build {self.counter}".encode()))
             files[spec["artifact"]] = data
             for entry in spec["embedFonts"]:
                 files["fonts/" + entry["file"]] = self.font_bytes[entry["file"]]
@@ -105,10 +114,17 @@ class AdoptionTest(unittest.TestCase):
         rid = self.persist(list(self.active().values()))
         family = self.root / "mikraot-gedolot"
         self.assertEqual({p.name for p in (family / "reviews").iterdir()}, {rid})
-        self.assertEqual(self.active()[GENESIS]["artifact"], "mikraot-gedolot/mikra-genesis-complete.json.zst")
+        data = zst(b"mikra-genesis-complete build 1")
+        self.assertEqual(self.active()[GENESIS]["releaseAsset"], {
+            "repo": "Otzaria/tzurat-hadaf-editions", "tag": f"mikraot-gedolot-{rid}",
+            "name": "mikra-genesis-complete.json.zst", "sha256": sha(data), "bytes": len(data),
+            "decodedSha256": sha(b"mikra-genesis-complete build 1"), "inputHash": f"{1:064x}"})
+        self.assertNotIn("artifact", self.active()[GENESIS])
         registry = json.loads((family / "registry.json").read_text("utf-8"))
-        self.assertEqual([s["artifact"] for s in registry["editions"]],
+        self.assertEqual([s["releaseAsset"]["name"] for s in registry["editions"]],
                          ["mikra-exodus-complete.json.zst", "mikra-genesis-complete.json.zst"])
+        # Artifacts are release assets, never files in the tree.
+        self.assertEqual(list(family.rglob("*.json.zst")), [])
         self.assertEqual((self.root / "fonts/Font.ttf").read_bytes(), b"font")
         self.assertFalse((family / "fonts").exists())
         self.assertEqual((family / "README.md").read_text("utf-8"), "kept\n")
@@ -209,8 +225,10 @@ class AdoptionTest(unittest.TestCase):
         second = self.persist([self.active()[EXODUS]])
         manifest = json.loads((self.root / "mikraot-gedolot/bundle-manifest.json").read_text("utf-8"))
         self.assertEqual(manifest["reviews"], {EXODUS: second, GENESIS: first})
-        self.assertEqual((self.root / "mikraot-gedolot/mikra-exodus-complete.json.zst").read_bytes(),
-                         b"mikra-exodus-complete build 2")
+        # Only the rebuilt edition moves to the new release; the other keeps its asset.
+        self.assertEqual(self.active()[EXODUS]["releaseAsset"]["tag"], f"mikraot-gedolot-{second}")
+        self.assertEqual(self.active()[EXODUS]["releaseAsset"]["sha256"], sha(zst(b"mikra-exodus-complete build 2")))
+        self.assertEqual(self.active()[GENESIS]["releaseAsset"]["tag"], f"mikraot-gedolot-{first}")
         bridge.verify_adopted(self.root)
         third = self.persist([self.active()[GENESIS]])
         reviews = {p.name for p in (self.root / "mikraot-gedolot/reviews").iterdir()}
@@ -256,7 +274,8 @@ class AdoptionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagree"):
             bridge.verify_adopted(self.root)
         self.persist([active[GENESIS]])
-        self.assertFalse((self.root / "mikraot-gedolot/mikra-exodus-complete.json.zst").exists())
+        registry = json.loads((self.root / "mikraot-gedolot/registry.json").read_text("utf-8"))
+        self.assertEqual([s["id"] for s in registry["editions"]], [GENESIS])
         self.assertEqual(bridge.verify_adopted(self.root)["editions"], 1)
 
     def test_shared_font_name_must_keep_one_content(self):
@@ -289,6 +308,194 @@ class AdoptionTest(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["editions"], 2)
 
 
+class EditionsReleaseTest(unittest.TestCase):
+    """An editions release is published once, as a draft completed and then made final, and never changed."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tag = "mikraot-gedolot-" + "1" * 64
+        data = zst(b"pages")
+        pin = {"repo": bridge.EDITIONS_REPO, "tag": self.tag, "name": f"{GENESIS}.json.zst", "sha256": sha(data),
+               "bytes": len(data), "decodedSha256": sha(b"pages"), "inputHash": "2" * 64}
+        manifest = bridge.release_manifest(self.tag, {"kind": "test"}, {GENESIS: pin}, {GENESIS: 1},
+                                           {"LICENSE": b"terms\n"})
+        self.staging = bridge.write_release(Path(temporary.name) / "release",
+                                            {pin["name"]: data, "LICENSE": b"terms\n"}, manifest)
+        self.digests = {p.name: "sha256:" + bridge.file_hash(p) for p in self.staging.iterdir()}
+
+    def release(self, assets, draft=False, prerelease=False):
+        return {"tag_name": self.tag, "draft": draft, "prerelease": prerelease,
+                "assets": [{"name": n, "digest": d} for n, d in assets.items()]}
+
+    def publish(self, replies):
+        with patch.object(bridge, "api", side_effect=replies), patch.object(bridge.subprocess, "run") as run:
+            bridge.publish_release(self.staging, bridge.EDITIONS_REPO, self.tag)
+        return [call.args[0] for call in run.call_args_list]
+
+    def test_new_release_is_a_completed_draft_made_final(self):
+        missing = RuntimeError("HTTP 404: Not Found")
+        calls = self.publish([missing, [], missing, [self.release({}, draft=True)], self.release(self.digests)])
+        create, upload, edit = calls
+        self.assertEqual(create[:6], ["gh", "release", "create", self.tag, "--repo", bridge.EDITIONS_REPO])
+        self.assertIn("--draft", create)
+        self.assertNotIn("--prerelease", create)
+        self.assertEqual(sorted(Path(a).name for a in upload[6:]), sorted(self.digests))
+        self.assertEqual(edit, ["gh", "release", "edit", self.tag, "--repo", bridge.EDITIONS_REPO, "--draft=false"])
+
+    def test_rerun_reuses_an_exact_release_and_completes_a_draft(self):
+        self.assertEqual(self.publish([self.release(self.digests), self.release(self.digests)]), [])
+        partial = {k: v for k, v in self.digests.items() if k != "LICENSE"}
+        missing = RuntimeError("HTTP 404: Not Found")
+        calls = self.publish([missing, [self.release(partial, draft=True)], self.release(self.digests)])
+        self.assertEqual([Path(a).name for a in calls[0][6:]], ["LICENSE"])
+
+    def test_a_different_or_incomplete_release_is_never_rewritten(self):
+        cases = {"digest": self.release({**self.digests, "LICENSE": "sha256:" + "0" * 64}),
+                 "extra asset": self.release({**self.digests, "other.bin": "sha256:" + "0" * 64}),
+                 "prerelease": self.release(self.digests, prerelease=True),
+                 "published incomplete": self.release({k: v for k, v in self.digests.items() if k != "LICENSE"})}
+        for name, release in cases.items():
+            with self.subTest(name), patch.object(bridge, "api", return_value=release), \
+                    patch.object(bridge.subprocess, "run") as run, self.assertRaises(ValueError):
+                bridge.publish_release(self.staging, bridge.EDITIONS_REPO, self.tag)
+            run.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "different repository or tag"):
+            bridge.publish_release(self.staging, bridge.EDITIONS_REPO, "mikraot-gedolot-other")
+
+
+class FrozenSeedTest(unittest.TestCase):
+    """The first release adopts the converted R031 bundle, accepted only for the approved R031 sequences."""
+
+    font_bytes = {"Font.ttf": b"font"}
+    tag = "mikraot-gedolot-r031-1"
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.root = self.base / "fixed-pages"
+        self.family = self.root / "mikraot-gedolot"
+        self.family.mkdir(parents=True)
+        (self.root / "fonts").mkdir()
+        (self.root / "fonts/Font.ttf").write_bytes(b"font")
+        (self.family / "LICENSE").write_bytes(b"layout license\n")
+        self.counter = 100
+        self.engine = bridge.SEED_ENGINE
+        (self.root / "private-engine.json").write_bytes(bridge.canonical(self.engine) + b"\n")
+        specs = []
+        for edition in (GENESIS, EXODUS):
+            spec = spec_for(edition, self.engine["sha"])
+            spec["recipe"]["rules"] = {"approvedTypographySha256": "7" * 64}
+            specs.append(spec)
+        (self.root / "editions.json").write_bytes(bridge.canonical({"editions": specs}) + b"\n")
+        self.bundle = self.base / "bundle"
+        self.bundle.mkdir()
+        files = {"LICENSE": b"layout license\n", "fonts/Font.ttf": b"font", "font-licenses/OFL.txt": b"OFL text\n"}
+        entries, approved, registry = [], {}, []
+        for spec in specs:
+            edition = spec["id"]
+            pages = [{"payload": {"tract": edition, "page": "1", "v": 1}, "coverage": []}]
+            decoded = json.dumps({"editionId": edition, "formatVersion": 1, "inputHash": "4" * 64,
+                                  "pages": pages}).encode()
+            sequence = sha(fp.canonical([edition, "1", 0, fp.digest(fp.canonical(pages[0]["payload"]))]).encode()
+                           + b"\n")
+            files[f"{edition}.json.zst"] = data = zst(decoded)
+            record = {"pagesSha256": sha(edition.encode()), "payloadSequenceSha256": sha(b"seq" + edition.encode()),
+                      "pageCount": 1, "inputSha256": "5" * 64}
+            entries.append({"editionId": edition, "artifact": f"{edition}.json.zst", "sha256": sha(data),
+                            "size": len(data), "decodedSha256": sha(decoded), "decodedSize": len(decoded),
+                            "inputHash": "4" * 64, "historicalR031": True,
+                            "artifactPayloadSequenceSha256": sequence, **record})
+            approved[edition] = {"editionId": edition, "books": [101], "fontPins": spec["recipe"]["fonts"],
+                                 "approvedTypographySha256": "7" * 64, **record}
+            registry.append({**spec, "artifact": f"{edition}.json.zst", "productionReceipt": {"historicalR031": True}})
+        files["registry.json"] = bridge.canonical({"editions": registry}) + b"\n"
+        for name, data in files.items():
+            (self.bundle / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.bundle / name).write_bytes(data)
+        manifest = {"version": 1, "engineCommit": self.engine["sha"], "editions": entries,
+                    "files": {n: {"sha256": sha(d), "size": len(d)} for n, d in sorted(files.items())}}
+        (self.bundle / "bundle-manifest.json").write_bytes(bridge.canonical(manifest) + b"\n")
+        self.approved = approved
+        self.write_approved()
+
+    def write_approved(self):
+        (self.family / "approved-r031.json").write_bytes(bridge.canonical({"books": {
+            "Genesis": self.approved[GENESIS], "Exodus": self.approved[EXODUS]}}) + b"\n")
+
+    def active(self):
+        return fp.registry_editions(json.loads((self.root / "editions.json").read_text("utf-8")))
+
+    def seed(self):
+        return bridge.seed_frozen(self.root, self.bundle, self.tag, self.base / "release")
+
+    def test_seed_pins_the_bundle_as_the_first_release(self):
+        self.seed()
+        pin = self.active()[GENESIS]["releaseAsset"]
+        data = (self.bundle / f"{GENESIS}.json.zst").read_bytes()
+        self.assertEqual({k: pin[k] for k in ("repo", "tag", "sha256", "bytes", "inputHash")},
+                         {"repo": "Otzaria/tzurat-hadaf-editions", "tag": self.tag, "sha256": sha(data),
+                          "bytes": len(data), "inputHash": "4" * 64})
+        self.assertEqual(sorted(p.name for p in (self.base / "release").iterdir()),
+                         ["LICENSE", "manifest.json", f"{EXODUS}.json.zst", f"{GENESIS}.json.zst"])
+        release = json.loads((self.base / "release/manifest.json").read_text("utf-8"))
+        self.assertEqual(release["origin"]["kind"], "frozen-r031-seed")
+        origin = json.loads((self.family / "reviews/frozen-r031-seed/origin.json").read_text("utf-8"))
+        self.assertEqual(origin["engine"]["sha"], "d11026be8a46417d1a96e1cc001aa3e02a6d7c55")
+        self.assertEqual(origin["evidence"]["reproduction"], "mikraot-gedolot/docs/r031-reproduction.json")
+        self.assertNotIn("runId", json.dumps(origin))
+        self.assertEqual(list(self.family.rglob("*.json.zst")), [])
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(bridge.verify_release(self.root, self.base / "release"), {"editions": 2})
+        with self.assertRaisesRegex(ValueError, "starts a family"):
+            bridge.seed_frozen(self.root, self.bundle, self.tag, self.base / "again")
+
+    def test_seed_needs_the_approved_sequence_and_recipe(self):
+        before = (self.root / "editions.json").read_bytes()
+        for key, value in (("payloadSequenceSha256", "0" * 64), ("pagesSha256", "0" * 64), ("pageCount", 2),
+                           ("approvedTypographySha256", "8" * 64)):
+            with self.subTest(key):
+                original = self.approved[GENESIS][key]
+                self.approved[GENESIS][key] = value
+                self.write_approved()
+                with self.assertRaisesRegex(ValueError, "approved"):
+                    self.seed()
+                self.approved[GENESIS][key] = original
+                self.write_approved()
+                self.assertEqual(before, (self.root / "editions.json").read_bytes())
+                self.assertFalse((self.base / "release").exists())
+
+    def test_seed_record_and_reference_are_checked_on_every_verification(self):
+        self.seed()
+        origin = self.family / "reviews/frozen-r031-seed/origin.json"
+        good = origin.read_bytes()
+        origin.write_bytes(good.replace(b"engine-r031-v2", b"engine-r031-v3"))
+        with self.assertRaises(ValueError):
+            bridge.verify_adopted(self.root)
+        origin.write_bytes(good)
+        self.approved[EXODUS]["payloadSequenceSha256"] = "0" * 64
+        self.write_approved()
+        with self.assertRaisesRegex(ValueError, "does not reproduce approved-r031.json"):
+            bridge.verify_adopted(self.root)
+
+    def test_rebuild_replaces_seeded_editions_one_by_one(self):
+        self.seed()
+        directory, request = AdoptionTest.candidate(self, [self.active()[GENESIS]])
+        bridge.persist(self.root, directory, request)
+        active = self.active()
+        self.assertEqual(active[GENESIS]["releaseAsset"]["tag"], f"mikraot-gedolot-{request['requestId']}")
+        self.assertEqual(active[EXODUS]["releaseAsset"]["tag"], self.tag)
+        reviews = {p.name for p in (self.family / "reviews").iterdir()}
+        self.assertEqual(reviews, {"frozen-r031-seed", request["requestId"]})
+        bridge.verify_adopted(self.root)
+        directory, request = AdoptionTest.candidate(self, [self.active()[EXODUS]])
+        bridge.persist(self.root, directory, request)
+        self.assertEqual(len(list((self.family / "reviews").iterdir())), 2)
+        self.assertFalse((self.family / "reviews/frozen-r031-seed").exists())
+        bridge.verify_adopted(self.root)
+
+
 class ConvertedBundleAdoptionTest(unittest.TestCase):
     """A real convert_all bundle is imported, persisted and importable again from the Git tree."""
 
@@ -319,27 +526,105 @@ class ConvertedBundleAdoptionTest(unittest.TestCase):
         (bundle / "approved-receipt.json").write_bytes(bridge.canonical(receipt) + b"\n")
         root = self.fixture.base / "repo/fixed-pages"
         (root / "fonts").mkdir(parents=True)
+        # Rebuilt from an edition pinned to an earlier release whose inputs no longer match.
+        old_pin = {"repo": bridge.EDITIONS_REPO, "tag": "mikraot-gedolot-old", "name": f"{GENESIS}.json.zst",
+                   "sha256": "1" * 64, "bytes": 1, "decodedSha256": "2" * 64, "inputHash": "3" * 64}
         (root / "editions.json").write_bytes(bridge.canonical({"editions": [
-            {k: v for k, v in spec.items() if k != "artifact"}]}) + b"\n")
+            {**{k: v for k, v in spec.items() if k != "artifact"}, "releaseAsset": old_pin}]}) + b"\n")
         (root / "private-engine.json").write_bytes(bridge.canonical(engine) + b"\n")
         report = self.fixture.base / "report.json"
         bridge.import_reviewed(self.fixture.path, root / "editions.json", bundle, request, report)
         self.assertFalse(json.loads(report.read_text("utf-8"))[0]["needsBuild"])
         # The database import alone does not touch the tree; persistence is its own step.
         self.assertFalse((root / "mikraot-gedolot").exists())
+        # The editions release is staged and published before the PR pins its assets.
+        staging = self.fixture.base / "release"
+        tag = bridge.stage_release(root, bundle, request, staging)
+        self.assertEqual(tag, f"mikraot-gedolot-{request['requestId']}")
+        self.assertEqual(sorted(p.name for p in staging.iterdir()),
+                         ["manifest.json", "mikra-genesis-complete.json.zst"])
+        release = json.loads((staging / "manifest.json").read_text("utf-8"))
+        self.assertEqual(release["origin"]["requestId"], request["requestId"])
         bridge.persist(root, bundle, request)
         self.assertEqual(bridge.verify_adopted(root)["editions"], 1)
         self.assertEqual((root / "fonts/Font.ttf").read_bytes(), b"font")
-        self.fixture.db.execute("DELETE FROM fixed_page_page")
-        self.fixture.db.execute("DELETE FROM fixed_page_dependency")
-        self.fixture.db.execute("DELETE FROM fixed_page_font")
-        self.fixture.db.execute("DELETE FROM fixed_page_edition")
-        self.fixture.db.execute("DELETE FROM fixed_page_font_data")
-        self.fixture.db.commit()
-        rows = fp.sync(self.fixture.db, root / "editions.json", root)
+        pin = json.loads((root / "editions.json").read_text("utf-8"))["editions"][0]["releaseAsset"]
+        self.assertEqual(release["editions"][0]["sha256"], pin["sha256"])
+        self.assertEqual(release["editions"][0]["decodedSha256"], pin["decodedSha256"])
+        self.assertEqual(bridge.verify_release(root, staging), {"editions": 1})
+        self.clear_pages()
+        # A weekly run fetches the pinned asset from the published release and imports it.
+        hosted = self.fixture.base / "hosted" / pin["repo"] / "releases/download" / pin["tag"]
+        hosted.mkdir(parents=True)
+        (hosted / pin["name"]).write_bytes((staging / pin["name"]).read_bytes())
+        base_url = (self.fixture.base / "hosted").as_uri()
+        fetched = self.fixture.base / "fetched"
+        report = assets.fetch(json.loads((root / "editions.json").read_text("utf-8")), fetched,
+                              self.fixture.path, base_url=base_url)
+        self.assertEqual([r["status"] for r in report], ["fetched"])
+        rows = fp.sync(self.fixture.db, root / "editions.json", root, release_dir=fetched)
         self.assertFalse(rows[0]["needsBuild"])
         stored = self.fixture.db.execute("SELECT sha256 FROM fixed_page_font_data").fetchall()
         self.assertEqual(stored, [(hashlib.sha256(b"font").hexdigest(),)])
+        self.assertEqual(self.fixture.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0],
+                         manifest["editions"][0]["pageCount"])
+        self.fixture.db.commit()
+        self.check_failures(root, pin, hosted, base_url)
+        self.check_changed_source(root, hosted, base_url)
+
+    def clear_pages(self):
+        for table in ("fixed_page_page", "fixed_page_dependency", "fixed_page_font", "fixed_page_edition",
+                      "fixed_page_font_data"):
+            self.fixture.db.execute(f"DELETE FROM {table}")
+        self.fixture.db.commit()
+
+    def check_failures(self, root, pin, hosted, base_url):
+        registry = json.loads((root / "editions.json").read_text("utf-8"))
+        good = (hosted / pin["name"]).read_bytes()
+        cases = {"missing": None, "altered": good[:-1] + bytes([good[-1] ^ 1]), "truncated": good[:-1]}
+        for name, data in cases.items():
+            with self.subTest(name):
+                if data is None:
+                    (hosted / pin["name"]).unlink()
+                else:
+                    (hosted / pin["name"]).write_bytes(data)
+                target = self.fixture.base / f"fetch-{name}"
+                with self.assertRaisesRegex(ValueError, "missing" if data is None else "pinned"):
+                    assets.fetch(registry, target, self.fixture.path, base_url=base_url)
+                self.assertEqual(list(target.iterdir()), [])
+                (hosted / pin["name"]).write_bytes(good)
+        # An altered copy that reaches the importer is refused there too.
+        planted = self.fixture.base / "planted"
+        planted.mkdir()
+        (planted / pin["name"]).write_bytes(good[:-1] + bytes([good[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, "pinned size or SHA-256"):
+            fp.sync(self.fixture.db, root / "editions.json", root, release_dir=planted)
+        (planted / pin["name"]).unlink()
+        with self.assertRaisesRegex(ValueError, "was not fetched"):
+            fp.sync(self.fixture.db, root / "editions.json", root, release_dir=planted)
+        # A pinned release asset is never also a path in the tree.
+        both = {"editions": [{**registry["editions"][0], "artifact": "x.json.zst"}]}
+        with self.assertRaisesRegex(ValueError, "both an artifact path and a release asset"):
+            assets.fetch(both, self.fixture.base / "fetch-both", base_url=base_url)
+
+    def check_changed_source(self, root, hosted, base_url):
+        # A changed source book makes the pinned asset stale: it is not fetched, and the edition needs a build.
+        self.clear_pages()
+        self.fixture.db.execute("UPDATE line SET content=content||' ' WHERE id=(SELECT min(id) FROM line)")
+        self.fixture.db.commit()
+        registry = json.loads((root / "editions.json").read_text("utf-8"))
+        target = self.fixture.base / "fetch-stale"
+        report = assets.fetch(registry, target, self.fixture.path, base_url=base_url)
+        self.assertEqual([r["status"] for r in report], ["stale"])
+        self.assertEqual(list(target.iterdir()), [])
+        rows = fp.sync(self.fixture.db, root / "editions.json", root, release_dir=target)
+        self.assertTrue(rows[0]["needsBuild"])
+        self.assertEqual(self.fixture.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0], 0)
+        # Even a stale copy placed in the release directory does not fail the import.
+        for path in hosted.iterdir():
+            (target / path.name).write_bytes(path.read_bytes())
+        rows = fp.sync(self.fixture.db, root / "editions.json", root, release_dir=target)
+        self.assertTrue(rows[0]["needsBuild"])
 
 
 
