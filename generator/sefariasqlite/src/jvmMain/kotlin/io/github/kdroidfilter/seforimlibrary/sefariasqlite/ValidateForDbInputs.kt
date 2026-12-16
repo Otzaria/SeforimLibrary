@@ -136,6 +136,7 @@ fun main(args: Array<String>) {
     // the rename/move subset was valid.
     val generations = loadGenerationRows(logger)
     val bookInfoRecords = loadBookInfo(logger).orEmpty()
+    val baseTexts = downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts).orEmpty()
     val bulkMetadata = parseBulkMetadata(downloadRequiredForDbFile("all_metadata.json", logger))
     val descriptionOverrides = parseDescriptionOverrides(
         downloadRequiredForDbFile("sefaria_metadata_changes.csv", logger),
@@ -228,6 +229,7 @@ fun main(args: Array<String>) {
                 )
                 val bindings = IdAllocatorBindings(allocator, repository)
                 failOnLostCategoryDescriptions(repository, categoryDescriptionOverrides, lostCategories)
+                applyBookBaseTexts(repository, baseTexts, retitledBooks, logger, checkRestoredQuoteTitles)
                 applyMetadata(repository, bindings, bulkMetadata, descriptionOverrides, retitledBooks, logger, checkRestoredQuoteTitles)
                 applyBookInfoExtensions(repository, bindings, bookInfoFields, retitledBooks, logger, checkRestoredQuoteTitles)
                 applyCategoryDescriptionOverrides(repository, categoryDescriptionOverrides, logger)
@@ -265,7 +267,7 @@ fun main(args: Array<String>) {
             "ForDB validation passed all real consumers: ${categoryRenames.size} category renames, " +
                 "${categoryMoves.size} category moves, ${bookRenames.size} book renames, " +
                 "${bookMoves.size} book moves, ${generations.size} generation rows, " +
-                "${bookInfoFields.size} book-info extension rows, " +
+                "${bookInfoFields.size} book-info extension rows, ${baseTexts.size} book-base-text rows, " +
                 "${bulkMetadata.size} bulk metadata rows, ${descriptionOverrides.size} description overrides, " +
                 "${categoryDescriptionOverrides.size} category-description overrides, " +
                 "${authorCanonicalNames.size} author renames, ${bookNotices.banners.size} banner rows, " +
