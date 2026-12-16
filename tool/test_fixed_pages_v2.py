@@ -82,8 +82,8 @@ class FormatTwoTest(unittest.TestCase):
         """)
         db.executemany("INSERT INTO book VALUES (?,?,?)", [(101, RAMBAM, 11), (102, KESEF, 22)])
         db.executemany("INSERT INTO line VALUES (?,?,?,?,?)", [
-            (1001, 101, 0, "א א", "כל מצות שבתורה"), (1002, 101, 1, "א ב", "כיצד מתודין"),
-            (2001, 102, 0, "א א", "כתב רבינו")])
+            (1001, 101, 0, "תשובה א א", "כל מצות שבתורה"), (1002, 101, 1, "תשובה א ב", "כיצד מתודין"),
+            (2001, 102, 0, "כסף משנה א א", "כתב רבינו")])
         if dictionary:
             data = DICTIONARY.read_bytes()
             db.execute("CREATE TABLE zstd_dict(id INTEGER PRIMARY KEY, dict BLOB NOT NULL)")

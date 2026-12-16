@@ -11,8 +11,9 @@ import io
 import json
 from pathlib import Path
 import sqlite3
-import math
 import re
+import sys
+import unicodedata
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA = json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))
@@ -49,7 +50,7 @@ RELEASE_TAG = re.compile(r"[A-Za-z0-9._-]{1,150}")
 # Licenses that let the library ship a font file to every user. A font under any other
 # terms, written permission included, is added here only after review.
 REDISTRIBUTABLE_FONT_LICENSES = frozenset({
-    "OFL-1.1", "Apache-2.0", "MIT", "CC0-1.0", "Ubuntu-font-1.0",
+    "OFL-1.1", "Apache-2.0", "MIT", "CC0-1.0", "Ubuntu-font-1.0", "LPPL-1.3c",
     "GPL-2.0-or-later WITH Font-exception-2.0", "GPL-3.0-or-later WITH Font-exception-2.0",
     "GPL-2.0-only", "GPL-2.0-only WITH Font-exception-2.0",
 })
@@ -60,6 +61,35 @@ RENDERER_BASE = (0, 2, 0)
 # Page payload v2 adds diagrams; an element with a diagram requires it.
 PAYLOAD_VERSIONS = (1, 2)
 DIAGRAM_CLASS = "diagram"
+RULE_CLASS = "rule"
+# Everything tzurat_hadaf's DAF-FORMAT.md defines. A format 2 page with anything else is refused,
+# because the renderer ignores what it does not know and the mistake would pass unseen.
+PAGE_KEYS = frozenset({"v", "tract", "page", "w", "h", "boldEm", "leadEm", "rashiEm", "stretch", "track",
+                       "fonts", "faces", "styles", "srcs", "els"})
+ELEMENT_KEYS = frozenset({"c", "r", "l", "t", "w", "h", "fs", "bw", "ta", "jc", "dw", "df", "track", "ink", "short",
+                          "dk", "db", "si", "so", "fonts", "diagram", "runs", "s", "natural", "gaps", "rows", "pitch"})
+# The element keys a page's `styles` entry may share.
+STYLE_KEYS = frozenset({"c", "w", "h", "dw", "fs", "bw", "ta", "jc", "df", "track", "fonts", "natural", "pitch",
+                        "dk", "db", "si"})
+SOURCE_KEYS = frozenset({"ref", "title", "lineIndex"})
+FACE_KEYS = frozenset({"font", "size", "features"})
+FONT_ROLES = frozenset({"square", "rashi", "title"})
+DIAGRAM_KEYS = frozenset({"w", "h", "bits", "source"})
+TEXT_ALIGNS = frozenset({"left", "right", "center", "justify"})
+# A font size is a percentage of the page width and the `Em` keys multiply it. Pages use less than 5;
+# the renderer cannot lay out an absurd size.
+MAX_FONT_SIZE = 100
+# An edition's registry entry. productionReceipt is the producer's own record, which the importer does not read.
+EDITION_KEYS = frozenset({"id", "title", "books", "recipe", "formatVersion", "artifact", "releaseAsset", "embedFonts",
+                          "emptyPages", "exactText", "presentation", "productionReceipt"})
+# What an edition declares for the reader's interface, outside the recipe.
+PRESENTATION_KEYS = frozenset({"group", "primaryBooks", "firstSide"})
+GROUP_KEYS = frozenset({"id", "title", "order"})
+FIRST_SIDES = ("left", "right")
+CLASS_TOKENS = frozenset({"line", "head", "header", "g", "r", "t", "mg", "sq", "ragged", "single", "catch", "center",
+                          "fit", "daf", "mg-title", "dropword", "special", DIAGRAM_CLASS, RULE_CLASS})
+RUN_FLAGS = frozenset({"b", "lead", "small", "mk", "cap", "rashi", "square", "title", "hang"})
+FEATURE_TAG = re.compile("[ -~]{4}")
 # Dart's isSpaceUnit set; Python's str.split would also split on U+001C-U+001F.
 SPACE_UNITS = "\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"
 BLANK_TEXT = re.compile(f"[{SPACE_UNITS}]*")
@@ -68,6 +98,9 @@ WORD = re.compile(f"[^{SPACE_UNITS}]+")
 BLOCK_TAG = re.compile(r"<\s*/?\s*(?:br|p|div|li|h[1-6])\b[^>]*>", re.IGNORECASE)
 TAG = re.compile(r"<[^>]*>")
 NIKUD = re.compile("[\u0591-\u05BD\u05BF\u05C1\u05C2\u05C4\u05C5\u05C7]")
+NOT_LETTERS = re.compile(r"[\W_]+")
+# A printed word of word joiners only stands in place of a source word the page hides.
+HIDDEN_WORD = re.compile("\u2060+")
 FINALS = str.maketrans("ךםןףץ", "כמנפצ")
 SURROGATE = re.compile("[\ud800-\udfff]")
 
@@ -124,6 +157,8 @@ class SourceInputs:
         self._shapes = {}
         self._decompressors = {}
         self._words = {}
+        self._references = {}
+        self._targets = {}
         self._zstd = None
         if "line_content" in self.tables:
             self.line_text = "lc.content"
@@ -185,6 +220,29 @@ class SourceInputs:
             self._words[key] = source_words(self.lines(book_id, line, line)[0][1])
         return self._words[key]
 
+    def reference(self, book_id, line):
+        """The heRef of one source line, "" when it has none, as the reader compares it. Each book is read once."""
+        if book_id not in self._references:
+            self._references[book_id] = dict(
+                self.db.execute("SELECT lineIndex,heRef FROM line WHERE bookId=?", (book_id,)))
+        return self._references[book_id].get(line) or ""
+
+    def target_problem(self, title, ref):
+        """Why (title, ref) does not name exactly one line, or None. Each target book is read once."""
+        if title not in self._targets:
+            books = self.db.execute("SELECT id FROM book WHERE title=? LIMIT 2", (title,)).fetchall()
+            counts = {}
+            if len(books) == 1:
+                for reference, in self.db.execute("SELECT heRef FROM line WHERE bookId=?", books[0]):
+                    counts[reference] = counts.get(reference, 0) + 1
+            self._targets[title] = len(books), counts
+        books, counts = self._targets[title]
+        if books != 1:
+            return f"target book {title!r} " + ("is not unique in" if books else "is missing from") + " the library"
+        if counts.get(ref, 0) != 1:
+            return f"target {ref!r} " + ("is not unique in" if ref in counts else "is missing from") + f" {title!r}"
+        return None
+
 
 def source_words(content):
     """Tags vanish, block tags become a space; then entities are decoded and whitespace splits words."""
@@ -193,6 +251,43 @@ def source_words(content):
 
 def comparable_text(words):
     return NIKUD.sub("", " ".join(words)).translate(FINALS)
+
+
+def letters(word):
+    """The letters and digits of a word: no nikud, cantillation or punctuation, and final forms folded."""
+    return NOT_LETTERS.sub("", unicodedata.normalize("NFKD", word)).translate(FINALS)
+
+
+def plain(word):
+    """A word with its punctuation, in the form that run_text_problem compares."""
+    return unicodedata.normalize("NFKD", word).replace("\u2060", "")
+
+
+def run_text_problem(printed, official, differs):
+    """Why a run's words contradict its anchor, or None.
+
+    A run may start or end inside a source word. Punctuation does not matter, but a word of punctuation alone
+    stands for a lettered source word only when it is that part of it. An anchor that declares a difference
+    must not name equal words.
+    """
+    if differs:
+        if len(printed) == len(official) and all(letters(a) == letters(b) for a, b in zip(printed, official)):
+            return "run text equals its source, but its anchor declares a difference"
+        return None
+    last = len(printed) - 1
+    for i, (word, whole) in enumerate(zip(printed, official)):
+        if HIDDEN_WORD.fullmatch(word):
+            continue
+        part, full = letters(word), letters(whole)
+        if full and not part:
+            part, full = plain(word), plain(whole)
+        if i == 0:
+            matches = part in full if last == 0 else full.endswith(part)
+        else:
+            matches = full.startswith(part) if i == last else part == full
+        if not matches:
+            return "run text differs from its anchored words"
+    return None
 
 
 # Every selector is scoped to the official book(s) the recipe declares. Lookup
@@ -320,11 +415,46 @@ def consumed_fingerprint(db, book_id, inputs=None):
     return hasher.hexdigest()
 
 
+def links_fingerprint(db, book_ids, types, inputs):
+    """The links of these types that touch the books: type, and the title and reference of both sides."""
+    if not {"link", "connection_type"} <= inputs.tables:
+        raise ValueError("Recipe links require a library with link and connection_type tables")
+    unknown = set(types) - {row[0] for row in db.execute("SELECT name FROM connection_type")}
+    if unknown:
+        raise ValueError(f"Recipe links name unknown connection types: {sorted(unknown)}")
+    books, names = ",".join("?" * len(book_ids)), ",".join("?" * len(types))
+    hasher = hashlib.sha256()
+    # Ordered by the signed values alone: line numbers and row IDs may change between builds.
+    for row in db.execute(f"""
+            SELECT ct.name,sb.title,sl.heRef,tb.title,tl.heRef FROM link l
+            JOIN connection_type ct ON ct.id=l.connectionTypeId
+            JOIN book sb ON sb.id=l.sourceBookId JOIN line sl ON sl.id=l.sourceLineId
+            JOIN book tb ON tb.id=l.targetBookId JOIN line tl ON tl.id=l.targetLineId
+            WHERE l.id IN (SELECT id FROM link WHERE sourceBookId IN ({books})
+                           UNION SELECT id FROM link WHERE targetBookId IN ({books}))
+              AND ct.name IN ({names}) ORDER BY 1,2,3,4,5""", (*book_ids, *book_ids, *types)):
+        hasher.update(b"K" + canonical(row).encode() + b"\n")
+    return hasher.hexdigest()
+
+
 def recipe_contract(recipe):
     contract = recipe.get("contract", DEFAULT_CONTRACT)
     if type(contract) is not int or contract not in CONTRACTS:
         raise ValueError(f"Recipe contract must be one of {list(CONTRACTS)}")
     return contract
+
+
+def recipe_links(recipe):
+    """The connection types a contract 3 recipe signs, or None. Contract 2 already signs every link."""
+    if "links" not in recipe:
+        return None
+    if recipe_contract(recipe) != 3:
+        raise ValueError("Recipe links require contract 3")
+    types = recipe["links"]
+    if (not isinstance(types, list) or not types or not all(isinstance(name, str) and name for name in types)
+            or len(set(types)) != len(types)):
+        raise ValueError("Recipe links must be an array of distinct connection types")
+    return types
 
 
 def renderer_version(value):
@@ -341,7 +471,7 @@ def version_text(version):
 
 def validate_recipe(spec):
     ids = spec["books"]
-    if (not isinstance(ids, list) or not ids or any(type(v) is not int or v <= 0 for v in ids)
+    if (not isinstance(ids, list) or not ids or any(type(v) is not int or not 0 < v < INT64 for v in ids)
             or len(set(ids)) != len(ids)):
         raise ValueError("Each recipe needs distinct official source book IDs")
     recipe = spec["recipe"]
@@ -349,6 +479,7 @@ def validate_recipe(spec):
         raise ValueError("Recipe must pin generator, rules, renderer and fonts")
     renderer_version(recipe["renderer"])
     recipe_contract(recipe)
+    recipe_links(recipe)
     return canonical({"recipe": recipe, "books": ids})
 
 
@@ -379,11 +510,15 @@ def input_state(db, spec, cache, inputs=None):
             cache[key] = book_fingerprint(db, book_id, inputs)
         sources.append([book_id, cache[key]])
     state = format_state({"contract": contract, "recipe": spec["recipe"], "inputs": sources}, spec)
+    links = recipe_links(spec["recipe"])
+    if links is not None:
+        state["links"] = links_fingerprint(db, spec["books"], links, inputs)
     return digest(canonical(state)), encoded_recipe
 
 
 def finite_number(value):
-    return type(value) in (int, float) and math.isfinite(value)
+    # Comparing never converts, so an integer beyond the range of a float is refused and does not overflow.
+    return type(value) in (int, float) and abs(value) <= sys.float_info.max
 
 
 def page_run_hashes(payload, allow_empty=False):
@@ -395,40 +530,179 @@ def page_run_hashes(payload, allow_empty=False):
     return expected
 
 
-def page_runs(payload, allow_empty=False):
+def page_styles(payload, where):
+    """The page's shared element keys. Their values are checked on the elements that use them."""
+    styles = payload.get("styles")
+    if styles is None:
+        return []
+    if not isinstance(styles, list) or not all(isinstance(style, dict) for style in styles):
+        raise ValueError(f"{where}: styles must be an array of objects")
+    for index, style in enumerate(styles):
+        reject_unknown(style, STYLE_KEYS, "style key", f"{where}, style {index}")
+    return styles
+
+
+def resolve_element(element, styles, where="Page element"):
+    """The element with its style applied; a key the element has replaces the style's."""
+    index = element.get("s")
+    if index is None:
+        return element
+    if type(index) is not int or not 0 <= index < len(styles):
+        raise ValueError(f"{where}: s must be an index into the page's styles")
+    return {**styles[index], **element}
+
+
+def reject_unknown(values, known, kind, where):
+    for value in values:
+        if not isinstance(value, str) or value not in known:
+            raise ValueError(f"{where}: unknown {kind} {value!r}")
+
+
+def reject_unknown_align(values, where):
+    if values.get("ta") is not None:
+        reject_unknown((values["ta"],), TEXT_ALIGNS, "ta value", where)
+
+
+def reject_unknown_parts(payload):
+    """Refuse every key, flag, class token and text alignment of a validated page that the page format does not define."""
+    page = f"Page {payload['tract']} {payload['page']}"
+    reject_unknown(payload, PAGE_KEYS, "page key", page)
+    reject_unknown(payload.get("fonts") or (), FONT_ROLES, "font role", page)
+    for index, source in enumerate(payload.get("srcs", [])):
+        reject_unknown(source, SOURCE_KEYS, "srcs key", f"{page}, source {index}")
+    for index, style in enumerate(payload.get("styles") or ()):
+        # An element that overrides these keys does not excuse an unknown value in the style.
+        for key, known, kind in (("c", CLASS_TOKENS, "class"), ("fonts", FONT_ROLES, "font role")):
+            values = style.get(key) or ()
+            if isinstance(values, (list, dict)):
+                reject_unknown(values, known, kind, f"{page}, style {index}")
+        reject_unknown_align(style, f"{page}, style {index}")
+    for index, element in enumerate(payload["els"]):
+        where = f"{page}, element {index}"
+        reject_unknown(element, ELEMENT_KEYS, "element key", where)
+        reject_unknown(element.get("c") or (), CLASS_TOKENS, "class", where)
+        reject_unknown(element.get("fonts") or (), FONT_ROLES, "font role", where)
+        reject_unknown(element.get("diagram") or (), DIAGRAM_KEYS, "diagram key", where)
+        reject_unknown_align(element, where)
+        for run_index, run in enumerate(element["runs"]):
+            reject_unknown(run[1], RUN_FLAGS, "run flag", f"{where}, run {run_index}")
+
+
+def validate_faces(faces, where):
+    """`faces`: names for a font at a whole size adjustment and with OpenType features."""
+    if faces is None:
+        return
+    if not isinstance(faces, dict) or not all(faces):
+        raise ValueError(f"{where}: faces must be an object with named entries")
+    for name, face in faces.items():
+        here = f"{where}, face {name!r}"
+        if not isinstance(face, dict):
+            raise ValueError(f"{here}: a face must be an object")
+        reject_unknown(face, FACE_KEYS, "face key", here)
+        if not isinstance(face.get("font"), str) or not face["font"]:
+            raise ValueError(f"{here}: a face needs a font name")
+        size = face.get("size")
+        if size is not None and not (finite_number(size) and 0.5 <= size <= 2):
+            raise ValueError(f"{here}: size must be from 0.5 to 2")
+        features = face.get("features")
+        if features is not None and not (isinstance(features, dict) and all(
+                FEATURE_TAG.fullmatch(tag) and type(value) is int and 0 <= value < INT64
+                for tag, value in features.items())):
+            raise ValueError(f"{here}: features are four-character tags with integers of 0 or more")
+
+
+def validate_space_offsets(element, where):
+    """`gaps` and `rows`: increasing UTF-16 offsets of spaces in the element's text, outside reference marks."""
+    keys = [key for key in ("gaps", "rows") if element.get(key) is not None]
+    if not keys:
+        return
+    spaces, length = set(), 0
+    for run in element["runs"]:
+        for character in run[0]:
+            if character == " " and "mk" not in run[1]:
+                spaces.add(length)
+            length += 2 if character > "\uffff" else 1
+    for key in keys:
+        offsets = element[key]
+        if not isinstance(offsets, list) or any(type(offset) is not int for offset in offsets):
+            raise ValueError(f"{where}: {key} must be an array of integers")
+        if any(second <= first for first, second in zip(offsets, offsets[1:])):
+            raise ValueError(f"{where}: {key} offsets must increase")
+        for offset in offsets:
+            if offset not in spaces:
+                raise ValueError(f"{where}: {key} offset {offset} is not a space of its text outside reference marks")
+    if element.get("gaps") and not (element.get("natural") and element.get("ta") == "justify"
+                                    and {"line", "head", "header"} & set(element["c"])):
+        raise ValueError(f"{where}: gaps require a natural justified line or heading")
+    rows = element.get("rows")
+    if rows and ("head" not in element["c"] or rows[0] == 0 or rows[-1] == length - 1):
+        raise ValueError(f"{where}: rows require a heading with text in its first and last row")
+
+
+def validate_layout_keys(element, where):
+    """The element keys, class and flags of renderer 0.11.0, on an element whose style is applied."""
+    classes = element["c"]
+    natural, pitch = element.get("natural"), element.get("pitch")
+    if natural is not None and type(natural) is not bool:
+        raise ValueError(f"{where}: natural must be true or false")
+    if pitch is not None and not (finite_number(pitch) and pitch > 0):
+        raise ValueError(f"{where}: pitch must be a positive number")
+    validate_space_offsets(element, where)
+    for run_index, run in enumerate(element["runs"]):
+        if "hang" in run[1] and ("mk" not in run[1] or not {"header", "dropword"} & set(classes)):
+            raise ValueError(f"{where}, run {run_index}: hang requires mk, in a page header or an enlarged word")
+    if RULE_CLASS in classes:
+        edge = element.get("r") if element.get("r") is not None else element.get("l")
+        if element["runs"] or {"line", "head", "header", DIAGRAM_CLASS} & set(classes):
+            raise ValueError(f"{where}: a rule has its own class and no runs")
+        if (not all(finite_number(v) for v in (edge, element.get("t"), element.get("w"), element.get("h")))
+                or element["w"] <= 0 or element["h"] <= 0):
+            raise ValueError(f"{where}: invalid rule placement")
+
+
+def page_runs(payload, allow_empty=False, run_lengths=(2, 3)):
     """Validate a DafPage payload and return (element, run, run) for every run."""
     if type(payload.get("v")) is not int or payload["v"] not in PAYLOAD_VERSIONS:
         raise ValueError("Unsupported page format")
     for key in ("tract", "page"):
         if not isinstance(payload.get(key), str) or not payload[key]:
             raise ValueError("Invalid page identity")
+    page = f"Page {payload['tract']} {payload['page']}"
     for key in ("w", "h"):
         value = payload.get(key)
         if type(value) not in (int, float) or not 0 < value < 100_000:
-            raise ValueError("Invalid page dimensions")
+            raise ValueError(f"{page}: Invalid page dimensions")
     for key in ("boldEm", "leadEm"):
         value = payload.get(key)
-        if not finite_number(value) or value <= 0:
-            raise ValueError("Invalid page typography")
+        if not finite_number(value) or not 0 < value <= MAX_FONT_SIZE:
+            raise ValueError(f"{page}: Invalid page typography: {key}")
     for key in ("stretch", "rashiEm", "track"):
         if key in payload and not finite_number(payload[key]):
-            raise ValueError(f"Invalid page typography: {key}")
+            raise ValueError(f"{page}: Invalid page typography: {key}")
+    if not 0 <= payload.get("rashiEm", 1) <= MAX_FONT_SIZE:
+        raise ValueError(f"{page}: Invalid page typography: rashiEm")
     validate_fonts(payload.get("fonts"), "page")
+    validate_faces(payload.get("faces"), page)
+    styles = page_styles(payload, page)
     elements = payload.get("els")
     if not isinstance(elements, list) or not (elements or allow_empty):
         raise ValueError("Empty or malformed page")
 
-    runs_out = []
+    runs_out, diagrams = [], []
     for element_index, element in enumerate(elements):
         if not isinstance(element, dict):
             raise ValueError("Invalid page element")
+        where = f"{page}, element {element_index}"
+        element = resolve_element(element, styles, where)
         classes = element.get("c")
         if not isinstance(classes, list) or not all(isinstance(c, str) for c in classes):
             raise ValueError("Invalid element classes")
         for field in ("r", "l", "t", "w", "h", "fs", "dw", "bw", "df", "ink", "track"):
             value = element.get(field)
             if value is not None and not finite_number(value):
-                raise ValueError(f"Invalid element geometry: {field}")
+                raise ValueError(f"{where}: Invalid element geometry: {field}")
+        if element.get("fs") is not None and not 0 <= element["fs"] <= MAX_FONT_SIZE:
+            raise ValueError(f"{where}: fs must be from 0 to {MAX_FONT_SIZE}")
         for field in ("ta", "si", "jc", "short", "dk"):
             value = element.get(field)
             if value is not None and not isinstance(value, str):
@@ -443,17 +717,21 @@ def page_runs(payload, allow_empty=False):
         if not isinstance(runs, list):
             raise ValueError("Invalid element runs")
         for run_index, run in enumerate(runs):
-            if not isinstance(run, list) or len(run) not in (2, 3):
+            if not isinstance(run, list) or len(run) not in run_lengths:
                 raise ValueError("Invalid text run")
             text, flags = run[:2]
             if not isinstance(text, str) or not isinstance(flags, list) or not all(isinstance(f, str) for f in flags):
                 raise ValueError("Invalid text run text or flags")
             runs_out.append((element_index, run_index, run))
+        validate_layout_keys(element, where)
         if DIAGRAM_CLASS in classes or "diagram" in element:
             if payload["v"] != 2:
                 raise ValueError("Diagrams require page payload v2")
-            validate_diagram(element)
-    diagrams = [element["diagram"] for element in elements if "diagram" in element]
+            try:
+                validate_diagram(element)
+            except ValueError as error:
+                raise ValueError(f"{where}: {error}") from error
+            diagrams.append(element["diagram"])
     if (len(diagrams) > 16 or sum(d["w"] * d["h"] for d in diagrams) > 1048576
             or sum(diagram_spans(d) for d in diagrams) > 32768):
         raise ValueError("Page diagram budget exceeded")
@@ -529,7 +807,16 @@ def required_renderer(payload):
         need.append((0, 6, 0))
     if payload.get("track", 0) != 0:
         need.append((0, 7, 0))
+    styles = payload.get("styles") or []
+    if styles or payload.get("faces"):
+        need.append((0, 11, 0))
     for element in payload["els"]:
+        element = resolve_element(element, styles)
+        if element.get("natural") or element.get("gaps") or element.get("rows") or RULE_CLASS in element["c"]:
+            need.append((0, 11, 0))
+        if any(len(run) > 3 or (len(run) == 3 and isinstance(run[2], list) and len(run[2]) == 4)
+               or not {"square", "title", "hang"}.isdisjoint(run[1]) for run in element["runs"]):
+            need.append((0, 11, 0))
         if element.get("fonts"):
             need.append((0, 7, 0))
         if element.get("track") is not None:
@@ -548,7 +835,7 @@ def verify_source(db, source, source_ids, verified_sources, inputs):
     if type(book_id) is not int or book_id not in source_ids:
         raise ValueError("Undeclared source dependency")
     first, last = source.get("firstLine"), source.get("lastLine")
-    if type(first) is not int or type(last) is not int or first < 0 or last < first:
+    if type(first) is not int or type(last) is not int or not 0 <= first <= last < INT64:
         raise ValueError("Invalid source range")
     title, source_hash = source.get("title"), source.get("contentSha256")
     if not isinstance(title, str) or not title or not isinstance(source_hash, str):
@@ -615,21 +902,37 @@ def page_sources(payload):
     return sources
 
 
+def run_target(run, sources):
+    """Format 2: the (title, ref) a run refers to, or None. Its lineIndex is only a hint for the reader."""
+    if len(run) < 4:
+        return None
+    target = run[3]
+    if type(target) is not int or not 0 <= target < len(sources):
+        raise ValueError("Invalid text run target: it must be an index into the page's srcs")
+    source = sources[target]
+    if "title" not in source or not source["ref"]:
+        raise ValueError("A page source used as a target needs a title and a ref")
+    return source["title"], source["ref"]
+
+
 def run_classification(run, sources):
     """Format 2: None for a run without source text, "unrestricted", or (title, line) of its anchor."""
     text = run[0]
     if SPACE_RUN.fullmatch(text):
-        if len(run) == 3:
-            raise ValueError("An empty or space-only run carries no source classification")
+        if len(run) > 2:
+            raise ValueError("An empty or space-only run carries no source classification and no target")
         return None
-    if len(run) != 3:
+    if len(run) < 3:
         raise ValueError("Every run with text requires exactly one reviewed source classification")
     anchor = run[2]
     if anchor is None:
         return "unrestricted"
-    if (not isinstance(anchor, list) or len(anchor) != 3
-            or any(type(value) is not int or not 0 <= value < INT64 for value in anchor) or anchor[2] < 1):
-        raise ValueError("A run anchor is [srcIndex, firstWord, nWords] with nWords of at least 1")
+    if "mk" in run[1]:
+        raise ValueError("A reference mark has no source words, so the anchor of an mk run must be null")
+    if (not isinstance(anchor, list) or len(anchor) not in (3, 4)
+            or any(type(value) is not int or not 0 <= value < INT64 for value in anchor) or anchor[-1] < 1):
+        raise ValueError("A run anchor is [srcIndex, firstWord, nWords] with nWords of at least 1, "
+                         "or [srcIndex, firstWord, nSource, nText] with nText of at least 1")
     if anchor[0] >= len(sources):
         raise ValueError("A run anchor names a missing page source")
     source = sources[anchor[0]]
@@ -638,8 +941,14 @@ def run_classification(run, sources):
     return source["title"], source["lineIndex"]
 
 
-def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, empty_pages=frozenset()):
-    """Format 2: runs carry [srcIndex, firstWord, nWords] or an explicit null; coverage lists the page's sources."""
+def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, empty_pages=frozenset(),
+                   exact_text=False, lost_targets=None, wrong_refs=None):
+    """Format 2: each run carries its anchor or an explicit null; coverage lists the page's sources.
+
+    exact_text turns a run whose text contradicts its anchor from an optional warning into an error.
+    A target the library does not hold is an error, or is added to lost_targets when that list is given.
+    So is the ref of an anchored source that is not its line's, with wrong_refs, unless exact_text is set.
+    """
     if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
         raise ValueError("Expected an object with a page payload")
     coverage = record.get("coverage")
@@ -648,8 +957,9 @@ def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, e
     payload = record["payload"]
     key = (payload.get("tract"), payload.get("page"))
     declared = all(isinstance(part, str) for part in key) and key in empty_pages
-    runs = page_runs(payload, declared)
+    runs = page_runs(payload, declared, run_lengths=(2, 3, 4))
     sources = page_sources(payload)
+    reject_unknown_parts(payload)
     books, ranges = {}, []
     for source in coverage:
         if not isinstance(source, dict) or set(source) != {"bookId", "title", "firstLine", "lastLine", "contentSha256"}:
@@ -662,10 +972,19 @@ def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, e
                     and source["firstLine"] <= other["lastLine"]):
                 raise ValueError("Duplicate or overlapping covered source ranges")
         ranges.append(source)
-    used = set()
+    used, checked_refs = set(), set()
     inputs = inputs or SourceInputs(db)
     for element_index, run_index, run in runs:
         anchor = run_classification(run, sources)
+        target = run_target(run, sources)
+        if target is not None:
+            # A target is opened by the reader, not laid out: it is neither covered nor a dependency.
+            problem = inputs.target_problem(*target)
+            if problem is not None:
+                problem = f"Page {key[0]} {key[1]}, element {element_index}, run {run_index}: {problem}"
+                if lost_targets is None:
+                    raise ValueError(problem)
+                lost_targets.append(problem)
         if anchor is None or anchor == "unrestricted":
             continue
         title, line = anchor
@@ -674,15 +993,33 @@ def verify_page_v2(db, record, source_ids, verified_sources=None, inputs=None, e
         if match is None:
             raise ValueError("An anchored run lies outside the page's covered sources")
         used.add(match)
+        index = run[2][0]
+        if index not in checked_refs:
+            checked_refs.add(index)
+            # The reader refuses to act on a selection whose source names another line. It accepts an empty ref.
+            ref, official = sources[index]["ref"], inputs.reference(ranges[match]["bookId"], line)
+            if ref and ref != official:
+                problem = (f"Page {key[0]} {key[1]}, source {index}: ref {ref!r} differs from the reference "
+                           f"{official!r} of line {line} of {title!r}")
+                if exact_text or wrong_refs is None:
+                    raise ValueError(problem)
+                wrong_refs.append(problem)
         where = f"Page {key[0]} {key[1]}, element {element_index}, run {run_index}, line {line} of {title!r}"
         words = inputs.words(ranges[match]["bookId"], line)
-        first, count = run[2][1], run[2][2]
-        if count != len(WORD.findall(run[0])):
-            raise ValueError(f"{where}: the run has {len(WORD.findall(run[0]))} words but its anchor names {count}")
+        # A four-part anchor counts the printed words apart from the source words they replace.
+        first, count, printed_count = run[2][1], run[2][2], run[2][-1]
+        printed = WORD.findall(run[0])
+        if printed_count != len(printed):
+            raise ValueError(f"{where}: the run has {len(printed)} words but its anchor names {printed_count}")
         if first + count > len(words):
-            raise ValueError(f"{where}: anchor words {first}..{first + count - 1} exceed the line's {len(words)} words")
-        if inputs.check_run_text and comparable_text(WORD.findall(run[0])) != comparable_text(words[first:first + count]):
-            print(f"::warning::{where}: run text differs from its anchored words")
+            span = f"words {first}..{first + count - 1} exceed" if count else f"position {first} exceeds"
+            raise ValueError(f"{where}: anchor {span} the line's {len(words)} words")
+        if exact_text or inputs.check_run_text:
+            problem = run_text_problem(printed, words[first:first + count], len(run[2]) == 4)
+            if problem is not None and exact_text:
+                raise ValueError(f"{where}: {problem}")
+            if problem is not None:
+                print(f"::warning::{where}: {problem}")
     if len(used) != len(ranges):
         raise ValueError("Extraneous source coverage")
     return canonical(payload)
@@ -756,6 +1093,95 @@ def declared_empty_pages(spec):
     return frozenset(pages)
 
 
+def declared_exact_text(spec):
+    """Whether a run whose text contradicts its anchor fails the edition; outside the recipe, like emptyPages."""
+    exact = spec.get("exactText", False)
+    if type(exact) is not bool:
+        raise ValueError("exactText must be true or false")
+    if exact and edition_format(spec) == DEFAULT_FORMAT:
+        raise ValueError("exactText requires formatVersion 2; format 1 runs have no checked anchors")
+    return exact
+
+
+def declared_presentation(spec):
+    """What the reader's interface needs to know about the edition, or None.
+
+    It is stored in recipeJson but is not part of the recipe, so it never changes the input signature.
+    """
+    if "presentation" not in spec:
+        return None
+    presentation, where = spec["presentation"], f"Presentation of edition {spec['id']}"
+    if not isinstance(presentation, dict):
+        raise ValueError(f"{where} must be an object")
+    reject_unknown(presentation, PRESENTATION_KEYS, "key", where)
+    if "group" in presentation:
+        group = presentation["group"]
+        if not isinstance(group, dict) or not GROUP_KEYS <= set(group):
+            raise ValueError(f"{where}: group needs an id, a title and an order")
+        reject_unknown(group, GROUP_KEYS, "group key", where)
+        if not all(isinstance(group[key], str) and group[key] for key in ("id", "title")):
+            raise ValueError(f"{where}: the group id and title must be non-empty strings")
+        if type(group["order"]) is not int or not -INT64 <= group["order"] < INT64:
+            raise ValueError(f"{where}: the group order must be an integer")
+    if "primaryBooks" in presentation:
+        books = presentation["primaryBooks"]
+        if (not isinstance(books, list) or not books or any(type(book) is not int for book in books)
+                or len(set(books)) != len(books) or not set(books) <= set(spec["books"])):
+            raise ValueError(f"{where}: primaryBooks must be distinct books of the edition")
+    if "firstSide" in presentation and presentation["firstSide"] not in FIRST_SIDES:
+        raise ValueError(f"{where}: firstSide must be one of {list(FIRST_SIDES)}")
+    return presentation
+
+
+def check_groups(specs):
+    """Editions of one group share its title, and each has its own place in it."""
+    groups = {}
+    for spec in specs.values():
+        group = (declared_presentation(spec) or {}).get("group")
+        if group is None:
+            continue
+        title, orders = groups.setdefault(group["id"], (group["title"], set()))
+        if group["title"] != title:
+            raise ValueError(f"Editions of group {group['id']!r} declare different titles")
+        if group["order"] in orders:
+            raise ValueError(f"Two editions of group {group['id']!r} declare the order {group['order']}")
+        orders.add(group["order"])
+
+
+def previously_imported(pin, receipt, artifact_hash, previous_spec):
+    """Whether this artifact was already imported, so a target missing now was lost by the library.
+
+    The receipt names the exact artifact. A new database has no receipt; there the releaseAsset of both this
+    registry and the previous release's must pin these exact bytes, which hold the signature of their inputs.
+    """
+    if isinstance(receipt, dict):
+        return receipt.get("sha256") == artifact_hash
+    previous_pin = previous_spec.get("releaseAsset")
+    return (pin is not None and isinstance(previous_pin, dict)
+            and artifact_hash == pin["sha256"] == previous_pin.get("sha256"))
+
+
+def warn_page_problems(edition_id, problems, summary):
+    if problems:
+        print(f"::warning::Edition {edition_id}: {len(problems)} {summary}. For example: {'; '.join(problems[:5])}")
+
+
+def require_pinned_fonts(payload, recipe_fonts):
+    """A page that scales its fonts through `faces` depends on their files, so the recipe must pin each one."""
+    faces = payload.get("faces")
+    if not faces:
+        return
+    pinned = {re.sub(r"\.(?:ttf|otf)$", "", name) for name, pin in recipe_fonts.items()
+              if isinstance(pin, str) and pin} if isinstance(recipe_fonts, dict) else set()
+    used = {face["font"] for face in faces.values()}
+    styles = payload.get("styles") or []
+    for holder in (payload, *(resolve_element(element, styles) for element in payload["els"])):
+        used.update(name for name in (holder.get("fonts") or {}).values() if name not in faces)
+    if used - pinned:
+        raise ValueError(f"Page {payload['tract']} {payload['page']}: fonts {sorted(used - pinned)} "
+                         "are not pinned in recipe.fonts")
+
+
 def directory_artifact_path(artifact_dir, edition_id):
     """An artifact directory holds <edition id>.json or its outer Zstd wrapper."""
     if not FILE_ID.fullmatch(edition_id):
@@ -819,8 +1245,8 @@ def declared_fonts(spec):
         bold_file = entry.get("bold")
         if bold_file is not None and fonts[FONT_FILE.fullmatch(bold_file).group(1)][0] != bold_file:
             raise ValueError(f"The bold font file {bold_file} must be embedded exactly as declared")
-    # The reader does not register bold companions as independent faces. A cycle
-    # would therefore hide every face in that cycle, despite all files being present.
+    # A reader older than renderer 0.11.0 does not register bold companions as independent faces.
+    # A cycle would therefore hide every face in that cycle there, despite all files being present.
     checked = set()
     for name in fonts:
         path = set()
@@ -952,7 +1378,8 @@ def read_artifact(path, previous_digest, decoded_digest=None):
     return artifact, file_hash.hexdigest()
 
 
-def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=frozenset(), encoder=None):
+def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=frozenset(), encoder=None,
+                 recipe_fonts=None, exact_text=False, lost_targets=None, wrong_refs=None):
     if not isinstance(pages, list) or not pages:
         raise ValueError("Empty or malformed edition artifact")
     if not all(current_hashes.values()):
@@ -965,8 +1392,12 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     empty_seen = set()
     renderer = RENDERER_BASE
     for record in pages:
-        verify = verify_page if encoder is None else verify_page_v2
-        payload = verify(db, record, current_hashes, verified_sources, inputs, empty_pages)
+        if encoder is None:
+            payload = verify_page(db, record, current_hashes, verified_sources, inputs, empty_pages)
+        else:
+            payload = verify_page_v2(db, record, current_hashes, verified_sources, inputs, empty_pages, exact_text,
+                                     lost_targets, wrong_refs)
+        require_pinned_fonts(record["payload"], recipe_fonts)
         renderer = max(renderer, required_renderer(record["payload"]))
         key = (record["payload"]["tract"], record["payload"]["page"])
         if key in seen:
@@ -1002,7 +1433,7 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     return renderer
 
 
-def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=None, encoders=None, release_dir=None):
+def sync_edition(db, spec, base, previous_spec, cache, inputs, artifact_dir=None, encoders=None, release_dir=None):
     edition_id = spec["id"]
     title = spec.get("title")
     if not isinstance(title, str) or not title:
@@ -1011,6 +1442,8 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
     format_version = edition_format(spec)
     empty_pages = declared_empty_pages(spec)
     empty_receipt = sorted([tract, page] for tract, page in empty_pages)
+    exact_text = declared_exact_text(spec)
+    presentation = declared_presentation(spec)
     # An artifact from the pinned artifact directory must match; a registry artifact may be stale.
     directory_artifact = directory_artifact_path(artifact_dir, edition_id) if artifact_dir is not None else None
     pin = release_asset_pin(spec)
@@ -1029,12 +1462,14 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         else:
             current_hashes[book_id] = row[0]
     if missing:
-        known = set(previous_books) | set(old_recipe.get("books", []))
+        known = set(previous_spec.get("books", [])) | set(old_recipe.get("books", []))
         if not set(missing).issubset(known):
             raise ValueError(f"Missing source book(s) for edition {edition_id}: {sorted(set(missing) - known)}")
         if directory_artifact is not None:
             raise ValueError(f"Artifact directory provides edition {edition_id}, whose source books are missing")
         state = digest(canonical(format_state({"missing": missing, "recipe": recipe}, spec)))
+        if presentation is not None:
+            recipe["presentation"] = presentation
         store_edition(db, edition_id, title, recipe, state, None, stored_format)
         return {"editionId": edition_id, "inputHash": state, "needsBuild": True, "missingBooks": missing}
 
@@ -1053,6 +1488,7 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         receipt = None
         built = None
     artifact = None
+    lost_targets = None
     path = directory_artifact
     pinned = path is None and pin is not None
     if pinned:
@@ -1077,9 +1513,10 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
         if not path.is_relative_to(base.resolve()):
             raise ValueError("Artifact leaves registry directory")
     if path is not None:
-        # A changed empty-page declaration requires the pages to be verified again.
+        # A changed empty-page or exact-text declaration requires the pages to be verified again.
         can_reuse = (ready and isinstance(receipt, dict) and "requiredRenderer" in receipt
-                     and receipt.get("emptyPages", []) == empty_receipt)
+                     and receipt.get("emptyPages", []) == empty_receipt
+                     and receipt.get("exactText", False) == exact_text)
         artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None,
                                                 pin["decodedSha256"] if pinned else None)
         if pinned and artifact_hash != pin["sha256"]:
@@ -1098,9 +1535,15 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
             elif artifact.get("formatVersion", DEFAULT_FORMAT) != format_version:
                 raise ValueError(f"Artifact of edition {edition_id} is not in format {format_version}")
             else:
+                if previously_imported(pin, receipt, artifact_hash, previous_spec):
+                    lost_targets = []
                 receipt = {"sha256": artifact_hash, "pageCount": len(artifact["pages"])}
                 if empty_receipt:
                     receipt["emptyPages"] = empty_receipt
+                if exact_text:
+                    receipt["exactText"] = True
+    if presentation is not None:
+        recipe["presentation"] = presentation
     if receipt:
         recipe["reviewedArtifact"] = receipt
     store_edition(db, edition_id, title, recipe, state, state if artifact is not None else built,
@@ -1113,7 +1556,13 @@ def sync_edition(db, spec, base, previous_books, cache, inputs, artifact_dir=Non
             if "payload" not in encoders:
                 encoders["payload"] = PayloadEncoder(db)
             encoder = encoders["payload"]
-        required = import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages, encoder)
+        wrong_refs = []
+        required = import_pages(db, edition_id, artifact["pages"], current_hashes, inputs, empty_pages, encoder,
+                                recipe["recipe"]["fonts"], exact_text, lost_targets, wrong_refs)
+        warn_page_problems(edition_id, lost_targets,
+                           "run targets do not name one line of this library; the pages are kept")
+        warn_page_problems(edition_id, wrong_refs, "anchored page sources have a ref that is not their line's; "
+                           "the reader refuses to act on text selected from them")
         if required > renderer_version(recipe["recipe"]["renderer"]):
             raise ValueError(f"Pages of edition {edition_id} need renderer {version_text(required)}, "
                              f"but its recipe pins {recipe['recipe']['renderer']}")
@@ -1140,13 +1589,16 @@ def sync_locked(db, registry, base, previous_registry, artifact_dir=None, font_d
     db.execute("SELECT id,bookId,lineIndex FROM line LIMIT 0")
     ensure_schema(db)
     specs = registry_editions(registry)
+    for edition_id, spec in specs.items():
+        reject_unknown(spec, EDITION_KEYS, "registry key", f"Edition {edition_id}")
+    check_groups(specs)
     if any(edition_format(spec) != DEFAULT_FORMAT for spec in specs.values()):
         require_current_schema(db)
     previous = registry_editions(previous_registry) if previous_registry is not None else {}
     cache, report, encoders = {}, [], {}
     inputs = SourceInputs(db) if specs else None
     for edition_id, spec in specs.items():
-        report.append(sync_edition(db, spec, base, previous.get(edition_id, {}).get("books", []), cache, inputs,
+        report.append(sync_edition(db, spec, base, previous.get(edition_id, {}), cache, inputs,
                                    artifact_dir, encoders, release_dir))
         sync_fonts(db, spec, base / "fonts" if font_dir is None else font_dir)
     old_ids = {row[0] for row in db.execute("SELECT id FROM fixed_page_edition")}
@@ -1188,7 +1640,10 @@ def main():
     parser.add_argument("--db", required=True, type=Path)
     parser.add_argument("--registry", type=Path, default=ROOT / "fixed-pages/editions.json")
     parser.add_argument("--previous-registry", type=Path,
-                        help="Registry from the previous published release, to identify retired source books")
+                        help="Registry from the previous published release, to identify retired source books. "
+                             "In a database that never held the edition, an artifact counts as already imported, "
+                             "so a lost run target is only a warning, when releaseAsset pins the same SHA-256 "
+                             "in both registries")
     parser.add_argument("--artifact-dir", type=Path,
                         help="Pinned artifact directory holding <edition id>.json[.zst]; takes precedence over the registry")
     parser.add_argument("--release-dir", type=Path,
@@ -1197,7 +1652,7 @@ def main():
                         help="Directory holding the embedFonts files; defaults to fonts/ beside the registry")
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--check-run-text", action="store_true",
-                        help="Warn when an anchored run's text differs from the source words it names")
+                        help="Warn when an anchored run's text contradicts the source words it names")
     args = parser.parse_args()
     SourceInputs.check_run_text = args.check_run_text
     db = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True)
