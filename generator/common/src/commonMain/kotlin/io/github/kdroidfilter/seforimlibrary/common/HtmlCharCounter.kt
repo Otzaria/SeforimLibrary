@@ -4,7 +4,8 @@ package io.github.kdroidfilter.seforimlibrary.common
  * Fast counter for the number of visible characters inside an HTML snippet.
  *
  * Tag content (`<...>`) is skipped entirely and each HTML entity (`&...;`) is
- * counted as a single visible character. The counter does not allocate a
+ * counted as a single visible character. A `<` that opens no tag ([isHtmlTagStart]) is text,
+ * so a line counts the same before and after [encodeBareAngleBrackets]. The counter does not allocate a
  * stripped string and walks the input in a single pass, which matters when the
  * whole corpus is ~4M lines processed at generation time.
  *
@@ -30,7 +31,7 @@ fun countVisibleChars(html: String, endExclusive: Int): Int {
         val c = html[i]
         when {
             inTag -> if (c == '>') inTag = false
-            c == '<' -> inTag = true
+            c == '<' && isHtmlTagStart(html, i) -> inTag = true
             c == '&' -> {
                 // Treat &...; as a single visible character. Bail out after 10 chars
                 // if no ';' is found so that stray ampersands still count.
@@ -63,7 +64,7 @@ fun visibleUnits(html: String): List<String> {
         val c = html[i]
         when {
             inTag -> if (c == '>') inTag = false
-            c == '<' -> inTag = true
+            c == '<' && isHtmlTagStart(html, i) -> inTag = true
             c == '&' -> {
                 val end = minOf(html.length, i + 10)
                 var j = i + 1
