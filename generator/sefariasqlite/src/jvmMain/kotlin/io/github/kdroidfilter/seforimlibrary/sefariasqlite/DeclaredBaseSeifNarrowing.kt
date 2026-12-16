@@ -19,12 +19,17 @@ import java.sql.Connection
  * "סימן" entry) keeps 2; the others get 0, the provenance of a lateral citation.
  * No link is removed, so the commentary panel still shows them.
  *
- * Nothing changes when the line has no Seifim leaf, the leaf is not a se'if
- * number, no candidate or more than one candidate matches, or the leaf's label
- * itself came from a citation (see [isCitationOpenedLeaf]).
+ * A link whose target side is a range (link_range side 1) counts on every line of
+ * the range, and is lowered only when it is outside the se'if on all of them: it
+ * must stay the declared base of a line it alone explains.
+ *
+ * Nothing changes on a line that has no Seifim leaf, whose leaf is not a se'if
+ * number, where no candidate or more than one matches, where a candidate covers
+ * several base lines (link_range side 0), or whose leaf label itself came from a
+ * citation (see [isCitationOpenedLeaf]).
  *
  * Runs at the end of synthesizeSeifimAltToc: it needs both the links and the
- * Seifim leaves. A second run finds no ambiguous line and changes nothing.
+ * Seifim leaves. A second run finds nothing to lower.
  */
 internal fun narrowDeclaredBasesToSeif(conn: Connection): DeclaredBaseNarrowingResult {
     check(conn.autoCommit) { "narrowDeclaredBasesToSeif requires an unowned JDBC connection" }
@@ -35,7 +40,7 @@ internal fun narrowDeclaredBasesToSeif(conn: Connection): DeclaredBaseNarrowingR
         st.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getLong(1) to rs.getLong(2)) } }
     }
     val split = LineContentShape.isSplit(conn)
-    var lines = 0
+    var ambiguous = 0
     var resolved = 0
     val demoted = ArrayList<Long>()
     conn.prepareStatement(
@@ -46,15 +51,15 @@ internal fun narrowDeclaredBasesToSeif(conn: Connection): DeclaredBaseNarrowingR
             textStatement.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
         }
         for ((structureId, bookId) in structures) {
-            val groups = readDeclaredBaseGroups(conn, bookId)
-            if (groups.isEmpty()) continue
+            val links = readDeclaredBaseLinks(conn, bookId)
+            if (links.isEmpty()) continue
             val plan = planSeifNarrowing(
                 entries = readSeifimEntries(conn, structureId),
                 entryOfLine = readLineEntries(conn, structureId),
-                groups = groups,
+                links = links,
                 readText = readText,
             )
-            lines += plan.ambiguousLines
+            ambiguous += plan.ambiguousLines
             resolved += plan.resolvedLines
             demoted += plan.demotedLinkIds
         }
@@ -79,30 +84,39 @@ internal fun narrowDeclaredBasesToSeif(conn: Connection): DeclaredBaseNarrowingR
             conn.autoCommit = true
         }
     }
-    return DeclaredBaseNarrowingResult(lines, resolved, demoted.size)
+    return DeclaredBaseNarrowingResult(ambiguous, resolved, demoted.size)
 }
 
 internal data class DeclaredBaseNarrowingResult(val ambiguousLines: Int, val resolvedLines: Int, val demotedLinks: Int)
 
-/** A Seifim alt-TOC entry; [anchorLineId] is the line its label is shown on. */
+/** A Seifim alt-TOC entry; its label is shown on [anchorLineIndex] (line [anchorLineId]). */
 internal data class SeifimEntry(val id: Long, val parentId: Long?, val text: String, val anchorLineId: Long?, val anchorLineIndex: Long?)
 
-/** A COMMENTARY link with provenance 2 from a שולחן ערוך line to a commentary line. */
-internal data class DeclaredBaseLink(val linkId: Long, val baseLineId: Long, val baseHeRef: String?)
-
-/** The declared-base links of one commentary line from one base book. */
-internal data class DeclaredBaseGroup(val lineId: Long, val baseBookId: Long, val links: List<DeclaredBaseLink>)
+/**
+ * A COMMENTARY link with provenance 2 from a שולחן ערוך line to the commentary
+ * lines [firstLineIndex]..[lastLineIndex]. [baseRanged]: its base side spans
+ * more than one line.
+ */
+internal data class DeclaredBaseLink(
+    val linkId: Long,
+    val baseBookId: Long,
+    val baseLineId: Long,
+    val baseHeRef: String?,
+    val firstLineIndex: Long,
+    val lastLineIndex: Long = firstLineIndex,
+    val baseRanged: Boolean = false,
+)
 
 internal data class SeifNarrowingPlan(val ambiguousLines: Int, val resolvedLines: Int, val demotedLinkIds: List<Long>)
 
 /**
- * Decides, for one book, which declared-base links lie outside their line's se'if.
- * [groups] may hold unambiguous groups too; they are ignored.
+ * Decides, for one book, which declared-base links lie outside their lines' se'if.
+ * [entryOfLine] maps a commentary lineIndex to its Seifim entry id.
  */
 internal fun planSeifNarrowing(
     entries: List<SeifimEntry>,
     entryOfLine: Map<Long, Long>,
-    groups: List<DeclaredBaseGroup>,
+    links: List<DeclaredBaseLink>,
     readText: (Long) -> String? = { null },
 ): SeifNarrowingPlan {
     val byId = entries.associateBy { it.id }
@@ -113,21 +127,58 @@ internal fun planSeifNarrowing(
         .forEach { siblings ->
             siblings.sortedBy { it.anchorLineIndex }.zipWithNext { a, b -> previousSibling[b.id] = a }
         }
-    val ambiguous = groups.filter { group -> group.links.map { it.baseLineId }.distinct().size > 1 }
-    val groupByLine = ambiguous.associateBy { it.lineId to it.baseBookId }
-    val demoted = ArrayList<Long>()
-    var resolved = 0
-    for (group in ambiguous) {
-        val entry = entryOfLine[group.lineId]?.let(byId::get) ?: continue
-        val seif = seifOfLeaf(entry.text) ?: continue
-        if (isCitationOpenedLeaf(entry, seif, previousSibling[entry.id], group.baseBookId, groupByLine, readText)) continue
-        val siman = simanAbove(entry, byId)
-        val outside = linksOutsideSeif(group.links, seif, siman)
-        if (outside.isEmpty()) continue
-        resolved++
-        demoted += outside
+    // (commentary lineIndex, base book) → the declared-base links covering that line.
+    val groups = LinkedHashMap<Pair<Long, Long>, MutableList<DeclaredBaseLink>>()
+    for (link in links.sortedWith(compareBy({ it.firstLineIndex }, { it.linkId }))) {
+        for (line in link.firstLineIndex..link.lastLineIndex) {
+            groups.getOrPut(line to link.baseBookId) { mutableListOf() } += link
+        }
     }
-    return SeifNarrowingPlan(ambiguous.size, resolved, demoted)
+    fun isAmbiguous(group: List<DeclaredBaseLink>) = group.map { it.baseLineId }.distinct().size > 1
+
+    val outsideOn = HashMap<Long, Int>()
+    val keep = HashSet<Long>()
+    val resolvedGroups = mutableListOf<List<DeclaredBaseLink>>()
+    var ambiguous = 0
+    for ((key, group) in groups) {
+        if (!isAmbiguous(group)) {
+            group.forEach { keep += it.linkId }
+            continue
+        }
+        ambiguous++
+        val outside = decideLine(key, group, byId, entryOfLine, previousSibling, groups, readText)
+        if (outside == null) {
+            group.forEach { keep += it.linkId }
+            continue
+        }
+        group.forEach { if (it.linkId in outside) outsideOn.merge(it.linkId, 1, Int::plus) else keep += it.linkId }
+        resolvedGroups += group
+    }
+    val demoted = outsideOn.keys.filter { it !in keep }.sorted()
+    val demotedSet = demoted.toHashSet()
+    val resolved = resolvedGroups.count { group ->
+        group.filter { it.linkId !in demotedSet }.map { it.baseLineId }.distinct().size == 1
+    }
+    return SeifNarrowingPlan(ambiguous, resolved, demoted)
+}
+
+/** The ids of [group] outside the line's se'if, or null when the line is left as is. */
+private fun decideLine(
+    key: Pair<Long, Long>,
+    group: List<DeclaredBaseLink>,
+    byId: Map<Long, SeifimEntry>,
+    entryOfLine: Map<Long, Long>,
+    previousSibling: Map<Long, SeifimEntry>,
+    groups: Map<Pair<Long, Long>, List<DeclaredBaseLink>>,
+    readText: (Long) -> String?,
+): Set<Long>? {
+    val entry = entryOfLine[key.first]?.let(byId::get) ?: return null
+    val seif = seifOfLeaf(entry.text) ?: return null
+    if (group.any { it.baseRanged }) return null
+    val anchorGroup = entry.anchorLineIndex?.let { groups[it to key.second] }.orEmpty()
+    if (isCitationOpenedLeaf(entry, seif, previousSibling[entry.id], anchorGroup, readText)) return null
+    val outside = linksOutsideSeif(group, seif, simanAbove(entry, byId))
+    return outside.toSet().ifEmpty { null }
 }
 
 /**
@@ -145,27 +196,31 @@ internal fun linksOutsideSeif(links: List<DeclaredBaseLink>, seif: Int, siman: I
 }
 
 /**
- * computeSeifMarkers opens a leaf with a multi-linked line's first link. When that
- * goes back to an earlier se'if while the previous leaf's se'if is still one of
- * the anchor line's declared bases, the earlier se'if is a citation ("לעיל סעיף
- * י"ז") and the ס"ק continues the previous se'if, so the label cannot decide.
- * A printed "סעיף" at the start of the anchor line is a deliberate move back.
+ * computeSeifMarkers opens a leaf with a multi-linked line's first (lowest)
+ * link. When that goes back before the previous leaf's se'if although another
+ * declared base of the anchor line does not, the lower se'if is a citation
+ * ("כדלעיל סעיף ב'") and the label cannot decide. A se'if printed at the start
+ * of the anchor line with the label's own number is a deliberate move back.
  */
 internal fun isCitationOpenedLeaf(
     entry: SeifimEntry,
     seif: Int,
     previous: SeifimEntry?,
-    baseBookId: Long,
-    groupByLine: Map<Pair<Long, Long>, DeclaredBaseGroup>,
+    anchorGroup: List<DeclaredBaseLink>,
     readText: (Long) -> String?,
 ): Boolean {
-    val anchor = entry.anchorLineId ?: return false
     val previousSeif = previous?.let { seifOfLeaf(it.text) } ?: return false
     if (seif >= previousSeif) return false
-    val anchorGroup = groupByLine[anchor to baseBookId] ?: return false
-    if (anchorGroup.links.none { seifAddressOfHeRef(it.baseHeRef)?.second == previousSeif }) return false
-    return readText(anchor)?.let { EXPLICIT_SEIF_OPENING.containsMatchIn(it) } != true
+    if (anchorGroup.map { it.baseLineId }.distinct().size < 2) return false
+    if (anchorGroup.none { (seifAddressOfHeRef(it.baseHeRef)?.second ?: 0) >= previousSeif }) return false
+    val printed = entry.anchorLineId?.let(readText)?.let { PRINTED_SEIF_OPENING.find(it) }
+    return printed == null || gematriaValue(printed.groupValues[1]) != seif
 }
+
+// A se'if number printed at the start of the line ("<small>סעיף ב</small> ..."),
+// as synthesizeSeifimAltToc reads it, with the number captured.
+private val PRINTED_SEIF_OPENING =
+    Regex("""^\s*(?:<[^>]*>\s*)*\(?\s*(?:<[^>]*>\s*)*סעיף(?:\s|&nbsp;)+([א-ת"'׳״]{1,6})""")
 
 private val SEIF_LEAF = Regex("""(?:סעיף\s+)?([א-ת"'׳״]{1,6})""")
 private val SIMAN_ENTRY = Regex("""סימן\s+([א-ת"'׳״]{1,6})""")
@@ -192,30 +247,41 @@ internal fun seifAddressOfHeRef(heRef: String?): Pair<Int, Int>? {
     return siman to seif
 }
 
-private fun readDeclaredBaseGroups(conn: Connection, bookId: Long): List<DeclaredBaseGroup> {
-    val links = LinkedHashMap<Pair<Long, Long>, MutableList<DeclaredBaseLink>>()
+private fun readDeclaredBaseLinks(conn: Connection, bookId: Long): List<DeclaredBaseLink> =
     conn.prepareStatement(
         """
-        SELECT k.id, k.targetLineId, k.sourceBookId, k.sourceLineId, bl.heRef
+        SELECT k.id, k.sourceBookId, k.sourceLineId, bl.heRef, tl.lineIndex, COALESCE(tr.endLineIndex, tl.lineIndex),
+               EXISTS (SELECT 1 FROM link_range sr WHERE sr.linkId = k.id AND sr.side = 0)
         FROM link k
         JOIN connection_type c ON c.id = k.connectionTypeId
         JOIN book sb ON sb.id = k.sourceBookId
         JOIN line bl ON bl.id = k.sourceLineId
+        JOIN line tl ON tl.id = k.targetLineId
+        LEFT JOIN link_range tr ON tr.linkId = k.id AND tr.side = 1
         WHERE k.targetBookId = ? AND k.baseProvenance = 2 AND c.name = 'COMMENTARY'
           AND sb.title LIKE 'שולחן ערוך%'
-        ORDER BY k.targetLineId, k.sourceBookId, k.id
+        ORDER BY tl.lineIndex, k.id
         """.trimIndent(),
     ).use { st ->
         st.setLong(1, bookId)
         st.executeQuery().use { rs ->
-            while (rs.next()) {
-                links.getOrPut(rs.getLong(2) to rs.getLong(3)) { mutableListOf() } +=
-                    DeclaredBaseLink(rs.getLong(1), rs.getLong(4), rs.getString(5))
+            buildList {
+                while (rs.next()) {
+                    add(
+                        DeclaredBaseLink(
+                            linkId = rs.getLong(1),
+                            baseBookId = rs.getLong(2),
+                            baseLineId = rs.getLong(3),
+                            baseHeRef = rs.getString(4),
+                            firstLineIndex = rs.getLong(5),
+                            lastLineIndex = rs.getLong(6),
+                            baseRanged = rs.getBoolean(7),
+                        ),
+                    )
+                }
             }
         }
     }
-    return links.map { (key, value) -> DeclaredBaseGroup(key.first, key.second, value) }
-}
 
 private fun readSeifimEntries(conn: Connection, structureId: Long): List<SeifimEntry> =
     conn.prepareStatement(
@@ -246,7 +312,9 @@ private fun readSeifimEntries(conn: Connection, structureId: Long): List<SeifimE
     }
 
 private fun readLineEntries(conn: Connection, structureId: Long): Map<Long, Long> =
-    conn.prepareStatement("SELECT lineId, altTocEntryId FROM line_alt_toc WHERE structureId = ?").use { st ->
+    conn.prepareStatement(
+        "SELECT l.lineIndex, a.altTocEntryId FROM line_alt_toc a JOIN line l ON l.id = a.lineId WHERE a.structureId = ?",
+    ).use { st ->
         st.setLong(1, structureId)
         st.executeQuery().use { rs -> buildMap { while (rs.next()) put(rs.getLong(1), rs.getLong(2)) } }
     }

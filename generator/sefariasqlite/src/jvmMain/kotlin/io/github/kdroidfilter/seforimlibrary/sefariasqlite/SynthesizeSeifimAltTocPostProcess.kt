@@ -337,7 +337,7 @@ internal fun computeSeifMarkers(
 
 // A printed section heading takes precedence over an inline anchor when the
 // two might disagree. A suffix or incidental cross-reference does not veto it.
-internal val EXPLICIT_SEIF_OPENING = Regex("""^\s*(?:<[^>]*>\s*)*\(?\s*(?:<[^>]*>\s*)*סעיף(?:\s|&nbsp;)""")
+private val EXPLICIT_SEIF_OPENING = Regex("""^\s*(?:<[^>]*>\s*)*\(?\s*(?:<[^>]*>\s*)*סעיף(?:\s|&nbsp;)""")
 
 private fun findInlineSeif(
     candidates: List<SeifLinkRow>,
