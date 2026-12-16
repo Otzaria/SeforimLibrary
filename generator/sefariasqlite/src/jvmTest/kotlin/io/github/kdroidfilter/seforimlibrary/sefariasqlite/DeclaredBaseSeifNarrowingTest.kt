@@ -8,31 +8,39 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
-/** Otzaria/otzaria#7315: a cited se'if is not the ס"ק's declared base. */
+/** Otzaria/otzaria#7315: a cited se'if is not the declared base of a ס"ק. */
 class DeclaredBaseSeifNarrowingTest {
 
-    private fun yd189(linkId: Long, seif: String) =
-        DeclaredBaseLink(linkId = linkId, baseLineId = 1873L + gematriaValue(seif)!!, baseHeRef = "שולחן ערוך, יורה דעה, קפט, $seif")
+    private val yorehDeah = 383L
+
+    private fun yd189(linkId: Long, line: Long, seif: String, last: Long = line) = DeclaredBaseLink(
+        linkId = linkId,
+        baseBookId = yorehDeah,
+        baseLineId = 1873L + gematriaValue(seif)!!,
+        baseHeRef = "שולחן ערוך, יורה דעה, קפט, $seif",
+        firstLineIndex = line,
+        lastLineIndex = last,
+    )
 
     @Test
     fun `two declared bases and the se'if matches one - only that one stays declared`() {
         // ש"ך יו"ד קפט ס"ק נ (v43 line 7458): "סעיף יח", the text cites "כדלקמן סכ"ה".
-        val links = listOf(yd189(1891, "יח"), yd189(1898, "כה"))
+        val links = listOf(yd189(1891, 7458, "יח"), yd189(1898, 7458, "כה"))
         assertEquals(listOf(1898L), linksOutsideSeif(links, seif = 18, siman = 189))
     }
 
     @Test
     fun `a single declared base is unchanged`() {
-        assertEquals(emptyList(), linksOutsideSeif(listOf(yd189(1891, "יח")), seif = 18, siman = 189))
+        assertEquals(emptyList(), linksOutsideSeif(listOf(yd189(1891, 7458, "יח")), seif = 18, siman = 189))
     }
 
     @Test
     fun `no candidate in the se'if, or two, leaves the line unchanged`() {
-        val links = listOf(yd189(1891, "יח"), yd189(1898, "כה"))
+        val links = listOf(yd189(1891, 7458, "יח"), yd189(1898, 7458, "כה"))
         assertEquals(emptyList(), linksOutsideSeif(links, seif = 19, siman = 189))
         val twoSimanim = listOf(
-            DeclaredBaseLink(1, 10, "שולחן ערוך, יורה דעה, קפט, יח"),
-            DeclaredBaseLink(2, 20, "שולחן ערוך, יורה דעה, קצ, יח"),
+            DeclaredBaseLink(1, yorehDeah, 10, "שולחן ערוך, יורה דעה, קפט, יח", 5),
+            DeclaredBaseLink(2, yorehDeah, 20, "שולחן ערוך, יורה דעה, קצ, יח", 5),
         )
         assertEquals(emptyList(), linksOutsideSeif(twoSimanim, seif = 18, siman = null))
         assertEquals(listOf(2L), linksOutsideSeif(twoSimanim, seif = 18, siman = 189))
@@ -40,8 +48,8 @@ class DeclaredBaseSeifNarrowingTest {
 
     @Test
     fun `a line with no Seifim leaf is unchanged`() {
-        val group = DeclaredBaseGroup(lineId = 7458, baseBookId = 383, links = listOf(yd189(1891, "יח"), yd189(1898, "כה")))
-        val plan = planSeifNarrowing(entries = shachYd189Entries(), entryOfLine = emptyMap(), groups = listOf(group))
+        val links = listOf(yd189(1891, 7458, "יח"), yd189(1898, 7458, "כה"))
+        val plan = planSeifNarrowing(entries = shachYd189Entries(), entryOfLine = emptyMap(), links = links)
         assertEquals(SeifNarrowingPlan(ambiguousLines = 1, resolvedLines = 0, demotedLinkIds = emptyList()), plan)
     }
 
@@ -63,22 +71,20 @@ class DeclaredBaseSeifNarrowingTest {
         7460L to 19L, 7462L to 19L, 7468L to 20L, 7470L to 21L,
     )
 
-    private fun group(line: Long, vararg links: DeclaredBaseLink) = DeclaredBaseGroup(line, 383, links.toList())
-
-    private val shachYd189Groups = listOf(
-        group(7448, yd189(100, "טז")),
-        group(7452, yd189(101, "יז"), yd189(102, "יח")),
-        group(7454, yd189(103, "יז"), yd189(104, "יח")),
-        group(7456, yd189(105, "יז"), yd189(106, "כו")),
-        group(7458, yd189(107, "יח"), yd189(108, "כה")),
-        group(7460, yd189(109, "יט")),
-        group(7468, yd189(110, "יז"), yd189(111, "יט")),
-        group(7470, yd189(112, "יט"), yd189(113, "כא")),
+    private val shachYd189Links = listOf(
+        yd189(100, 7448, "טז"),
+        yd189(101, 7452, "יז"), yd189(102, 7452, "יח"),
+        yd189(103, 7454, "יז"), yd189(104, 7454, "יח"),
+        yd189(105, 7456, "יז"), yd189(106, 7456, "כו"),
+        yd189(107, 7458, "יח"), yd189(108, 7458, "כה"),
+        yd189(109, 7460, "יט"),
+        yd189(110, 7468, "יז"), yd189(111, 7468, "יט"),
+        yd189(112, 7470, "יט"), yd189(113, 7470, "כא"),
     )
 
     @Test
     fun `Shach Yoreh De'ah 189 - each ס"ק keeps the base of its se'if`() {
-        val plan = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Groups)
+        val plan = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Links)
         assertEquals(6, plan.ambiguousLines)
         assertEquals(5, plan.resolvedLines)
         // 7452/7454/7456 → יז, 7458 → יח, 7470 → יט.
@@ -87,17 +93,52 @@ class DeclaredBaseSeifNarrowingTest {
 
     @Test
     fun `a leaf opened by a citation of an earlier se'if does not decide`() {
-        val plan = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Groups)
+        val plan = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Links)
         // 7468 continues סעיף יט; its "סעיף יז" label came from the citation, so neither link changes.
         assertTrue(110L !in plan.demotedLinkIds && 111L !in plan.demotedLinkIds)
     }
 
     @Test
-    fun `a printed se'if at the start of the line is a deliberate move back`() {
-        val plan = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Groups) { lineId ->
+    fun `a printed se'if with the label's number is a deliberate move back`() {
+        val printedLabel = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Links) { lineId ->
             if (lineId == 7468L) "<small>סעיף יז</small> <b>ה\"ז וסת.</b>" else "<b>ה\"ז וסת.</b>"
         }
-        assertTrue(111L in plan.demotedLinkIds)
+        assertTrue(111L in printedLabel.demotedLinkIds)
+        // טורי זהב חו"מ קעו (v43 line 1138): "(סעיף ל' ..." printed under a leaf "סעיף י".
+        val printedOther = planSeifNarrowing(shachYd189Entries(), shachYd189Lines, shachYd189Links) { lineId ->
+            if (lineId == 7468L) "<b>(סעיף יט ...)</b>" else null
+        }
+        assertTrue(110L !in printedOther.demotedLinkIds && 111L !in printedOther.demotedLinkIds)
+    }
+
+    @Test
+    fun `a label that jumps back while another base goes on is a citation`() {
+        // אליה רבה או"ח נג (v43 lines 544-551): כא, כב, כג, then "סעיף ד" on 547 ("כמו שנתבאר
+        // בסעיף ד'"), whose other base כה also covers 548-550 through a target range.
+        val oc = 382L
+        fun oc53(id: Long, line: Long, seif: String, last: Long = line) = DeclaredBaseLink(
+            id, oc, 453L + gematriaValue(seif)!!, "שולחן ערוך, אורח חיים, נג, $seif", line, last,
+        )
+        val entries = listOf(
+            SeifimEntry(1, null, "סימן נג", 500, 500),
+            SeifimEntry(23, 1, "סעיף כג", 546, 546),
+            SeifimEntry(24, 1, "סעיף ד", 547, 547),
+            SeifimEntry(26, 1, "סעיף כו", 551, 551),
+        )
+        val lines = mapOf(546L to 23L, 547L to 24L, 548L to 24L, 549L to 24L, 550L to 24L, 551L to 26L)
+        val links = listOf(oc53(1, 546, "כג"), oc53(2, 547, "ד"), oc53(3, 547, "כה", last = 550), oc53(4, 551, "כו"))
+        val plan = planSeifNarrowing(entries, lines, links)
+        assertEquals(SeifNarrowingPlan(ambiguousLines = 1, resolvedLines = 0, demotedLinkIds = emptyList()), plan)
+    }
+
+    @Test
+    fun `a ranged link stays declared while it is the base of another line`() {
+        // 7458-7459 share link 200 (יח) as their only base; 7458 also cites כה. If the leaf of 7458
+        // were כה, link 200 is outside there but still the base of 7459: it keeps 2.
+        val entries = listOf(SeifimEntry(1, null, "סימן קפט", 7000, 7000), SeifimEntry(25, 1, "סעיף כה", 7458, 7458))
+        val links = listOf(yd189(200, 7458, "יח", last = 7459), yd189(201, 7458, "כה"))
+        val plan = planSeifNarrowing(entries, mapOf(7458L to 25L, 7459L to 25L), links)
+        assertEquals(SeifNarrowingPlan(ambiguousLines = 1, resolvedLines = 0, demotedLinkIds = emptyList()), plan)
     }
 
     private val dbFile = Files.createTempFile("declared-base-seif", ".db")
@@ -117,6 +158,8 @@ class DeclaredBaseSeifNarrowingTest {
             "CREATE TABLE link (id INTEGER PRIMARY KEY, sourceBookId INTEGER NOT NULL, targetBookId INTEGER NOT NULL, " +
                 "sourceLineId INTEGER NOT NULL, targetLineId INTEGER NOT NULL, connectionTypeId INTEGER NOT NULL, " +
                 "baseProvenance INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE link_range (linkId INTEGER NOT NULL, side INTEGER NOT NULL, endLineId INTEGER NOT NULL, " +
+                "endLineIndex INTEGER NOT NULL, PRIMARY KEY (linkId, side))",
             "CREATE TABLE tocText (id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE)",
             "CREATE TABLE alt_toc_structure (id INTEGER PRIMARY KEY, bookId INTEGER NOT NULL, key TEXT NOT NULL)",
             "CREATE TABLE alt_toc_entry (id INTEGER PRIMARY KEY, structureId INTEGER NOT NULL, parentId INTEGER, " +
@@ -125,21 +168,21 @@ class DeclaredBaseSeifNarrowingTest {
                 "PRIMARY KEY (lineId, structureId))",
             "INSERT INTO connection_type VALUES (1, 'COMMENTARY'), (2, 'REFERENCE')",
             "INSERT INTO book VALUES (383, 'שולחן ערוך, יורה דעה'), (3855, 'שפתי כהן על שולחן ערוך יורה דעה'), (900, 'ספר אחר')",
-            // Base lines: קפט, יח (1891) / כה (1898); a non-SA base line (9001).
-            "INSERT INTO line VALUES (1891, 383, 1891, 'שולחן ערוך, יורה דעה, קפט, יח', 'בסיס'), " +
-                "(1898, 383, 1898, 'שולחן ערוך, יורה דעה, קפט, כה', 'בסיס'), (9001, 900, 1, 'ספר אחר, א', 'אחר'), " +
+            // Base lines: קפט, יח (1891) / כה (1898); a non-SA base (9001, 9002).
+            "INSERT INTO line VALUES (1891, 383, 1890, 'שולחן ערוך, יורה דעה, קפט, יח', 'בסיס'), " +
+                "(1898, 383, 1897, 'שולחן ערוך, יורה דעה, קפט, כה', 'בסיס'), (9001, 900, 1, 'ספר אחר, א', 'אחר'), " +
                 "(9002, 900, 2, 'ספר אחר, ב', 'אחר')",
             // Commentary lines: 7458 (ambiguous, in סעיף יח), 7600 (ambiguous, no Seifim leaf).
-            "INSERT INTO line VALUES (7458, 3855, 7458, NULL, 'וחוששת לכל פעם כו'' כדלקמן סכ\"ה'), (7600, 3855, 7600, NULL, 'אחר')",
+            "INSERT INTO line VALUES (17458, 3855, 7458, NULL, 'וחוששת לכל פעם כו'' כדלקמן סכ\"ה'), (17600, 3855, 7600, NULL, 'אחר')",
             "INSERT INTO tocText VALUES (1, 'סימן קפט'), (2, 'סעיף יח')",
             "INSERT INTO alt_toc_structure VALUES (50, 3855, 'Seifim')",
-            "INSERT INTO alt_toc_entry VALUES (500, 50, NULL, 1, 0, NULL), (501, 50, 500, 2, 1, 7458)",
-            "INSERT INTO line_alt_toc VALUES (7458, 50, 501)",
+            "INSERT INTO alt_toc_entry VALUES (500, 50, NULL, 1, 0, NULL), (501, 50, 500, 2, 1, 17458)",
+            "INSERT INTO line_alt_toc VALUES (17458, 50, 501)",
             "INSERT INTO link VALUES " +
-                "(1, 383, 3855, 1891, 7458, 1, 2), (2, 383, 3855, 1898, 7458, 1, 2), " +
-                "(3, 383, 3855, 1891, 7600, 1, 2), (4, 383, 3855, 1898, 7600, 1, 2), " +
-                "(5, 900, 3855, 9001, 7458, 1, 2), (6, 900, 3855, 9002, 7458, 1, 2), " +
-                "(7, 383, 3855, 1898, 7458, 2, 0)",
+                "(1, 383, 3855, 1891, 17458, 1, 2), (2, 383, 3855, 1898, 17458, 1, 2), " +
+                "(3, 383, 3855, 1891, 17600, 1, 2), (4, 383, 3855, 1898, 17600, 1, 2), " +
+                "(5, 900, 3855, 9001, 17458, 1, 2), (6, 900, 3855, 9002, 17458, 1, 2), " +
+                "(7, 383, 3855, 1898, 17458, 2, 0)",
         )
     }
 
@@ -158,11 +201,27 @@ class DeclaredBaseSeifNarrowingTest {
             assertEquals(DeclaredBaseNarrowingResult(ambiguousLines = 2, resolvedLines = 1, demotedLinks = 1), first)
             // Only link 2 (קפט, כה cited from 7458) changes. 7600 has no Seifim leaf; links
             // from a book that is not שולחן ערוך and the REFERENCE link are not considered.
-            assertEquals(mapOf(1L to 2, 2L to 0, 3L to 2, 4L to 2, 5L to 2, 6L to 2, 7L to 0), provenance(conn))
+            val expected = mapOf(1L to 2, 2L to 0, 3L to 2, 4L to 2, 5L to 2, 6L to 2, 7L to 0)
+            assertEquals(expected, provenance(conn))
 
             val second = narrowDeclaredBasesToSeif(conn)
             assertEquals(DeclaredBaseNarrowingResult(ambiguousLines = 1, resolvedLines = 0, demotedLinks = 0), second)
-            assertEquals(mapOf(1L to 2, 2L to 0, 3L to 2, 4L to 2, 5L to 2, 6L to 2, 7L to 0), provenance(conn))
+            assertEquals(expected, provenance(conn))
+        }
+    }
+
+    @Test
+    fun `a link whose target range reaches another line is read as covering it`() {
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            seedDb(conn)
+            // Link 2 (כה) now also covers 7459, which has no other base: it must stay declared.
+            conn.exec(
+                "INSERT INTO line VALUES (17459, 3855, 7459, NULL, 'המשך')",
+                "INSERT INTO line_alt_toc VALUES (17459, 50, 501)",
+                "INSERT INTO link_range VALUES (2, 1, 17459, 7459)",
+            )
+            assertEquals(DeclaredBaseNarrowingResult(ambiguousLines = 2, resolvedLines = 0, demotedLinks = 0), narrowDeclaredBasesToSeif(conn))
+            assertEquals(2, provenance(conn)[2L])
         }
     }
 }
