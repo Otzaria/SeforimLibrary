@@ -225,6 +225,69 @@ class CiWorkflowTest(unittest.TestCase):
         self.assertIn(f'echo "fixtures: {len(checked)} present"', body)
         self.assertIn(f'echo "fixtures: {len(pairs)} pairs byte-identical"', body)
 
+    def test_contract_consumer_is_reproducible_for_child_prs_and_pushes(self):
+        # #228 fell back to schema-7 main because updater #53 linked #198,
+        # not every child PR. A branch name or reverse PR search also changes
+        # the consumer when a companion PR advances or closes.
+        checkout = named_step(self.contract, "Checkout Otzaria/otzaria_library_updater (צד ה-Dart)")
+        self.assertEqual(checkout["with"]["repository"], "Otzaria/otzaria_library_updater")
+        self.assertRegex(checkout["with"]["ref"], r"^[0-9a-f]{40}$")
+
+    def test_contract_rejects_missing_and_different_fixtures(self):
+        environment = self.contract["jobs"]["contract"]["env"]
+        verify = named_step(self.contract, "Verify both fixtures exist")["run"]
+        compare = named_step(self.contract, "cmp fixtures (byte-identical)")["run"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixtures = {key: str(root / path) for key, path in environment.items() if key.endswith("_FIXTURE")}
+            for path in fixtures.values():
+                Path(path).parent.mkdir(parents=True, exist_ok=True)
+                Path(path).write_text("same contract bytes\n")
+            env = {**os.environ, **fixtures}
+
+            def run(body):
+                return subprocess.run(["bash", "-e", "-c", body], cwd=root, env=env,
+                                      capture_output=True, text=True)
+
+            self.assertEqual(run(verify).returncode, 0)
+            self.assertEqual(run(compare).returncode, 0)
+            # This is the exact file missing from schema-7 updater main.
+            missing = Path(fixtures["DART_HASH8_FIXTURE"])
+            missing.unlink()
+            failure = run(verify)
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertIn(str(missing), failure.stderr)
+            missing.write_text("different contract bytes\n")
+            self.assertNotEqual(run(compare).returncode, 0)
+
+    def test_dart_contract_cannot_pass_on_skips_missing_inputs_or_failed_tests(self):
+        step = named_step(self.contract, "Apply Kotlin-produced schema-8 deltas with the Dart updater")
+        self.assertEqual(step["env"]["SEFORIM_LIBRARY_REPO"], "${{ github.workspace }}")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dart = root / "dart"
+            dart.write_text(
+                '#!/usr/bin/env bash\n'
+                'if [ "$1" = pub ]; then exit 0; fi\n'
+                'echo "$TEST_OUTPUT"\nexit "$TEST_EXIT"\n')
+            dart.chmod(0o755)
+            cases = [
+                ("+3: All tests passed!", "0", str(root), True),
+                ("+2 ~1: All tests passed!", "0", str(root), False),
+                ("Skipped: missing Kotlin deltas", "0", str(root), False),
+                ("+2: All tests passed!", "17", str(root), False),
+                ("", "0", str(root), False),
+                ("+3: All tests passed!", "0", "", False),
+            ]
+            for output, status, cross_output, succeeds in cases:
+                with self.subTest(output=output, status=status, cross_output=cross_output):
+                    result = subprocess.run(
+                        ["bash", "-c", step["run"]], cwd=root, capture_output=True, text=True,
+                        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                             "RUNNER_TEMP": str(root), "SCHEMA8_CROSS_OUTPUT": cross_output,
+                             "TEST_OUTPUT": output, "TEST_EXIT": status})
+                    self.assertEqual(result.returncode == 0, succeeds, result.stdout + result.stderr)
+
     def test_pull_requests_run_the_local_orchestration_contract_suites(self):
         # Those suites used to run in exactly one place: the release workflow's
         # `reconcile` job, i.e. only once the weekly build had already started.
