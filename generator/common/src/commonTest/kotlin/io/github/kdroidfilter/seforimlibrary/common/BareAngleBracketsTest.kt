@@ -43,6 +43,21 @@ class BareAngleBracketsTest {
     }
 
     @Test
+    fun `text brackets in attributes and comments are never rewritten`() {
+        val tags = listOf(
+            "<span title=\"<א>\">טקסט</span>",
+            "<!-- <א> > <ב> -->טקסט",
+            "<span title=\"> <א>\">טקסט</span>",
+            "<span title='> <א>'>טקסט</span>",
+        )
+        for (html in tags) {
+            assertSame(html, encodeBareAngleBrackets(html), html)
+            assertEquals("&lt;חסר&gt;" + html, encodeBareAngleBrackets("<חסר>" + html), html)
+            assertEquals(html + "&lt;חסר&gt;", encodeBareAngleBrackets(html + "<חסר>"), html)
+        }
+    }
+
+    @Test
     fun `brackets inside and between real tags`() {
         assertEquals("<b>אתיה&lt;י&gt;ב</b>", encodeBareAngleBrackets("<b>אתיה<י>ב</b>"))
         assertEquals("<small>&lt;חסר&gt;</small><br>", encodeBareAngleBrackets("<small><חסר></small><br>"))

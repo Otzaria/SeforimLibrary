@@ -18,40 +18,51 @@ fun isHtmlTagStart(html: String, index: Int): Boolean {
  * when it has no text `<`; running it again changes nothing.
  */
 fun encodeBareAngleBrackets(html: String): String {
-    val first = html.indices.firstOrNull { html[it] == '<' && !isHtmlTagStart(html, it) } ?: return html
-    val out = StringBuilder(html.length + 16).append(html, 0, first)
+    var out: StringBuilder? = null
     var open = 0
-    var i = first
+    var i = 0
     while (i < html.length) {
         val c = html[i]
         when {
             c == '<' && isHtmlTagStart(html, i) -> {
                 val end = tagEnd(html, i)
-                out.append(html, i, end)
+                out?.append(html, i, end)
                 i = end
                 continue
             }
             c == '<' -> {
+                if (out == null) out = StringBuilder(html.length + 16).append(html, 0, i)
                 out.append("&lt;")
                 open++
             }
             c == '>' && open > 0 -> {
-                out.append("&gt;")
+                out?.append("&gt;")
                 open--
             }
-            else -> out.append(c)
+            else -> out?.append(c)
         }
         i++
     }
-    return out.toString()
+    return out?.toString() ?: html
 }
 
-// Exclusive end of the tag opened at [start]: past "-->" for a comment, else past the first ">".
+// Exclusive end of the tag: comments end at "-->", and quoted attribute values may contain ">".
 private fun tagEnd(html: String, start: Int): Int {
     if (html.startsWith("<!--", start)) {
         val close = html.indexOf("-->", start + 4)
         return if (close < 0) html.length else close + 3
     }
-    val close = html.indexOf('>', start + 1)
-    return if (close < 0) html.length else close + 1
+    var quote: Char? = null
+    var i = start + 1
+    while (i < html.length) {
+        val c = html[i]
+        if (quote != null) {
+            if (c == quote) quote = null
+        } else when (c) {
+            '\'', '"' -> quote = c
+            '>' -> return i + 1
+        }
+        i++
+    }
+    return html.length
 }
