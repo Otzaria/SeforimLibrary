@@ -343,6 +343,14 @@ class EditionsReleaseTest(unittest.TestCase):
         self.assertEqual(sorted(Path(a).name for a in upload[6:]), sorted(self.digests))
         self.assertEqual(edit, ["gh", "release", "edit", self.tag, "--repo", bridge.EDITIONS_REPO, "--draft=false"])
 
+    def test_a_fresh_draft_missing_from_the_list_is_looked_up_again(self):
+        missing = RuntimeError("HTTP 404: Not Found")
+        with patch.object(bridge.time, "sleep") as sleep:
+            calls = self.publish([missing, [], missing, [], missing, [self.release({}, draft=True)],
+                                  self.release(self.digests)])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [0, 2])
+
     def test_rerun_reuses_an_exact_release_and_completes_a_draft(self):
         self.assertEqual(self.publish([self.release(self.digests), self.release(self.digests)]), [])
         partial = {k: v for k, v in self.digests.items() if k != "LICENSE"}

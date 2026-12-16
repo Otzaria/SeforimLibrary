@@ -731,8 +731,13 @@ def publish_release(staging, repo, tag):
                         "--notes", "Reviewed fixed-page layouts. Otzaria/SeforimLibrary pins every asset by SHA-256 "
                                    "in fixed-pages/editions.json; never edit or replace them."],
                        check=True, stdout=subprocess.DEVNULL, timeout=120)
-        release = _editions_release(repo, tag)
-        if release is None:
+        # The release list can lag a fresh draft for a few seconds.
+        for delay in (0, 2, 5, 10, 20):
+            time.sleep(delay)
+            release = _editions_release(repo, tag)
+            if release is not None:
+                break
+        else:
             raise RuntimeError(f"Release {tag} was not created")
     if release.get("prerelease"):
         raise ValueError(f"Release {tag} is a prerelease, not an editions release")
