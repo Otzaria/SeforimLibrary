@@ -37,6 +37,8 @@ import kotlin.system.exitProcess
  *    last so they win over both files above (see [applyBookInfoExtensions]).
  *  - ForDB/book_base_texts.csv — declared base texts of non-Sefaria books, into
  *    book_base_text (see [applyBookBaseTexts]); optional in older archives.
+ *  - ForDB/book_order.csv, ForDB/category_order.csv — explicit `orderIndex` of books
+ *    and categories (see [applyBookCategoryOrder]); optional in older archives.
  *
  * Runs after appendOtzaria and renameCategories so every book exists under its
  * final title. Matching is exact by book title. The metadata covers the whole
@@ -80,6 +82,12 @@ fun main(args: Array<String>) = runBlocking {
     if (bookInfo == null) logger.w { "$BOOK_INFO_FILE is not in this ForDB archive; no book-info fields to apply" }
     val baseTexts = downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts)
     if (baseTexts == null) logger.w { "$BOOK_BASE_TEXTS_FILE is not in this ForDB archive; no base texts to declare" }
+    val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder)
+    if (bookOrder == null) logger.w { "$BOOK_ORDER_FILE is not in this ForDB archive; no book order to apply" }
+    val categoryOrder = downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder)
+    if (categoryOrder == null) {
+        logger.w { "$CATEGORY_ORDER_FILE is not in this ForDB archive; no category order to apply" }
+    }
     val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
     val repository = SeforimRepository(dbPath.toString(), driver)
     // The repository init downgrades the GLOBAL kermit severity to Assert;
@@ -101,8 +109,15 @@ fun main(args: Array<String>) = runBlocking {
         // write.  Otherwise a missing late category could leave earlier book/pub
         // metadata committed even though the task reports failure.
         val categoryPlan = planCategoryDescriptionOverrides(repository, categoryOverrides)
-        // First: its title gate then fails before any metadata write of this stage.
-        applyBookBaseTexts(repository, baseTexts.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
+        // Resolve order titles before base declarations write anything; the base-text
+        // applier likewise checks all its titles before inserting the first relation.
+        DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+            val orderPlan = planBookCategoryOrder(
+                conn, bookOrder.orEmpty(), categoryOrder.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles,
+            )
+            applyBookBaseTexts(repository, baseTexts.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
+            applyPlannedBookCategoryOrder(conn, orderPlan, logger)
+        }
         val result = applyMetadata(repository, bindings, bulk, descriptions, retitledBooks, logger, checkRestoredQuoteTitles)
         val bookInfoResult =
             applyBookInfoExtensions(repository, bindings, bookInfo.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)

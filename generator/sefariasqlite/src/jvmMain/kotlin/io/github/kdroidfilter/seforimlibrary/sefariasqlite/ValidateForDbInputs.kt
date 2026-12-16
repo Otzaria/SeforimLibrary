@@ -162,6 +162,9 @@ fun main(args: Array<String>) {
         ?.let(::parseInlineMarkerRules).orEmpty()
     val gemaraDafRules = downloadOptionalForDbFile(GEMARA_DAF_ALT_TOC_FILE, logger)
         ?.let(::parseGemaraDafRules).orEmpty()
+    val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder).orEmpty()
+    val categoryOrder =
+        downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder).orEmpty()
 
     var departingTitles: Set<String> = emptySet()
     DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
@@ -237,6 +240,10 @@ fun main(args: Array<String>) {
                 repository.close()
             }
         }
+        // An unmatched order row only warns, here as in the build; a former book title fails.
+        DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
+            applyBookCategoryOrder(conn, bookOrder, categoryOrder, retitledBooks, logger, checkRestoredQuoteTitles)
+        }
         // Warnings only: this DB is the last published one, without new or private books.
         // The build itself (seedBookNotices) fails on an unmatched protection row.
         DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
@@ -272,7 +279,9 @@ fun main(args: Array<String>) {
                 "${categoryDescriptionOverrides.size} category-description overrides, " +
                 "${authorCanonicalNames.size} author renames, ${bookNotices.banners.size} banner rows, " +
                 "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
-                "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules. " +
+                "${inlineMarkerRules.size} inline-marker alt-TOC rules, " +
+                "${gemaraDafRules.size} Gemara-daf alt-TOC rules, " +
+                "${bookOrder.size} book-order rows, ${categoryOrder.size} category-order rows. " +
                 "Original DB/buildstate untouched."
         }
     } finally {
