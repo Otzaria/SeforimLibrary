@@ -119,6 +119,31 @@ class BookBaseTextsTest {
     }
 
     @Test
+    fun `multiple bases accumulate on the first run and remain unchanged on a rerun`() = runBlocking {
+        val (saId, cdId, _) = seed()
+        val cd = repo.getBook(cdId)!!
+        val otherBase = repo.insertBook(Book(categoryId = cd.categoryId, sourceId = cd.sourceId, title = "טור, יורה דעה"))
+        val rows = listOf(
+            BookBaseTextRow(cd.title, "שולחן ערוך, יורה דעה"),
+            BookBaseTextRow(cd.title, "טור, יורה דעה"),
+        )
+        assertEquals(BookBaseTextsResult(2, 0, 0), applyBookBaseTexts(repo, rows, emptyList(), logger))
+        assertEquals(setOf(saId, otherBase), repo.getBaseBooks(cdId).map { it.id }.toSet())
+        assertEquals(BookBaseTextsResult(0, 0, 0), applyBookBaseTexts(repo, rows, emptyList(), logger))
+        assertEquals(setOf(saId, otherBase), repo.getBaseBooks(cdId).map { it.id }.toSet())
+    }
+
+    @Test
+    fun `ambiguous base title is skipped without declaring an arbitrary book`() = runBlocking {
+        val (saId, cdId, _) = seed()
+        val base = repo.getBook(saId)!!
+        repo.insertBook(Book(categoryId = base.categoryId, sourceId = base.sourceId, title = base.title))
+        val rows = listOf(BookBaseTextRow("חוות דעת חדושים", base.title))
+        assertEquals(BookBaseTextsResult(0, 0, 1), applyBookBaseTexts(repo, rows, emptyList(), logger))
+        assertEquals(emptyList(), repo.getBaseBooks(cdId))
+    }
+
+    @Test
     fun `a row naming a book by its former title fails before any write`() = runBlocking {
         val (_, cdId, _) = seed()
         driver.execute(null, "UPDATE book SET title = 'חוות דעת חידושים' WHERE id = $cdId", 0)
