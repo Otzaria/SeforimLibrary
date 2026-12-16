@@ -109,13 +109,14 @@ fun main(args: Array<String>) = runBlocking {
         // write.  Otherwise a missing late category could leave earlier book/pub
         // metadata committed even though the task reports failure.
         val categoryPlan = planCategoryDescriptionOverrides(repository, categoryOverrides)
-        // First: its title gate then fails before any metadata write of this stage.
-        applyBookBaseTexts(repository, baseTexts.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
-        // First write of the stage; it fails only on a former book title, before writing.
+        // Resolve order titles before base declarations write anything; the base-text
+        // applier likewise checks all its titles before inserting the first relation.
         DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
-            applyBookCategoryOrder(
+            val orderPlan = planBookCategoryOrder(
                 conn, bookOrder.orEmpty(), categoryOrder.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles,
             )
+            applyBookBaseTexts(repository, baseTexts.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
+            applyPlannedBookCategoryOrder(conn, orderPlan, logger)
         }
         val result = applyMetadata(repository, bindings, bulk, descriptions, retitledBooks, logger, checkRestoredQuoteTitles)
         val bookInfoResult =
