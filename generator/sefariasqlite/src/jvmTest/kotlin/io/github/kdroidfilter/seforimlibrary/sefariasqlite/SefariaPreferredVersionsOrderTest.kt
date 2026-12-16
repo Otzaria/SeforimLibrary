@@ -93,13 +93,45 @@ class SefariaPreferredVersionsOrderTest {
         assertEquals(OTHER, result.versionOrder.first())
     }
 
+    @Test
+    fun threeDeclaredFilesKeepTheFirstSupplementAtAnOverlappingAddress() = runBlocking {
+        val result = importFixture(
+            parsePreferredVersions(listOf("ספר בדיקה | $TRANSLATION_FILE | $INTRO_FILE | Third.json"), logger),
+            additionalVersions = mapOf("Third.json" to book("Third", listOf("פתיחה אחרת"), emptyList())),
+        )
+        assertEquals(listOf(TRANSLATION, OTHER), result.versionOrder)
+        assertEquals(
+            listOf("דברי שמואל המעתיק", "תרגום א", "תרגום ב"),
+            result.versionLines.filter { it.first == TRANSLATION }.map { it.second },
+        )
+    }
+
+    @Test
+    fun emptyPrimaryStillOwnsTheCombinedEdition() = runBlocking {
+        val result = importFixture(
+            parsePreferredVersions(listOf("ספר בדיקה | $TRANSLATION_FILE | $INTRO_FILE"), logger),
+            primaryBody = emptyList(),
+            introBody = listOf("מילוי א", "מילוי ב"),
+        )
+        assertEquals(listOf(TRANSLATION, OTHER), result.versionOrder)
+        assertEquals(
+            listOf("דברי שמואל המעתיק", "מילוי א", "מילוי ב"),
+            result.versionLines.filter { it.first == TRANSLATION }.map { it.second },
+        )
+    }
+
     private data class Result(
         val lines: List<String>,
         val versionOrder: List<String>,
         val versionLines: List<Pair<String, String>>,
     )
 
-    private suspend fun importFixture(preferredVersions: SefariaPreferredVersions): Result {
+    private suspend fun importFixture(
+        preferredVersions: SefariaPreferredVersions,
+        primaryBody: List<String> = listOf("תרגום א", "תרגום ב"),
+        introBody: List<String> = emptyList(),
+        additionalVersions: Map<String, String> = emptyMap(),
+    ): Result {
         val tempDir = Files.createTempDirectory("seforim-preferred-order")
         val jsonDir = Files.createDirectories(tempDir.resolve("json"))
         val schemaDir = Files.createDirectories(tempDir.resolve("schemas"))
@@ -116,8 +148,10 @@ class SefariaPreferredVersionsOrderTest {
             ),
         )
         Files.writeString(bookDir.resolve("$OTHER.json"), book(OTHER, emptyList(), listOf("מקבילי א", "מקבילי ב"), """"priority": 6,"""))
-        Files.writeString(bookDir.resolve(INTRO_FILE), book(INTRO, listOf("דברי שמואל המעתיק"), emptyList()))
-        Files.writeString(bookDir.resolve(TRANSLATION_FILE), book(TRANSLATION, emptyList(), listOf("תרגום א", "תרגום ב")))
+        Files.writeString(bookDir.resolve(INTRO_FILE), book(INTRO, listOf("דברי שמואל המעתיק"), introBody))
+        Files.writeString(bookDir.resolve(TRANSLATION_FILE), book(TRANSLATION, emptyList(), primaryBody))
+
+        additionalVersions.forEach { (name, content) -> Files.writeString(bookDir.resolve(name), content) }
 
         val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
         val reader = SefariaBookPayloadReader(json, logger, preferredVersions = preferredVersions)

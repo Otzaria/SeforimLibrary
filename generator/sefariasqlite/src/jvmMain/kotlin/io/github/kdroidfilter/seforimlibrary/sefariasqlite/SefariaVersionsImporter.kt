@@ -157,6 +157,7 @@ internal class SefariaVersionsImporter(
         // The first declared edition's row; later declared files fill its gaps in the
         // book's text, so their lines join that same edition instead of a row of their own.
         var primaryVersionId: Long? = null
+        var primaryVersion: BookVersion? = null
         val primaryLineIds = HashSet<Long>()
 
         for (file in orderedFiles) {
@@ -247,12 +248,12 @@ internal class SefariaVersionsImporter(
             }
             if (foldInto != null) {
                 logger.i { "Version folded into the declared edition: ${input.heTitle} / $versionTitle" }
+                rows.mapTo(primaryLineIds) { it.lineId }
                 versionLineRows += rows.size
                 lineBatch += rows
-                flushIfNeeded()
                 continue
             }
-            if (rank == 0 && rows.isNotEmpty()) {
+            if (rank == 0) {
                 primaryVersionId = versionId
                 rows.mapTo(primaryLineIds) { it.lineId }
             }
@@ -265,7 +266,7 @@ internal class SefariaVersionsImporter(
             } else {
                 (maxOtherPriority ?: 0.0) + (declared.size - rank)
             }
-            versionBatch += BookVersion(
+            val version = BookVersion(
                 id = versionId,
                 bookId = input.bookId,
                 versionTitle = versionTitle,
@@ -277,12 +278,24 @@ internal class SefariaVersionsImporter(
                 heVersionNotes = doc["versionNotesInHebrew"]?.stringOrNull(),
                 hasContent = rows.isNotEmpty(),
             )
-            if (rows.isNotEmpty()) versionsWithContent++
+            if (rank == 0) {
+                // Delay this row until all supplements have contributed. Even an
+                // empty first file owns the combined edition and its metadata.
+                primaryVersion = version
+            } else {
+                versionBatch += version
+                if (rows.isNotEmpty()) versionsWithContent++
+            }
             versionLineRows += rows.size
             lineBatch += rows
-            // Flush per version file so lineBatch stays bounded even for books
-            // with many large editions.
-            flushIfNeeded()
+            // Ordinary editions flush independently. Declared files retain at
+            // most one combined edition until its final hasContent is known.
+            if (rank == null) flushIfNeeded()
+        }
+        primaryVersion?.let { version ->
+            val hasContent = primaryLineIds.isNotEmpty()
+            versionBatch += version.copy(hasContent = hasContent)
+            if (hasContent) versionsWithContent++
         }
     }
 
