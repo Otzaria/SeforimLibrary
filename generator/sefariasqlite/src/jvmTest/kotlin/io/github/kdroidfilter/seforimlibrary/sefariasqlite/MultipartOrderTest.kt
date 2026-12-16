@@ -188,6 +188,20 @@ class MultipartOrderTest {
     }
 
     @Test
+    fun `the work name is not a part and half of the whole shelf must share a series`() {
+        val volumes = shelf("תלמוד בבלי/אחרונים/אמרי שמואל", "אמרי שמואל א", "אמרי שמואל ב")
+        val mixed = shelf(
+            "תנ״ך/אחרונים",
+            "ביאור חדש על בראשית", "ביאור חדש על שמות", "אור דוד על ויקרא", "מפתח", "כללי המקרא",
+        )
+        apply()
+        assertEquals(setOf(999), orders(volumes + mixed).toSet())
+        val commentary = shelf("תנ״ך/מדרש שמואל", "מדרש שמואל על שמואל א", "מדרש שמואל על שמואל ב")
+        apply()
+        assertEquals(listOf(816, 818), orders(commentary))
+    }
+
+    @Test
     fun `notes follow their base and an introduction comes first`() {
         val ids = shelf(
             "הלכה/שולחן ערוך/מפרשים/ברכי יוסף",

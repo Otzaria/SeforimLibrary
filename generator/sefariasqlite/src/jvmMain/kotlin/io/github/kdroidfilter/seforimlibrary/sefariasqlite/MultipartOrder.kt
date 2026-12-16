@@ -6,8 +6,8 @@ internal const val MULTIPART_ORDER_BASE = 800
 /** Values only shelves with nothing set yet carry: 999 (Otzaria default) and 10000 (Sefaria without a place). */
 private val UNORDERED = setOf(999, 10000)
 
-/** At least 3/5 of the shelf's books name a part, and at least half of those share one series name. */
-private fun isSeries(books: Int, parted: Int, topStem: Int) = parted * 5 >= books * 3 && topStem * 2 >= parted
+/** At least 3/5 of the shelf's books name a part, and at least half the shelf shares one series name. */
+private fun isSeries(books: Int, parted: Int, topStem: Int) = parted * 5 >= books * 3 && topStem * 2 >= books
 
 internal enum class PartSequence { TANACH, SHAS, SEDER, SHULCHAN_ARUCH }
 
@@ -178,9 +178,13 @@ internal fun planMultipartOrder(books: List<OrderedBook>, categoryPaths: Map<Lon
     books.groupBy { it.categoryId }.mapNotNull { (categoryId, shelf) ->
         val path = categoryPaths[categoryId] ?: return@mapNotNull null
         if (shelf.size < 2 || shelf.any { it.orderIndex !in UNORDERED }) return@mapNotNull null
+        // The work's own name is not a part: "אמרי שמואל א" is volume I of אמרי שמואל,
+        // while "מדרש שמואל על שמואל" still names the biblical book after the work's title.
+        val workPrefix = cleanPartTitle(path.substringAfterLast('/'))
+        fun partTitle(book: OrderedBook) = cleanPartTitle(book.title).removePrefix(workPrefix)
         // Sedarim compete only to leave a shelf mixing them with Shulchan Aruch parts (חזון איש) alone.
         val (sequence, hits) = PartSequence.entries
-            .map { seq -> seq to shelf.mapNotNull { book -> findPart(book.title, seq)?.let { book to it } }.toMap() }
+            .map { seq -> seq to shelf.mapNotNull { book -> findPart(partTitle(book), seq)?.let { book to it } }.toMap() }
             .filter { (_, hits) -> hits.values.mapTo(HashSet()) { it.canonical }.size >= 2 }
             .maxByOrNull { (_, hits) -> hits.size } ?: return@mapNotNull null
         if (sequence == PartSequence.SEDER) return@mapNotNull null

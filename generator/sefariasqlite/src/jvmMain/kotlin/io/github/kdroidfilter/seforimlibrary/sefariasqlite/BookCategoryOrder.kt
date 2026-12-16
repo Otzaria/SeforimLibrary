@@ -84,8 +84,18 @@ private fun orderIndexOf(raw: String, where: String): Int {
     return value
 }
 
-/** Sets `orderIndex` in one transaction, after era normalization (it touches only 999): [planMultipartOrder] first,
- * then the rows, which win. A row matching no single category or book is skipped and reported. */
+/** Resolves and validates every order override before any metadata is written. */
+internal data class BookCategoryOrderPlan(
+    val bookRows: Int,
+    val categoryRows: Int,
+    val unmatched: List<String>,
+    val multipart: List<MultipartShelf>,
+    val multipartUpdates: List<Pair<Long, Int>>,
+    val categoryUpdates: List<Pair<Long, Int>>,
+    val bookUpdates: List<Pair<Long, Int>>,
+)
+
+/** Sets order in one transaction. Explicit rows override automatic part ordering. */
 internal fun applyBookCategoryOrder(
     conn: Connection,
     bookRows: List<BookOrderRow>,
@@ -93,7 +103,19 @@ internal fun applyBookCategoryOrder(
     retitledBooks: List<RetitledBook>,
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
-): BookCategoryOrderResult {
+): BookCategoryOrderResult = applyPlannedBookCategoryOrder(
+    conn, planBookCategoryOrder(conn, bookRows, categoryRows, retitledBooks, logger, checkRestoredQuoteTitles), logger,
+)
+
+/** Plans automatic and explicit ordering, including the former-title gate, without writing to the DB. */
+internal fun planBookCategoryOrder(
+    conn: Connection,
+    bookRows: List<BookOrderRow>,
+    categoryRows: List<CategoryOrderRow>,
+    retitledBooks: List<RetitledBook>,
+    logger: Logger,
+    checkRestoredQuoteTitles: Boolean = false,
+): BookCategoryOrderPlan {
     val categoryIdsByPath = loadCategoryIdsByPath(conn)
     val books = loadBooks(conn)
     requireForDbUsesDisplayTitles(
@@ -149,29 +171,43 @@ internal fun applyBookCategoryOrder(
     }
     val multipartUpdates = multipart.flatMap { shelf -> shelf.updates.map { (book, order) -> book.id to order } }
 
-    val autoCommit = conn.autoCommit
-    conn.autoCommit = false
+    return BookCategoryOrderPlan(
+        bookRows.size, categoryRows.size, unmatched, multipart, multipartUpdates, categoryUpdates, bookUpdates,
+    )
+}
+
+/** Applies an already validated plan; an existing caller transaction remains under its control. */
+internal fun applyPlannedBookCategoryOrder(
+    conn: Connection,
+    plan: BookCategoryOrderPlan,
+    logger: Logger,
+): BookCategoryOrderResult {
+    val ownsTransaction = conn.autoCommit
+    if (ownsTransaction) conn.autoCommit = false
+    val savepoint = if (ownsTransaction) null else conn.setSavepoint()
     try {
-        val multipartBooks = updateOrder(conn, "book", multipartUpdates)
-        val categoriesChanged = updateOrder(conn, "category", categoryUpdates)
-        val booksChanged = updateOrder(conn, "book", bookUpdates)
-        conn.commit()
-        if (multipart.isNotEmpty()) reportMultipartOrder(multipart, logger)
+        val multipartBooks = updateOrder(conn, "book", plan.multipartUpdates)
+        val categoriesChanged = updateOrder(conn, "category", plan.categoryUpdates)
+        val booksChanged = updateOrder(conn, "book", plan.bookUpdates)
+        if (ownsTransaction) conn.commit() else conn.releaseSavepoint(savepoint)
+        if (plan.multipart.isNotEmpty()) reportMultipartOrder(plan.multipart, logger)
         val result = BookCategoryOrderResult(
-            bookRows.size, booksChanged, categoryRows.size, categoriesChanged, unmatched,
-            multipart.size, multipartBooks,
+            plan.bookRows, booksChanged, plan.categoryRows, categoriesChanged, plan.unmatched,
+            plan.multipart.size, multipartBooks,
         )
         logger.i {
             "ForDB order: $CATEGORY_ORDER_FILE rows=${result.categoryRows} changed=$categoriesChanged; " +
-                "$BOOK_ORDER_FILE rows=${result.bookRows} changed=$booksChanged; unmatched=${unmatched.size}; " +
-                "multi-part shelves=${multipart.size} books=$multipartBooks"
+                "$BOOK_ORDER_FILE rows=${result.bookRows} changed=$booksChanged; unmatched=${plan.unmatched.size}; " +
+                "multi-part shelves=${plan.multipart.size} books=$multipartBooks"
         }
         return result
     } catch (failure: Throwable) {
-        runCatching { conn.rollback() }.exceptionOrNull()?.let(failure::addSuppressed)
+        runCatching {
+            if (ownsTransaction) conn.rollback() else conn.rollback(savepoint)
+        }.exceptionOrNull()?.let(failure::addSuppressed)
         throw failure
     } finally {
-        conn.autoCommit = autoCommit
+        if (ownsTransaction) conn.autoCommit = true
     }
 }
 

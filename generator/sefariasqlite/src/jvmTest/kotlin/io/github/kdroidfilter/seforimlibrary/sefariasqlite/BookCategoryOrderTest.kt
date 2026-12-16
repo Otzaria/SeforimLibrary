@@ -197,6 +197,42 @@ class BookCategoryOrderTest {
     }
 
     @Test
+    fun `planning resolves rows without writing and application leaves caller transaction open`() {
+        seed()
+        val plan = planBookCategoryOrder(conn, bookRows, emptyList(), emptyList(), logger)
+        assertTrue(orders("book").values.all { it == 999 })
+        conn.autoCommit = false
+        conn.createStatement().use { it.executeUpdate("UPDATE category SET orderIndex = 42 WHERE id = 1") }
+        applyPlannedBookCategoryOrder(conn, plan, logger)
+        assertEquals(1, orders("book").getValue(10L))
+        assertTrue(!conn.autoCommit)
+        conn.rollback()
+        assertEquals(5, orders("category").getValue(1L))
+        assertEquals(999, orders("book").getValue(10L))
+        conn.autoCommit = true
+    }
+
+    @Test
+    fun `failure inside caller transaction preserves earlier caller writes`() {
+        seed()
+        conn.autoCommit = false
+        conn.createStatement().use { st ->
+            st.executeUpdate("UPDATE category SET orderIndex = 42 WHERE id = 1")
+            st.executeUpdate(
+                "CREATE TRIGGER fail_order AFTER UPDATE OF orderIndex ON book WHEN NEW.id = 11 " +
+                    "BEGIN SELECT RAISE(ABORT, 'boom'); END",
+            )
+        }
+        assertFailsWith<SQLException> {
+            applyBookCategoryOrder(conn, bookRows, emptyList(), emptyList(), logger)
+        }
+        assertEquals(42, orders("category").getValue(1L))
+        assertEquals(999, orders("book").getValue(10L))
+        conn.rollback()
+        conn.autoCommit = true
+    }
+
+    @Test
     fun `applies on the real schema`() = runBlocking {
         val file = Files.createTempFile("book-order-test", ".db")
         try {
