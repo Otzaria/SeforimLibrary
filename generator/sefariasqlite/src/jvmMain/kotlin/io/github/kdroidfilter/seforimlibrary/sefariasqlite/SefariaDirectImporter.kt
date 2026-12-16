@@ -7,12 +7,12 @@ import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaJsonInventory
 import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaSourceHashComputer
 import io.github.kdroidfilter.seforimlibrary.common.changes.TouchedBookDetector
 import io.github.kdroidfilter.seforimlibrary.common.changes.previousOtzariaImportKeys
-import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.LegacyLineKey
 import io.github.kdroidfilter.seforimlibrary.common.ids.LineOccurrenceCounter
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import io.github.kdroidfilter.seforimlibrary.core.models.Author
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
