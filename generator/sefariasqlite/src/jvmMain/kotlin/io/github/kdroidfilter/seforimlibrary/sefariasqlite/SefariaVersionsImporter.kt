@@ -31,6 +31,11 @@ internal class MissingVersionLanguageException(message: String) : IllegalStateEx
  * Versions listed in black_versions.txt are skipped entirely (no row at all),
  * and so are version files whose actualLanguage isn't Hebrew.
  * Hebrew display names from version_titles_he.txt apply after the blacklist.
+ *
+ * Versions declared in preferred_versions.txt lead the list: their priority is set
+ * above every other edition of the same book (the list is ordered by priority DESC).
+ * A declared file after the first only fills gaps in the book's text, so its lines
+ * join the first declared edition as one version, without a row of its own.
  */
 internal class SefariaVersionsImporter(
     private val repository: SeforimRepository,
@@ -51,7 +56,7 @@ internal class SefariaVersionsImporter(
         val versionsMeta: List<VersionMeta>,
         val refEntries: List<RefEntry>,
         val titleSegmentHeadingLines: Set<Int>,
-        val preferredVersionFileName: String?,
+        val preferredVersionFileNames: List<String>,
         val sameTractateHeTitle: String?,
         val boldDashDibburim: Boolean,
     ) {
@@ -63,7 +68,7 @@ internal class SefariaVersionsImporter(
         ) : this(
             bookId, bookPath, payload.heTitle, payload.enTitle, payload.sourceDirPath,
             payload.schemaFilePath, payload.versionsMeta, refEntries, payload.titleSegmentHeadingLines,
-            payload.preferredVersionFileName, payload.sameTractateHeTitle, payload.boldDashDibburim,
+            payload.preferredVersionFileNames, payload.sameTractateHeTitle, payload.boldDashDibburim,
         )
     }
 
@@ -144,7 +149,18 @@ internal class SefariaVersionsImporter(
             .filter { it.lineIndex - 1 in input.titleSegmentHeadingLines }
             .mapTo(HashSet()) { it.ref }
 
-        for (file in versionFiles) {
+        // Declared files go last so their priority can be set above all the others.
+        val declared = input.preferredVersionFileNames
+        val declaredRank = declared.withIndex().associate { (i, name) -> name to i }
+        val orderedFiles = versionFiles.sortedBy { declaredRank[it.fileName.name] ?: -1 }
+        var maxOtherPriority: Double? = null
+        // The first declared edition's row; later declared files fill its gaps in the
+        // book's text, so their lines join that same edition instead of a row of their own.
+        var primaryVersionId: Long? = null
+        var primaryVersion: BookVersion? = null
+        val primaryLineIds = HashSet<Long>()
+
+        for (file in orderedFiles) {
             val doc = runCatching { json.parseToJsonElement(file.readText()).jsonObject }.getOrNull()
             if (doc == null) {
                 logger.w { "Version file unparsable, skipped: $file" }
@@ -185,7 +201,9 @@ internal class SefariaVersionsImporter(
                 foldTitleSegments = false,
                 versionTitle = versionTitle,
             )
-            val versionId = allocator.bookVersionId(input.bookId, versionTitle)
+            val rank = declaredRank[file.fileName.name]
+            val foldInto = primaryVersionId.takeIf { rank != null && rank > 0 }
+            val versionId = foldInto ?: allocator.bookVersionId(input.bookId, versionTitle)
             val rows = ArrayList<VersionLine>(walk.refs.size)
             val seenRefs = HashSet<String>(walk.refs.size)
             walk.refs.forEach { ref ->
@@ -200,9 +218,8 @@ internal class SefariaVersionsImporter(
                 if (lineId == null) {
                     // טקסט ראשי ממהדורה מוצהרת אינו איחוד המהדורות — כתובת שאין לה
                     // שורה נופלת בקול, כי אין לאן לשמור אותה.
-                    val preferredFile = input.preferredVersionFileName
-                    if (preferredFile != null) throw PreferredVersionRefGapException(
-                        "preferred_versions.txt: ${input.heTitle} נקרא מ-$preferredFile, " +
+                    if (declared.isNotEmpty()) throw PreferredVersionRefGapException(
+                        "preferred_versions.txt: ${input.heTitle} נקרא מ-${declared.joinToString(" + ")}, " +
                             "ולמהדורה \"$versionTitle\" יש כתובת ללא שורה מקבילה: ${ref.ref}. " +
                             "לחסום את המהדורה ב-black_versions.txt או לתקן את המיפוי."
                     )
@@ -211,6 +228,8 @@ internal class SefariaVersionsImporter(
                     segmentsUnmatched++
                     return@forEach
                 }
+                // Same rule as the text merge: the first declared edition wins.
+                if (foldInto != null && lineId in primaryLineIds) return@forEach
                 val sourceContent = SefariaSameTractateRefs.strip(walk.lines[ref.lineIndex - 1], input.sameTractateHeTitle)
                 val content = SefariaMekhiltaTextCorrection.apply(
                     sourceContent, input.enTitle, versionTitle, ref.ref,
@@ -227,24 +246,56 @@ internal class SefariaVersionsImporter(
                 emptyWalks++
                 logger.w { "Version walk yielded no lines: ${input.enTitle} / $versionTitle" }
             }
-            versionBatch += BookVersion(
+            if (foldInto != null) {
+                logger.i { "Version folded into the declared edition: ${input.heTitle} / $versionTitle" }
+                rows.mapTo(primaryLineIds) { it.lineId }
+                versionLineRows += rows.size
+                lineBatch += rows
+                continue
+            }
+            if (rank == 0) {
+                primaryVersionId = versionId
+                rows.mapTo(primaryLineIds) { it.lineId }
+            }
+            val sefariaPriority = doc["priority"]?.stringOrNull()?.toDoubleOrNull()
+            val priority = if (rank == null) {
+                if (sefariaPriority != null) {
+                    maxOtherPriority = maxOf(maxOtherPriority ?: sefariaPriority, sefariaPriority)
+                }
+                sefariaPriority
+            } else {
+                (maxOtherPriority ?: 0.0) + (declared.size - rank)
+            }
+            val version = BookVersion(
                 id = versionId,
                 bookId = input.bookId,
                 versionTitle = versionTitle,
                 heVersionTitle = titlesUsage.resolve(input.heTitle, input.enTitle, versionTitle, heVersionTitle),
                 versionSource = doc["versionSource"]?.stringOrNull(),
-                priority = doc["priority"]?.stringOrNull()?.toDoubleOrNull(),
+                priority = priority,
                 license = doc["license"]?.stringOrNull(),
                 versionNotes = doc["versionNotes"]?.stringOrNull(),
                 heVersionNotes = doc["versionNotesInHebrew"]?.stringOrNull(),
                 hasContent = rows.isNotEmpty(),
             )
-            if (rows.isNotEmpty()) versionsWithContent++
+            if (rank == 0) {
+                // Delay this row until all supplements have contributed. Even an
+                // empty first file owns the combined edition and its metadata.
+                primaryVersion = version
+            } else {
+                versionBatch += version
+                if (rows.isNotEmpty()) versionsWithContent++
+            }
             versionLineRows += rows.size
             lineBatch += rows
-            // Flush per version file so lineBatch stays bounded even for books
-            // with many large editions.
-            flushIfNeeded()
+            // Ordinary editions flush independently. Declared files retain at
+            // most one combined edition until its final hasContent is known.
+            if (rank == null) flushIfNeeded()
+        }
+        primaryVersion?.let { version ->
+            val hasContent = primaryLineIds.isNotEmpty()
+            versionBatch += version.copy(hasContent = hasContent)
+            if (hasContent) versionsWithContent++
         }
     }
 
