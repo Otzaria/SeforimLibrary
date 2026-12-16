@@ -96,7 +96,10 @@ class SefariaDirectImporter(
 
         val authorTitles = SefariaAuthorTitles.load(dbRoot, json, logger)
         val preferredVersions = loadPreferredVersions(javaClass.classLoader, logger)
-        val bookPayloadReader = SefariaBookPayloadReader(json, logger, authorTitles, preferredVersions) { authorNames.canonical(it) }
+        val baseTextCorrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
+        val bookPayloadReader = SefariaBookPayloadReader(
+            json, logger, authorTitles, preferredVersions, { authorNames.canonical(it) }, baseTextCorrections,
+        )
         val schemaLookup = bookPayloadReader.buildSchemaLookup(schemaDir)
 
         // Resolve images for merged and per-version text before inlining them.
@@ -126,6 +129,9 @@ class SefariaDirectImporter(
         val scan = scanSefariaBooks(bookPayloadReader, mergedFiles, schemaDir, schemaLookup, blacklists)
         val blacklistResult = scan.blacklistResult
         logger.i { "Discovered ${scan.books.size} importable Sefaria books" }
+        baseTextCorrections.unusedBookTitles().takeIf { it.isNotEmpty() }?.let { unused ->
+            logger.w { "$BASE_TEXT_CORRECTIONS_RESOURCE: no schema for $unused" }
+        }
         if (blacklistResult.skippedTotal > 0) {
             logger.i {
                 "Skipped ${blacklistResult.skippedTotal} books by blacklist " +

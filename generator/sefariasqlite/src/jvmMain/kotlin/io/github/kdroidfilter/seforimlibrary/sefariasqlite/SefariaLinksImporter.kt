@@ -1118,7 +1118,7 @@ internal class SefariaLinksImporter(
     /**
      * A Bavli commentary linked from another Bavli tractate is a cross-reference, rather than a
      * commentator on that tractate (Otzaria/otzaria#6577). Require a dependant link from a declared base:
-     * some Sefaria base metadata is wrong (e.g. Maharsha on Keritot declares Chullin).
+     * some Sefaria base metadata is wrong, and only reviewed cases are in base_text_corrections.tsv.
      *
      * Keep own bases, grand-bases, density-selected bases and explicit provenance. Do not extend this
      * to Tanakh/Halakha: a missing declared base, overlapping target lines or fewer links does not

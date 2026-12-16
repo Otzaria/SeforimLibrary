@@ -40,6 +40,8 @@ internal class SefariaBookPayloadReader(
     // ForDB/sefaria_author_changes.csv, applied to the author line in the body
     // so it reads exactly as the `author` table does. Identity by default.
     private val canonicalAuthorName: (String) -> String = { it },
+    // Reviewed fixes to `base_text_titles`; empty, so each schema is read as Sefaria ships it.
+    private val baseTextCorrections: SefariaBaseTextCorrections = SefariaBaseTextCorrections.Empty,
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -323,7 +325,12 @@ internal class SefariaBookPayloadReader(
             listOf(he) + authorTitles.allNameForms(slug)
         } + authors).distinct()
 
-        val sameTractateHeTitle = sameTractateHeTitle(schemaJson, schemaObj, schemaDir, schemaLookup)
+        val declaredBaseTextTitles = baseTextCorrections.apply(
+            englishTitle,
+            schemaJson["base_text_titles"]?.jsonArray ?: schemaObj["base_text_titles"]?.jsonArray,
+            logger,
+        )
+        val sameTractateHeTitle = sameTractateHeTitle(declaredBaseTextTitles, schemaDir, schemaLookup)
         // merged.json "versions" is a list of [title, url] pairs. A single
         // entry means the merged text IS that version verbatim — the
         // precondition for exact charLevelData offsets.
@@ -343,8 +350,6 @@ internal class SefariaBookPayloadReader(
         val altStructures = SefariaAltNodeNameFixes.apply(englishTitle, parseAltStructures(schemaJson), logger)
         val rawDependence = extractRawDependence(schemaJson, schemaObj)
         val dependence = rawDependence?.let(::mapDependence)
-        val declaredBaseTextTitles = schemaJson["base_text_titles"]?.jsonArray
-            ?: schemaObj["base_text_titles"]?.jsonArray
         val declaredBaseTextTitleKeys = extractBaseTextTitleKeys(declaredBaseTextTitles)
         // When Sefaria didn't ship `base_text_titles` (≈ 74 books, e.g.
         // Nachalat Avot on Avot, Bartenura on Torah, Ralbag on Torah),
@@ -563,13 +568,11 @@ internal class SefariaBookPayloadReader(
 
     /** The Hebrew title of the single Bavli tractate this book comments on, or null. */
     private fun sameTractateHeTitle(
-        schemaJson: JsonObject,
-        schemaObj: JsonObject,
+        declaredBaseTextTitles: JsonArray?,
         schemaDir: Path,
         schemaLookup: Map<String, Path>,
     ): String? {
-        val base = (schemaJson["base_text_titles"] ?: schemaObj["base_text_titles"]) as? JsonArray ?: return null
-        val baseTitle = when (val el = base.singleOrNull()) {
+        val baseTitle = when (val el = declaredBaseTextTitles?.singleOrNull()) {
             is JsonPrimitive -> el.contentOrNull
             is JsonObject -> el["en"]?.stringOrNull()
             else -> null
