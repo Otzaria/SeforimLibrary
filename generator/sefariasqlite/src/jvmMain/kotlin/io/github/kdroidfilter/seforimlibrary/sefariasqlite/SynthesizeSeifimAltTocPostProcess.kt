@@ -54,7 +54,8 @@ import kotlin.system.exitProcess
  * (structure_id, ancestor_path) with the path built from per-parent ordinals.
  *
  * Runs AFTER all book- and link-writing stages (Sefaria links carry the
- * COMMENTARY rows this reads).
+ * COMMENTARY rows this reads). Then [narrowDeclaredBasesToSeif] keeps the
+ * declared-base provenance only on the link of each ס"ק's se'if.
  *
  * Usage:
  *   ./gradlew :sefariasqlite:synthesizeSeifimAltToc -PseforimDb=/path/to/seforim.db
@@ -85,6 +86,11 @@ fun main(args: Array<String>) {
             logger.i { "Candidates with derivable seif markers: ${snapshots.size}" }
             val result = synthesizeSeifimAltTocs(conn, snapshots, stableIds)
             logger.i { "Seifim alt-TOC done: structures=${result.structures} leaves=${result.leaves}" }
+            val narrowed = narrowDeclaredBasesToSeif(conn)
+            logger.i {
+                "Declared bases narrowed to the se'if: ambiguous lines=${narrowed.ambiguousLines} " +
+                    "resolved=${narrowed.resolvedLines} links set to 0=${narrowed.demotedLinks}"
+            }
         }
         // This stage mutates the ATTACHed build state in place, so no snapshotTo
         // verifies it. Meta is left to the stage that wrote it; counters are ours.
@@ -331,7 +337,7 @@ internal fun computeSeifMarkers(
 
 // A printed section heading takes precedence over an inline anchor when the
 // two might disagree. A suffix or incidental cross-reference does not veto it.
-private val EXPLICIT_SEIF_OPENING = Regex("""^\s*(?:<[^>]*>\s*)*\(?\s*(?:<[^>]*>\s*)*סעיף(?:\s|&nbsp;)""")
+internal val EXPLICIT_SEIF_OPENING = Regex("""^\s*(?:<[^>]*>\s*)*\(?\s*(?:<[^>]*>\s*)*סעיף(?:\s|&nbsp;)""")
 
 private fun findInlineSeif(
     candidates: List<SeifLinkRow>,
