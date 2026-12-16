@@ -7,6 +7,7 @@ import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaJsonInventory
 import io.github.kdroidfilter.seforimlibrary.common.changes.SefariaSourceHashComputer
 import io.github.kdroidfilter.seforimlibrary.common.changes.TouchedBookDetector
 import io.github.kdroidfilter.seforimlibrary.common.changes.previousOtzariaImportKeys
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
@@ -424,13 +425,15 @@ class SefariaDirectImporter(
                     content, payload.enTitle, payload.sourceVersionTitle, refEntry?.ref,
                     payload.cleanShiftByLineIndex[idx], payload.generatedInsertionByLineIndex[idx],
                 )
-                if (corrected !== content) {
+                // Editorial "<…>" is stored as text; the precomputed charCount already counts it.
+                val visible = encodeBareAngleBrackets(corrected)
+                if (visible !== content) {
                     anchorCleanShifts = anchorCleanShifts + (
                         idx to cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[idx] ?: 0))
                     )
                 }
-                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(corrected) else corrected
-                if (storedContent !== corrected) boldedLineIndexes.set(idx)
+                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
+                if (storedContent !== visible) boldedLineIndexes.set(idx)
                 lineBatch += Line(
                     id = lineId,
                     bookId = bookId,

@@ -2,6 +2,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
 import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.core.models.BookVersion
 import io.github.kdroidfilter.seforimlibrary.core.models.VersionLine
@@ -238,7 +239,9 @@ internal class SefariaVersionsImporter(
                 rows += VersionLine(
                     versionId = versionId,
                     lineId = lineId,
-                    content = if (input.boldDashDibburim) SefariaTalmudDibburBold.bold(content) else content,
+                    content = encodeBareAngleBrackets(content).let {
+                        if (input.boldDashDibburim) SefariaTalmudDibburBold.bold(it) else it
+                    },
                     charCount = countVisibleChars(content),
                 )
             }

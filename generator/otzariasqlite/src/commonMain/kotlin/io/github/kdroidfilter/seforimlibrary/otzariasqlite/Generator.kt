@@ -8,6 +8,7 @@ import io.github.kdroidfilter.seforimlibrary.common.changes.OtzariaSourceHashCom
 import io.github.kdroidfilter.seforimlibrary.common.changes.TouchedBookDetector
 import io.github.kdroidfilter.seforimlibrary.common.changes.previousOtzariaImportKeys
 import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.CategoryLabels
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
@@ -1612,6 +1613,8 @@ class DatabaseGenerator(
             // Merged footnotes on a heading line must not leak into the TOC text
             val plainText = if (level > 0) cleanHtml(HearotCompanionMerge.stripFootnotes(line)) else ""
             val lineCharCount = countVisibleChars(line)
+            // Editorial "<…>" is stored as text; the line's ID still hashes the source line.
+            val storedLine = encodeBareAngleBrackets(line)
 
             if (level > 0) {
                 // A shallower heading closes every deeper one, or a level skip (h2 → h4) adopts a stale parent.
@@ -1652,7 +1655,7 @@ class DatabaseGenerator(
                         id = currentLineId,
                         bookId = bookId,
                         lineIndex = lineIndex,
-                        content = line,
+                        content = storedLine,
                         charCount = lineCharCount,
                     )
                 )
@@ -1670,7 +1673,7 @@ class DatabaseGenerator(
                         id = currentLineId,
                         bookId = bookId,
                         lineIndex = lineIndex,
-                        content = line,
+                        content = storedLine,
                         heRef = buildOtzariaRef(bookTitle, lineIndex),
                         charCount = lineCharCount,
                     )
