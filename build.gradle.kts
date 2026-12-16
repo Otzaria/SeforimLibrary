@@ -54,6 +54,7 @@ tasks.register("generateSeforimDb") {
     dependsOn(":sefariasqlite:seedGenerations")
     dependsOn(":sefariasqlite:seedAllMetadata")
     dependsOn(":sefariasqlite:seedBookNotices")
+    dependsOn(":sefariasqlite:seedCollectiveTitles")
     dependsOn(":generator-common:buildDibburAnchors")
     dependsOn(":generator-common:buildCommentarySideAnchors")
     dependsOn(":generator-common:buildLineNoteIndex")
@@ -85,6 +86,7 @@ val lineContentWriters = listOf(
     ":sefariasqlite:seedGenerations",
     ":sefariasqlite:seedAllMetadata",
     ":sefariasqlite:seedBookNotices",
+    ":sefariasqlite:seedCollectiveTitles",
     ":generator-common:buildDibburAnchors",
     ":generator-common:buildCommentarySideAnchors",
     ":generator-common:buildLineNoteIndex",
@@ -180,6 +182,7 @@ project(":generator-common").tasks.matching { it.name == "buildDibburAnchors" }.
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
 }
 
 // Commentary-side anchors read the base-side anchors and the full line text, so they follow
@@ -193,6 +196,7 @@ project(":generator-common").tasks.matching { it.name == "buildCommentarySideAnc
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
 }
 
 // line_note moves footnote bodies out of line text (link_anchor keeps counting them),
@@ -207,6 +211,7 @@ project(":generator-common").tasks.matching { it.name == "buildLineNoteIndex" }.
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
 }
 
 // line_ref is derived from line.heRef + book.title, so it must be rebuilt
@@ -219,6 +224,7 @@ project(":generator-common").tasks.matching { it.name == "buildLineRefIndex" }.c
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
     mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
@@ -238,6 +244,7 @@ project(":generator-common").tasks.matching { it.name == "buildLineDhIndex" }.co
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":generator-common:buildLineRefIndex")
 }
 
@@ -253,6 +260,7 @@ project(":sefariasqlite").tasks.matching { it.name == "buildLineDivineNameIndex"
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
     mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
@@ -308,6 +316,16 @@ project(":sefariasqlite").tasks.matching { it.name == "seedBookNotices" }.config
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
 }
+// seedCollectiveTitles matches final book titles and fills only NULL values; ordered after
+// the other seeders only so post-process seeders write to seforim.db sequentially.
+project(":sefariasqlite").tasks.matching { it.name == "seedCollectiveTitles" }.configureEach {
+    mustRunAfter(":otzariasqlite:appendOtzaria")
+    mustRunAfter(":otzariasqlite:generateHavroutaLinks")
+    mustRunAfter(":sefariasqlite:renameCategories")
+    mustRunAfter(":sefariasqlite:seedGenerations")
+    mustRunAfter(":sefariasqlite:seedAllMetadata")
+    mustRunAfter(":sefariasqlite:seedBookNotices")
+}
 // synthesizeSeifimAltToc reads COMMENTARY links and the final main TOC, so it
 // runs after every book- and link-writing stage. Ordered after the other
 // post-process seeders so they write to seforim.db sequentially.
@@ -319,6 +337,7 @@ project(":sefariasqlite").tasks.matching { it.name == "synthesizeSeifimAltToc" }
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
 }
 // synthesizeSimanNamesAltToc reads the Sefaria Topic structures and COMMENTARY
 // links; ordered after synthesizeSeifimAltToc only so the two write sequentially.
@@ -330,6 +349,7 @@ project(":sefariasqlite").tasks.matching { it.name == "synthesizeSimanNamesAltTo
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
 }
 // inheritChaptersAltToc skips any book that already has an alt structure, so
@@ -342,6 +362,7 @@ project(":sefariasqlite").tasks.matching { it.name == "inheritChaptersAltToc" }.
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
     mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
 }
@@ -355,6 +376,7 @@ project(":sefariasqlite").tasks.matching { it.name == "buildInlineMarkerAltToc" 
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
     mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
@@ -384,6 +406,7 @@ project(":catalog").tasks.matching { it.name == "buildCatalog" }.configureEach {
     mustRunAfter(":sefariasqlite:seedGenerations")
     mustRunAfter(":sefariasqlite:seedAllMetadata")
     mustRunAfter(":sefariasqlite:seedBookNotices")
+    mustRunAfter(":sefariasqlite:seedCollectiveTitles")
     mustRunAfter(":sefariasqlite:synthesizeSeifimAltToc")
     mustRunAfter(":sefariasqlite:synthesizeSimanNamesAltToc")
     mustRunAfter(":sefariasqlite:inheritChaptersAltToc")
