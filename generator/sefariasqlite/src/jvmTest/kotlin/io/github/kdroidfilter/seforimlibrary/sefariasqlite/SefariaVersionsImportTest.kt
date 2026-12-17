@@ -444,8 +444,7 @@ class SefariaVersionsImportTest {
 
     /**
      * Beit Yosef's Vilna edition carries the same stray '%' as the merged text (Otzaria/otzaria#6805).
-     * The edition line must lose it too and stay identical to the base line, or splitLineContent
-     * keeps a full copy of the old text with the '%' in version_line.
+     * The edition line must lose it too, so version_line exposes the same clean text as the base.
      */
     @Test
     fun beitYosefEditionDropsTheStrayPercentLikeTheBase() = runBlocking {
