@@ -78,7 +78,7 @@ internal fun stampSchemaVersion(conn: Connection, dbVersion: Int, dbSchemaVersio
         val hasEditionTables = conn.createStatement().use { st ->
             st.executeQuery(
                 "SELECT 1 FROM sqlite_master WHERE type='table' " +
-                    "AND name IN ('fixed_page_edition','fixed_page_dependency','fixed_page_page') LIMIT 1",
+                    "AND name IN ('fixed_page_edition','fixed_page_dependency','fixed_page_source_book','fixed_page_page') LIMIT 1",
             ).use { it.next() }
         }
         require(!hasEditionTables) { "Cannot stamp a database containing fixed-page tables as schema $dbSchemaVersion" }

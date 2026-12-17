@@ -73,7 +73,7 @@ class SchemaEightPatchTest {
                 st.execute("UPDATE fixed_page_page SET payload=X'28B52FFD00FF1F02',payloadSha256='replacement-hash' WHERE page='א'")
                 st.execute("UPDATE fixed_page_edition SET formatVersion=2 WHERE id='rambam'")
                 st.execute("UPDATE fixed_page_page SET ordinal=1 WHERE page='א'")
-                st.execute("INSERT INTO fixed_page_page VALUES ('rambam','תשובה','מבוא',0,'introduction','intro-hash','[]')")
+                st.execute("INSERT INTO fixed_page_page VALUES ('rambam','תשובה','מבוא',0,'[]','intro-hash','introduction')")
                 st.execute("UPDATE fixed_page_edition SET inputHash='new-input',builtInputHash=NULL")
                 st.execute("UPDATE schema_meta SET value='9' WHERE key='db_version'")
                 // leadsShelf flips both ways: book 10 1 -> 0, book 3 0 -> 1.

@@ -277,6 +277,10 @@
       "contentHash",
       "editionId"
     ],
+    "fixed_page_source_book": [
+      "bookId",
+      "editionId"
+    ],
     "fixed_page_page": [
       "coverageJson",
       "editionId",

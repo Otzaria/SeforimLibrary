@@ -49,6 +49,7 @@
     "line_note_divine_name",
     "fixed_page_edition",
     "fixed_page_dependency",
+    "fixed_page_source_book",
     "fixed_page_page",
     "schema_meta"
   ],
@@ -218,6 +219,10 @@
       "editionId",
       "bookId"
     ],
+    "fixed_page_source_book": [
+      "editionId",
+      "bookId"
+    ],
     "fixed_page_page": [
       "editionId",
       "volume",
@@ -263,16 +268,21 @@
     "INSERT INTO line_note_divine_name VALUES (2,0,0,529),(1,1,6,677),(1,0,3,439),(2,0,10,579)",
     "CREATE TABLE IF NOT EXISTS fixed_page_edition (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, formatVersion INTEGER NOT NULL CHECK(formatVersion IN (1,2)), recipeJson TEXT NOT NULL, inputHash TEXT NOT NULL, builtInputHash TEXT)",
     "CREATE TABLE IF NOT EXISTS fixed_page_dependency (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, bookId INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE, contentHash TEXT NOT NULL, PRIMARY KEY(editionId,bookId))",
-    "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), payload BLOB NOT NULL, payloadSha256 TEXT NOT NULL, coverageJson TEXT NOT NULL, PRIMARY KEY(editionId,volume,page))",
+    "CREATE TABLE IF NOT EXISTS fixed_page_source_book (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, bookId INTEGER NOT NULL REFERENCES book(id) ON DELETE CASCADE, PRIMARY KEY(editionId,bookId)) WITHOUT ROWID",
+    "CREATE TABLE IF NOT EXISTS fixed_page_page (editionId TEXT NOT NULL REFERENCES fixed_page_edition(id) ON DELETE CASCADE, volume TEXT NOT NULL, page TEXT NOT NULL, ordinal INTEGER NOT NULL CHECK(ordinal>=0), coverageJson TEXT NOT NULL, payloadSha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(editionId,volume,page))",
+    "CREATE TABLE IF NOT EXISTS fixed_page_font (editionId TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL CHECK(length(sha256)=64), boldName TEXT CHECK(boldName IS NULL OR boldName<>name), PRIMARY KEY(editionId,name))",
+    "CREATE TABLE IF NOT EXISTS fixed_page_font_data (sha256 TEXT NOT NULL PRIMARY KEY CHECK(length(sha256)=64), data BLOB NOT NULL)",
     "INSERT INTO fixed_page_edition VALUES ('rambam','רמב״ם',1,'{\"books\":[10]}','input-a','input-a')",
     "INSERT INTO fixed_page_dependency VALUES ('rambam',10,'1234')",
-    "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','א',0,'payload-a','hash-a','[]')",
-    "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','ב',1,'payload-b','hash-b','[]')",
+    "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','א',0,'[]','hash-a','payload-a')",
+    "INSERT INTO fixed_page_page VALUES ('rambam','תשובה','ב',1,'[]','hash-b','payload-b')",
     "INSERT INTO fixed_page_edition VALUES ('bavli','בבלי',2,'{\"books\":[3]}','input-b','input-b')",
     "INSERT INTO fixed_page_dependency VALUES ('bavli',3,'5678')",
-    "INSERT INTO fixed_page_page VALUES ('bavli','ברכות','ב.',0,X'28B52FFD00FF1F02','hash-c','[{\"bookId\":3,\"title\":\"שמות\",\"firstLine\":0,\"lastLine\":0,\"contentSha256\":\"sha-c\"}]')"
+    "INSERT INTO fixed_page_source_book VALUES ('rambam',10),('bavli',7),('bavli',3)",
+    "INSERT INTO fixed_page_page VALUES ('bavli','ברכות','ב.',0,'[{\"bookId\":3,\"title\":\"שמות\",\"firstLine\":0,\"lastLine\":0,\"contentSha256\":\"sha-c\"}]','hash-c',X'28B52FFD00FF1F02')",
+    "INSERT INTO fixed_page_font_data VALUES ('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',X'00')"
   ],
-  "wholeHash": "58a764fc3583b8b66c2312a5531b9f644938b7744284d5a8be91a30934370a66",
+  "wholeHash": "77b7a5055eae3f0c1f4c6f9b68050a6cfa18b3a24bc6ff299369a2eb507657c4",
   "tableHashes": {
     "source": "feae8f08d36404f2acc5777efbde1f0a91f8296474d3dc30fb7de6652934331f",
     "author": "b91e11e69a8aa4b551cc0aca7484cbae4a270dca18dfa2c8f8ea5ea56c7811ce",
@@ -320,6 +330,7 @@
     "line_note_divine_name": "6e85bbf63c7ad1dbcefdc54ff74edca27957d4310bf65e2f2e486a8effb64507",
     "fixed_page_edition": "93abe7a98a668b25e652123995a9722b7a2c2881dbb304e83dc83a6bf704c32b",
     "fixed_page_dependency": "7401dd0d8d3a49d9d3fb4647c9bfe0ade03d35b0f72213e7ae5768ec54674386",
+    "fixed_page_source_book": "a136eec8f58047a34ced06b4d12a36f44ffb5bd50ac1c4333dd45ec5c515bea1",
     "fixed_page_page": "21f5108ef53adf9469c8799cfcb980a944accd84f9e39b18b46724d9cbaa2415",
     "schema_meta": "be56aa249a4c2f6f047148255a7b3d6051846e1117d188f7a5fda4f201a6fb6a"
   }

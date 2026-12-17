@@ -130,6 +130,48 @@ class FormatTwoTest(unittest.TestCase):
         return zstandard.ZstdDecompressor(dict_data=zstandard.ZstdCompressionDict(data)).decompress(frame)
 
     # ── storage ───────────────────────────────────────────────────────────────
+    def test_coverage_and_its_hash_precede_the_payload_blob(self):
+        self.artifact()
+        self.sync()
+        columns = [row[1] for row in self.db.execute("PRAGMA table_info(fixed_page_page)")]
+        self.assertEqual(columns, ["editionId", "volume", "page", "ordinal", "coverageJson", "payloadSha256", "payload"])
+
+    def test_source_books_list_the_books_the_pages_cover(self):
+        self.artifact()
+        self.sync()
+        self.assertEqual(self.db.execute("SELECT editionId,bookId FROM fixed_page_source_book ORDER BY bookId").fetchall(),
+                         [(self.spec["id"], 101), (self.spec["id"], 102)])
+        # A new artifact whose pages no longer cover a book drops that row; the edition's dependency stays.
+        record = self.record()
+        record["payload"]["els"].pop()
+        record["coverage"].pop()
+        self.artifact([record])
+        self.sync()
+        self.assertEqual(self.db.execute("SELECT bookId FROM fixed_page_source_book").fetchall(), [(101,)])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_dependency").fetchone(), (2,))
+        self.registry = {"editions": []}
+        self.sync()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_source_book").fetchone(), (0,))
+
+    def test_kept_pages_of_an_older_database_get_their_source_books(self):
+        self.artifact()
+        self.sync()
+        self.db.execute("DELETE FROM fixed_page_source_book")
+        self.db.commit()
+        self.assertFalse(self.sync()[0]["needsBuild"])
+        self.assertEqual(self.db.execute("SELECT bookId FROM fixed_page_source_book ORDER BY bookId").fetchall(),
+                         [(101,), (102,)])
+
+    def test_mikraot_gedolot_markers_are_part_of_the_format(self):
+        record = self.record()
+        record["payload"]["els"][0]["c"].append("short-translation")
+        record["payload"]["els"][1]["runs"][2][1] = ["cap", "chapter", "b"]
+        record["payload"]["els"][1]["runs"].append([" (א)", ["small", "commentary-verse"], None])
+        self.verify(record)
+        record["payload"]["els"][1]["runs"][3][1] = ["verse"]
+        with self.assertRaisesRegex(ValueError, "unknown run flag 'verse'"):
+            self.verify(record)
+
     def test_page_is_one_dictionary_frame_of_the_canonical_payload(self):
         artifact = self.artifact()
         self.assertFalse(self.sync()[0]["needsBuild"])
