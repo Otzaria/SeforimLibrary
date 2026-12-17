@@ -1314,7 +1314,7 @@ internal class SefariaBookPayloadReader(
         val selfLabeledBook = hasSelfLabeledSegments(bookEnTitle) || baseLetters != null
         val isReferenceable = referenceableSections.getOrNull(sectionNames.size - depth) ?: true
         val numbered = depth == 1 && isReferenceable && prefixesLeaf &&
-            (nonEmptyCount > 1 || lettersLoneLeaf) && !selfLabeledBook
+            (nonEmptyCount > 1 || lettersLoneLeaf) && !selfLabeledBook && !hasUnletteredParagraphs(bookEnTitle)
         val isNumberedParagraph = depth == 1 && hasNumberedParagraphs(bookEnTitle)
 
         // Items that drop the generated prefix because they already carry their own
