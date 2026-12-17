@@ -442,6 +442,107 @@ class SefariaVersionsImportTest {
         assertTrue(error.message!!.contains("Other 1900"), "error should name the dropped edition")
     }
 
+    /**
+     * Beit Yosef's Vilna edition carries the same stray '%' as the merged text (Otzaria/otzaria#6805).
+     * The edition line must lose it too, so version_line exposes the same clean text as the base.
+     */
+    @Test
+    fun beitYosefEditionDropsTheStrayPercentLikeTheBase() = runBlocking {
+        val tempDir = Files.createTempDirectory("seforim-versions-percent")
+        val jsonDir = Files.createDirectories(tempDir.resolve("json"))
+        val schemaDir = Files.createDirectories(tempDir.resolve("schemas"))
+        val bookDir = Files.createDirectories(jsonDir.resolve("Beit Yosef"))
+        Files.writeString(
+            schemaDir.resolve("Beit_Yosef.json"),
+            """
+            |{
+            |  "schema": {
+            |    "title": "Beit Yosef",
+            |    "heTitle": "בית יוסף",
+            |    "sectionNames": ["Paragraph"],
+            |    "heSectionNames": ["פסקה"],
+            |    "addressTypes": ["Integer"],
+            |    "depth": 1
+            |  },
+            |  "heCategories": ["הלכה"]
+            |}
+            """.trimMargin()
+        )
+        val segments = """["כתובים בהגהות מרדכי: [%א] כתב הריב\"ש", "וזה נראה לי (%טו ). ולענין"]"""
+        Files.writeString(
+            bookDir.resolve("merged.json"),
+            """
+            |{
+            |  "title": "Beit Yosef",
+            |  "heTitle": "בית יוסף",
+            |  "language": "he",
+            |  "text": $segments,
+            |  "versions": [["Tur Choshen Mishpat: Vilna, 1923", null]]
+            |}
+            """.trimMargin()
+        )
+        Files.writeString(
+            bookDir.resolve("Tur Choshen Mishpat Vilna, 1923.json"),
+            """
+            |{
+            |  "title": "Beit Yosef",
+            |  "heTitle": "בית יוסף",
+            |  "language": "he",
+            |  "actualLanguage": "he",
+            |  "versionTitle": "Tur Choshen Mishpat: Vilna, 1923",
+            |  "text": $segments
+            |}
+            """.trimMargin()
+        )
+
+        val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
+        val logger = Logger.withTag("SefariaVersionsImportTest")
+        val reader = SefariaBookPayloadReader(json, logger)
+        val payload = reader.readBooksInParallel(jsonDir, schemaDir, reader.buildSchemaLookup(schemaDir)).single()
+        val textLines = payload.lines.filter { "כתב" in it || "ולענין" in it }
+        assertEquals(2, textLines.size, "both segments are text lines: ${payload.lines}")
+        textLines.forEach { assertFalse('%' in it, "base line keeps a stray '%': $it") }
+
+        val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
+        SeforimDb.Schema.create(driver)
+        val repo = SeforimRepository(":memory:", driver)
+        val sourceId = repo.insertSource("Sefaria-Test")
+        val catId = repo.insertCategory(Category(0, null, "הלכה", level = 0, order = 1))
+        val bookPath = buildBookPath(payload.categoriesHe, payload.heTitle)
+        repo.insertBook(
+            Book(
+                id = 1L, categoryId = catId, sourceId = sourceId,
+                title = payload.heTitle, heRef = payload.heTitle,
+                authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(),
+                heShortDesc = null, notesContent = null, order = 1f,
+                topics = emptyList(), isBaseBook = false, totalLines = payload.lines.size,
+                hasAltStructures = false, hasTeamim = false, hasNekudot = false,
+            )
+        )
+        val lineKeyToId = mutableMapOf<Pair<String, Int>, Long>()
+        repo.insertLinesBatch(
+            payload.lines.mapIndexed { idx, content ->
+                val lineId = 100L + idx
+                lineKeyToId[bookPath to idx] = lineId
+                Line(id = lineId, bookId = 1L, lineIndex = idx, content = content, heRef = null)
+            }
+        )
+        SefariaVersionsImporter(repo, InMemoryIdAllocator.load(path = null), json, reader, logger)
+            .import(listOf(SefariaVersionsImporter.BookInput(payload, bookId = 1L, bookPath = bookPath)), lineKeyToId)
+
+        val edition = mutableListOf<Pair<Long, String>>()
+        driver.getConnection().createStatement().use { st ->
+            st.executeQuery("SELECT lineId, content FROM version_line ORDER BY lineId").use { rs ->
+                while (rs.next()) edition += rs.getLong(1) to rs.getString(2)
+            }
+        }
+        repo.close()
+        assertEquals(2, edition.size, "edition rows: $edition")
+        edition.forEach { (lineId, content) ->
+            assertEquals(payload.lines[(lineId - 100L).toInt()], content, "edition line $lineId differs from the base")
+        }
+    }
+
     /** Same fixture both ways: merged=2 segments, declared version=1, other edition=2. */
     private suspend fun importRefGapFixture(
         preferredVersions: SefariaPreferredVersions,
