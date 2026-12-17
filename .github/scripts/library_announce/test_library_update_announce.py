@@ -93,7 +93,8 @@ class FixedPageCatalogTest(unittest.TestCase):
         for table in json.loads((ROOT / "fixed-page-schema.json").read_text())["tables"]:
             self.conn.execute(table["ddl"])
         self.conn.execute("ALTER TABLE book ADD COLUMN contentHash INTEGER DEFAULT 123")
-        self.conn.execute("INSERT INTO fixed_page_edition VALUES ('genesis','בראשית — צורת הדף',2,'{\"books\":[1]}','h','h')")
+        self.conn.execute("INSERT INTO fixed_page_edition VALUES ('genesis','בראשית — צורת הדף',2,?, 'h','h')",
+                          (json.dumps({"books": [1], "reviewedArtifact": {"requiredRenderer": "0.2.0"}}),))
         self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('genesis',1,'123')")
         self.conn.execute("INSERT INTO fixed_page_page VALUES ('genesis','א','א',0,?,?,'[]')",
                           (b'page', hashlib.sha256(b'page').hexdigest()))
@@ -123,7 +124,7 @@ class FixedPageCatalogTest(unittest.TestCase):
                 "DELETE FROM fixed_page_font",
                 "UPDATE fixed_page_font SET sha256='" + "a" * 64 + "'",
                 "UPDATE fixed_page_font SET boldName='bold.ttf'",
-                "UPDATE fixed_page_edition SET recipeJson='{\"books\":[1],\"renderer\":\"v2\"}'",
+                "UPDATE fixed_page_edition SET recipeJson=json_set(recipeJson,'$.renderer','v2')",
                 "UPDATE fixed_page_edition SET title='שם חדש'",
                 "UPDATE fixed_page_edition SET formatVersion=1"):
             with self.subTest(statement=statement):
@@ -141,6 +142,8 @@ class FixedPageCatalogTest(unittest.TestCase):
         for statement in ("UPDATE fixed_page_edition SET inputHash='stale'",
                           "UPDATE fixed_page_edition SET builtInputHash=NULL",
                           "DELETE FROM fixed_page_page",
+                          "UPDATE fixed_page_edition SET recipeJson=json_remove(recipeJson,'$.reviewedArtifact.requiredRenderer')",
+                          "UPDATE fixed_page_edition SET recipeJson=json_set(recipeJson,'$.reviewedArtifact.requiredRenderer','invalid')",
                           "UPDATE book SET contentHash=456",
                           "UPDATE book SET contentHash=0",
                           "DELETE FROM fixed_page_dependency",
@@ -157,7 +160,9 @@ class FixedPageCatalogTest(unittest.TestCase):
 
     def test_recipe_serialization_and_rebuild_with_identical_pages_do_not_announce(self):
         before = lua.build_catalog(self.path)
-        self.conn.execute("UPDATE fixed_page_edition SET recipeJson=' { \"books\" : [1] } ',inputHash='new',builtInputHash='new'")
+        recipe = json.loads(self.conn.execute("SELECT recipeJson FROM fixed_page_edition").fetchone()[0])
+        self.conn.execute("UPDATE fixed_page_edition SET recipeJson=?,inputHash='new',builtInputHash='new'",
+                          (json.dumps(recipe, indent=2),))
         self.conn.commit()
         self.assertEqual(before, lua.build_catalog(self.path))
 
@@ -173,7 +178,8 @@ class FixedPageCatalogTest(unittest.TestCase):
     def test_shared_font_bytes_do_not_change_an_existing_edition(self):
         before = lua.build_catalog(self.path)
         self.conn.execute("INSERT INTO fixed_page_edition VALUES"
-                          " ('exodus','שמות — צורת הדף',2,'{\"books\":[1]}','h','h')")
+                          " ('exodus','שמות — צורת הדף',2,?,'h','h')",
+                          (json.dumps({"books": [1], "reviewedArtifact": {"requiredRenderer": "0.2.0"}}),))
         self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('exodus',1,'123')")
         self.conn.execute("INSERT INTO fixed_page_page"
                           " SELECT 'exodus',volume,page,ordinal,payload,payloadSha256,coverageJson"

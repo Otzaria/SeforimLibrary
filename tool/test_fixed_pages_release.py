@@ -244,8 +244,10 @@ class FixedPageReleaseGateTest(ReleaseCheckout, unittest.TestCase):
             for table in json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"))["tables"]:
                 db.execute(table["ddl"])
             if ready:
-                db.execute("""INSERT INTO fixed_page_edition VALUES('edition','t',1,'{"books":[102]}','h','h')""")
+                db.execute("""INSERT INTO fixed_page_edition VALUES('edition','t',1,
+                    '{"books":[102],"reviewedArtifact":{"requiredRenderer":"0.2.0"}}','h','h')""")
                 db.execute("INSERT INTO fixed_page_dependency VALUES('edition',102,'5')")
+                db.execute("INSERT INTO fixed_page_page VALUES('edition','volume','1',0,'{}','hash','[]')")
         (self.fixtures / "assets" / tag).mkdir(parents=True)
         archive = self.fixtures / "assets" / tag / "seforim-schema8.db.zst"
         subprocess.run(["zstd", "-q", str(database), "-o", str(archive)], check=True)

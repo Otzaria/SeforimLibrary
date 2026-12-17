@@ -18,6 +18,7 @@ import sys
 # that knows fixed-page formats 1 and 2; a format 1 reader hides format 2 editions.
 READY_EDITION = """
   e.formatVersion IN (1,2) AND e.builtInputHash=e.inputHash
+  AND EXISTS(SELECT 1 FROM fixed_page_page p WHERE p.editionId=e.id)
   AND EXISTS(SELECT 1 FROM fixed_page_dependency d WHERE d.editionId=e.id)
   AND (SELECT COUNT(*) FROM fixed_page_dependency d WHERE d.editionId=e.id)
     = json_array_length(e.recipeJson,'$.books')
@@ -43,7 +44,7 @@ def ready_editions(path):
 
 
 def ready_requirements(path):
-    """{edition ID: requiredRenderer or None} for the editions the reader would show."""
+    """{edition ID: valid requiredRenderer} for editions a compatible reader can show."""
     if not Path(path).is_file():
         raise GateError(f"database {path} does not exist")
     try:
@@ -57,7 +58,9 @@ def ready_requirements(path):
             return {}
         if present != set(TABLES):
             raise GateError(f"{path} has fixed-page editions without {sorted(set(TABLES) - present)}")
-        return dict(db.execute(f"SELECT e.id,{REQUIRED_RENDERER} FROM fixed_page_edition e WHERE {READY_EDITION}"))
+        return {edition: renderer for edition, renderer in db.execute(
+            f"SELECT e.id,{REQUIRED_RENDERER} FROM fixed_page_edition e WHERE {READY_EDITION}")
+            if version(renderer) is not None}
     except sqlite3.Error as error:
         raise GateError(f"cannot read fixed-page editions from {path}: {error}") from error
     finally:
@@ -79,12 +82,12 @@ def version(value):
 
 
 def renderer_raised(by_database, current):
-    """Editions still ready whose requirement rose (or became unreadable) since a previous release."""
+    """Editions still ready whose valid renderer requirement rose since a previous release."""
     raised = []
     for path, editions in by_database.items():
         for edition_id in sorted(editions.keys() & current.keys()):
             before, now = editions[edition_id], current[edition_id]
-            if version(before) is not None and (version(now) is None or version(now) > version(before)):
+            if version(now) > version(before):
                 raised.append({"editionId": edition_id, "previous": before, "current": now, "database": path})
     return raised
 
@@ -131,9 +134,7 @@ def main(argv=None):
     for edition in result["allowed"]:
         print(f"::warning::fixed-page edition {edition} is no longer ready (allowed by --allow-regression)")
     for raised in result["rendererRaised"]:
-        now = (f"needs renderer {raised['current']}" if version(raised["current"])
-               else f"has no valid requiredRenderer ({raised['current']!r})")
-        print(f"::warning::fixed-page edition {raised['editionId']} now {now} "
+        print(f"::warning::fixed-page edition {raised['editionId']} now needs renderer {raised['current']} "
               f"(was {raised['previous']} in {raised['database']}); older clients will hide it")
     for edition in result["unusedAllowances"]:
         print(f"::notice::--allow-regression names {edition}, which did not regress")

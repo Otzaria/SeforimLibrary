@@ -108,6 +108,16 @@ class FixedPageGateTest(unittest.TestCase):
         self.assertEqual(self.run_gate()[0], 1)
         self.assertEqual(self.run_gate("--allow-regression", "two")[0], 0)
 
+    def test_an_edition_without_pages_is_not_available(self):
+        self.execute(self.current, "DELETE FROM fixed_page_page WHERE editionId='one'")
+        self.assertEqual(gate.ready_editions(self.current), {"two"})
+        self.assertEqual(self.run_gate()[0], 1)
+        self.assertEqual(self.run_gate("--allow-regression", "one")[0], 0)
+        # An edition that was already empty did not serve pages in that release.
+        self.execute(self.previous, "DELETE FROM fixed_page_page WHERE editionId='one'")
+        self.assertEqual(gate.ready_editions(self.previous), {"two"})
+        self.assertEqual(self.run_gate()[0], 0)
+
     def test_new_or_unchanged_editions_never_fail(self):
         shutil.copy(self.previous, self.current)
         self.execute(self.previous, "PRAGMA foreign_keys=ON", "DELETE FROM fixed_page_edition WHERE id='two'")
@@ -154,17 +164,26 @@ class FixedPageGateTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn("needs renderer", output)
 
-    def test_a_requirement_that_becomes_unreadable_warns(self):
-        self.execute(self.current, "UPDATE fixed_page_edition SET recipeJson="
-                                   "json_remove(recipeJson,'$.reviewedArtifact.requiredRenderer') WHERE id='one'")
-        code, output = self.run_gate()
-        self.assertEqual(code, 0)
-        self.assertIn("edition one now has no valid requiredRenderer (None) (was 0.2.0", output)
+    def test_an_unreadable_requirement_is_a_readiness_regression(self):
+        for renderer in (None, "", "0.10", "latest", 10):
+            with self.subTest(renderer=renderer):
+                shutil.copy(self.previous, self.current)
+                if renderer is None:
+                    self.execute(self.current, "UPDATE fixed_page_edition SET recipeJson="
+                                 "json_remove(recipeJson,'$.reviewedArtifact.requiredRenderer') WHERE id='one'")
+                else:
+                    with contextlib.closing(sqlite3.connect(self.current)) as db, db:
+                        db.execute("UPDATE fixed_page_edition SET recipeJson=json_set(recipeJson,"
+                                   "'$.reviewedArtifact.requiredRenderer',?) WHERE id='one'", (renderer,))
+                self.assertEqual(gate.ready_editions(self.current), {"two"})
+                self.assertEqual(self.run_gate()[0], 1)
+                self.assertEqual(self.run_gate("--allow-regression", "one")[0], 0)
 
     def test_a_previous_release_without_requirements_does_not_warn(self):
         self.execute(self.previous, "UPDATE fixed_page_edition SET recipeJson="
                                     "json_remove(recipeJson,'$.reviewedArtifact.requiredRenderer')")
         self.set_required(self.current, "one", "0.9.0")
+        self.assertEqual(gate.ready_editions(self.previous), set())
         self.assertEqual(gate.evaluate([self.previous], self.current, set())["rendererRaised"], [])
 
     def test_previous_release_without_fixed_pages_passes(self):

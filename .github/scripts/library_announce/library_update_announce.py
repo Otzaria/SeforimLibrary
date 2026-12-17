@@ -27,7 +27,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tool"))
-from fixed_page_gate import READY_EDITION
+from fixed_page_gate import READY_EDITION, version as renderer_version
 
 TZ = ZoneInfo("Asia/Jerusalem")
 TAG_RE = re.compile(r"^v([1-9][0-9]*)-[0-9]{14}$")
@@ -158,15 +158,18 @@ def fixed_page_editions(conn):
     editions = []
     for edition_id, title, version, recipe in conn.execute(
             "SELECT e.id,e.title,e.formatVersion,e.recipeJson FROM fixed_page_edition e"
-            f" WHERE {READY_EDITION} AND EXISTS"
-            " (SELECT 1 FROM fixed_page_page WHERE editionId = e.id) ORDER BY e.id"):
+            f" WHERE {READY_EDITION} ORDER BY e.id"):
+        recipe = json.loads(recipe)
+        receipt = recipe.get("reviewedArtifact")
+        if not isinstance(receipt, dict) or renderer_version(receipt.get("requiredRenderer")) is None:
+            continue
         digest = hashlib.sha256()
 
         def update(value):
             digest.update(json.dumps(value, ensure_ascii=False, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8") + b"\n")
 
-        update([title, version, json.loads(recipe)])
+        update([title, version, recipe])
         for row in conn.execute(
                 "SELECT volume,page,ordinal,payloadSha256,coverageJson FROM fixed_page_page"
                 " WHERE editionId=? ORDER BY volume,page", (edition_id,)):
