@@ -4,7 +4,7 @@ import co.touchlab.kermit.Logger
 import org.jsoup.Jsoup
 import java.sql.Connection
 
-private data class HavroutaLine(val id: Long, val index: Int, val skip: Boolean)
+private data class HavroutaLine(val id: Long, val index: Int, val content: String)
 
 /**
  * Extends a Havrouta explanation over the unlinked paragraphs that sit between two paragraphs
@@ -16,8 +16,8 @@ private data class HavroutaLine(val id: Long, val index: Int, val skip: Boolean)
  * a range over the run, as [extendCuratedHavroutaContinuations] does for Bekhorot 52b:5.
  *
  * Left alone: runs at the start or end of a book, runs whose neighbours link to different Talmud
- * lines (the run may open the next passage), runs containing a heading or a Mishnah label (a new
- * Mishnah starts there; the following quote is sometimes anchored to the previous line), and links
+ * lines (the run may open the next passage), runs containing a heading or a Mishnah/Gemara label (a new
+ * section starts there; the following quote is sometimes anchored to the previous line), and links
  * that already carry a range. Runs after the Havrouta links and the curated continuations exist.
  * Requires the working database shape, before splitLineContent.
  */
@@ -48,7 +48,7 @@ private fun extendBook(conn: Connection, bookId: Long): Int {
             buildList {
                 while (rs.next()) {
                     val content = rs.getString(3).orEmpty()
-                    add(HavroutaLine(rs.getLong(1), rs.getInt(2), SANDWICH_HEADING.containsMatchIn(content) || isMishnahLabel(content)))
+                    add(HavroutaLine(rs.getLong(1), rs.getInt(2), content))
                 }
             }
         }
@@ -64,23 +64,39 @@ private fun extendBook(conn: Connection, bookId: Long): Int {
         st.setLong(1, bookId)
         st.executeQuery().use { rs -> while (rs.next()) links.getOrPut(rs.getLong(1)) { mutableListOf() } += rs.getLong(2) to rs.getLong(3) }
     }
-    val covered = conn.prepareStatement(
+    // Preserve mappings to the base books in either direction and of every non-LINKER
+    // type. Footnotes from Havrouta to its Hearot are independent of its Talmud mapping.
+    val mapped = conn.prepareStatement(
         """
-        SELECT c.lineId FROM link_coverage c JOIN line ln ON ln.id = c.lineId
-        JOIN link l ON l.id = c.linkId JOIN connection_type ct ON ct.id = l.connectionTypeId
-        WHERE ln.bookId = ? AND ct.name != 'LINKER'
+        WITH bases AS (
+            SELECT DISTINCT sourceBookId FROM link l
+            JOIN connection_type ct ON ct.id = l.connectionTypeId
+            WHERE l.targetBookId = ? AND ct.name = 'COMMENTARY'
+        ), base_links AS (
+            SELECT l.id, l.targetLineId AS lineId FROM link l
+            JOIN connection_type ct ON ct.id = l.connectionTypeId
+            WHERE l.targetBookId = ? AND l.sourceBookId IN bases AND ct.name != 'LINKER'
+            UNION ALL
+            SELECT l.id, l.sourceLineId AS lineId FROM link l
+            JOIN connection_type ct ON ct.id = l.connectionTypeId
+            WHERE l.sourceBookId = ? AND l.targetBookId IN bases AND ct.name != 'LINKER'
+        )
+        SELECT lineId FROM base_links
+        UNION
+        SELECT c.lineId FROM link_coverage c JOIN base_links l ON l.id = c.linkId
+        JOIN line ln ON ln.id = c.lineId WHERE ln.bookId = ?
         """.trimIndent(),
     ).use { st ->
-        st.setLong(1, bookId)
+        for (parameter in 1..4) st.setLong(parameter, bookId)
         st.executeQuery().use { rs -> buildSet { while (rs.next()) add(rs.getLong(1)) } }
     }
     val ranged = conn.prepareStatement(
-        "SELECT r.linkId FROM link_range r JOIN link l ON l.id = r.linkId WHERE l.targetBookId = ? AND r.side = 1",
+        "SELECT r.linkId FROM link_range r JOIN link l ON l.id = r.linkId WHERE l.targetBookId = ?",
     ).use { st ->
         st.setLong(1, bookId)
         st.executeQuery().use { rs -> buildSet { while (rs.next()) add(rs.getLong(1)) } }
     }
-    fun linked(line: HavroutaLine) = line.id in links || line.id in covered
+    fun linked(line: HavroutaLine) = line.id in mapped
 
     val insertRange = conn.prepareStatement("INSERT INTO link_range(linkId, side, endLineId, endLineIndex) VALUES (?, 1, ?, ?)")
     val insertCoverage = conn.prepareStatement("INSERT INTO link_coverage(lineId, linkId, side) VALUES (?, ?, 1)")
@@ -97,7 +113,13 @@ private fun extendBook(conn: Connection, bookId: Long): Int {
                 val run = lines.subList(i, j)
                 val sameLine = before != null && after != null &&
                     before.map { it.second }.toSet() == after.map { it.second }.toSet()
-                if (sameLine && run.none { it.skip } && before!!.none { it.first in ranged }) {
+                val contiguous = i > 0 && j < lines.size &&
+                    (i..j).all { lines[it].index == lines[it - 1].index + 1 }
+                if (sameLine && contiguous && before.none { it.first in ranged } &&
+                    after.none { it.first in ranged } && run.none {
+                        SANDWICH_HEADING.containsMatchIn(it.content) || isSectionLabel(it.content)
+                    }
+                ) {
                     for ((linkId, _) in before) {
                         insertRange.setLong(1, linkId)
                         insertRange.setLong(2, run.last().id)
@@ -120,9 +142,9 @@ private fun extendBook(conn: Connection, bookId: Long): Int {
     return extended
 }
 
-private fun isMishnahLabel(content: String): Boolean =
-    MISHNAH_LABEL.containsMatchIn(Jsoup.parseBodyFragment(content).text().replace(NIQQUD, ""))
+private fun isSectionLabel(content: String): Boolean =
+    SECTION_LABEL.containsMatchIn(Jsoup.parseBodyFragment(content).text().replace(NIQQUD, ""))
 
 private val SANDWICH_HEADING = Regex("<h[1-6](?:\\s|>)", RegexOption.IGNORE_CASE)
-private val MISHNAH_LABEL = Regex("^\\s*(?:מתני|משנה\\s*:)")
+private val SECTION_LABEL = Regex("^\\s*(?:מתני|(?:משנה|גמרא)\\s*:)")
 private val NIQQUD = Regex("[\\u0591-\\u05C7]")

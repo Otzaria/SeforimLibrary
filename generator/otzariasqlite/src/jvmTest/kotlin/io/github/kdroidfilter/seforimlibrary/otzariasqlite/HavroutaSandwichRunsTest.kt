@@ -6,6 +6,8 @@ import io.github.kdroidfilter.seforimlibrary.db.SeforimDb
 import java.sql.Connection
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class HavroutaSandwichRunsTest {
     private val logger = Logger.withTag("HavroutaSandwichRunsTest")
@@ -38,8 +40,8 @@ class HavroutaSandwichRunsTest {
     ) { conn -> assertNothingExtended(conn) }
 
     @Test
-    fun aHeadingOrAMishnahLabelInsideTheRunLeavesItAlone() {
-        for (label in listOf("<h3>דף צה:</h3>", "<b>מתניתין:</b>", "מַתְנִי׳", "משנה:")) fixture(
+    fun aHeadingOrASectionLabelInsideTheRunLeavesItAlone() {
+        for (label in listOf("<h3>דף צה:</h3>", "<b>מתניתין:</b>", "מַתְנִי׳", "משנה:", "<big><b>גמרא:</b></big>")) fixture(
             listOf("ציטוט א", "הסבר", label, "ציטוט א שוב"),
             links = listOf(0 to 10, 3 to 10),
         ) { conn -> assertNothingExtended(conn, label) }
@@ -69,6 +71,55 @@ class HavroutaSandwichRunsTest {
             )
         }
         assertEquals(1, extendHavroutaSandwichRuns(conn, logger))
+    }
+
+    @Test
+    fun existingBaseMappingsInEitherDirectionTakePrecedence() {
+        for (reverse in listOf(false, true)) fixture(
+            listOf("ציטוט", "הסבר עם קישור קיים", "ציטוט"),
+            links = listOf(0 to 10, 2 to 10),
+        ) { conn ->
+            conn.createStatement().use { st ->
+                st.execute("INSERT INTO connection_type(id, name) VALUES (3, 'REFERENCE')")
+                val endpoints = if (reverse) "2, 1, 101, 11" else "1, 2, 11, 101"
+                st.execute(
+                    "INSERT INTO link(id, sourceBookId, targetBookId, sourceLineId, targetLineId, " +
+                        "targetLineIndex, targetBookOrderIndex, connectionTypeId) VALUES (50, $endpoints, 1, 0, 3)",
+                )
+            }
+            assertNothingExtended(conn)
+        }
+    }
+
+    @Test
+    fun missingLineIndicesDoNotCreateARangeOverUnseenText() = fixture(
+        listOf("ציטוט", "הסבר", "ציטוט"), links = listOf(0 to 10, 2 to 10),
+    ) { conn ->
+        conn.createStatement().use { it.execute("UPDATE line SET lineIndex = lineIndex + 10 WHERE id >= 101") }
+        assertNothingExtended(conn)
+    }
+
+    @Test
+    fun neighboursWithDifferentBaseRangesAreNotEquivalent() = fixture(
+        listOf("ציטוט", "הסבר", "ציטוט"), links = listOf(0 to 10, 2 to 10),
+    ) { conn ->
+        conn.createStatement().use { it.execute("INSERT INTO link_range VALUES (2, 0, 11, 1)") }
+        assertEquals(0, extendHavroutaSandwichRuns(conn, logger))
+        assertEquals(1L, count(conn, "link_range"))
+        assertEquals(0L, count(conn, "link_coverage"))
+    }
+
+    @Test
+    fun failedCoverageInsertionRollsBackTheWholeExtension() = fixture(
+        listOf("ציטוט", "הסבר", "ציטוט"), links = listOf(0 to 10, 2 to 10),
+    ) { conn ->
+        conn.createStatement().use {
+            it.execute("CREATE TRIGGER reject_coverage BEFORE INSERT ON link_coverage BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        }
+        assertFailsWith<java.sql.SQLException> { extendHavroutaSandwichRuns(conn, logger) }
+        assertEquals(0L, count(conn, "link_range"))
+        assertEquals(0L, count(conn, "link_coverage"))
+        assertTrue(conn.autoCommit)
     }
 
     private fun assertNothingExtended(conn: Connection, message: String? = null) {
