@@ -27,7 +27,8 @@ import kotlin.system.exitProcess
  * - one leaf "סעיף X" per contiguous ס"ק group hangs beneath its heading,
  *   pointing at the group's first content line.
  *
- * Only `alt_toc_*` rows are written — no content line is created or moved. A
+ * The synthesis writes only alternate-TOC metadata; the final narrowing step
+ * updates link provenance. No content line is created or moved. A
  * line whose main-TOC container the mirror dropped is left out of line_alt_toc
  * rather than dragged into the previous section's last se'if.
  * Candidates come from two sources, in this order:
@@ -144,6 +145,8 @@ internal data class SeifLinkRow(
     val baseLineId: Long = 0,
     val commentHeRef: String? = null,
     val hasSourceAnchor: Boolean = false,
+    /** Main-TOC ס״ק number; confirms paragraph-bearing comment addresses. */
+    val commentNumber: Int? = null,
 )
 
 internal data class SeifimSynthesisResult(val structures: Int, val leaves: Int)
@@ -289,8 +292,9 @@ internal fun synthesizeSeifimAltTocs(
  * group. The label is the se'if alone: the trailing comma-separated heRef
  * segment.
  *
- * The first link retains the historical assignment. A unique numbered inline
- * marker on the base text can identify the actual se'if among several links.
+ * An explicit printed section selects its matching link; otherwise a unique
+ * numbered inline marker can identify it. Without independent evidence, the
+ * first link retains the historical TOC assignment (but cannot narrow provenance).
  * The entire group is emitted at once, including valid backward transitions.
  */
 internal fun computeSeifMarkers(
@@ -301,24 +305,18 @@ internal fun computeSeifMarkers(
 ): List<SeifMarker> {
     val markers = mutableListOf<SeifMarker>()
     val candidates = ArrayList<SeifLinkRow>()
-    val ordersByBaseLine = HashMap<Long, Set<Int>>()
+    val evidenceReader = SeifLinkEvidenceReader(commentator, commentPrefix, readText)
     var previousRef: String? = null
 
     fun emitGroup() {
         val first = candidates.firstOrNull() ?: return
-        val inline = if (commentator != null && candidates.size > 1) {
-            findInlineSeif(candidates, commentPrefix) { baseLineId ->
-                ordersByBaseLine.getOrPut(baseLineId) {
-                    parseInlineItags(readText(baseLineId).orEmpty()).mapNotNullTo(HashSet()) { tag ->
-                        tag.order?.takeIf { tag.commentator == commentator }
-                    }
-                }
-            }
-        } else null
-        val chosen = if (
-            inline != null && inline != first && inline.baseBookId == first.baseBookId &&
-            readText(first.lineId)?.let { !EXPLICIT_SEIF_OPENING.containsMatchIn(it) } == true
-        ) inline else first
+        // A sole candidate needs no tie-breaker or text reads.
+        val evidence = candidates.takeIf { it.size > 1 }?.let(evidenceReader::read)
+        val chosen = when {
+            evidence == null -> first
+            evidence.hasPrintedOpening -> evidence.printed ?: first
+            else -> evidence.inline ?: first
+        }
         if (chosen.baseHeRef != previousRef) {
             markers += SeifMarker(chosen.lineId, chosen.lineIndex, "סעיף ${seifOfHeRef(chosen.baseHeRef)}")
             previousRef = chosen.baseHeRef
@@ -334,35 +332,6 @@ internal fun computeSeifMarkers(
     emitGroup()
     return markers
 }
-
-// A printed section heading takes precedence over an inline anchor when the
-// two might disagree. A suffix or incidental cross-reference does not veto it.
-private val EXPLICIT_SEIF_OPENING = Regex("""^\s*(?:<[^>]*>\s*)*\(?\s*(?:<[^>]*>\s*)*סעיף(?:\s|&nbsp;)""")
-
-private fun findInlineSeif(
-    candidates: List<SeifLinkRow>,
-    commentPrefix: String,
-    ordersOnBaseLine: (Long) -> Set<Int>,
-): SeifLinkRow? {
-    val commentRef = candidates.first().commentHeRef ?: return null
-    if (!commentRef.startsWith(commentPrefix)) return null
-    val address = commentRef.substring(commentPrefix.length)
-    val comma = address.indexOf(',')
-    if (comma < 0) return null
-    val commentOrder = gematriaValue(address.substring(comma + 1).trim()) ?: return null
-    val siman = gematriaValue(address.substring(0, comma).trim()) ?: return null
-    var found: SeifLinkRow? = null
-    for (candidate in candidates) {
-        if (!candidate.hasSourceAnchor || simanOfHeRef(candidate.baseHeRef) != siman) continue
-        if (commentOrder !in ordersOnBaseLine(candidate.baseLineId)) continue
-        if (found != null) return null
-        found = candidate
-    }
-    return found
-}
-
-private fun simanOfHeRef(ref: String): Int? =
-    gematriaValue(ref.substringBeforeLast(',').substringAfterLast(',').trim())
 
 /** The se'if segment of an SA heRef — the text after its last comma — or "". */
 private fun seifOfHeRef(heRef: String): String {
@@ -439,11 +408,14 @@ internal fun readLinkedSeifimCandidateSnapshots(conn: Connection): List<SeifimBo
                    EXISTS (
                        SELECT 1 FROM link_anchor a
                        WHERE a.linkId = k.id AND a.side = 0 AND a.label != ''
-                   )
+                   ), tt.text
             FROM link k INDEXED BY idx_link_target_book
             JOIN connection_type c ON c.id = k.connectionTypeId
             JOIN line ml ON ml.id = k.targetLineId
             JOIN line bl ON bl.id = k.sourceLineId
+            LEFT JOIN line_toc lt ON lt.lineId = ml.id
+            LEFT JOIN tocEntry te ON te.id = lt.tocEntryId
+            LEFT JOIN tocText tt ON tt.id = te.textId
             WHERE k.sourceBookId IN ($basePlaceholders) AND k.targetBookId = ?
               AND c.name = 'COMMENTARY' AND bl.heRef IS NOT NULL
             ORDER BY ml.lineIndex, bl.lineIndex, k.sourceBookId, k.id
@@ -463,6 +435,7 @@ internal fun readLinkedSeifimCandidateSnapshots(conn: Connection): List<SeifimBo
                             baseLineId = rs.getLong(5),
                             commentHeRef = rs.getString(6),
                             hasSourceAnchor = rs.getBoolean(7),
+                            commentNumber = commentNumberOfHeading(rs.getString(8)),
                         )
                     }
                 }
@@ -500,7 +473,6 @@ private fun readLinkedSeifMarkers(
     commentPrefix: String,
     commentator: String?,
 ): List<SeifMarker> {
-    if (commentator.isNullOrBlank() || commentPrefix == ",") return computeSeifMarkers(rows)
     val split = LineContentShape.isSplit(conn)
     val content = LineContentShape.contentExpr(split)
     // The build reads the working text. A manual rerun without accessible text
