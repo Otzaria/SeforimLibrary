@@ -224,4 +224,66 @@ class DeclaredBaseSeifNarrowingTest {
             assertEquals(2, provenance(conn)[2L])
         }
     }
+
+    // A book whose base comes from ForDB book_base_texts.csv (Otzaria/SeforimLibrary#225), e.g.
+    // חוות דעת ביאורים on יו"ד: synthesizeSeifimAltToc now gives it Seifim, but its links come from
+    // the Otzaria library and carry baseProvenance 0, so it has no declared base line to narrow.
+    @Test
+    fun `a book whose base is declared only in ForDB keeps its links as they are`() {
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            seedDb(conn)
+            conn.exec(
+                "INSERT INTO book VALUES (7919, 'חוות דעת ביאורים')",
+                "INSERT INTO line VALUES (27919, 7919, 10, NULL, 'סעיף יח ... כדלקמן סכ\"ה')",
+                "INSERT INTO alt_toc_structure VALUES (60, 7919, 'Seifim')",
+                "INSERT INTO alt_toc_entry VALUES (600, 60, NULL, 1, 0, NULL), (601, 60, 600, 2, 1, 27919)",
+                "INSERT INTO line_alt_toc VALUES (27919, 60, 601)",
+                "INSERT INTO link VALUES (20, 383, 7919, 1891, 27919, 1, 0), (21, 383, 7919, 1898, 27919, 1, 0)",
+            )
+            assertEquals(DeclaredBaseNarrowingResult(ambiguousLines = 2, resolvedLines = 1, demotedLinks = 1), narrowDeclaredBasesToSeif(conn))
+            val provenance = provenance(conn)
+            assertEquals(0, provenance[20L])
+            assertEquals(0, provenance[21L])
+        }
+    }
+
+    // טורי זהב on חושן משפט also declares the Tur (base_text_corrections.tsv, Otzaria/otzaria#6029).
+    // Its Tur link is declared too, but it is not a שולחן ערוך se'if: it neither makes the line
+    // ambiguous nor is lowered; only the cited se'if of the שולחן ערוך is.
+    @Test
+    fun `a declared Tur base beside the Shulchan Aruch is left as it is`() {
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            conn.exec(
+                "CREATE TABLE book (id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
+                "CREATE TABLE line (id INTEGER PRIMARY KEY, bookId INTEGER NOT NULL, lineIndex INTEGER NOT NULL, heRef TEXT, content TEXT)",
+                "CREATE TABLE connection_type (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                "CREATE TABLE link (id INTEGER PRIMARY KEY, sourceBookId INTEGER NOT NULL, targetBookId INTEGER NOT NULL, " +
+                    "sourceLineId INTEGER NOT NULL, targetLineId INTEGER NOT NULL, connectionTypeId INTEGER NOT NULL, " +
+                    "baseProvenance INTEGER NOT NULL DEFAULT 0)",
+                "CREATE TABLE link_range (linkId INTEGER NOT NULL, side INTEGER NOT NULL, endLineId INTEGER NOT NULL, " +
+                    "endLineIndex INTEGER NOT NULL, PRIMARY KEY (linkId, side))",
+                "CREATE TABLE tocText (id INTEGER PRIMARY KEY, text TEXT NOT NULL UNIQUE)",
+                "CREATE TABLE alt_toc_structure (id INTEGER PRIMARY KEY, bookId INTEGER NOT NULL, key TEXT NOT NULL)",
+                "CREATE TABLE alt_toc_entry (id INTEGER PRIMARY KEY, structureId INTEGER NOT NULL, parentId INTEGER, " +
+                    "textId INTEGER NOT NULL, level INTEGER NOT NULL, lineId INTEGER)",
+                "CREATE TABLE line_alt_toc (lineId INTEGER NOT NULL, structureId INTEGER NOT NULL, altTocEntryId INTEGER NOT NULL, " +
+                    "PRIMARY KEY (lineId, structureId))",
+                "INSERT INTO connection_type VALUES (1, 'COMMENTARY')",
+                "INSERT INTO book VALUES (385, 'שולחן ערוך, חושן משפט'), (3842, 'טורי זהב על שולחן ערוך חושן משפט'), " +
+                    "(400, 'טור, חושן משפט')",
+                "INSERT INTO line VALUES (3851, 385, 1, 'שולחן ערוך, חושן משפט, א, א', 'בסיס'), " +
+                    "(3852, 385, 2, 'שולחן ערוך, חושן משפט, א, ב', 'בסיס'), (4001, 400, 1, 'טור, חושן משפט, א, א', 'טור')",
+                "INSERT INTO line VALUES (13842, 3842, 5, NULL, 'בטור ... כדלקמן ס\"ב'), (13843, 3842, 6, NULL, 'בטור')",
+                "INSERT INTO tocText VALUES (1, 'סימן א'), (2, 'סעיף א')",
+                "INSERT INTO alt_toc_structure VALUES (70, 3842, 'Seifim')",
+                "INSERT INTO alt_toc_entry VALUES (700, 70, NULL, 1, 0, NULL), (701, 70, 700, 2, 1, 13842)",
+                "INSERT INTO line_alt_toc VALUES (13842, 70, 701), (13843, 70, 701)",
+                // 13842: סעיף א, cites סעיף ב, and the Tur; 13843: סעיף א and the Tur only.
+                "INSERT INTO link VALUES (30, 385, 3842, 3851, 13842, 1, 2), (31, 385, 3842, 3852, 13842, 1, 2), " +
+                    "(32, 400, 3842, 4001, 13842, 1, 2), (33, 385, 3842, 3851, 13843, 1, 2), (34, 400, 3842, 4001, 13843, 1, 2)",
+            )
+            assertEquals(DeclaredBaseNarrowingResult(ambiguousLines = 1, resolvedLines = 1, demotedLinks = 1), narrowDeclaredBasesToSeif(conn))
+            assertEquals(mapOf(30L to 2, 31L to 0, 32L to 2, 33L to 2, 34L to 2), provenance(conn))
+        }
+    }
 }
