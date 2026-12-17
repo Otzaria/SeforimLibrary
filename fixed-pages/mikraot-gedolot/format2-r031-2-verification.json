@@ -1,0 +1,132 @@
+{
+ "version": 1,
+ "subject": "mikraot-gedolot-r031-2 re-encodes mikraot-gedolot-r031-1 in fixed-page format 2",
+ "from": {
+  "repo": "Otzaria/tzurat-hadaf-editions",
+  "tag": "mikraot-gedolot-r031-1",
+  "formatVersion": 1
+ },
+ "to": {
+  "repo": "Otzaria/tzurat-hadaf-editions",
+  "tag": "mikraot-gedolot-r031-2",
+  "formatVersion": 2
+ },
+ "producedBy": "tool/mikraot_gedolot.py convert_all on the frozen R031 final pages (archive-r031) and the v42 source subset; run twice, byte-identical",
+ "checks": [
+  "every page payload equals r031-1 after removing the null anchors format 2 adds to reviewed unsourced runs",
+  "every r031-1 reviewedUnrestricted run is a null-anchored run, every anchored run lies in one of its page's covered ranges",
+  "per page, the set of covered source ranges equals the set of r031-1 per-run sources",
+  "fixed_pages.sync imports all five editions into a schema 8 database (needsBuild false); fixed_page_source_book equals the books r031-1 coverage names (103 rows)"
+ ],
+ "editions": {
+  "mikra-deuteronomy-complete": {
+   "pages": 505,
+   "nullAnchorsAdded": 10827,
+   "coverageRunRecords": 403560,
+   "coverageRanges": 11981,
+   "unrestricted": 10827,
+   "oldDecoded": 130218382,
+   "newDecoded": 25216457,
+   "r031-1": {
+    "sha256": "c536a19d15847fed508f5c8e666a2e7b9d926015a643a09f17b86f031bc2c7ff",
+    "bytes": 10088732,
+    "decodedSha256": "ea55ec56bc2c49e2e57f9b8802835211a6ec0eaac98b66f9dcf77d7aa3256f1f",
+    "inputHash": "974ad47ddfc8c9130f89038537accf94d8b2baa5f0417a88d026352039ada8e8"
+   },
+   "r031-2": {
+    "sha256": "d4c22df9292744a4f1c34a2d0e4d986f54912916669ee6b48c227fc057502dc7",
+    "bytes": 2923406,
+    "decodedSha256": "f2d890b3a6eb1cea90494ba2d07511e0adfb7543b4c717590fe8c8a710fa723c",
+    "inputHash": "7edd169f0679ad743299d1961b3b81d109d9191eea9b1cdaed86cef2187d43a5"
+   }
+  },
+  "mikra-exodus-complete": {
+   "pages": 737,
+   "nullAnchorsAdded": 14216,
+   "coverageRunRecords": 624008,
+   "coverageRanges": 15674,
+   "unrestricted": 14216,
+   "oldDecoded": 200597064,
+   "newDecoded": 37535777,
+   "r031-1": {
+    "sha256": "b451beb42e30f5317beec5dd1f46b90fca47d7dbd8bca07ddd4bdc87d7afd370",
+    "bytes": 14771175,
+    "decodedSha256": "ee97f2d681e7139cfa782f1c7d70701a6e6be1a653a4ba2ac8aff2a28a2a2a8f",
+    "inputHash": "387ac334b0a48bc9c6b048669f1f31c567369bde6c3093acbf51ca5fd782907c"
+   },
+   "r031-2": {
+    "sha256": "29a5d446d0224a0ff0001c6dbf45a3252a0f8fd68120ef095b86ea579fd13fd6",
+    "bytes": 4289630,
+    "decodedSha256": "4a09f2e91aff4040acd81898240deae9105528a4e2591b7f0d5845fd5c89e7ca",
+    "inputHash": "15bc2c2522920662301df0d27d90b47b36128c7806569e6807db467d471a1dfa"
+   }
+  },
+  "mikra-genesis-complete": {
+   "pages": 803,
+   "nullAnchorsAdded": 16459,
+   "coverageRunRecords": 663411,
+   "coverageRanges": 18070,
+   "unrestricted": 16459,
+   "oldDecoded": 214165099,
+   "newDecoded": 40565098,
+   "r031-1": {
+    "sha256": "ee8953839cb7724cbe9460a82d7c14fbcde5f3bd07b541f094aaa95f092e93cb",
+    "bytes": 16138647,
+    "decodedSha256": "a3991b9a7f51db13336af4a2b5ed1dccc8a8d0d9bdf54655716340857374b1d6",
+    "inputHash": "97eb7bfafe298f6c36443038ad06d081fcbaaae5e6dfde83f30a3a0ef23ca3c7"
+   },
+   "r031-2": {
+    "sha256": "3d91405039395201cbe017ae25bebfb1d9d719c60ff4268e0196f426b2c4522c",
+    "bytes": 4651028,
+    "decodedSha256": "f2bc9259ad63877b829d2a08be030edf651b5e2e6558d2c02956bd682ae77ecd",
+    "inputHash": "9dca312fd5cba99d5f84b8dffef586d2a5bcc0d69fb9648c665a3878819dcf6e"
+   }
+  },
+  "mikra-leviticus-complete": {
+   "pages": 476,
+   "nullAnchorsAdded": 9678,
+   "coverageRunRecords": 402836,
+   "coverageRanges": 10401,
+   "unrestricted": 9678,
+   "oldDecoded": 129790742,
+   "newDecoded": 24597176,
+   "r031-1": {
+    "sha256": "c25660febc4329ccd285ae3c235813df0ff0e92327ca5f309d8913a809e28c89",
+    "bytes": 9661978,
+    "decodedSha256": "c0e4c62833d7165970eddaf83259928478f32f5c54be4af890de3e5f1e401d52",
+    "inputHash": "915e14a76920c75e0903c0972b3043553ff47ec5b72d21c6a1181e952ee57f76"
+   },
+   "r031-2": {
+    "sha256": "56643b8bf1ac80f1164353467da4cfc69b120fd0a1d04e2b30f9c7bee002d59f",
+    "bytes": 2804045,
+    "decodedSha256": "93fc592e83fea7de7a10a30de9d7d1e94f042364300a19f73bc49a795fe79d19",
+    "inputHash": "4fd484015a25789bc517a4bfcef0556c3bc9692853643d19ac69098574dfdba4"
+   }
+  },
+  "mikra-numbers-complete": {
+   "pages": 524,
+   "nullAnchorsAdded": 10744,
+   "coverageRunRecords": 418457,
+   "coverageRanges": 12296,
+   "unrestricted": 10744,
+   "oldDecoded": 135210063,
+   "newDecoded": 26160986,
+   "r031-1": {
+    "sha256": "034cfbaaa16c7d7eafc34671b5ffe4f4ee73c6a0267a84045323af3694b61e51",
+    "bytes": 10207538,
+    "decodedSha256": "1bd92d6e70d6da70f6b74bbc73c4038354b4d9bea06ec3f2255b48090a83a522",
+    "inputHash": "345ca4f8f5507dbf847480e6483e24e04806730dc3becbfda1421d3cd8d25452"
+   },
+   "r031-2": {
+    "sha256": "b5c26b5b8efe6b923303ccdcfe34448bb2acc361c00cad4dfd1541c648e5f4db",
+    "bytes": 3004303,
+    "decodedSha256": "eb540a9a16d68b552dff423e7a68b214b5035c2b1e3288e2e732ed3819819a31",
+    "inputHash": "04cba2e90f6316b1813c2a989af6c62a51a69b0d1248d2e3e03ff90eb51a7070"
+   }
+  }
+ },
+ "libraryGrowthBytes": {
+  "r031-1": 858169344,
+  "r031-2": 35434496
+ }
+}

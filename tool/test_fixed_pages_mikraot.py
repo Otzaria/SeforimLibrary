@@ -13,6 +13,7 @@ import zstandard
 import fixed_pages as fp
 import mikraot_gedolot as mg
 import test_fixed_pages as fixtures
+import test_fixed_pages_v2 as fixtures_v2
 
 
 class EngineSourceTest(unittest.TestCase):
@@ -77,7 +78,9 @@ class ReviewedConversionTest(unittest.TestCase):
             line = [[0, self.fixture.db.execute("SELECT content FROM line WHERE bookId=? AND lineIndex=0",
                                                 (source["bookId"],)).fetchone()[0]]]
             source["contentSha256"] = fixtures.source_hash(line)
-        payload["srcs"] = [{"ref": str(i), "title": s["title"], "lineIndex": 0} for i, s in enumerate(sources)]
+        payload["srcs"] = [{"ref": self.fixture.db.execute("SELECT heRef FROM line WHERE bookId=? AND lineIndex=0",
+                                                           (s["bookId"],)).fetchone()[0],
+                            "title": s["title"], "lineIndex": 0} for s in sources]
         if runs is None:
             for i, run in enumerate(payload["els"][0]["runs"]):
                 run.append([i, 0, len(run[0].split())])
@@ -104,6 +107,12 @@ class ReviewedConversionTest(unittest.TestCase):
         self.fixture = fixtures.FixedPagesTest()
         self.fixture.setUp()
         self.addCleanup(self.fixture.doCleanups)
+        # The converter writes format 2, whose import compresses each page with the library's dictionary.
+        dictionary = fixtures_v2.DICTIONARY.read_bytes()
+        self.fixture.db.execute("CREATE TABLE zstd_dict(id INTEGER PRIMARY KEY, dict BLOB NOT NULL)")
+        self.fixture.db.execute("INSERT INTO zstd_dict VALUES (?,?)",
+                                (zstandard.ZstdCompressionDict(dictionary).dict_id(), dictionary))
+        self.fixture.db.commit()
         self.root = self.fixture.base / "reviewed"
         self.book = self.root / "Genesis"
         self.book.mkdir(parents=True)
@@ -136,8 +145,25 @@ class ReviewedConversionTest(unittest.TestCase):
         spec = result["registry"]["editions"][0]
         self.assertEqual({"approvedTypographySha256": "b" * 64}, spec["recipe"]["rules"])
         self.assertFalse(fp.sync(self.fixture.db, result["registry"], artifact_path.parent)[0]["needsBuild"])
-        stored = json.loads(self.fixture.db.execute("SELECT payload FROM fixed_page_page").fetchone()[0])
+        frame = self.fixture.db.execute("SELECT payload FROM fixed_page_page").fetchone()[0]
+        dictionary = zstandard.ZstdCompressionDict(self.fixture.db.execute("SELECT dict FROM zstd_dict").fetchone()[0])
+        stored = json.loads(zstandard.ZstdDecompressor(dict_data=dictionary).decompress(frame))
         self.assertEqual(self.record["payload"], stored)
+        self.assertEqual(2, artifact["formatVersion"])
+        self.assertEqual(sorted(c["source"]["bookId"] for c in self.record["coverage"]),
+                         [c["bookId"] for c in artifact["pages"][0]["coverage"]])
+
+    def test_a_reviewed_run_without_a_source_gets_an_explicit_null_anchor(self):
+        runs = [["כל מצות שבתורה", [], [0, 0, 3]], [" ", []], ["(א)", ["small"]], ["כתב רבינו", [], [1, 0, 2]]]
+        self.write_book(runs=runs)
+        result = self.convert()
+        artifact, _ = fp.read_artifact(Path(result["artifactFiles"][0]), None)
+        page = artifact["pages"][0]
+        self.assertEqual([[0, 0, 3], None, None, [1, 0, 2]],
+                         [run[2] if len(run) > 2 else None for run in page["payload"]["els"][0]["runs"]])
+        self.assertEqual([3, 2, 3, 3], [len(run) for run in page["payload"]["els"][0]["runs"]])
+        self.assertEqual(1, result["manifest"]["editions"][0]["anchorWords"]["unsourcedRuns"])
+        self.assertEqual([101, 102], [source["bookId"] for source in page["coverage"]])
 
     def test_old_pages_cannot_be_stamped_for_changed_source(self):
         self.fixture.db.execute("UPDATE line SET content='changed' WHERE id=1001")
@@ -206,7 +232,7 @@ class ReviewedConversionTest(unittest.TestCase):
 
     def test_engine_anchors_become_daf_format_words(self):
         # The engine split בְּרֵאשִׁית at its large letter; DAF-FORMAT keeps one word.
-        runs = [["בְּ", ["big"], [0, 0, 1]], ["רֵאשִׁית בָּרָא", [], [0, 1, 2]], ["כתב רבינו", [], [1, 0, 2]]]
+        runs = [["בְּ", ["cap"], [0, 0, 1]], ["רֵאשִׁית בָּרָא", [], [0, 1, 2]], ["כתב רבינו", [], [1, 0, 2]]]
         self.write_book({101: "<big>בְּ</big>רֵאשִׁית בָּרָא"}, runs)
         result = self.convert()
         artifact, _ = fp.read_artifact(Path(result["artifactFiles"][0]), None)
@@ -223,15 +249,8 @@ class ReviewedConversionTest(unittest.TestCase):
         self.assertEqual(self.sequence, entry["payloadSequenceSha256"])
         self.assertNotEqual(self.sequence, entry["artifactPayloadSequenceSha256"])
         self.assertEqual({"words": "DAF-FORMAT", "anchoredRuns": 3, "changedAnchors": 1}, entry["anchorWords"])
-        coverage = list({item["source"]["bookId"]: item["source"]
-                         for item in artifact["pages"][0]["coverage"]}.values())
+        coverage = artifact["pages"][0]["coverage"]
         engine = json.loads((self.book / "pages.ndjson").read_text(encoding="utf-8"))["payload"]
-        for page in (stored, engine):
-            # These editions are format 1. Format 2 refuses a flag that DAF-FORMAT does not define, such as "big",
-            # and compares a ref that is not empty with the line's own.
-            page["els"][0]["runs"][0][1] = []
-            for source in page["srcs"]:
-                source["ref"] = ""
         fp.verify_page_v2(self.fixture.db, {"payload": stored, "coverage": coverage}, {101, 102})
         with self.assertRaisesRegex(ValueError, "exceed the line's 2 words"):
             fp.verify_page_v2(self.fixture.db, {"payload": engine, "coverage": coverage}, {101, 102})
@@ -326,7 +345,8 @@ class DeclaredEditionsTest(unittest.TestCase):
     def test_declarations_match_the_reviewed_r031_recipes(self):
         registry = json.loads((mg.ROOT / "fixed-pages/editions.json").read_text(encoding="utf-8"))
         baseline = json.loads((mg.DATA / "approved-r031.json").read_text(encoding="utf-8"))
-        fonts = json.loads((mg.DATA / "fonts.json").read_text(encoding="utf-8"))["files"]
+        manifest = json.loads((mg.DATA / "fonts.json").read_text(encoding="utf-8"))
+        fonts = manifest["files"]
         lock = json.loads((mg.ROOT / "fixed-pages/private-engine.json").read_text(encoding="utf-8"))
         specs = fp.registry_editions(registry)
         self.assertEqual([baseline["books"][key]["editionId"] for key in mg.BOOKS], list(specs))
@@ -339,11 +359,11 @@ class DeclaredEditionsTest(unittest.TestCase):
                                   "productionReceipt", "releaseAsset"}, set(spec))
                 pin = fp.release_asset_pin(spec)
                 self.assertEqual((pin["repo"], pin["tag"], pin["name"]),
-                                 ("Otzaria/tzurat-hadaf-editions", "mikraot-gedolot-r031-1", spec["id"] + ".json.zst"))
+                                 ("Otzaria/tzurat-hadaf-editions", "mikraot-gedolot-r031-2", spec["id"] + ".json.zst"))
                 self.assertEqual(approved["pagesSha256"], spec["productionReceipt"]["pagesSha256"])
                 self.assertTrue(spec["id"].startswith("mikra-"))
                 self.assertTrue(spec["title"].startswith("מקראות גדולות — ספר "))
-                self.assertEqual(1, fp.edition_format(spec))
+                self.assertEqual(2, fp.edition_format(spec))
                 self.assertEqual(sorted(approved["books"]), spec["books"])
                 self.assertTrue({str(book) for book in spec["books"]} <= set(baseline["sourceFingerprints"]))
                 fp.validate_recipe(spec)
@@ -351,7 +371,8 @@ class DeclaredEditionsTest(unittest.TestCase):
                                   "rules": {"approvedTypographySha256": approved["approvedTypographySha256"]},
                                   "renderer": approved["requiredRenderer"] + "+" + lock["sha"],
                                   "fonts": {font["file"]: font["sha256"] for font in fonts},
-                                  "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"]},
+                                  "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"],
+                                  "composeFonts": manifest["composeFonts"]},
                                  spec["recipe"])
                 self.assertEqual([{k: font[k] for k in ("file", "license", "bold") if k in font} for font in fonts],
                                  spec["embedFonts"])

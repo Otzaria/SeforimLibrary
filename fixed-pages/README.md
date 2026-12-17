@@ -7,13 +7,18 @@
 
 ## חוזה הנתונים
 
-`fixed-page-schema.json` מתעד את ה־DDL. שלוש הטבלאות האלה משתתפות בחוזה ה־patch וה־hash של סכמה 8 (שתי טבלאות הגופנים מתוארות בהמשך):
+`fixed-page-schema.json` מתעד את ה־DDL. ארבע הטבלאות האלה משתתפות בחוזה ה־patch וה־hash של סכמה 8 (שתי טבלאות הגופנים מתוארות בהמשך):
 
 | טבלה | משמעות ומפתח |
 | --- | --- |
 | `fixed_page_edition` | מזהה מהדורה יציב, כותרת, גרסת פורמט, מתכון וחתימות קלט נוכחי/בנוי |
 | `fixed_page_dependency` | `(editionId, bookId)` ו־`book.contentHash` שנבדק בעת הייבוא |
-| `fixed_page_page` | `(editionId, volume, page)`, סדר מאפס, DafPage (JSON בפורמט 1, מסגרת zstd בפורמט 2), חתימת payload וכיסוי |
+| `fixed_page_source_book` | `(editionId, bookId)`: כל ספר שכיסוי עמוד כלשהו של המהדורה מפנה אליו, ‏`WITHOUT ROWID` |
+| `fixed_page_page` | `(editionId, volume, page)`, סדר מאפס, כיסוי, חתימת payload, ובסוף DafPage (JSON בפורמט 1, מסגרת zstd בפורמט 2) |
+
+ה־payload הוא העמודה האחרונה, כך שקריאת הכיסוי או החתימה אינה עוברת על דפי ההמשך של ה־BLOB.
+היבואן ממלא את `fixed_page_source_book` מהכיסוי של העמודים שייבא, וקורא יכול לדעת מאילו ספרים מהדורה
+בנויה בלי לסרוק את הכיסוי. עמודים שנשמרו במסד שקדם לטבלה מקבלים את השורות שלהם בהרצה הבאה.
 
 מזהה העמוד נפרד ממיקומו בסדר העמודים. אין אילוץ UNIQUE משני על הסדר:
 דלתאות מחילות upserts לפני deletes, ולכן שינוי סדר או הוספת מבוא צריכים להישאר עדכון רגיל.
@@ -229,7 +234,7 @@ python3 tool/fixed_pages.py --db build/seforim.db --report build/fixed-page-buil
 שהתג שלו לא משתנה:
 
 ```json
-"releaseAsset": {"repo": "Otzaria/tzurat-hadaf-editions", "tag": "mikraot-gedolot-r031-1",
+"releaseAsset": {"repo": "Otzaria/tzurat-hadaf-editions", "tag": "mikraot-gedolot-r031-2",
   "name": "<editionId>.json.zst", "sha256": "...", "bytes": 16138647,
   "decodedSha256": "...", "inputHash": "..."}
 ```
@@ -256,6 +261,13 @@ python3 tool/fixed_pages.py --db build/seforim.db --report build/fixed-page-buil
 `formatVersion` במהדורה הוא 1 (ברירת מחדל) או 2. מהדורה מצהירה עליו במרשם, `"formatVersion": 2`,
 והנכס חייב להצהיר על אותו ערך. בפורמט 2 הערך נכנס לחתימת הקלט, ולכן נכס בפורמט 1 אינו
 מתאים למהדורה שעברה לפורמט 2. חתימות מהדורות בפורמט 1 לא השתנו.
+
+פורמט 1 שומר את העמודים ואת הכיסוי לכל ריצה בלי דחיסה, ולכן היבואן דוחה נכס בפורמט 1 שמפוענח ליותר
+מ־64MiB, עם הודעה שמבקשת לפרסם את המהדורה בפורמט 2. מקראות גדולות עברו לפורמט 2 בשחרור
+`mikraot-gedolot-r031-2`: אותם עמודים בדיוק, וההוספה במסד ירדה מכ־858MB לכ־35MB.
+
+`recipe.composeFonts` (רשות) מצמיד את הגופנים שבהם חושב העימוד, כשהם שונים מגופני התצוגה ב־`fonts`.
+הוא חלק מהמתכון ולכן מחתימת הקלט.
 
 עמוד בפורמט 2 הוא אותו DafPage (`"v": 1`, או 2 עם תרשימים). כל ריצה מסווגת את עצמה בתוך העמוד:
 

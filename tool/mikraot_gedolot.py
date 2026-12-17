@@ -335,6 +335,27 @@ def normalize_page_anchors(payload, line_words):
     return normalized, tally
 
 
+def format_2_coverage(payload, coverage, tally):
+    """Classify every text run of a normalized page in place and return its format 2 source list.
+
+    The producer reviewed every run: a run with text and no anchor has no official source, so it
+    gets an explicit null anchor. The list holds each covered range once, ordered by book and line.
+    """
+    sources, ranges = payload.get("srcs", []), {}
+    for element in payload["els"]:
+        for run in element["runs"]:
+            if len(run) == 2 and not fp.SPACE_RUN.fullmatch(run[0]):
+                # This converter accepts an approved immutable R031 page set,
+                # or a reviewed producer manifest whose source pins were checked.
+                run.append(None)
+                tally["unsourcedRuns"] += 1
+            elif len(run) >= 3 and run[2] is not None:
+                source = sources[run[2][0]]
+                covered = coverage[(source["title"], source["lineIndex"])]
+                ranges.setdefault(fp.canonical(covered), covered)
+    return sorted(ranges.values(), key=lambda source: (source["bookId"], source["firstLine"], source["lastLine"]))
+
+
 def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     import zstandard
     if zstandard.__version__ != fp.PAYLOAD_ZSTANDARD_VERSION:
@@ -373,7 +394,7 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                     raise ValueError("Converted artifact exceeds the importer transport limit")
                 writer.write(encoded)
 
-            header = {"editionId": spec["id"], "formatVersion": 1, "inputHash": state}
+            header = {"editionId": spec["id"], "formatVersion": 2, "inputHash": state}
             emit(fp.canonical(header)[:-1] + ',"pages":[')
             with (directory / "pages.ndjson").open(encoding="utf-8") as pages:
                 for line in pages:
@@ -386,24 +407,8 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                                                   fp.digest(fp.canonical(payload))]).encode() + b"\n")
                     payload, tally = normalize_page_anchors(payload, line_words)
                     anchors.update(tally)
-                    covered = []
-                    sources = payload.get("srcs", [])
-                    for element_index, element in enumerate(payload["els"]):
-                        for run_index, run in enumerate(element["runs"]):
-                            if not run[0]:
-                                continue
-                            item = {"element": element_index, "run": run_index, "textSha256": fp.digest(run[0])}
-                            if len(run) == 3 and run[2] is not None:
-                                source = sources[run[2][0]]
-                                item["source"] = coverage[(source["title"], source["lineIndex"])]
-                            else:
-                                # This converter accepts an approved immutable R031 page set,
-                                # or a reviewed producer manifest whose source pins were checked.
-                                # Missing source information by itself never selects this path.
-                                item["reviewedUnrestricted"] = True
-                            covered.append(item)
-                    record = {"payload": payload, "coverage": covered}
-                    encoded_payload = fp.verify_page(db, record, source_ids, verified, inputs)
+                    record = {"payload": payload, "coverage": format_2_coverage(payload, coverage, anchors)}
+                    encoded_payload = fp.verify_page_v2(db, record, source_ids, verified, inputs)
                     artifact_sequence.update(fp.canonical([payload["tract"], payload["page"], count,
                                                            fp.digest(encoded_payload)]).encode() + b"\n")
                     required = max(required, fp.required_renderer(payload))
@@ -419,7 +424,7 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
         if required > fp.renderer_version(spec["recipe"]["renderer"]):
             raise ValueError("Reviewed pages need a newer renderer than the producer manifest pins")
         os.replace(temporary, destination)
-        return {"pageCount": count, "payloadSequenceSha256": sequence.hexdigest(),
+        return {"pageCount": count, "formatVersion": 2, "payloadSequenceSha256": sequence.hexdigest(),
                 "artifactPayloadSequenceSha256": artifact_sequence.hexdigest(),
                 "anchorWords": {"words": "DAF-FORMAT", **dict(sorted(anchors.items()))},
                 "requiredRenderer": fp.version_text(required), "decodedSha256": decoded.hexdigest(),
@@ -427,6 +432,25 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def compose_fonts(font_manifest, producer, frozen):
+    """{font file: SHA-256} the layout was computed with, or None when it used the display fonts.
+
+    R031 was computed with an earlier Taamey D (fonts.json composeFonts); a rebuild names its own.
+    """
+    if frozen:
+        return font_manifest.get("composeFonts")
+    pin = producer.get("layoutFontPin")
+    if pin is None:
+        return None
+    if not isinstance(pin, dict) or not fp.FONT_FILE.fullmatch(str(pin.get("file"))) \
+            or not fp.SHA256.fullmatch(str(pin.get("sha256"))):
+        raise ValueError("Invalid producer layout font pin")
+    display = {font["file"]: font["sha256"] for font in font_manifest["files"]}
+    if display.get(pin["file"]) == pin["sha256"]:
+        return None
+    return {pin["file"]: pin["sha256"]}
 
 
 def convert_all(db, final_build_root, output_dir, private_engine_commit, font_directory=None,
@@ -497,11 +521,14 @@ def convert_all(db, final_build_root, output_dir, private_engine_commit, font_di
                 raise ValueError(f"{key}: edition was not requested by the registry")
             required = approved["requiredRenderer"] if frozen else producer.get("requiredRenderer")
             fp.renderer_version(required)
+            compose = compose_fonts(font_manifest, producer, frozen)
             recipe = {"contract": 3, "generator": private_engine_commit,
                       "rules": {"approvedTypographySha256": approved["approvedTypographySha256"]},
                       "renderer": required + "+" + private_engine_commit,
                       "fonts": {font["file"]: font["sha256"] for font in fonts},
                       "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"]}
+            if compose is not None:
+                recipe["composeFonts"] = compose
             producer_receipt = {"engineCommit": private_engine_commit, "pagesSha256": page_sha,
                                 "inputSha256": input_sha, "historicalR031": frozen,
                                 "sourceFingerprints": expected_sources}
@@ -518,11 +545,13 @@ def convert_all(db, final_build_root, output_dir, private_engine_commit, font_di
                     raise ValueError("Engine commit changed; update and review the public registry first")
                 if previous_spec["recipe"]["fonts"] != recipe["fonts"]:
                     raise ValueError("Font pins changed; update and review the public registry first")
+                if previous_spec["recipe"].get("composeFonts") != compose:
+                    raise ValueError("Composition font changed; update and review the public registry first")
                 recipe = copy.deepcopy(previous_spec["recipe"])
                 books = list(previous_spec["books"])
             title = source.execute("SELECT title FROM book WHERE id=?", (approved["books"][0],)).fetchone()[0]
             spec = {"id": edition_id, "title": "מקראות גדולות — ספר " + title, "books": books,
-                    "formatVersion": 1, "recipe": recipe, "artifact": edition_id + ".json.zst",
+                    "formatVersion": 2, "recipe": recipe, "artifact": edition_id + ".json.zst",
                     "productionReceipt": producer_receipt,
                     "embedFonts": [{k: font[k] for k in ("file", "license", "bold") if k in font} for font in fonts]}
             fp.declared_fonts(spec)

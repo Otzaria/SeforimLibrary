@@ -456,8 +456,24 @@ class FrozenSeedTest(unittest.TestCase):
         self.assertEqual(list(self.family.rglob("*.json.zst")), [])
         self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
         self.assertEqual(bridge.verify_release(self.root, self.base / "release"), {"editions": 2})
-        with self.assertRaisesRegex(ValueError, "starts a family"):
+        with self.assertRaisesRegex(ValueError, "already pinned to"):
             bridge.seed_frozen(self.root, self.bundle, self.tag, self.base / "again")
+
+    def test_a_frozen_seed_can_be_seeded_again_into_a_new_release(self):
+        self.seed()
+        first = self.active()[GENESIS]
+        bridge.seed_frozen(self.root, self.bundle, self.tag + "-next", self.base / "next")
+        second = self.active()[GENESIS]
+        self.assertEqual(second["releaseAsset"]["tag"], self.tag + "-next")
+        self.assertEqual({k: v for k, v in first.items() if k != "releaseAsset"},
+                         {k: v for k, v in second.items() if k != "releaseAsset"})
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(bridge.verify_release(self.root, self.base / "next"), {"editions": 2})
+        manifest = json.loads((self.family / "bundle-manifest.json").read_text("utf-8"))
+        manifest["reviews"][GENESIS] = "a-reviewed-request"
+        (self.family / "bundle-manifest.json").write_bytes(bridge.canonical(manifest) + b"\n")
+        with self.assertRaisesRegex(ValueError, "still the frozen R031 seed"):
+            bridge.seed_frozen(self.root, self.bundle, self.tag + "-third", self.base / "third")
 
     def test_seed_needs_the_approved_sequence_and_recipe(self):
         before = (self.root / "editions.json").read_bytes()
