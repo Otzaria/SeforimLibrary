@@ -1,4 +1,5 @@
 """Release, transaction and incremental-update regressions for the fixed-page importer."""
+import contextlib
 import copy
 import json
 import sqlite3
@@ -34,7 +35,7 @@ class SyncTest(unittest.TestCase):
         missing = self.fixture.base / "typo.db"
         self.assertNotEqual(self.run_cli(missing).returncode, 0)
         self.assertFalse(missing.exists())
-        with sqlite3.connect(missing) as other:
+        with contextlib.closing(sqlite3.connect(missing)) as other, other:
             self.assertNotEqual(self.run_cli(missing).returncode, 0)
             self.assertEqual(other.execute("SELECT name FROM sqlite_master").fetchall(), [])
             other.execute("CREATE TABLE schema_meta(key PRIMARY KEY, value)")
@@ -193,8 +194,8 @@ class SyncTest(unittest.TestCase):
 
     def test_import_failure_rolls_back_schema_and_retry_works(self):
         f = self.fixture
-        for table in ("fixed_page_page", "fixed_page_dependency", "fixed_page_edition"):
-            self.db.execute("DROP TABLE " + table)
+        for table in reversed(fp.SCHEMA["tables"]):
+            self.db.execute("DROP TABLE " + table["name"])
         self.db.commit()
         f.artifact()
         broken = f.record()

@@ -84,6 +84,124 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
         self.assertEqual(positions, sorted(positions))
 
+    def test_fixed_page_readiness_gate_follows_the_sync(self):
+        fixed = "Validate fixed-page editions and report required rebuilds"
+        gate = self.step("Gate fixed-page readiness against the previous release")
+        self.assertIn("if: steps.resume.outputs.resume != 'true'", gate)
+        self.assertIn("HAS_PREV: ${{ steps.discover.outputs.has_prev }}", gate)
+        self.assertIn("PREVIOUS_RELEASE_TAG: ${{ steps.discover.outputs.seed_tag }}", gate)
+        self.assertIn("STABLE_RELEASE_TAG: ${{ steps.discover.outputs.stable_tag }}", gate)
+        self.assertIn("FIXED_PAGE_ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}", gate)
+        self.assertIn('gate_release_fixed_pages.sh\n          "$PREVIOUS_RELEASE_TAG" "$STABLE_RELEASE_TAG"', gate)
+        discover = self.step("Auto-discover prior releases")
+        self.assertIn('echo "stable_tag=$STABLE_TAG" >> "$GITHUB_OUTPUT"', discover)
+        self.assertIn("select(.isPrerelease | not)", discover)
+        # The gate runs from the workflow revision, like every other control script.
+        self.assertIn("tool/fixed_page_gate.py", self.step("Checkout immutable pipeline control scripts"))
+        sequence = ["Align generation ids with the previous release", "Fetch pinned fixed-page artifacts", fixed,
+                    "Gate fixed-page readiness against the previous release",
+                    "Compact Seforim Database (VACUUM INTO)"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_private_layout_input_travels_as_a_request_addressed_prerelease(self):
+        handoff = self.step("Hand source snapshot to the private engine")
+        self.assertIn("private_fixed_page_engine.py publish-input", handoff)
+        self.assertIn('if [ "$RELEASE_TOKEN_KIND" = cross-repo ]', handoff)
+        self.assertNotIn("upload-artifact", handoff)
+        collect = self.step("Request or collect reviewed private layouts")
+        self.assertIn("INPUT_RELEASE: ${{ steps.private_layout_input.outputs.release }}", collect)
+        self.assertIn('--input-release "$INPUT_RELEASE"', collect)
+        # The release keeps waiting at most 45 minutes, then stops with exit 75.
+        self.assertIn("--wait-seconds 2700", collect)
+        self.assertNotIn("artifact-id", collect)
+
+    def test_reviewed_private_layouts_are_proposed_on_a_new_branch(self):
+        collect = "Request or collect reviewed private layouts"
+        token = "Authorize Otzaria Bot to propose the reviewed layouts"
+        propose = "Propose reviewed private layouts as a pull request"
+        bot = self.step(token)
+        self.assertIn("repositories: SeforimLibrary\n", bot)
+        self.assertIn("permission-contents: write", bot)
+        self.assertIn("permission-pull-requests: write", bot)
+        self.assertNotIn("permission-actions", bot)
+        step = self.step(propose)
+        self.assertIn("BOT_TOKEN: ${{ steps.private_layout_pr_bot.outputs.token }}", step)
+        self.assertIn('branch="fixed-pages/mikraot-gedolot-adopt/$REQUEST_ID"', step)
+        self.assertIn('git ls-remote --exit-code --heads "$remote" "refs/heads/$branch"', step)
+        self.assertIn("already exists", step)
+        self.assertIn('git merge-base --is-ancestor HEAD FETCH_HEAD', step)
+        self.assertIn('git worktree add -q --detach "$tree" HEAD', step)
+        self.assertIn('private_fixed_page_engine.py persist --root "$tree/fixed-pages"', step)
+        self.assertIn('private_fixed_page_engine.py verify-adopted --root "$tree/fixed-pages"', step)
+        self.assertIn('push -q "$remote" "HEAD:refs/heads/$branch"', step)
+        self.assertIn('gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch"', step)
+        self.assertIn("private_fixed_page_engine.py withdraw-input", step)
+        # Never rewrite a branch, and keep the token out of argv and the log.
+        pushes = [line for line in step.splitlines() if " push " in line]
+        self.assertEqual(len(pushes), 1)
+        for forbidden in ("--force", " -f", "+HEAD:", "--mirror", "--delete"):
+            self.assertNotIn(forbidden, pushes[0])
+        self.assertNotIn("set -x", step)
+        self.assertNotIn("x-access-token:$BOT_TOKEN@", step)
+        self.assertIn('echo "::add-mask::$basic"', step)
+        self.assertIn("GIT_CONFIG_VALUE_0", step)
+        sequence = [collect, token, propose, "Gate fixed-page readiness against the previous release"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_reviewed_artifacts_are_published_as_a_release_before_they_are_pinned(self):
+        assets = self.step("Authorize Otzaria Bot to publish reviewed layout assets")
+        self.assertIn("repositories: tzurat-hadaf-editions\n", assets)
+        self.assertIn("permission-contents: write", assets)
+        self.assertNotIn("permission-pull-requests", assets)
+        self.assertNotIn("SeforimLibrary", assets)
+        step = self.step("Propose reviewed private layouts as a pull request")
+        self.assertIn("ASSETS_TOKEN: ${{ steps.private_layout_assets_bot.outputs.token }}", step)
+        stage = step.index("private_fixed_page_engine.py stage-release")
+        publish = step.index('GH_TOKEN="$ASSETS_TOKEN" python3 tool/private_fixed_page_engine.py publish-release')
+        persist = step.index("private_fixed_page_engine.py persist")
+        self.assertLess(stage, publish)
+        self.assertLess(publish, persist)
+        self.assertIn('--tag "mikraot-gedolot-$REQUEST_ID"', step)
+        # Artifacts never enter the commit; the step adds only fixed-pages/ text files.
+        self.assertIn('git -C "$tree" add -A -- fixed-pages', step)
+        self.assertIn('rm -rf -- "$tree" "$assets"', step)
+        self.assertIn('"$RUNNER_TEMP/fixed-page-release-${GITHUB_RUN_ID}"',
+                      self.step("Clean run-scoped disk leftovers (workspace persists on self-hosted)"))
+        sequence = ["Authorize Otzaria Bot to propose the reviewed layouts",
+                    "Authorize Otzaria Bot to publish reviewed layout assets",
+                    "Propose reviewed private layouts as a pull request"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in sequence]
+        self.assertEqual(positions, sorted(positions))
+
+    def test_fixed_page_artifact_repo_is_optional_pinned_and_part_of_reuse(self):
+        if yaml is not None:
+            inputs = yaml.safe_load(self.workflow)[True]["workflow_dispatch"]["inputs"]
+            for name in ("fixed_page_editions_repo", "fixed_page_editions_tag", "fixed_page_editions_sha",
+                         "fixed_page_allow_regression"):
+                self.assertEqual((inputs[name]["required"], inputs[name]["default"]), (False, ""), name)
+            # GitHub refuses a workflow_dispatch with more than 25 inputs.
+            self.assertLessEqual(len(inputs), 25)
+        fetch = self.step("Fetch pinned fixed-page artifacts")
+        self.assertIn("if: inputs.fixed_page_editions_repo != '' && steps.resume.outputs.resume != 'true'", fetch)
+        self.assertIn('[ "$FETCHED" = "$EDITIONS_SHA" ]', fetch)
+        self.assertIn('"refs/tags/$EDITIONS_TAG"', fetch)
+        self.assertIn("FIXED_PAGE_ARTIFACT_DIR: ${{ steps.fixed_page_editions.outputs.dir }}",
+                      self.step("Validate fixed-page editions and report required rebuilds"))
+        contract = self.step("Validate the complete immutable dispatch contract")
+        self.assertIn("fixed_page_editions_repo, fixed_page_editions_tag and fixed_page_editions_sha must be given together",
+                      contract)
+        # The pin is checked before a runner is leased, by the peeled commit of an annotated tag.
+        self.assertIn('"refs/tags/$EDITIONS_TAG" "refs/tags/$EDITIONS_TAG^{}"', contract)
+        self.assertIn("RESOLVED=${PEELED:-$DIRECT}", contract)
+        self.assertIn('[ "$RESOLVED" = "$EDITIONS_SHA" ]', contract)
+        self.assertIn("(.fixed_page_editions // null)==$editions", self.step("Find and verify exact provenance"))
+        stage = self.step("Stage release assets")
+        self.assertIn('value["fixed_page_editions"]', stage)
+        self.assertIn("ALLOW_REGRESSION: ${{ inputs.fixed_page_allow_regression }}", stage)
+        self.assertIn('value["fixed_page_allow_regression"] = os.environ["ALLOW_REGRESSION"]', stage)
+
     # ── the one table the wait script derives both of its numbers from ────────
     # `wait_for_relink_run.sh` mirrors relink.yml's per-job `timeout-minutes:`
     # and its path→jobs mapping in a single `case`. Both readers below parse

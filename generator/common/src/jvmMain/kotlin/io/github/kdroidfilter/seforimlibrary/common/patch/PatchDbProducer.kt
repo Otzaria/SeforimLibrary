@@ -548,12 +548,34 @@ class PatchDbProducer(
                 add("DROP TABLE IF EXISTS main.\"$name\"")
                 add(createSql)
                 addAll(readIndexSqlForTable(conn, "new", name))
-                addAll(snapshotInserts(conn, name))
+                // Older schema-8 targets kept the bytes on each binding. Keep their
+                // snapshot transport readable, but shared bindings use ordinary SQL.
+                if (name == "fixed_page_font_data" ||
+                    (name == "fixed_page_font" &&
+                        PatchDbSchema.readTableInfo(conn, "new", name).any { it.name == "data" })) {
+                    add(snapshotBlobCopy(conn, name))
+                } else {
+                    addAll(snapshotInserts(conn, name))
+                }
             }
             logger.i { "Table '$name' changed — shipping it whole in ${statements.size} migration(s)" }
             out += statements
         }
         return out
+    }
+
+    /**
+     * Keep font bytes in SQLite rather than expanding them into one huge SQL literal.
+     * SQLite JDBC rejects long statements even for the documented ~2 MB font budget.
+     * Released Kotlin and Dart appliers attach the delta as `patch` before running
+     * migrations, so this short INSERT works without changing their table contracts.
+     */
+    private fun snapshotBlobCopy(conn: Connection, table: String): String {
+        val snapshot = "snapshot_$table"
+        conn.createStatement().use { st ->
+            st.execute("CREATE TABLE main.\"$snapshot\" AS SELECT * FROM new.\"$table\"")
+        }
+        return "INSERT INTO main.\"$table\" SELECT * FROM patch.\"$snapshot\""
     }
 
     private fun sameRows(conn: Connection, table: String): Boolean {
