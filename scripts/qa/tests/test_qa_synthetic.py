@@ -161,6 +161,12 @@ def test_check2():
         _make_db(db_bad, books=books, bbt=[(10, 20), (10, 20), (20, 10)])
         rc, out = _run("check2_book_base_text.py", "--db", db_bad, "--sefaria-dir", schemas)
         _check("check2 fail על זוג עודף ב-DB", rc != 0, out.strip().splitlines()[-1:])
+        books_mixed = books + [(30, "ספר חיצוני", None, None, None, 0, 999, SRC_MOREBOOKS)]
+        db_ext = os.path.join(tmp, "ext.db")
+        _make_db(db_ext, books=books_mixed, bbt=[(10, 20), (30, 20)])
+        rc, out = _run("check2_book_base_text.py", "--db", db_ext, "--sefaria-dir", schemas)
+        _check("check2 pass: בסיס של ספר לא-Sefaria (ForDB) אינו עודף", rc == 0,
+               out.strip().splitlines()[-1:])
 
 
 # --- base_text_corrections.tsv: אותה הצהרה מתוקנת כמו ביבואן -------------------

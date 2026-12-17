@@ -77,11 +77,13 @@ def main():
             inherited.update((source, base) for source in sources for base in bases)
         expected_pairs |= inherited
 
-    # book_base_text נקרא במלואו (ללא סינון source): שורה של ספר לא-Sefaria תופיע כ"עודף" ותיכשל בקול.
+    # רק שורות של ספרי Sefaria: ספר ממקור אחר מקבל בסיס מ-ForDB (book_base_texts.csv), לא מה-schemas.
+    sefaria_ids = {r["id"] for r in conn.execute("SELECT id FROM book WHERE sourceId = ?", (src_id,))}
     db_pairs = {(r["bookId"], r["baseBookId"])
-                for r in conn.execute("SELECT bookId, baseBookId FROM book_base_text")}
+                for r in conn.execute("SELECT bookId, baseBookId FROM book_base_text")
+                if r["bookId"] in sefaria_ids}
 
-    print(f"DB book_base_text rows = {len(db_pairs)}")
+    print(f"DB book_base_text rows (ספרי Sefaria) = {len(db_pairs)}")
     print(f"expected (schemas alt-title resolution) = {len(expected_pairs)}")
     print(f"reference snapshot = {SNAPSHOT_ROWS}")
 
