@@ -273,6 +273,13 @@ compression does not change it) and its notes (bodies decoded the same way). Sam
 gives the same value in every build, so a 7 -> 7 delta upserts only the books whose text
 changed. 0 means unknown.
 
+Schema 8 adds `book.leadsShelf INTEGER NOT NULL DEFAULT 0` (`SCHEMA_8_COLUMNS`): 1 lists the
+book before the subcategories of its category (Otzaria/otzaria#6232). seedAllMetadata writes
+it from `book_base_text` and the optional ForDB `shelf_leading_books.csv` (`ShelfLeadingBooks.kt`).
+A 6/7 -> 8 delta carries `ALTER TABLE "book" ADD COLUMN "leadsShelf" …` and upserts the books
+whose value is 1; the appliers need no change, as they read upsert columns from the patch and
+hash every physical column. A stamp as schema 7 or older drops the column.
+
 ### 1.6 Snapshot tables outside the contract
 
 `book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows) and

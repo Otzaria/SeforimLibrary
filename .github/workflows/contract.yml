@@ -35,38 +35,23 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # A coordinated contract change spans two repositories. On a PR, prefer
-      # a linked open companion PR by the same author; on push (or when none is
-      # linked) keep validating against the companion's default branch.
-      - name: Resolve linked updater PR
-        id: updater
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # ci.yml targets otzaria PRs; these regressions must also run on schema-8 PRs.
+      - name: Validate contract workflow regressions
         run: |
-          set -euo pipefail
-          repo=Otzaria/otzaria_library_updater
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            marker="$GITHUB_REPOSITORY#${{ github.event.pull_request.number }}"
-            author='${{ github.event.pull_request.user.login }}'
-            number=$(gh api -X GET search/issues \
-              -f q="repo:$repo is:pr is:open author:$author \"$marker\"" \
-              --jq '.items[0].number // empty')
-            if [ -n "$number" ]; then
-              companion_repo=$(gh api "repos/$repo/pulls/$number" --jq .head.repo.full_name)
-              companion_ref=$(gh api "repos/$repo/pulls/$number" --jq .head.ref)
-              echo "repository=$companion_repo" >> "$GITHUB_OUTPUT"
-              echo "ref=$companion_ref" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "repository=$repo" >> "$GITHUB_OUTPUT"
-          echo "ref=main" >> "$GITHUB_OUTPUT"
+          python3 -c 'import yaml'
+          python3 .github/scripts/test_ci_workflows.py \
+            CiWorkflowTest.test_contract_consumer_is_reproducible_for_child_prs_and_pushes \
+            CiWorkflowTest.test_contract_rejects_missing_and_different_fixtures \
+            CiWorkflowTest.test_dart_contract_cannot_pass_on_skips_missing_inputs_or_failed_tests
 
+      # Pin the schema-8 format-2 consumer shared with updater PR #53.
+      # Reverse PR searches miss child PRs, and moving branches can change
+      # the contract independently of this producer. Update both together.
       - name: Checkout Otzaria/otzaria_library_updater (צד ה-Dart)
         uses: actions/checkout@v5
         with:
-          repository: ${{ steps.updater.outputs.repository }}
-          ref: ${{ steps.updater.outputs.ref }}
+          repository: Otzaria/otzaria_library_updater
+          ref: 50439e67b771cf29fe98c7e24af516bc51aa18a8
           path: seforim-library-updater
 
       - name: Checkout Otzaria/SefariaExport visibility contract
@@ -78,6 +63,7 @@ jobs:
       # נתיב שגוי חייב להיכשל בקול רם, לא להתדלג בשקט
       - name: Verify both fixtures exist
         run: |
+          set -euxo pipefail
           test -f "$KOTLIN_FIXTURE"
           test -f "$DART_FIXTURE"
           test -f "$KOTLIN_HASH_FIXTURE"
@@ -156,6 +142,20 @@ jobs:
       - uses: dart-lang/setup-dart@v1
       - name: Apply Kotlin-produced schema-8 deltas with the Dart updater
         working-directory: seforim-library-updater
+        env:
+          SEFORIM_LIBRARY_REPO: ${{ github.workspace }}
         run: |
+          set -euo pipefail
+          : "${SCHEMA8_CROSS_OUTPUT:?Kotlin-produced deltas are required}"
           dart pub get
-          dart test test/schema8_cross_language_test.dart -r expanded
+          log="$RUNNER_TEMP/schema8-dart-contract.log"
+          dart test test/patch_tables_contract_test.dart test/logical_hash_contract_test.dart \
+            test/schema8_cross_language_test.dart -r expanded | tee "$log"
+          if grep -Eiq '(skipped|\+[0-9]+ ~[0-9]+)' "$log"; then
+            echo '::error::Dart contract tests must run without skips'
+            exit 1
+          fi
+          grep -q 'All tests passed!' "$log" || {
+            echo '::error::Dart contract tests reported no successful completion'
+            exit 1
+          }

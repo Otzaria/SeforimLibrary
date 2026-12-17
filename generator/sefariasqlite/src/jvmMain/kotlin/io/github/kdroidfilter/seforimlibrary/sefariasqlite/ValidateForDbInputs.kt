@@ -161,6 +161,8 @@ fun main(args: Array<String>) {
         ?.let(::parseInlineMarkerRules).orEmpty()
     val gemaraDafRules = downloadOptionalForDbFile(GEMARA_DAF_ALT_TOC_FILE, logger)
         ?.let(::parseGemaraDafRules).orEmpty()
+    val shelfLeadingRows = downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)
+        ?.let(::parseShelfLeadingBooks).orEmpty()
 
     var departingTitles: Set<String> = emptySet()
     DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
@@ -257,6 +259,13 @@ fun main(args: Array<String>) {
                 logger.w { "ForDB $GEMARA_DAF_ALT_TOC_FILE: no book titled '${rule.bookTitle}' in this DB" }
             }
         }
+        // Like the build: a former title fails, an unmatched row only warns (a new book is not here yet).
+        val shelfLeading = DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
+            val overrides = planShelfLeadingOverrides(
+                conn, shelfLeadingRows, loadRetitledBooks(conn), logger, checkRestoredQuoteTitles,
+            )
+            applyShelfLeadingBooks(conn, overrides, logger)
+        }
         // Fails like the build on a missing list or an unreadable row; unmatched refs only warn.
         val divineNameOverrides = DriverManager.getConnection("jdbc:sqlite:$tempDb").use {
             validateDivineNameOverrides(it, logger)
@@ -270,7 +279,8 @@ fun main(args: Array<String>) {
                 "${categoryDescriptionOverrides.size} category-description overrides, " +
                 "${authorCanonicalNames.size} author renames, ${bookNotices.banners.size} banner rows, " +
                 "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
-                "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules. " +
+                "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules, " +
+                "${shelfLeadingRows.size} shelf-leading overrides (${shelfLeading.leading} books lead). " +
                 "Original DB/buildstate untouched."
         }
     } finally {

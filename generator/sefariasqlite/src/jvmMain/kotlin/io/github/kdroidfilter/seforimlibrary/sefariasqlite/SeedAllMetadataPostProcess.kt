@@ -35,6 +35,8 @@ import kotlin.system.exitProcess
  *    (columns: categoryPath,title,author,heShortDesc,heDesc,heDescNew).
  *  - ForDB/book_info.csv — its topics/pubDate/pubPlace/description columns, applied
  *    last so they win over both files above (see [applyBookInfoExtensions]).
+ *  - ForDB/shelf_leading_books.csv — overrides of book.leadsShelf, which this stage then
+ *    rewrites from the final book_base_text and tree (see [applyShelfLeadingBooks]); optional.
  *
  * Runs after appendOtzaria and renameCategories so every book exists under its
  * final title. Matching is exact by book title. The metadata covers the whole
@@ -76,6 +78,12 @@ fun main(args: Array<String>) = runBlocking {
     val retitledBooks = DriverManager.getConnection("jdbc:sqlite:$dbPath").use(::loadRetitledBooks)
     val bookInfo = loadBookInfo(logger)?.let { bookInfoExtensions(it, logger, retitledBooks) }
     if (bookInfo == null) logger.w { "$BOOK_INFO_FILE is not in this ForDB archive; no book-info fields to apply" }
+    val shelfLeading = downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)?.let(::parseShelfLeadingBooks)
+    if (shelfLeading == null) logger.w { "$SHELF_LEADING_BOOKS_FILE is not in this ForDB archive; leadsShelf by rule only" }
+    // Its title gate fails before any write of this stage; book ids and titles do not change here.
+    val shelfLeadingOverrides = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+        planShelfLeadingOverrides(conn, shelfLeading.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
+    }
     val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
     val repository = SeforimRepository(dbPath.toString(), driver)
     // The repository init downgrades the GLOBAL kermit severity to Assert;
@@ -101,6 +109,10 @@ fun main(args: Array<String>) = runBlocking {
         val bookInfoResult =
             applyBookInfoExtensions(repository, bindings, bookInfo.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
         val categoryResult = applyCategoryDescriptionPlan(repository, categoryPlan, logger)
+        // Last: it reads the final book_base_text, which this stage may extend.
+        val shelfResult = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+            applyShelfLeadingBooks(conn, shelfLeadingOverrides, logger)
+        }
         // This stage writes straight to the on-disk DB (no VACUUM INTO), so there
         // is no persist step for the snapshot to run ahead of.
         val buildStateMeta = mapOf(
@@ -127,7 +139,7 @@ fun main(args: Array<String>) = runBlocking {
             "All-metadata done: updated=${result.updated} unmatched=${result.unmatched}; " +
                 "book-info updated=${bookInfoResult.updated} unmatched=${bookInfoResult.unmatched}; " +
                 "category records=${categoryResult.records} updates=${categoryResult.updated} " +
-                "unchanged=${categoryResult.unchanged}"
+                "unchanged=${categoryResult.unchanged}; leadsShelf=${shelfResult.leading}"
         }
         reportUnmatchedMetadataTitles(result.unmatchedTitles, logger)
     } catch (e: Exception) {

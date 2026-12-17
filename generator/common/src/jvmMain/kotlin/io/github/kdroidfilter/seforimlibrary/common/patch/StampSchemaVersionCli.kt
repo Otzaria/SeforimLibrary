@@ -3,6 +3,7 @@ package io.github.kdroidfilter.seforimlibrary.common.patch
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.db.BookContentHash
+import io.github.kdroidfilter.seforimlibrary.common.db.BookLeadsShelf
 import io.github.kdroidfilter.seforimlibrary.common.db.LineContentCompression
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
@@ -137,9 +138,17 @@ internal fun stampSchemaVersion(conn: Connection, dbVersion: Int, dbSchemaVersio
         }
     }
 
+    if (dbSchemaVersion >= 8) {
+        require(BookLeadsShelf.hasColumn(conn)) {
+            "Cannot stamp DB as schema $dbSchemaVersion; book.leadsShelf must exist as INTEGER NOT NULL DEFAULT 0"
+        }
+    }
+
     conn.autoCommit = false
     try {
         if (dbSchemaVersion == 8) createFixedPageSchema(conn)
+        // An older schema's frozen contract has no book.leadsShelf (SCHEMA_8_COLUMNS).
+        if (dbSchemaVersion < 8) BookLeadsShelf.dropColumn(conn)
         // The stamp follows every line and line_note writer, so the hashes are computed here.
         if (dbSchemaVersion >= 7) BookContentHash.updateAll(conn)
         conn.prepareStatement(

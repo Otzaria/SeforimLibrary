@@ -181,6 +181,9 @@ CREATE TABLE IF NOT EXISTS book (
     -- Schema 7. Opaque 64-bit fingerprint of the book's line text and line_note rows,
     -- written by stampSchemaVersion (BookContentHash.kt). 0 = unknown.
     contentHash INTEGER NOT NULL DEFAULT 0,
+    -- Schema 8. 1 = the app lists this book before the subcategories of its shelf
+    -- (the base book of a commentary folder); written by seedAllMetadata (ShelfLeadingBooks.kt).
+    leadsShelf INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (categoryId) REFERENCES category(id) ON DELETE CASCADE,
     FOREIGN KEY (sourceId) REFERENCES source(id) ON DELETE RESTRICT
 );

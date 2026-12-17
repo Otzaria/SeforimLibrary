@@ -81,7 +81,8 @@ fun CatalogBook.toBook(): Book {
         hasSourceConnection = hasSourceConnection,
         hasCommentaryConnection = hasCommentaryConnection,
         hasOtherConnection = hasOtherConnection,
-        hasAltStructures = hasAltStructures
+        hasAltStructures = hasAltStructures,
+        leadsShelf = leadsShelf,
     )
 }
 

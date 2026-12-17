@@ -27,6 +27,8 @@ import kotlinx.serialization.Serializable
  * @property hasAltStructures Indicates if the book has alternative TOC structures (e.g., Parasha)
  * @property hasTeamim Indicates if the book contains biblical cantillation marks (teamim)
  * @property hasNekudot Indicates if the book contains vowel points (nikud/nekudot)
+ * @property leadsShelf Listed before the subcategories of its category (schema 8), e.g. the base
+ *                     book of a commentary folder
  */
 @Stable
 @Serializable
@@ -59,4 +61,5 @@ data class Book(
     val hasAltStructures: Boolean = false,
     val hasTeamim: Boolean = false,
     val hasNekudot: Boolean = false,
+    val leadsShelf: Boolean = false,
 )

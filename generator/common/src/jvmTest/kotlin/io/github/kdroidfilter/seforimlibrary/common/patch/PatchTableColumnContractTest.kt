@@ -74,9 +74,12 @@ class PatchTableColumnContractTest {
         }
 
         // A frozen fixture predates the columns a later schema added to its tables.
-        val laterColumns = if (dbSchemaVersion < 7) SCHEMA_7_COLUMNS else emptyMap()
+        val laterColumns = listOfNotNull(
+            SCHEMA_7_COLUMNS.takeIf { dbSchemaVersion < 7 },
+            SCHEMA_8_COLUMNS.takeIf { dbSchemaVersion < 8 },
+        )
         val actual = freshDatabaseColumns(dbSchemaVersion, tables, split, compressed).mapValues { (table, cols) ->
-            cols - laterColumns[table].orEmpty()
+            cols - laterColumns.flatMap { it[table].orEmpty() }.toSet()
         }
 
         val hint = "bump db_schema_version or add a column migration"

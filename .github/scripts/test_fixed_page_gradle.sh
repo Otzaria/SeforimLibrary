@@ -16,6 +16,9 @@ stamp :generator-common:splitLineContent -PdbSchemaVersion=7 -PdbVersion=71
 test "$(query "SELECT value FROM schema_meta WHERE key='db_version'")" = 71
 test "$(query "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'fixed_page_%'")" = 0
 
+# The schema-7 stamp dropped book.leadsShelf; a schema-8 stamp requires it (seedAllMetadata writes it).
+query "ALTER TABLE book ADD COLUMN leadsShelf INTEGER NOT NULL DEFAULT 0"
+
 # A deferred release sync must succeed without opening the prior registry.
 stamp -PdbSchemaVersion=8 -PdbVersion=81 -PdeferFixedPages=true \
   "-PpreviousFixedPageRegistry=$work/not-fetched-yet.json"

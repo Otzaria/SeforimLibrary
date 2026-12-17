@@ -65,6 +65,7 @@
       "heShortDesc",
       "id",
       "isBaseBook",
+      "leadsShelf",
       "notesContent",
       "orderIndex",
       "sourceId",
