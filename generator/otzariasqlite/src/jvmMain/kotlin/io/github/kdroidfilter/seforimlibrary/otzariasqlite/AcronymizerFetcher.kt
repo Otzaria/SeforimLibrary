@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -58,21 +59,40 @@ object AcronymizerFetcher {
     /**
      * Fills [dest] from `<cacheDir>/<sha256>.db` when that file hashes to the pin;
      * otherwise downloads, and stores a download that matches the pin.
-     * [materialize] still verifies [dest] against the pin either way.
+     * Cache I/O is best effort; [materialize] still verifies [dest] against the pin either way.
      */
     fun fetchThroughCache(pin: AcronymizerPin, cacheDir: Path, dest: Path, logger: Logger, download: (Path) -> Unit) {
         val cached = cacheDir.resolve("${pin.sha256}.db")
-        if (Files.isRegularFile(cached) && sha256(cached) == pin.sha256) {
-            Files.copy(cached, dest, StandardCopyOption.REPLACE_EXISTING)
-            logger.i { "Acronymizer ${pin.tag}/${pin.asset} taken from the cache at $cached (sha256 verified)" }
-            return
+        try {
+            if (Files.isRegularFile(cached) && sha256(cached) == pin.sha256) {
+                Files.copy(cached, dest, StandardCopyOption.REPLACE_EXISTING)
+                logger.i { "Acronymizer ${pin.tag}/${pin.asset} taken from the cache at $cached (sha256 verified)" }
+                return
+            }
+        } catch (error: IOException) {
+            logger.w(error) { "Cannot read acronymizer cache at $cached; downloading instead" }
         }
         download(dest)
         if (sha256(dest) != pin.sha256) return
-        Files.createDirectories(cacheDir)
-        val partial = cacheDir.resolve("${pin.sha256}.db.partial")
-        Files.copy(dest, partial, StandardCopyOption.REPLACE_EXISTING)
-        Files.move(partial, cached, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        var partial: Path? = null
+        try {
+            Files.createDirectories(cacheDir)
+            // Independent builds share the cache, but must never share a staging file.
+            partial = Files.createTempFile(cacheDir, "${pin.sha256}.", ".partial")
+            Files.copy(dest, partial, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(partial, cached, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } catch (error: IOException) {
+            // The verified download remains usable even if this optional cache is unavailable.
+            logger.w(error) { "Cannot populate acronymizer cache at $cached; using the verified download" }
+        } finally {
+            partial?.let {
+                try {
+                    Files.deleteIfExists(it)
+                } catch (error: IOException) {
+                    logger.w(error) { "Cannot remove acronymizer cache staging file $it" }
+                }
+            }
+        }
     }
 
     /** The pin a caller passed (all three properties or none); null means "resolve latest now". */

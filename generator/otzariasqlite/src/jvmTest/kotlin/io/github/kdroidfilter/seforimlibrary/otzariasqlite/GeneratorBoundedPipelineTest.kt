@@ -1,6 +1,9 @@
 package io.github.kdroidfilter.seforimlibrary.otzariasqlite
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import app.cash.sqldelight.db.SqlDriver
+import app.cash.sqldelight.db.SqlPreparedStatement
+import app.cash.sqldelight.db.QueryResult
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
@@ -21,6 +24,41 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class GeneratorBoundedPipelineTest {
+    @Test
+    fun priorityBookSqlFailureAbortsInsteadOfRetryingInTheMainTraversal() = runBlocking {
+        withFixture { root ->
+            val books = Files.createDirectories(root.resolve("אוצריא/תנך/תורה"))
+            Files.writeString(books.resolve("בראשית.txt"), "<h1>בראשית</h1>\nתוכן\n")
+            Files.createDirectories(root.resolve("spill"))
+            writeFilesManifest(root)
+            val attempts = java.util.concurrent.atomic.AtomicInteger()
+            withRepo(decorate = { driver ->
+                object : SqlDriver by driver {
+                    override fun execute(
+                        identifier: Int?,
+                        sql: String,
+                        parameters: Int,
+                        binders: (SqlPreparedStatement.() -> Unit)?,
+                    ): QueryResult<Long> {
+                        if (sql.startsWith("INSERT OR IGNORE INTO line (")) {
+                            attempts.incrementAndGet()
+                            throw SQLException("injected priority SQL failure")
+                        }
+                        return driver.execute(identifier, sql, parameters, binders)
+                    }
+                }
+            }) { _, repo ->
+                val failure = assertFails {
+                    DatabaseGenerator(root, repo, inputBufferBytes = 1024, inputSpillDirectory = root.resolve("spill"))
+                        .generateLinesOnly()
+                }
+                assertTrue(generateSequence(failure) { it.cause }.any { it is SQLException })
+                assertEquals(1, attempts.get(), "a failed priority book must never reach the fallback traversal")
+                assertSpillsRemoved(root)
+            }
+        }
+    }
+
     @Test
     fun sparseIdPagesResolveBoundariesAndMissingRowsAfterEviction() = runBlocking {
         withFixture { root ->
@@ -320,9 +358,12 @@ class GeneratorBoundedPipelineTest {
         append('}')
     }
 
-    private suspend fun <T> withRepo(block: suspend (JdbcSqliteDriver, SeforimRepository) -> T): T {
+    private suspend fun <T> withRepo(
+        decorate: (JdbcSqliteDriver) -> SqlDriver = { it },
+        block: suspend (JdbcSqliteDriver, SeforimRepository) -> T,
+    ): T {
         val driver = JdbcSqliteDriver("jdbc:sqlite::memory:")
-        val repo = try { SeforimRepository(":memory:", driver) } catch (error: Throwable) { driver.close(); throw error }
+        val repo = try { SeforimRepository(":memory:", decorate(driver)) } catch (error: Throwable) { driver.close(); throw error }
         return try { block(driver, repo) } finally { repo.close() }
     }
 
