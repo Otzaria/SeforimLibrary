@@ -485,6 +485,21 @@ def release_pin(tag, edition, data, entry):
             "decodedSha256": decoded, "inputHash": entry["inputHash"]}
 
 
+def reviewed_part(spec):
+    """Edition identity covered by artifact provenance; only active UI metadata may change independently."""
+    return {key: value for key, value in spec.items() if key != "presentation"}
+
+
+def with_declared_presentation(spec, active):
+    """Use the current registry's UI metadata, including its removal, rather than a stale candidate's."""
+    if active is None:
+        return dict(spec)
+    result = reviewed_part(spec)
+    if "presentation" in active:
+        result["presentation"] = active["presentation"]
+    return result
+
+
 def adopted_spec(spec, pin):
     """A reviewed registry entry as editions.json publishes it: pinned to a release asset, not to a path."""
     adopted = {k: v for k, v in spec.items() if k != "artifact"}
@@ -525,6 +540,7 @@ def load_family(root):
     family_dir = root / FAMILY
     active_list = _json((root / "editions.json").read_bytes())
     active = fp.registry_editions(active_list)
+    fp.check_groups(active)
     raw_registry = _read_optional(family_dir / "registry.json")
     family = fp.registry_editions(_json(raw_registry)) if raw_registry is not None else {}
     raw_manifest = _read_optional(family_dir / "bundle-manifest.json")
@@ -551,6 +567,8 @@ def _put_bundle_files(root, write, data, skip):
 
 def _complete_family(root, write, delete, family, new_family, new_index, new_active, lock):
     """Font store, review pruning, both registries and the adopted manifest, after the editions changed."""
+    import fixed_pages as fp
+    fp.check_groups(fp.registry_editions({"editions": new_active}))
     # One file per font name in the shared store: every edition must agree on its bytes.
     pins, owners = {}, {}
     for spec in new_active:
@@ -631,7 +649,7 @@ def _adoption(root, candidate, request):
         if not edition.startswith("mikra-") or edition in updates:
             continue
         if edition in family:
-            if spec != family[edition]:
+            if reviewed_part(spec) != reviewed_part(family[edition]):
                 raise ValueError(f"editions.json and the adopted registry disagree on {edition}")
         elif "artifact" in spec or "releaseAsset" in spec:
             raise ValueError(f"editions.json publishes {edition} without reviewed provenance")
@@ -643,10 +661,12 @@ def _adoption(root, candidate, request):
     if set(index) != set(family):
         raise ValueError("The adopted bundle manifest does not index every adopted edition")
     retired = set(family) - set(active) - set(updates)
-    new_family = {k: v for k, v in family.items() if k not in retired} | updates
+    new_family = {k: v for k, v in family.items() if k not in retired} | {
+        k: reviewed_part(v) for k, v in updates.items()}
     new_index = {k: v for k, v in index.items() if k in new_family and k not in updates} | {k: rid for k in updates}
-    new_active = [updates.get(spec["id"], spec) for spec in active_list["editions"]]
-    new_active += [updates[k] for k in sorted(set(updates) - set(active))]
+    declared = {k: with_declared_presentation(v, active.get(k)) for k, v in updates.items()}
+    new_active = [declared.get(spec["id"], spec) for spec in active_list["editions"]]
+    new_active += [declared[k] for k in sorted(set(updates) - set(active))]
     fp.registry_editions({"editions": new_active})
 
     write, delete = {}, set()
@@ -796,7 +816,10 @@ def _check_r031(root, edition, spec, entry):
     if entry.get("historicalR031") is not True or any(entry.get(k) != approved[k] for k in SEED_CHECKED):
         raise ValueError(f"The frozen R031 seed of {edition} does not reproduce approved-r031.json")
     recipe = spec["recipe"]
+    fonts = _read_optional(Path(root) / FAMILY / "fonts.json")
+    compose = _json(fonts).get("composeFonts") if fonts is not None else None
     if (recipe.get("generator") != SEED_ENGINE["sha"] or recipe.get("fonts") != approved["fontPins"]
+            or recipe.get("composeFonts") != compose
             or recipe.get("rules") != {"approvedTypographySha256": approved["approvedTypographySha256"]}
             or sorted(spec["books"]) != sorted(approved["books"])):
         raise ValueError(f"The frozen R031 seed of {edition} has a recipe other than the approved one")
@@ -837,7 +860,8 @@ def verify_adopted(root):
         if published or family:
             raise ValueError("Adopted editions have no adopted bundle manifest")
         return {"editions": 0, "files": 0}
-    if published != set(family) or any(active[k] != family[k] for k in family):
+    if published != set(family) or any(
+            reviewed_part(active[k]) != reviewed_part(family[k]) for k in family):
         raise ValueError("editions.json and the adopted registry disagree")
     for edition, spec in family.items():
         if "artifact" in spec or fp.release_asset_pin(spec) is None:
@@ -896,7 +920,7 @@ def verify_adopted(root):
                 raise ValueError(f"Adopted {edition} was built by a different engine than its recipe pins")
             if pin["tag"] != f"{FAMILY}-{rid}":
                 raise ValueError(f"Adopted {edition} is pinned to another release than its review's")
-        if adopted_spec(reviewed, pin) != spec:
+        if adopted_spec(reviewed_part(reviewed), pin) != spec:
             raise ValueError(f"Adopted {edition} differs from its reviewed registry entry")
         if (entry != by_edition[edition] or pin["repo"] != EDITIONS_REPO or pin["name"] != reviewed["artifact"]
                 or entry.get("artifact") != reviewed["artifact"] or pin["sha256"] != entry["sha256"]
@@ -916,7 +940,8 @@ def check_release_asset(path, edition, entry):
     artifact, _ = fp.read_artifact(Path(path), None, decoded)
     pages = artifact.get("pages")
     if (artifact.get("editionId") != edition or artifact.get("inputHash") != entry["inputHash"]
-            or artifact.get("formatVersion", fp.DEFAULT_FORMAT) != 1 or not isinstance(pages, list)
+            or artifact.get("formatVersion", fp.DEFAULT_FORMAT) != entry.get("formatVersion", fp.DEFAULT_FORMAT)
+            or not isinstance(pages, list)
             or len(pages) != entry["pageCount"]):
         raise ValueError(f"Artifact of {edition} has another identity, input or page count")
     if "artifactPayloadSequenceSha256" in entry:
@@ -971,9 +996,14 @@ def seed_frozen(root, bundle, tag, output):
     if manifest.get("version") != 1 or manifest.get("engineCommit") != SEED_ENGINE["sha"]:
         raise ValueError("The seed bundle was not built by the R031 engine")
     reviewed = fp.registry_editions(_json(registry_bytes))
-    active_list, active, family, _, _ = load_family(root)
-    if family:
-        raise ValueError("The frozen R031 seed starts a family; fixed-pages/ already has adopted editions")
+    active_list, active, family, index, _ = load_family(root)
+    # A family that is still only the frozen seed may be re-encoded into a new release, e.g. a newer format.
+    reseed = bool(family)
+    if reseed:
+        if set(index.values()) != {SEED_ORIGIN} or set(index) != set(family):
+            raise ValueError("Only a family that is still the frozen R031 seed can be seeded again")
+        if any(spec["releaseAsset"]["tag"] == tag for spec in family.values()):
+            raise ValueError(f"The frozen R031 seed is already pinned to {tag}; a new seed needs a new release")
     entries = {e["editionId"]: e for e in manifest["editions"]}
     if set(reviewed) != {k for k in active if k.startswith("mikra-")} or set(entries) != set(reviewed):
         raise ValueError("The seed bundle and editions.json declare different editions")
@@ -981,9 +1011,17 @@ def seed_frozen(root, bundle, tag, output):
     for edition, spec in reviewed.items():
         declared, entry = active[edition], entries[edition]
         name = f"{edition}.json.zst"
+        if reseed:
+            if edition not in family:
+                raise ValueError(f"{edition} is not part of the frozen R031 seed")
+            # The new declaration must equal the new seed apart from the asset pins it replaces.
+            declared = {k: v for k, v in declared.items() if k not in ("releaseAsset", "productionReceipt")}
+            if spec.get("productionReceipt") != family[edition].get("productionReceipt"):
+                raise ValueError(f"The new seed of {edition} has another production receipt")
         if "artifact" in declared or "releaseAsset" in declared:
             raise ValueError(f"{edition} is already published")
-        if {k: v for k, v in spec.items() if k not in ("artifact", "productionReceipt")} != declared:
+        declaration = {k: v for k, v in spec.items() if k not in ("artifact", "productionReceipt")}
+        if reviewed_part(declaration) != reviewed_part(declared):
             raise ValueError(f"The seed registry entry of {edition} differs from its declaration")
         if spec["artifact"] != name or entry.get("artifact") != name or listed[name]["sha256"] != entry["sha256"] \
                 or listed[name]["size"] != entry["size"]:
@@ -992,7 +1030,7 @@ def seed_frozen(root, bundle, tag, output):
         check_release_asset(bundle / name, edition, entry)
         pin = {"repo": EDITIONS_REPO, "tag": tag, "name": name, "sha256": entry["sha256"], "bytes": entry["size"],
                "decodedSha256": entry["decodedSha256"], "inputHash": entry["inputHash"]}
-        updates[edition] = adopted_spec(spec, pin)
+        updates[edition] = adopted_spec(reviewed_part(spec), pin)
         assets[name] = bundle / name
 
     write, delete = {}, set()
@@ -1005,8 +1043,9 @@ def seed_frozen(root, bundle, tag, output):
     files = {"bundle-manifest.json": hashlib.sha256(manifest_bytes).hexdigest(),
              "registry.json": hashlib.sha256(registry_bytes).hexdigest()}
     _put(root, write, f"{review}/origin.json", canonical(seed_origin(tag, files)) + b"\n")
-    new_active = [updates.get(spec["id"], spec) for spec in active_list["editions"]]
-    _complete_family(root, write, delete, {}, updates, {k: SEED_ORIGIN for k in updates}, new_active, lock)
+    declared = {k: with_declared_presentation(v, active[k]) for k, v in updates.items()}
+    new_active = [declared.get(spec["id"], spec) for spec in active_list["editions"]]
+    _complete_family(root, write, delete, family, updates, {k: SEED_ORIGIN for k in updates}, new_active, lock)
     origin = {"kind": SEED_ORIGIN, "engine": SEED_ENGINE, "evidence": seed_origin(tag, files)["evidence"]}
     pins = {edition: spec["releaseAsset"] for edition, spec in updates.items()}
     release = release_manifest(tag, origin, pins, {e: entries[e]["pageCount"] for e in pins},
@@ -1026,7 +1065,9 @@ def import_reviewed(db_path, registry_path, candidate, request, report_path):
     additions = json.loads((candidate / "registry.json").read_text("utf-8"))
     existing, updates = fp.registry_editions(current), fp.registry_editions(additions)
     # A candidate entry is imported from its own artifact; a pin it copied from editions.json does not apply.
-    updates = {k: {key: value for key, value in spec.items() if key != "releaseAsset"} for k, spec in updates.items()}
+    updates = {k: with_declared_presentation(
+        {key: value for key, value in spec.items() if key != "releaseAsset"}, existing.get(k))
+        for k, spec in updates.items()}
     merged = {"editions": list((existing | updates).values())}
     db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=rw", uri=True)
     try:

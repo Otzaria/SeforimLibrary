@@ -20,7 +20,9 @@ internal data class PatchTable(
 
 // Bumping this? Also add the transition to produce_anchor's list in .github/scripts/patch_fan_lib.sh, or the
 // fan skips every older-schema anchor past the line_content split (test_manual_release_workflow.py checks).
-internal val SCHEMA_8_TABLES = setOf("fixed_page_edition", "fixed_page_dependency", "fixed_page_page")
+internal val SCHEMA_8_TABLES = setOf(
+    "fixed_page_edition", "fixed_page_dependency", "fixed_page_source_book", "fixed_page_page",
+)
 
 /** Current `seforim.db` schema produced by this revision. */
 internal const val CURRENT_DB_SCHEMA_VERSION: Int = 8
@@ -118,6 +120,8 @@ internal val PATCH_TABLES_IN_FK_ORDER: List<PatchTable> = listOf(
 
     PatchTable("fixed_page_edition", listOf("id"), updatable = true),
     PatchTable("fixed_page_dependency", listOf("editionId","bookId"), updatable = true),
+    // Every book any page of the edition covers; a pure junction, filled at import.
+    PatchTable("fixed_page_source_book", listOf("editionId","bookId"), updatable = false),
     PatchTable("fixed_page_page", listOf("editionId","volume","page"), updatable = true),
 
     // Versioning. Keyed by a string `key` column.

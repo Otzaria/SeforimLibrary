@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fixed_pages as fp
@@ -136,6 +137,28 @@ class FixedPagesTest(unittest.TestCase):
         self.assertNotEqual(report["inputHash"], report["previousInputHash"])
         self.assertEqual(self.db.execute("SELECT payload FROM fixed_page_page").fetchone()[0], original)
         self.assertEqual(self.db.execute("SELECT count(*) FROM fixed_page_edition WHERE inputHash=builtInputHash").fetchone()[0], 0)
+
+    def test_large_format_1_edition_is_refused(self):
+        self.artifact()
+        size = (self.base / self.spec["artifact"]).stat().st_size
+        with unittest.mock.patch.object(fp, "MAX_FORMAT_1_ARTIFACT_BYTES", size - 1):
+            with self.assertRaisesRegex(ValueError, "limit of formatVersion 1; publish this edition in formatVersion 2"):
+                self.sync()
+        self.assertFalse(self.sync()[0]["needsBuild"])
+        self.assertEqual(self.db.execute("SELECT bookId FROM fixed_page_source_book ORDER BY bookId").fetchall(),
+                         sorted({(c["source"]["bookId"],) for c in self.record()["coverage"] if "source" in c}))
+
+    def test_composition_fonts_are_part_of_the_recipe(self):
+        self.artifact()
+        self.sync()
+        spec = copy.deepcopy(self.spec)
+        spec["recipe"]["composeFonts"] = {"Taamey_D.ttf": "8" * 64}
+        self.assertTrue(self.sync({"editions": [spec]})[0]["needsBuild"])
+        for value in ({}, {"Taamey_D.ttf": "short"}, {"../x.ttf": "8" * 64}, ["Taamey_D.ttf"]):
+            with self.subTest(value=value):
+                spec["recipe"]["composeFonts"] = value
+                with self.assertRaisesRegex(ValueError, "composeFonts"):
+                    fp.validate_recipe(spec)
 
     def test_recipe_changes_invalidate_without_source_change(self):
         self.artifact()

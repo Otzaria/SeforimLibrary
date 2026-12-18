@@ -267,6 +267,31 @@ class AdoptionTest(unittest.TestCase):
         self.assertEqual(self.active()[GENESIS]["recipe"]["generator"], "c" * 40)
         self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
 
+    def test_presentation_stays_in_editions_json_across_adoptions(self):
+        shown = {"group": {"id": "set", "title": "Set", "order": 1}, "primaryBooks": [101]}
+        self.write_active([{**spec_for(GENESIS, "a" * 40), "presentation": shown}, spec_for(EXODUS, "a" * 40)])
+        self.persist(list(self.active().values()))
+        registry = json.loads((self.root / "mikraot-gedolot/registry.json").read_text("utf-8"))
+        self.assertNotIn("presentation", registry["editions"][1])
+        self.assertEqual(self.active()[GENESIS]["presentation"], shown)
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        # Declaring it later is not a disagreement, and asks for no new build.
+        moved = {**shown, "firstSide": "right"}
+        self.write_active([{**self.active()[GENESIS], "presentation": moved}, self.active()[EXODUS]])
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(fp.validate_recipe(self.active()[GENESIS]),
+                         fp.validate_recipe(bridge.reviewed_part(self.active()[GENESIS])))
+        # A new build of both editions keeps the declaration of editions.json, not the candidate's.
+        updated = [{**spec_for(e, "a" * 40, rules=2), "presentation": shown} for e in (GENESIS, EXODUS)]
+        self.write_active([{**updated[0], "presentation": moved}, spec_for(EXODUS, "a" * 40, rules=2)])
+        directory, request = self.candidate(updated)
+        bridge.persist(self.root, directory, request)
+        self.assertEqual(self.active()[GENESIS]["presentation"], moved)
+        self.assertNotIn("presentation", self.active()[EXODUS])
+        self.assertEqual(self.active()[GENESIS]["recipe"]["rules"], {"rev": 2})
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(bridge.plan_adoption(self.root, directory, request), {"write": {}, "delete": []})
+
     def test_retired_edition_is_removed_with_its_files(self):
         self.persist(list(self.active().values()))
         active = self.active()
@@ -306,6 +331,91 @@ class AdoptionTest(unittest.TestCase):
                                 capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["editions"], 2)
+
+    def test_stale_candidate_preserves_current_presentation_and_its_removal(self):
+        stale = self.active()[GENESIS]
+        stale["presentation"] = {"group": {"id": "old", "title": "ישן", "order": 1}, "primaryBooks": [101]}
+        directory, request = self.candidate([stale])
+        latest = {"group": {"id": "current", "title": "עדכני", "order": 1}, "firstSide": "right"}
+        active = self.active()
+        active[GENESIS]["presentation"] = latest
+        self.write_active(list(active.values()))
+        bridge.persist(self.root, directory, request)
+        self.assertEqual(self.active()[GENESIS]["presentation"], latest)
+        family = fp.registry_editions(self.root / "mikraot-gedolot/registry.json")
+        self.assertNotIn("presentation", family[GENESIS])
+        bridge.verify_adopted(self.root)
+        active = self.active()
+        del active[GENESIS]["presentation"]
+        self.write_active(list(active.values()))
+        bridge.persist(self.root, directory, request)
+        self.assertNotIn("presentation", self.active()[GENESIS])
+        self.assertEqual(bridge.plan_adoption(self.root, directory, request), {"write": {}, "delete": []})
+
+    def test_partial_rebuild_keeps_metadata_changes_on_untouched_editions(self):
+        self.persist(list(self.active().values()))
+        active = self.active()
+        latest = {"group": {"id": "set", "title": "סדרה", "order": 2}, "primaryBooks": [101]}
+        active[EXODUS]["presentation"] = latest
+        self.write_active(list(active.values()))
+        directory, request = self.candidate([active[GENESIS]])
+        bridge.persist(self.root, directory, request)
+        self.assertEqual(self.active()[EXODUS]["presentation"], latest)
+        family = fp.registry_editions(self.root / "mikraot-gedolot/registry.json")
+        self.assertNotIn("presentation", family[EXODUS])
+        bridge.verify_adopted(self.root)
+
+    def test_presentation_flexibility_keeps_validation_and_provenance_checks(self):
+        self.persist(list(self.active().values()))
+        original = self.active()
+        invalid = [{"primaryBooks": [999]}, {"unknown": True},
+                   {"group": {"id": "set", "title": "סדרה", "order": True}}]
+        for value in invalid:
+            with self.subTest(presentation=value):
+                active = json.loads(json.dumps(original))
+                active[GENESIS]["presentation"] = value
+                self.write_active(list(active.values()))
+                with self.assertRaises(ValueError):
+                    bridge.verify_adopted(self.root)
+        active = json.loads(json.dumps(original))
+        for spec in active.values():
+            spec["presentation"] = {"group": {"id": "set", "title": "סדרה", "order": 1}}
+        self.write_active(list(active.values()))
+        with self.assertRaises(ValueError):
+            bridge.verify_adopted(self.root)
+        for key, value in (("books", [102]), ("recipe", {"changed": True}),
+                           ("releaseAsset", {**original[GENESIS]["releaseAsset"], "sha256": "0" * 64})):
+            with self.subTest(identity=key):
+                active = json.loads(json.dumps(original))
+                active[GENESIS][key] = value
+                self.write_active(list(active.values()))
+                with self.assertRaises(ValueError):
+                    bridge.verify_adopted(self.root)
+        self.write_active(list(original.values()))
+        path = self.root / "mikraot-gedolot/registry.json"
+        family = json.loads(path.read_text("utf-8"))
+        family["editions"][0]["presentation"] = {"firstSide": "right"}
+        path.write_bytes(bridge.canonical(family) + b"\n")
+        manifest_path = path.parent / "bundle-manifest.json"
+        manifest = json.loads(manifest_path.read_text("utf-8"))
+        manifest["files"]["registry.json"] = {"sha256": sha(path.read_bytes()), "size": path.stat().st_size}
+        manifest_path.write_bytes(bridge.canonical(manifest) + b"\n")
+        with self.assertRaisesRegex(ValueError, "differs from its reviewed registry entry"):
+            bridge.verify_adopted(self.root)
+
+    def test_new_edition_keeps_candidate_presentation_and_rejects_group_conflicts(self):
+        spec = spec_for("mikra-leviticus-complete", self.engine["sha"])
+        presentation = {"group": {"id": "set", "title": "סדרה", "order": 3}, "primaryBooks": [101]}
+        spec["presentation"] = presentation
+        directory, request = self.candidate([spec])
+        bridge.persist(self.root, directory, request)
+        self.assertEqual(self.active()[spec["id"]]["presentation"], presentation)
+        other = {**spec, "id": "mikra-numbers-complete"}
+        directory, request = self.candidate([other])
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "declare the order 3"):
+            bridge.persist(self.root, directory, request)
+        self.assertEqual(self.snapshot(), before)
 
 
 class EditionsReleaseTest(unittest.TestCase):
@@ -456,8 +566,42 @@ class FrozenSeedTest(unittest.TestCase):
         self.assertEqual(list(self.family.rglob("*.json.zst")), [])
         self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
         self.assertEqual(bridge.verify_release(self.root, self.base / "release"), {"editions": 2})
-        with self.assertRaisesRegex(ValueError, "starts a family"):
+        with self.assertRaisesRegex(ValueError, "already pinned to"):
             bridge.seed_frozen(self.root, self.bundle, self.tag, self.base / "again")
+
+    def test_a_frozen_seed_can_be_seeded_again_into_a_new_release(self):
+        self.seed()
+        first = self.active()[GENESIS]
+        bridge.seed_frozen(self.root, self.bundle, self.tag + "-next", self.base / "next")
+        second = self.active()[GENESIS]
+        self.assertEqual(second["releaseAsset"]["tag"], self.tag + "-next")
+        self.assertEqual({k: v for k, v in first.items() if k != "releaseAsset"},
+                         {k: v for k, v in second.items() if k != "releaseAsset"})
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(bridge.verify_release(self.root, self.base / "next"), {"editions": 2})
+        manifest = json.loads((self.family / "bundle-manifest.json").read_text("utf-8"))
+        manifest["reviews"][GENESIS] = "a-reviewed-request"
+        (self.family / "bundle-manifest.json").write_bytes(bridge.canonical(manifest) + b"\n")
+        with self.assertRaisesRegex(ValueError, "still the frozen R031 seed"):
+            bridge.seed_frozen(self.root, self.bundle, self.tag + "-third", self.base / "third")
+
+    def test_seed_and_reseed_preserve_active_presentation_without_rewriting_review(self):
+        active = self.active()
+        original = {"group": {"id": "set", "title": "סדרה", "order": 1}, "primaryBooks": [101]}
+        active[GENESIS]["presentation"] = original
+        (self.root / "editions.json").write_bytes(bridge.canonical({"editions": list(active.values())}) + b"\n")
+        self.seed()
+        self.assertEqual(self.active()[GENESIS]["presentation"], original)
+        reviewed_path = self.family / "reviews/frozen-r031-seed/registry.json"
+        self.assertEqual(reviewed_path.read_bytes(), (self.bundle / "registry.json").read_bytes())
+        active = self.active()
+        latest = {"firstSide": "right", "primaryBooks": [101]}
+        active[GENESIS]["presentation"] = latest
+        (self.root / "editions.json").write_bytes(bridge.canonical({"editions": list(active.values())}) + b"\n")
+        bridge.seed_frozen(self.root, self.bundle, self.tag + "-next", self.base / "next")
+        self.assertEqual(self.active()[GENESIS]["presentation"], latest)
+        self.assertEqual(reviewed_path.read_bytes(), (self.bundle / "registry.json").read_bytes())
+        bridge.verify_adopted(self.root)
 
     def test_seed_needs_the_approved_sequence_and_recipe(self):
         before = (self.root / "editions.json").read_bytes()
@@ -521,6 +665,13 @@ class ConvertedBundleAdoptionTest(unittest.TestCase):
         bundle = Path(result["registryPath"]).parent
         spec = result["registry"]["editions"][0]
         manifest = result["manifest"]
+        # The review names an earlier UI choice. Changing it while the review is pending
+        # must affect import and persistence without changing the approved page bytes.
+        spec["presentation"] = {"group": {"id": "old", "title": "ישן", "order": 1}, "primaryBooks": [101]}
+        mg.write_json(bundle / "registry.json", result["registry"])
+        manifest["files"]["registry.json"] = {"sha256": mg.file_sha256(bundle / "registry.json"),
+                                                 "size": (bundle / "registry.json").stat().st_size}
+        mg.write_json(bundle / "bundle-manifest.json", manifest)
         self.assertIn("fonts/Font.ttf", manifest["files"])
         engine = {"repo": bridge.PRIVATE_REPO, "ref": "engine-v1", "sha": "a" * 40}
         request = {"protocolVersion": 1, "mode": "rebuild", "engine": engine, "libraryCommit": "b" * 40,
@@ -537,12 +688,16 @@ class ConvertedBundleAdoptionTest(unittest.TestCase):
         # Rebuilt from an edition pinned to an earlier release whose inputs no longer match.
         old_pin = {"repo": bridge.EDITIONS_REPO, "tag": "mikraot-gedolot-old", "name": f"{GENESIS}.json.zst",
                    "sha256": "1" * 64, "bytes": 1, "decodedSha256": "2" * 64, "inputHash": "3" * 64}
+        latest = {"group": {"id": "current", "title": "עדכני", "order": 1}, "primaryBooks": [101],
+                  "firstSide": "right"}
         (root / "editions.json").write_bytes(bridge.canonical({"editions": [
-            {**{k: v for k, v in spec.items() if k != "artifact"}, "releaseAsset": old_pin}]}) + b"\n")
+            {**{k: v for k, v in spec.items() if k != "artifact"}, "releaseAsset": old_pin,
+             "presentation": latest}]}) + b"\n")
         (root / "private-engine.json").write_bytes(bridge.canonical(engine) + b"\n")
-        report = self.fixture.base / "report.json"
-        bridge.import_reviewed(self.fixture.path, root / "editions.json", bundle, request, report)
-        self.assertFalse(json.loads(report.read_text("utf-8"))[0]["needsBuild"])
+        report_path = self.fixture.base / "report.json"
+        bridge.import_reviewed(self.fixture.path, root / "editions.json", bundle, request, report_path)
+        self.assertFalse(json.loads(report_path.read_text("utf-8"))[0]["needsBuild"])
+        self.assertEqual(self.stored_presentation(), latest)
         # The database import alone does not touch the tree; persistence is its own step.
         self.assertFalse((root / "mikraot-gedolot").exists())
         # The editions release is staged and published before the PR pins its assets.
@@ -555,6 +710,7 @@ class ConvertedBundleAdoptionTest(unittest.TestCase):
         self.assertEqual(release["origin"]["requestId"], request["requestId"])
         bridge.persist(root, bundle, request)
         self.assertEqual(bridge.verify_adopted(root)["editions"], 1)
+        self.assertEqual(fp.registry_editions(root / "editions.json")[GENESIS]["presentation"], latest)
         self.assertEqual((root / "fonts/Font.ttf").read_bytes(), b"font")
         pin = json.loads((root / "editions.json").read_text("utf-8"))["editions"][0]["releaseAsset"]
         self.assertEqual(release["editions"][0]["sha256"], pin["sha256"])
@@ -572,13 +728,29 @@ class ConvertedBundleAdoptionTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in report], ["fetched"])
         rows = fp.sync(self.fixture.db, root / "editions.json", root, release_dir=fetched)
         self.assertFalse(rows[0]["needsBuild"])
+        self.assertEqual(self.stored_presentation(), latest)
         stored = self.fixture.db.execute("SELECT sha256 FROM fixed_page_font_data").fetchall()
         self.assertEqual(stored, [(hashlib.sha256(b"font").hexdigest(),)])
         self.assertEqual(self.fixture.db.execute("SELECT count(*) FROM fixed_page_page").fetchone()[0],
                          manifest["editions"][0]["pageCount"])
         self.fixture.db.commit()
+        # Removing the override is just as intentional as editing it; a stale approved
+        # candidate must not resurrect it on a repeated database import or adoption.
+        registry = json.loads((root / "editions.json").read_text("utf-8"))
+        del registry["editions"][0]["presentation"]
+        mg.write_json(root / "editions.json", registry)
+        pages = self.fixture.db.execute("SELECT * FROM fixed_page_page").fetchall()
+        bridge.import_reviewed(self.fixture.path, root / "editions.json", bundle, request, report_path)
+        self.assertIsNone(self.stored_presentation())
+        self.assertEqual(self.fixture.db.execute("SELECT * FROM fixed_page_page").fetchall(), pages)
+        bridge.persist(root, bundle, request)
+        self.assertNotIn("presentation", fp.registry_editions(root / "editions.json")[GENESIS])
         self.check_failures(root, pin, hosted, base_url)
         self.check_changed_source(root, hosted, base_url)
+
+    def stored_presentation(self):
+        recipe = self.fixture.db.execute("SELECT recipeJson FROM fixed_page_edition WHERE id=?", (GENESIS,)).fetchone()
+        return json.loads(recipe[0]).get("presentation")
 
     def clear_pages(self):
         for table in ("fixed_page_page", "fixed_page_dependency", "fixed_page_font", "fixed_page_edition",

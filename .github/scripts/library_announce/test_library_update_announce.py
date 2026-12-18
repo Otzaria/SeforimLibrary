@@ -96,8 +96,8 @@ class FixedPageCatalogTest(unittest.TestCase):
         self.conn.execute("INSERT INTO fixed_page_edition VALUES ('genesis','בראשית — צורת הדף',2,?, 'h','h')",
                           (json.dumps({"books": [1], "reviewedArtifact": {"requiredRenderer": "0.2.0"}}),))
         self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('genesis',1,'123')")
-        self.conn.execute("INSERT INTO fixed_page_page VALUES ('genesis','א','א',0,?,?,'[]')",
-                          (b'page', hashlib.sha256(b'page').hexdigest()))
+        self.conn.execute("INSERT INTO fixed_page_page (editionId,volume,page,ordinal,payload,payloadSha256,coverageJson)"
+                          " VALUES ('genesis','א','א',0,?,?,'[]')", (b'page', hashlib.sha256(b'page').hexdigest()))
         font_sha = hashlib.sha256(b'font').hexdigest()
         self.conn.execute("INSERT INTO fixed_page_font_data (sha256,data) VALUES (?,?)", (font_sha, b'font'))
         self.conn.execute("INSERT INTO fixed_page_font (editionId,name,sha256,boldName)"
@@ -168,7 +168,8 @@ class FixedPageCatalogTest(unittest.TestCase):
 
     def test_optional_font_table_and_deterministic_page_order(self):
         self.conn.execute("DROP TABLE fixed_page_font")
-        self.conn.execute("INSERT INTO fixed_page_page VALUES ('genesis','א','ב',1,?,'second','[]')", (b'p',))
+        self.conn.execute("INSERT INTO fixed_page_page (editionId,volume,page,ordinal,payload,payloadSha256,coverageJson)"
+                          " VALUES ('genesis','א','ב',1,?,'second','[]')", (b'p',))
         self.conn.commit()
         before = lua.build_catalog(self.path)
         self.conn.execute("UPDATE fixed_page_page SET rowid=-rowid")
@@ -181,7 +182,7 @@ class FixedPageCatalogTest(unittest.TestCase):
                           " ('exodus','שמות — צורת הדף',2,?,'h','h')",
                           (json.dumps({"books": [1], "reviewedArtifact": {"requiredRenderer": "0.2.0"}}),))
         self.conn.execute("INSERT INTO fixed_page_dependency VALUES ('exodus',1,'123')")
-        self.conn.execute("INSERT INTO fixed_page_page"
+        self.conn.execute("INSERT INTO fixed_page_page (editionId,volume,page,ordinal,payload,payloadSha256,coverageJson)"
                           " SELECT 'exodus',volume,page,ordinal,payload,payloadSha256,coverageJson"
                           " FROM fixed_page_page WHERE editionId='genesis'")
         self.conn.execute("INSERT INTO fixed_page_font"

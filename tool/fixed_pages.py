@@ -35,6 +35,8 @@ PAYLOAD_LEVEL = 19
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 # The outer artifact may contain a whole book, independently of the per-page cap.
 MAX_ARTIFACT_BYTES = 1024 * 1024 * 1024
+# Format 1 stores pages and per-run coverage uncompressed; a larger edition must use format 2.
+MAX_FORMAT_1_ARTIFACT_BYTES = 64 * 1024 * 1024
 # Must equal LineContentCompression.DICT_SHA256; a test keeps the two in step.
 LINE_DICTIONARY_SHA256 = "7b08b7c3534c9f9cd0e8f18414b4326aeeb64cfd574cc0f12d83b6f92bd6a396"
 # A format 2 run of only U+0020 spaces (or no text) carries no source classification.
@@ -87,8 +89,10 @@ PRESENTATION_KEYS = frozenset({"group", "primaryBooks", "firstSide"})
 GROUP_KEYS = frozenset({"id", "title", "order"})
 FIRST_SIDES = ("left", "right")
 CLASS_TOKENS = frozenset({"line", "head", "header", "g", "r", "t", "mg", "sq", "ragged", "single", "catch", "center",
-                          "fit", "daf", "mg-title", "dropword", "special", DIAGRAM_CLASS, RULE_CLASS})
-RUN_FLAGS = frozenset({"b", "lead", "small", "mk", "cap", "rashi", "square", "title", "hang"})
+                          "fit", "daf", "mg-title", "dropword", "special", DIAGRAM_CLASS, RULE_CLASS,
+                          "short-translation"})
+RUN_FLAGS = frozenset({"b", "lead", "small", "mk", "cap", "rashi", "square", "title", "hang", "chapter",
+                       "commentary-verse"})
 FEATURE_TAG = re.compile("[ -~]{4}")
 # Dart's isSpaceUnit set; Python's str.split would also split on U+001C-U+001F.
 SPACE_UNITS = "\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF"
@@ -481,6 +485,12 @@ def validate_recipe(spec):
     renderer_version(recipe["renderer"])
     recipe_contract(recipe)
     recipe_links(recipe)
+    compose = recipe.get("composeFonts")
+    # The fonts the layout was computed with, when they differ from the display pins in `fonts`.
+    if compose is not None and (not isinstance(compose, dict) or not compose or not all(
+            isinstance(name, str) and FONT_FILE.fullmatch(name) and isinstance(pin, str) and SHA256.fullmatch(pin)
+            for name, pin in compose.items())):
+        raise ValueError("Recipe composeFonts must map font file names to SHA-256 pins")
     return canonical({"recipe": recipe, "books": ids})
 
 
@@ -1341,8 +1351,15 @@ def store_edition(db, edition_id, title, recipe, state, built, format_version=DE
     """, (edition_id, title, format_version, canonical(recipe), state, built))
 
 
-def read_artifact(path, previous_digest, decoded_digest=None):
+def read_artifact(path, previous_digest, decoded_digest=None, format_version=None):
     """An unchanged artifact needs only a bounded streaming read, even for a whole volume."""
+    limit = MAX_FORMAT_1_ARTIFACT_BYTES if format_version == 1 else MAX_ARTIFACT_BYTES
+
+    def too_large():
+        if format_version == 1:
+            return ValueError(f"Artifact {path.name} decodes to more than {MAX_FORMAT_1_ARTIFACT_BYTES} bytes, the "
+                              "limit of formatVersion 1; publish this edition in formatVersion 2")
+        return ValueError(f"An edition artifact exceeds {MAX_ARTIFACT_BYTES} decoded bytes")
     with path.open("rb") as stream:
         if previous_digest:
             file_hash = hashlib.sha256()
@@ -1361,15 +1378,15 @@ def read_artifact(path, previous_digest, decoded_digest=None):
             with zstandard.ZstdDecompressor(max_window_size=128 * 1024 * 1024).stream_reader(stream) as reader:
                 decoded = io.BytesIO()
                 while block := reader.read(1024 * 1024):
-                    if decoded.tell() + len(block) > MAX_ARTIFACT_BYTES:
-                        raise ValueError(f"An edition artifact exceeds {MAX_ARTIFACT_BYTES} decoded bytes")
+                    if decoded.tell() + len(block) > limit:
+                        raise too_large()
                     decoded.write(block)
                 content = decoded.getvalue()
         else:
-            content = stream.read(MAX_ARTIFACT_BYTES + 1)
+            content = stream.read(limit + 1)
             file_hash.update(content)
-        if len(content) > MAX_ARTIFACT_BYTES:
-            raise ValueError(f"An edition artifact exceeds {MAX_ARTIFACT_BYTES} decoded bytes")
+        if len(content) > limit:
+            raise too_large()
     if decoded_digest is not None and hashlib.sha256(content).hexdigest() != decoded_digest:
         raise ValueError(f"Decoded artifact {path.name} differs from its pinned decodedSha256")
     # Bind the new receipt to exactly the bytes being parsed.
@@ -1391,6 +1408,7 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
     orders = {}
     verified_sources = set()
     empty_seen = set()
+    source_books = set()
     renderer = RENDERER_BASE
     for record in pages:
         if encoder is None:
@@ -1400,6 +1418,10 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
                                      lost_targets, wrong_refs)
         require_pinned_fonts(record["payload"], recipe_fonts)
         renderer = max(renderer, required_renderer(record["payload"]))
+        for covered in record["coverage"]:
+            source = covered if encoder is not None else covered.get("source")
+            if source is not None:
+                source_books.add(source["bookId"])
         key = (record["payload"]["tract"], record["payload"]["page"])
         if key in seen:
             raise sqlite3.IntegrityError(f"Duplicate page {key!r} in edition {edition_id!r}")
@@ -1409,14 +1431,14 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
         ordinal = orders.get(key[0], 0)
         orders[key[0]] = ordinal + 1
         db.execute("""
-            INSERT INTO fixed_page_page(editionId,volume,page,ordinal,payload,payloadSha256,coverageJson)
+            INSERT INTO fixed_page_page(editionId,volume,page,ordinal,coverageJson,payloadSha256,payload)
             VALUES (?,?,?,?,?,?,?)
             ON CONFLICT(editionId,volume,page) DO UPDATE SET ordinal=excluded.ordinal,
-                payload=excluded.payload, payloadSha256=excluded.payloadSha256, coverageJson=excluded.coverageJson
+                coverageJson=excluded.coverageJson, payloadSha256=excluded.payloadSha256, payload=excluded.payload
             WHERE ordinal IS NOT excluded.ordinal OR payloadSha256 IS NOT excluded.payloadSha256
                OR coverageJson IS NOT excluded.coverageJson OR payload IS NOT excluded.payload
-        """, (edition_id, *key, ordinal, payload if encoder is None else encoder.encode(payload),
-              digest(payload), canonical(record["coverage"])))
+        """, (edition_id, *key, ordinal, canonical(record["coverage"]), digest(payload),
+              payload if encoder is None else encoder.encode(payload)))
     if empty_seen != empty_pages:
         # A stale declaration would silently permit a later empty page.
         raise ValueError(f"Declared empty pages of edition {edition_id!r} are absent or not empty")
@@ -1431,7 +1453,32 @@ def import_pages(db, edition_id, pages, current_hashes, inputs, empty_pages=froz
         ON CONFLICT(editionId,bookId) DO UPDATE SET contentHash=excluded.contentHash
         WHERE contentHash IS NOT excluded.contentHash
     """, ((edition_id, book, str(value)) for book, value in current_hashes.items()))
+    store_source_books(db, edition_id, source_books)
     return renderer
+
+
+def store_source_books(db, edition_id, books):
+    """fixed_page_source_book: the library books the edition's pages cover, so a reader need not scan coverage."""
+    old = {row[0] for row in db.execute("SELECT bookId FROM fixed_page_source_book WHERE editionId=?", (edition_id,))}
+    db.executemany("DELETE FROM fixed_page_source_book WHERE editionId=? AND bookId=?",
+                   ((edition_id, book) for book in sorted(old - books)))
+    db.executemany("INSERT INTO fixed_page_source_book(editionId,bookId) VALUES (?,?)",
+                   ((edition_id, book) for book in sorted(books - old)))
+
+
+def backfill_source_books(db, edition_id):
+    """Pages kept from a database that predates fixed_page_source_book get their rows once."""
+    if db.execute("SELECT 1 FROM fixed_page_source_book WHERE editionId=? LIMIT 1", (edition_id,)).fetchone() is None:
+        store_source_books(db, edition_id, stored_source_books(db, edition_id))
+
+
+def stored_source_books(db, edition_id):
+    """The covered books of stored pages, both formats; a book the library no longer holds is left out."""
+    return {row[0] for row in db.execute("""
+        SELECT DISTINCT coalesce(json_extract(c.value,'$.bookId'), json_extract(c.value,'$.source.bookId'))
+        FROM fixed_page_page p, json_each(p.coverageJson) c
+        WHERE p.editionId=? AND coalesce(json_extract(c.value,'$.bookId'), json_extract(c.value,'$.source.bookId'))
+              IN (SELECT id FROM book)""", (edition_id,))}
 
 
 def sync_edition(db, spec, base, previous_spec, cache, inputs, artifact_dir=None, encoders=None, release_dir=None):
@@ -1472,6 +1519,7 @@ def sync_edition(db, spec, base, previous_spec, cache, inputs, artifact_dir=None
         if presentation is not None:
             recipe["presentation"] = presentation
         store_edition(db, edition_id, title, recipe, state, None, stored_format)
+        backfill_source_books(db, edition_id)
         return {"editionId": edition_id, "inputHash": state, "needsBuild": True, "missingBooks": missing}
 
     state, _ = input_state(db, spec, cache, inputs)
@@ -1519,7 +1567,7 @@ def sync_edition(db, spec, base, previous_spec, cache, inputs, artifact_dir=None
                      and receipt.get("emptyPages", []) == empty_receipt
                      and receipt.get("exactText", False) == exact_text)
         artifact, artifact_hash = read_artifact(path, receipt.get("sha256") if can_reuse else None,
-                                                pin["decodedSha256"] if pinned else None)
+                                                pin["decodedSha256"] if pinned else None, format_version)
         if pinned and artifact_hash != pin["sha256"]:
             raise ValueError(f"Release asset {pin['name']} differs from its pinned SHA-256")
         if artifact is not None:
@@ -1571,6 +1619,8 @@ def sync_edition(db, spec, base, previous_spec, cache, inputs, artifact_dir=None
         receipt["requiredRenderer"] = version_text(required)
         store_edition(db, edition_id, title, recipe, state, state, format_version)
         ready = True
+    else:
+        backfill_source_books(db, edition_id)
     return {"editionId": edition_id, "inputHash": state, "needsBuild": not ready, "previousInputHash": previous[0] if previous else None}
 
 

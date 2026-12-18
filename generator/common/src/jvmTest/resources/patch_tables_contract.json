@@ -47,6 +47,7 @@
     { "table": "line_note_divine_name", "pk": ["lineId", "noteIndex", "charStart"], "updatable": true },
     { "table": "fixed_page_edition", "pk": ["id"], "updatable": true },
     { "table": "fixed_page_dependency", "pk": ["editionId", "bookId"], "updatable": true },
+    { "table": "fixed_page_source_book", "pk": ["editionId", "bookId"], "updatable": false },
     { "table": "fixed_page_page", "pk": ["editionId", "volume", "page"], "updatable": true },
     { "table": "schema_meta", "pk": ["key"], "updatable": true }
   ],
@@ -97,6 +98,7 @@
     "line_note_divine_name",
     "fixed_page_edition",
     "fixed_page_dependency",
+    "fixed_page_source_book",
     "fixed_page_page",
     "schema_meta"
   ]
