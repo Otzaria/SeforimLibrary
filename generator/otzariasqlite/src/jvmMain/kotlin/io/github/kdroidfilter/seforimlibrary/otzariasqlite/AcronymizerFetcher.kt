@@ -42,8 +42,37 @@ object AcronymizerFetcher {
     fun ensureLocalDb(logger: Logger): Path {
         val pin = pinFromProperties(System::getProperty) ?: resolveLatest(logger)
         return materialize(pin, Paths.get("build", "acronymizer"), logger) { url, dest ->
-            OptimizedHttpClient.downloadFile(url, dest, USER_AGENT, logger, "Downloading acronymizer DB")
+            fetchThroughCache(pin, durableCacheDir(), dest, logger) { target ->
+                OptimizedHttpClient.downloadFile(url, target, USER_AGENT, logger, "Downloading acronymizer DB")
+            }
         }
+    }
+
+    /** Per-host cache that outlives the build dir, beside the Sefaria image cache. */
+    private fun durableCacheDir(): Path {
+        val base = System.getenv("XDG_CACHE_HOME")?.takeIf(String::isNotEmpty)
+            ?: Paths.get(System.getProperty("user.home"), ".cache").toString()
+        return Paths.get(base, "seforimlibrary", "acronymizer")
+    }
+
+    /**
+     * Fills [dest] from `<cacheDir>/<sha256>.db` when that file hashes to the pin;
+     * otherwise downloads, and stores a download that matches the pin.
+     * [materialize] still verifies [dest] against the pin either way.
+     */
+    fun fetchThroughCache(pin: AcronymizerPin, cacheDir: Path, dest: Path, logger: Logger, download: (Path) -> Unit) {
+        val cached = cacheDir.resolve("${pin.sha256}.db")
+        if (Files.isRegularFile(cached) && sha256(cached) == pin.sha256) {
+            Files.copy(cached, dest, StandardCopyOption.REPLACE_EXISTING)
+            logger.i { "Acronymizer ${pin.tag}/${pin.asset} taken from the cache at $cached (sha256 verified)" }
+            return
+        }
+        download(dest)
+        if (sha256(dest) != pin.sha256) return
+        Files.createDirectories(cacheDir)
+        val partial = cacheDir.resolve("${pin.sha256}.db.partial")
+        Files.copy(dest, partial, StandardCopyOption.REPLACE_EXISTING)
+        Files.move(partial, cached, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     }
 
     /** The pin a caller passed (all three properties or none); null means "resolve latest now". */
@@ -85,7 +114,7 @@ object AcronymizerFetcher {
         Files.createDirectories(root)
         val partial = root.resolve("acronymizer.db.partial")
         Files.deleteIfExists(partial)
-        logger.i { "Downloading acronymizer ${pin.tag}/${pin.asset} from ${pin.downloadUrl}" }
+        logger.i { "Fetching acronymizer ${pin.tag}/${pin.asset} (${pin.downloadUrl})" }
         download(pin.downloadUrl, partial)
         val actual = sha256(partial)
         if (actual != pin.sha256) {

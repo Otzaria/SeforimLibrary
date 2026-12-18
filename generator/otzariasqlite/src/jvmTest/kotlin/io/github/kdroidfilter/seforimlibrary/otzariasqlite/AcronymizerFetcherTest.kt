@@ -55,6 +55,27 @@ class AcronymizerFetcherTest {
     }
 
     @Test
+    fun `the durable cache serves a verified copy and stores only a matching download`() {
+        val cache = root()
+        val dest = root().resolve("acronymizer.db.partial")
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { Files.write(it, bytes) }
+        assertEquals(bytes.toList(), Files.readAllBytes(cache.resolve("${pin.sha256}.db")).toList())
+        Files.delete(dest)
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { error("must not download") }
+        assertEquals(bytes.toList(), Files.readAllBytes(dest).toList())
+
+        Files.write(cache.resolve("${pin.sha256}.db"), "corrupt".toByteArray())
+        var downloaded = false
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { downloaded = true; Files.write(it, bytes) }
+        assertTrue(downloaded)
+        assertEquals(bytes.toList(), Files.readAllBytes(cache.resolve("${pin.sha256}.db")).toList())
+
+        val other = root()
+        AcronymizerFetcher.fetchThroughCache(pin, other, dest, logger) { Files.write(it, "moved latest".toByteArray()) }
+        assertFalse(Files.exists(other.resolve("${pin.sha256}.db")))
+    }
+
+    @Test
     fun `the pin is all three properties or none`() {
         assertNull(AcronymizerFetcher.pinFromProperties { null })
         val props = mapOf("acronymizerTag" to "20261203", "acronymizerAsset" to "acronymizer.db", "acronymizerSha256" to pin.sha256)
