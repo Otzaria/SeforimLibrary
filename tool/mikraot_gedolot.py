@@ -472,6 +472,8 @@ def convert_all(db, final_build_root, output_dir, private_engine_commit, font_di
     if not keys or len(set(keys)) != len(keys) or any(key not in BOOKS for key in keys):
         raise ValueError("Choose distinct known Pentateuch books")
     requested = {spec["id"]: spec for spec in edition_specs(registry)} if registry is not None else None
+    if requested is not None:
+        fp.check_groups(requested)
     output, final_root = Path(output_dir), Path(final_build_root)
     output.mkdir(parents=True, exist_ok=True)
     layout_license = DATA / "LICENSE"
@@ -549,6 +551,8 @@ def convert_all(db, final_build_root, output_dir, private_engine_commit, font_di
                     "formatVersion": 2, "recipe": recipe, "artifact": edition_id + ".json.zst",
                     "productionReceipt": producer_receipt,
                     "embedFonts": [{k: font[k] for k in ("file", "license", "bold") if k in font} for font in fonts]}
+            if requested is not None and "presentation" in previous_spec:
+                spec["presentation"] = copy.deepcopy(previous_spec["presentation"])
             fp.declared_fonts(spec)
             state, _ = fp.input_state(source, spec, cache)
             destination = output / spec["artifact"]

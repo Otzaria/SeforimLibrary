@@ -217,6 +217,8 @@ class ReviewedConversionTest(unittest.TestCase):
                                   "name": pinned["id"] + ".json.zst", "sha256": entry["sha256"],
                                   "bytes": entry["size"], "decodedSha256": entry["decodedSha256"],
                                   "inputHash": entry["inputHash"]}
+        pinned["presentation"] = {"group": {"id": "mikraot-gedolot", "title": "מקראות גדולות", "order": 1},
+                                  "primaryBooks": [101], "firstSide": "right"}
         fp.release_asset_pin(pinned)
         self.assertEqual(entry["inputHash"], fp.input_state(self.fixture.db, pinned, {})[0])
         with mock.patch.object(mg, "DATA", self.fixture.base / "empty-licenses"):
@@ -228,7 +230,18 @@ class ReviewedConversionTest(unittest.TestCase):
         self.assertNotIn("releaseAsset", candidate)
         self.assertEqual(pinned["id"] + ".json.zst", candidate["artifact"])
         self.assertEqual(pinned["recipe"], candidate["recipe"])
+        self.assertEqual(pinned["presentation"], candidate["presentation"])
         self.assertEqual(entry["inputHash"], result["manifest"]["editions"][0]["inputHash"])
+        self.assertEqual(entry["sha256"], result["manifest"]["editions"][0]["sha256"])
+        # The returned bundle does not share mutable UI metadata with its input registry.
+        candidate["presentation"]["primaryBooks"].append(102)
+        self.assertEqual([101], pinned["presentation"]["primaryBooks"])
+
+    def test_invalid_presentation_is_rejected_before_conversion(self):
+        spec = {**self.fixture.spec, "presentation": {"primaryBooks": [999]}}
+        with self.assertRaisesRegex(ValueError, "primaryBooks must be distinct books of the edition"):
+            self.convert(registry={"editions": [spec]})
+        self.assertFalse((self.fixture.base / "bundle").exists())
 
     def test_engine_anchors_become_daf_format_words(self):
         # The engine split בְּרֵאשִׁית at its large letter; DAF-FORMAT keeps one word.
@@ -355,9 +368,11 @@ class DeclaredEditionsTest(unittest.TestCase):
             spec = specs[approved["editionId"]]
             with self.subTest(edition=spec["id"]):
                 # Adopted from the frozen R031 seed: a release asset pin, never an artifact in the tree.
-                # presentation is declared here only, outside the reviewed build.
                 self.assertEqual({"id", "title", "books", "formatVersion", "recipe", "embedFonts",
-                                  "productionReceipt", "releaseAsset"}, set(spec) - {"presentation"})
+                                  "productionReceipt", "releaseAsset", "presentation"}, set(spec))
+                order = list(mg.BOOKS).index(key) + 1
+                self.assertEqual({"group": {"id": "mikraot-gedolot", "title": "מקראות גדולות", "order": order},
+                                  "primaryBooks": [order]}, fp.declared_presentation(spec))
                 pin = fp.release_asset_pin(spec)
                 self.assertEqual((pin["repo"], pin["tag"], pin["name"]),
                                  ("Otzaria/tzurat-hadaf-editions", "mikraot-gedolot-r031-2", spec["id"] + ".json.zst"))
