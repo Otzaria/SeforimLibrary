@@ -229,6 +229,13 @@ class IdAllocatorBindings(
         return id
     }
 
+    /** [upsertTocText] that queues a first-seen row on [pending] instead of writing it. */
+    fun reserveTocText(text: String, pending: MutableList<Pair<Long, String>>): Long {
+        val id = allocator.tocTextId(text)
+        if (tocTextsInserted.add(text)) pending += id to text
+        return id
+    }
+
     // ─── Composite-keyed entities ──────────────────────────────────────────────
 
     /**

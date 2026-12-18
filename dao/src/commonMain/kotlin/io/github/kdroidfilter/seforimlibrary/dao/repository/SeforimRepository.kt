@@ -3308,6 +3308,14 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         database.tocTextQueriesQueries.insertWithId(id, text)
     }
 
+    /** [insertTocTextWithId] for many (id, text) rows, in order, in one transaction. */
+    suspend fun insertTocTextsWithIdBatch(rows: List<Pair<Long, String>>) = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext
+        database.transaction {
+            for ((id, text) in rows) database.tocTextQueriesQueries.insertWithId(id, text)
+        }
+    }
+
     suspend fun insertLinkWithId(
         id: Long,
         sourceBookId: Long,

@@ -163,14 +163,16 @@ class DatabaseGenerator(
     }
     // Per-book stack of (level -> textId) used to derive a stable tocEntry ancestor path.
     private val tocAncestorStackByBook = mutableMapOf<Long, MutableMap<Int, Long>>()
-    private suspend fun stableTocEntryId(bookId: Long, level: Int, text: String, lineIndex: Int): Pair<Long, Long> {
-        // Use upsertTocText (allocate + insertTocTextWithId) so the id reserved
-        // by the allocator matches what's actually in the tocText table.
-        // Plain bindings.allocator.tocTextId(text) only reserves an id; the
-        // subsequent repo.insertTocText(text) used a non-allocator-aware
-        // INSERT OR IGNORE path and ended up with auto-increment ids — which
-        // broke the delta producer's stable-id invariant.
-        val textId = bindings.upsertTocText(text)
+    private fun stableTocEntryId(
+        bookId: Long,
+        level: Int,
+        text: String,
+        lineIndex: Int,
+        pendingTocTexts: MutableList<Pair<Long, String>>,
+    ): Pair<Long, Long> {
+        // Allocator-stable tocText id (as upsertTocText); a first-seen row is
+        // queued on pendingTocTexts and written with the next line batch.
+        val textId = bindings.reserveTocText(text, pendingTocTexts)
         val stack = tocAncestorStackByBook.getOrPut(bookId) { sortedMapOf() }
         // Drop deeper levels (we're climbing up).
         stack.keys.filter { it >= level }.forEach { stack.remove(it) }
@@ -1583,10 +1585,18 @@ class DatabaseGenerator(
         var lineBufferBytes = 0L
         val tocEntryLineIdUpdates = ArrayList<Pair<Long, Long>>()
         val lineTocEntryUpdates = ArrayList<Pair<Long, Long>>()
+        // TOC rows are batched like lines; written before the lines of the same flush.
+        val pendingTocTexts = ArrayList<Pair<Long, String>>()
+        val tocEntryBuffer = ArrayList<TocEntry>()
         // Line ticks: silent for small books, ≥10% (or 60 s) apart for large ones.
         val lineTicks = LineTickGate(totalLines = totalLines)
 
         suspend fun flushLineBatch() {
+            // Before the back-link updates below, which need these rows.
+            repository.insertTocTextsWithIdBatch(pendingTocTexts)
+            pendingTocTexts.clear()
+            repository.insertTocEntriesBatch(tocEntryBuffer)
+            tocEntryBuffer.clear()
             if (lineBuffer.isEmpty()) return
             repository.insertLinesBatch(lineBuffer)
             lineBuffer.clear()
@@ -1627,7 +1637,8 @@ class DatabaseGenerator(
                 }
 
                 val parentId = (level - 1 downTo 1).firstNotNullOfOrNull { parentStack[it] }
-                val (currentTocEntryId, tocTextStableId) = stableTocEntryId(bookId, level, plainText, lineIndex)
+                val (currentTocEntryId, tocTextStableId) =
+                    stableTocEntryId(bookId, level, plainText, lineIndex, pendingTocTexts)
                 val currentLineId = lineIdFor(lineIndex, line)
 
                 tocEntryCount++
@@ -1646,7 +1657,8 @@ class DatabaseGenerator(
                     hasChildren = false  // Par défaut, sera mis à jour dans la deuxième passe
                 )
 
-                val tocEntryId = repository.insertTocEntry(tocEntry)
+                tocEntryBuffer.add(tocEntry)
+                val tocEntryId = currentTocEntryId
                 parentStack[level] = tocEntryId
                 lastChildByParent[parentId] = tocEntryId
                 currentOwningTocEntryId = tocEntryId
