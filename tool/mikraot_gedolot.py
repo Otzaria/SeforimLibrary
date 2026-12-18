@@ -336,11 +336,8 @@ def normalize_page_anchors(payload, line_words):
 
 
 def format_2_coverage(payload, coverage, tally):
-    """Classify every text run of a normalized page in place and return its format 2 source list.
-
-    The producer reviewed every run: a run with text and no anchor has no official source, so it
-    gets an explicit null anchor. The list holds each covered range once, ordered by book and line.
-    """
+    """Give each unanchored text run an explicit null anchor (its text was reviewed as sourceless)
+    and return the page's covered ranges once each, ordered by book and line."""
     sources, ranges = payload.get("srcs", []), {}
     for element in payload["els"]:
         for run in element["runs"]:
@@ -435,10 +432,8 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
 
 
 def compose_fonts(font_manifest, producer, frozen):
-    """{font file: SHA-256} the layout was computed with, or None when it used the display fonts.
-
-    R031 was computed with an earlier Taamey D (fonts.json composeFonts); a rebuild names its own.
-    """
+    """{font file: SHA-256} the layout was computed with, or None when it used the display fonts;
+    R031 used an earlier Taamey D (fonts.json composeFonts)."""
     if frozen:
         return font_manifest.get("composeFonts")
     pin = producer.get("layoutFontPin")

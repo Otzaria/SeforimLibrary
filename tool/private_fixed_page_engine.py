@@ -993,7 +993,7 @@ def seed_frozen(root, bundle, tag, output):
         if reseed:
             if edition not in family:
                 raise ValueError(f"{edition} is not part of the frozen R031 seed")
-            # The declaration may change only the stored format and the recorded composition fonts.
+            # The new declaration must equal the new seed apart from the asset pins it replaces.
             declared = {k: v for k, v in declared.items() if k not in ("releaseAsset", "productionReceipt")}
             if spec.get("productionReceipt") != family[edition].get("productionReceipt"):
                 raise ValueError(f"The new seed of {edition} has another production receipt")
