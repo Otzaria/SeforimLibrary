@@ -2,6 +2,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
 import io.github.kdroidfilter.seforimlibrary.common.ids.altTocChildPath
 import java.nio.file.Files
@@ -16,8 +17,14 @@ import kotlin.system.exitProcess
  * COMMENTARY links:
  *
  * - **Boaz** gets a [SEIFIM_STRUCTURE_KEY] structure, one leaf per note labelled with
- *   the Yachin letter(s) it explains ("יד", "כז, ל"). The app prints a leaf as the
- *   inline marker `[יד]` at the start of the note.
+ *   its own number in the chapter, as printed and as in its ref ("בועז על משנה ברכות,
+ *   א, ג" → "ג"; Otzaria/otzaria#7611). The app prints a leaf as the inline marker `[ג]`
+ *   at the start of the note.
+ * - **Yachin** shows where each Boaz note attaches: every COMMENTARY link from a Yachin
+ *   comment of the note's chapter to the note gets a point `link_anchor` labelled with
+ *   the note's number. Sefaria's Yachin text prints no Boaz marker, so the anchor sits at
+ *   the end of the linked Yachin line (after its last visible char, footnote bodies
+ *   included, like every `link_anchor` offset).
  * - **Yachin** gets a `Topic` structure, one leaf "משנה X" at the first comment of each
  *   mishna. The app injects a leaf as a section heading above that comment.
  *
@@ -52,7 +59,8 @@ fun main(args: Array<String>) {
             val result = writeTiferetYisraelAltTocs(conn, AttachedBuildStateIds(conn))
             logger.i {
                 "Tiferet Yisrael alt-TOC done: Boaz books=${result.boazBooks} leaves=${result.boazLeaves}, " +
-                    "Yachin books=${result.yachinBooks} leaves=${result.yachinLeaves}"
+                    "Yachin books=${result.yachinBooks} leaves=${result.yachinLeaves}, " +
+                    "Yachin anchors=${result.yachinAnchors} (links to another chapter skipped=${result.otherChapterLinks})"
             }
         }
         BuildStateVerifier.verifyFreshSnapshot(buildStatePath, dbPath, emptyMap())
@@ -64,7 +72,7 @@ fun main(args: Array<String>) {
 
 internal const val YACHIN_COLLECTIVE_TITLE_HE = "יכין"
 internal const val BOAZ_COLLECTIVE_TITLE_HE = "בועז"
-internal const val BOAZ_STRUCTURE_HE_TITLE = "אותיות ביכין"
+internal const val BOAZ_STRUCTURE_HE_TITLE = "אותיות"
 internal const val YACHIN_STRUCTURE_HE_TITLE = "משניות"
 
 internal data class TiferetYisraelResult(
@@ -72,6 +80,8 @@ internal data class TiferetYisraelResult(
     val boazLeaves: Int,
     val yachinBooks: Int,
     val yachinLeaves: Int,
+    val yachinAnchors: Int = 0,
+    val otherChapterLinks: Int = 0,
 )
 
 /** A content line as both planners read it. */
@@ -92,19 +102,35 @@ internal fun heRefAddress(heRef: String?, bookHeRef: String): List<String>? {
     return heRef.substring(bookHeRef.length + 1).split(',').map { it.trim() }
 }
 
+/** A Boaz note's address in its book: chapter and number ("בועז על משנה ברכות, א, ג" → [א, ג]). */
+internal data class BoazNote(val chapter: String, val number: String)
+
 /**
- * The Boaz label from the Yachin heRefs its note is linked to: each comment's letter
- * once, in Yachin order ("כז, ל"). Links to another chapter are not this note's letters.
+ * The note [heRef] addresses in the Boaz book, when its number is a canonical Hebrew
+ * numeral ("ג", "טו"), else null. The number is the note's printed label.
  */
-internal fun boazLabel(chapter: String, yachinHeRefs: List<String>, yachinBookHeRef: String): String? {
-    val letters = LinkedHashSet<String>()
-    for (heRef in yachinHeRefs) {
-        val address = heRefAddress(heRef, yachinBookHeRef) ?: continue
-        if (address.size != 3 || address[0] != chapter || gematriaValue(address[1]) == null) continue
-        letters += address[1]
-    }
-    return letters.takeIf { it.isNotEmpty() }?.joinToString(", ")
+internal fun boazNote(heRef: String?, boazBookHeRef: String): BoazNote? {
+    val address = heRefAddress(heRef, boazBookHeRef)?.takeIf { it.size == 2 } ?: return null
+    val value = gematriaValue(address[1]) ?: return null
+    return BoazNote(address[0], address[1]).takeIf { toGematria(value) == address[1] }
 }
+
+/**
+ * True when [yachinHeRef] is a comment of [chapter] in the Yachin book ("יכין כלים, א, יד, א"
+ * for chapter א): the place a note of that chapter attaches. A link to another chapter is a
+ * cross-reference, not that place.
+ */
+internal fun isYachinCommentOfChapter(yachinHeRef: String?, chapter: String, yachinBookHeRef: String): Boolean {
+    val address = heRefAddress(yachinHeRef, yachinBookHeRef) ?: return false
+    return address.size == 3 && address[0] == chapter && gematriaValue(address[1]) != null
+}
+
+/**
+ * The anchor point at the end of a line: its visible chars up to the last non-blank one,
+ * plus the visible chars of the footnote bodies moved out of it (they count at their place).
+ */
+internal fun lineEndAnchorOffset(content: String, noteBodies: List<String>): Int =
+    countVisibleChars(content.trimEnd()) + noteBodies.sumOf { countVisibleChars(it) }
 
 /**
  * The mishna of each comment, by the links: the lowest linked mishna not before the
@@ -194,18 +220,28 @@ internal fun writeTiferetYisraelAltTocs(
     return try {
         var boazBooks = 0
         var boazLeaves = 0
+        var yachinAnchors = 0
+        var otherChapterLinks = 0
         for ((boaz, yachin) in readBooksWithBase(conn, BOAZ_COLLECTIVE_TITLE_HE, YACHIN_COLLECTIVE_TITLE_HE)) {
             val lines = readTyLines(conn, boaz.id)
-            val linked = readCommentaryLinkRefs(conn, yachin.id, boaz.id)
-            val leaves = lines.mapNotNull { line ->
-                val chapter = heRefAddress(line.heRef, boaz.heRef)?.takeIf { it.size == 2 }?.get(0) ?: return@mapNotNull null
-                boazLabel(chapter, linked[line.id].orEmpty(), yachin.heRef)?.let { TyLeaf(line, it) }
-            }
+            val notes = lines.mapNotNull { line -> boazNote(line.heRef, boaz.heRef)?.let { line.id to it } }.toMap()
+            val leaves = lines.mapNotNull { line -> notes[line.id]?.let { TyLeaf(line, it.number) } }
             val written = writeGroupedStructure(conn, boaz.id, SEIFIM_STRUCTURE_KEY, BOAZ_STRUCTURE_HE_TITLE, leaves, lines, stableIds)
             if (written > 0) {
                 boazBooks++
                 boazLeaves += written
             }
+
+            val links = readYachinBoazLinks(conn, yachin.id, boaz.id)
+            val anchored = links.mapNotNull { link ->
+                val note = notes[link.boazLineId] ?: return@mapNotNull null
+                if (!isYachinCommentOfChapter(link.yachinHeRef, note.chapter, yachin.heRef)) {
+                    otherChapterLinks++
+                    return@mapNotNull null
+                }
+                link to note.number
+            }
+            yachinAnchors += writeYachinAnchors(conn, links.map { it.id }, anchored)
         }
 
         var yachinBooks = 0
@@ -237,7 +273,7 @@ internal fun writeTiferetYisraelAltTocs(
             }
         }
         conn.commit()
-        TiferetYisraelResult(boazBooks, boazLeaves, yachinBooks, yachinLeaves)
+        TiferetYisraelResult(boazBooks, boazLeaves, yachinBooks, yachinLeaves, yachinAnchors, otherChapterLinks)
     } catch (failure: Throwable) {
         runCatching { conn.rollback() }.exceptionOrNull()?.let(failure::addSuppressed)
         throw failure
@@ -268,6 +304,69 @@ private fun writeGroupedStructure(
 }
 
 private data class TyBook(val id: Long, val heRef: String)
+
+/** A COMMENTARY link from a Yachin line to a Boaz line. */
+private data class YachinBoazLink(val id: Long, val yachinLineId: Long, val yachinHeRef: String, val boazLineId: Long)
+
+private fun readYachinBoazLinks(conn: Connection, yachinBookId: Long, boazBookId: Long): List<YachinBoazLink> =
+    conn.prepareStatement(
+        """
+        SELECT k.id, k.sourceLineId, sl.heRef, k.targetLineId
+        FROM link k
+        JOIN connection_type c ON c.id = k.connectionTypeId
+        JOIN line sl ON sl.id = k.sourceLineId
+        WHERE k.sourceBookId = ? AND k.targetBookId = ? AND c.name = 'COMMENTARY' AND sl.heRef IS NOT NULL
+        ORDER BY sl.lineIndex, k.id
+        """.trimIndent(),
+    ).use { st ->
+        st.setLong(1, yachinBookId)
+        st.setLong(2, boazBookId)
+        st.executeQuery().use { rs ->
+            buildList { while (rs.next()) add(YachinBoazLink(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getLong(4))) }
+        }
+    }
+
+/**
+ * Replaces the Yachin-side anchors of [allLinks] (this stage owns them) with one point
+ * anchor per [anchored] link at the end of its Yachin line, labelled with the Boaz number.
+ */
+private fun writeYachinAnchors(conn: Connection, allLinks: List<Long>, anchored: List<Pair<YachinBoazLink, String>>): Int {
+    conn.prepareStatement("DELETE FROM link_anchor WHERE linkId = ? AND side = 0").use { st ->
+        for (id in allLinks) {
+            st.setLong(1, id)
+            st.addBatch()
+        }
+        st.executeBatch()
+    }
+    if (anchored.isEmpty()) return 0
+    val endByLine = HashMap<Long, Int>()
+    conn.prepareStatement("SELECT content FROM line WHERE id = ?").use { lineSt ->
+        conn.prepareStatement("SELECT body FROM line_note WHERE lineId = ? ORDER BY noteIndex").use { noteSt ->
+            for ((link, _) in anchored) {
+                endByLine.getOrPut(link.yachinLineId) {
+                    lineSt.setLong(1, link.yachinLineId)
+                    val content = lineSt.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+                        ?: error("Yachin line ${link.yachinLineId} has no content")
+                    noteSt.setLong(1, link.yachinLineId)
+                    val bodies = noteSt.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
+                    lineEndAnchorOffset(content, bodies)
+                }
+            }
+        }
+    }
+    conn.prepareStatement(
+        "INSERT INTO link_anchor(linkId, side, charStart, charEnd, label) VALUES (?, 0, ?, NULL, ?)",
+    ).use { st ->
+        for ((link, label) in anchored) {
+            st.setLong(1, link.id)
+            st.setInt(2, endByLine.getValue(link.yachinLineId))
+            st.setString(3, label)
+            st.addBatch()
+        }
+        st.executeBatch()
+    }
+    return anchored.size
+}
 
 /** Books of [collectiveTitleHe] paired with their declared base (of [baseCollectiveTitleHe], or any). */
 private fun readBooksWithBase(

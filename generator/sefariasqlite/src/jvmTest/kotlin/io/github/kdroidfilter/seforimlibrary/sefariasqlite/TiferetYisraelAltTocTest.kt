@@ -40,12 +40,29 @@ private fun letter(n: Int) = LETTERS[n - 1]
 class TiferetYisraelPlanTest {
 
     @Test
-    fun `a Boaz label is its Yachin comment letters, once each, in Yachin order`() {
-        assertEquals("יד", boazLabel("א", listOf("יכין כלים, א, יד, א"), "יכין כלים"))
-        // Ohalot Boaz 2:5 explains Yachin 2:27 and 2:30; a second paragraph of one comment is not a second letter.
-        assertEquals("כז, ל", boazLabel("ב", listOf("יכין אהלות, ב, כז, א", "יכין אהלות, ב, ל, א", "יכין אהלות, ב, ל, ב"), "יכין אהלות"))
-        assertNull(boazLabel("א", emptyList(), "יכין כלים"))
-        assertNull(boazLabel("א", listOf("יכין כלים, ב, ד, א", "יכין כלאים, א, א, א"), "יכין כלים"))
+    fun `a Boaz label is the note's own number in its chapter`() {
+        assertEquals(BoazNote("א", "ג"), boazNote("בועז על משנה ברכות, א, ג", "בועז על משנה ברכות"))
+        assertEquals(BoazNote("ב", "טו"), boazNote("בועז על משנה כלים, ב, טו", "בועז על משנה כלים"))
+        assertNull(boazNote("בועז על משנה כלים, ב, יה", "בועז על משנה כלים"), "not a canonical numeral")
+        assertNull(boazNote("בועז על משנה כלים, ב", "בועז על משנה כלים"))
+        assertNull(boazNote("בועז על משנה כלאים, א, א", "בועז על משנה כלים"))
+        assertNull(boazNote(null, "בועז על משנה כלים"))
+    }
+
+    @Test
+    fun `a note attaches only to a Yachin comment of its own chapter`() {
+        assertTrue(isYachinCommentOfChapter("יכין כלים, א, יד, א", "א", "יכין כלים"))
+        assertFalse(isYachinCommentOfChapter("יכין כלים, ב, ד, א", "א", "יכין כלים"))
+        assertFalse(isYachinCommentOfChapter("יכין כלאים, א, א, א", "א", "יכין כלים"))
+        assertFalse(isYachinCommentOfChapter("יכין כלים, א, יד", "א", "יכין כלים"))
+    }
+
+    @Test
+    fun `the Yachin anchor sits after the last visible char, footnote bodies included`() {
+        assertEquals(13, lineEndAnchorOffset("<b>דיבור</b> – פירוש", emptyList()))
+        assertEquals(13, lineEndAnchorOffset("<b>דיבור</b> – פירוש  ", emptyList()))
+        assertEquals(14, lineEndAnchorOffset("<b>דיבור</b> &amp; פירוש:", emptyList()))
+        assertEquals(17, lineEndAnchorOffset("<b>דיבור</b> – פירוש", listOf("<i>הערה</i>")))
     }
 
     private fun comment(chapter: Int, vararg mishnayot: Int) =
@@ -292,6 +309,8 @@ class TiferetYisraelAltTocIntegrationTest {
             assertEquals(10, result.boazLeaves)
             assertEquals(2, result.yachinBooks)
             assertEquals(6, result.yachinLeaves)
+            assertEquals(9, result.yachinAnchors)
+            assertEquals(1, result.otherChapterLinks)
 
             // Every note is labelled with its own number in the chapter (Otzaria/otzaria#7611), linked or not.
             assertEquals(listOf("א", "ב", "ג", "ד", "ה", "א", "ב", "א"), leaves(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY))
