@@ -207,8 +207,11 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
 
     suspend fun bulkUpsertLineToc(pairs: List<Pair<Long, Long>>) = withContext(Dispatchers.IO) {
         if (pairs.isEmpty()) return@withContext
-        for ((lineId, tocEntryId) in pairs) {
-            database.lineTocQueriesQueries.upsert(lineId, tocEntryId)
+        // One transaction: on a file DB each statement outside one opens its own connection.
+        database.transaction {
+            for ((lineId, tocEntryId) in pairs) {
+                database.lineTocQueriesQueries.upsert(lineId, tocEntryId)
+            }
         }
     }
 
@@ -3305,6 +3308,14 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         database.tocTextQueriesQueries.insertWithId(id, text)
     }
 
+    /** [insertTocTextWithId] for many (id, text) rows, in order, in one transaction. */
+    suspend fun insertTocTextsWithIdBatch(rows: List<Pair<Long, String>>) = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext
+        database.transaction {
+            for ((id, text) in rows) database.tocTextQueriesQueries.insertWithId(id, text)
+        }
+    }
+
     suspend fun insertLinkWithId(
         id: Long,
         sourceBookId: Long,
@@ -3326,6 +3337,26 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
             connectionTypeId = connectionTypeId,
             baseProvenance = baseProvenance.toLong(),
         )
+    }
+
+    /** [insertLinkWithId] for many rows, in order, in one transaction. */
+    suspend fun insertLinksWithIdBatch(rows: List<LinkWithIdRow>) = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext
+        database.transaction {
+            for (row in rows) {
+                database.linkQueriesQueries.insertWithId(
+                    id = row.id,
+                    sourceBookId = row.sourceBookId,
+                    targetBookId = row.targetBookId,
+                    sourceLineId = row.sourceLineId,
+                    targetLineId = row.targetLineId,
+                    targetLineIndex = row.targetLineIndex,
+                    targetBookOrderIndex = resolveBookOrderIndex(row.targetBookId),
+                    connectionTypeId = row.connectionTypeId,
+                    baseProvenance = 0L,
+                )
+            }
+        }
     }
 
     // ─── schema_meta accessors ────────────────────────────────────────────────
@@ -3380,4 +3411,15 @@ data class CommentaryWithText(
 data class CommentarySummary(
     val link: Link,
     val targetBookTitle: String
+)
+
+/** One [SeforimRepository.insertLinkWithId] call, queued for [SeforimRepository.insertLinksWithIdBatch]. */
+data class LinkWithIdRow(
+    val id: Long,
+    val sourceBookId: Long,
+    val targetBookId: Long,
+    val sourceLineId: Long,
+    val targetLineId: Long,
+    val targetLineIndex: Long,
+    val connectionTypeId: Long,
 )

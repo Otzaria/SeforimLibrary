@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -52,6 +53,63 @@ class AcronymizerFetcherTest {
         assertTrue(error.message!!.contains("expected ${pin.sha256}"), error.message)
         assertFalse(Files.exists(root.resolve("acronymizer.db")))
         assertFalse(Files.exists(root.resolve("acronymizer.db.partial")))
+    }
+
+    @Test
+    fun `the durable cache serves a verified copy and stores only a matching download`() {
+        val cache = root()
+        val dest = root().resolve("acronymizer.db.partial")
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { Files.write(it, bytes) }
+        assertEquals(bytes.toList(), Files.readAllBytes(cache.resolve("${pin.sha256}.db")).toList())
+        Files.delete(dest)
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { error("must not download") }
+        assertEquals(bytes.toList(), Files.readAllBytes(dest).toList())
+
+        Files.write(cache.resolve("${pin.sha256}.db"), "corrupt".toByteArray())
+        var downloaded = false
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { downloaded = true; Files.write(it, bytes) }
+        assertTrue(downloaded)
+        assertEquals(bytes.toList(), Files.readAllBytes(cache.resolve("${pin.sha256}.db")).toList())
+
+        val other = root()
+        AcronymizerFetcher.fetchThroughCache(pin, other, dest, logger) { Files.write(it, "moved latest".toByteArray()) }
+        assertFalse(Files.exists(other.resolve("${pin.sha256}.db")))
+    }
+
+    @Test
+    fun `unavailable optional cache does not discard a valid download`() {
+        val cache = Files.createTempFile("cache-location-is-a-file", ".tmp")
+        val dest = root().resolve("acronymizer.db.partial")
+        AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) { Files.write(it, bytes) }
+        assertContentEquals(bytes, Files.readAllBytes(dest))
+    }
+
+    @Test
+    fun `independent builds can populate the same cold cache concurrently`() {
+        val cache = root()
+        val workers = 8
+        val ready = java.util.concurrent.CountDownLatch(workers)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(workers)
+        try {
+            val tasks = (1..workers).map {
+                pool.submit<Unit> {
+                    val dest = root().resolve("acronymizer.db.partial")
+                    AcronymizerFetcher.fetchThroughCache(pin, cache, dest, logger) {
+                        Files.write(it, bytes)
+                        ready.countDown()
+                        check(ready.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    assertContentEquals(bytes, Files.readAllBytes(dest))
+                }
+            }
+            tasks.forEach { it.get(20, java.util.concurrent.TimeUnit.SECONDS) }
+            assertContentEquals(bytes, Files.readAllBytes(cache.resolve("${pin.sha256}.db")))
+            Files.list(cache).use { files ->
+                assertEquals(1L, files.count(), "only the published cache entry remains")
+            }
+        } finally {
+            pool.shutdownNow()
+        }
     }
 
     @Test
