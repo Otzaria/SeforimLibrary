@@ -18,6 +18,7 @@ import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import io.github.kdroidfilter.seforimlibrary.core.models.*
 import io.github.kdroidfilter.seforimlibrary.core.text.HebrewTextUtils
 import io.github.kdroidfilter.seforimlibrary.core.text.normalizeAuthorName
+import io.github.kdroidfilter.seforimlibrary.dao.repository.LinkWithIdRow
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
@@ -2365,8 +2366,21 @@ class DatabaseGenerator(
         var anchorCount = 0
         var rangeCount = 0
         var coverageCount = 0
+        // Link rows in allocation order; nothing in this loop reads the link table.
+        val linkRows = ArrayList<LinkWithIdRow>()
+
+        suspend fun flushLinkRows() {
+            try {
+                repository.insertLinksWithIdBatch(linkRows)
+                linkRows.clear()
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                throw LinkBatchWriteFailure(error)
+            }
+        }
 
         suspend fun flushLinkBatch() {
+            flushLinkRows()
             try {
                 // Delete only once per link per file. A repeated link without an end
                 // must not erase the earlier row's range, including across batches.
@@ -2453,13 +2467,14 @@ class DatabaseGenerator(
                 }
                 // Stable link id keyed by (sourceLineId, targetLineId, connectionTypeId), like Sefaria.
                 val typeId = bindings.upsertConnectionType(storedType.name)
-                val linkId = bindings.insertLinkStable(
+                val linkId = bindings.queueLinkStable(
                     sourceBookId = if (flip) targetBook.id else sourceBook.id,
                     targetBookId = if (flip) sourceBook.id else targetBook.id,
                     sourceLineId = if (flip) targetLineId else sourceLineId,
                     targetLineId = if (flip) sourceLineId else targetLineId,
                     targetLineIndex = (if (flip) sourceLineIndex else targetLineIndex).toLong(),
                     connectionTypeId = typeId,
+                    pending = linkRows,
                 )
                 if (pointsFromNonBaseIntoBase) {
                     val legacyKey = LegacyAuthoredLinkKey(
@@ -2501,6 +2516,7 @@ class DatabaseGenerator(
             if (pendingTouchedIds.size + anchorBatch.size + rangeBatch.size + coverageBatch.size >= maxAuxiliaryRows) {
                 flushLinkBatch()
             }
+            if (linkRows.size >= maxAuxiliaryRows) flushLinkRows()
         }
         flushLinkBatch()
         if (anchorCount > 0) logger.i { "Inserted $anchorCount word-level anchors for $bookTitle" }

@@ -6,6 +6,7 @@ import io.github.kdroidfilter.seforimlibrary.core.models.Line
 import io.github.kdroidfilter.seforimlibrary.core.models.TocEntry
 import io.github.kdroidfilter.seforimlibrary.core.models.AltTocStructure
 import io.github.kdroidfilter.seforimlibrary.core.models.AltTocEntry
+import io.github.kdroidfilter.seforimlibrary.dao.repository.LinkWithIdRow
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -307,6 +308,21 @@ class IdAllocatorBindings(
             targetLineIndex = targetLineIndex,
             connectionTypeId = connectionTypeId,
         )
+        return id
+    }
+
+    /** [insertLinkStable] that queues the row on [pending] instead of writing it. */
+    fun queueLinkStable(
+        sourceBookId: Long,
+        targetBookId: Long,
+        sourceLineId: Long,
+        targetLineId: Long,
+        targetLineIndex: Long,
+        connectionTypeId: Long,
+        pending: MutableList<LinkWithIdRow>,
+    ): Long {
+        val id = allocator.linkId(sourceLineId, targetLineId, connectionTypeId)
+        pending += LinkWithIdRow(id, sourceBookId, targetBookId, sourceLineId, targetLineId, targetLineIndex, connectionTypeId)
         return id
     }
 

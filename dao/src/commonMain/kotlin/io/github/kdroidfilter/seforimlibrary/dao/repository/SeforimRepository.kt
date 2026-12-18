@@ -3339,6 +3339,26 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         )
     }
 
+    /** [insertLinkWithId] for many rows, in order, in one transaction. */
+    suspend fun insertLinksWithIdBatch(rows: List<LinkWithIdRow>) = withContext(Dispatchers.IO) {
+        if (rows.isEmpty()) return@withContext
+        database.transaction {
+            for (row in rows) {
+                database.linkQueriesQueries.insertWithId(
+                    id = row.id,
+                    sourceBookId = row.sourceBookId,
+                    targetBookId = row.targetBookId,
+                    sourceLineId = row.sourceLineId,
+                    targetLineId = row.targetLineId,
+                    targetLineIndex = row.targetLineIndex,
+                    targetBookOrderIndex = resolveBookOrderIndex(row.targetBookId),
+                    connectionTypeId = row.connectionTypeId,
+                    baseProvenance = 0L,
+                )
+            }
+        }
+    }
+
     // ─── schema_meta accessors ────────────────────────────────────────────────
 
     suspend fun getSchemaMeta(key: String): String? = withContext(Dispatchers.IO) {
@@ -3391,4 +3411,15 @@ data class CommentaryWithText(
 data class CommentarySummary(
     val link: Link,
     val targetBookTitle: String
+)
+
+/** One [SeforimRepository.insertLinkWithId] call, queued for [SeforimRepository.insertLinksWithIdBatch]. */
+data class LinkWithIdRow(
+    val id: Long,
+    val sourceBookId: Long,
+    val targetBookId: Long,
+    val sourceLineId: Long,
+    val targetLineId: Long,
+    val targetLineIndex: Long,
+    val connectionTypeId: Long,
 )
