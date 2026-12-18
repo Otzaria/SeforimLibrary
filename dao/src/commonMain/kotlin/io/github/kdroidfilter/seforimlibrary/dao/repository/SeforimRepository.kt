@@ -207,8 +207,11 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
 
     suspend fun bulkUpsertLineToc(pairs: List<Pair<Long, Long>>) = withContext(Dispatchers.IO) {
         if (pairs.isEmpty()) return@withContext
-        for ((lineId, tocEntryId) in pairs) {
-            database.lineTocQueriesQueries.upsert(lineId, tocEntryId)
+        // One transaction: on a file DB each statement outside one opens its own connection.
+        database.transaction {
+            for ((lineId, tocEntryId) in pairs) {
+                database.lineTocQueriesQueries.upsert(lineId, tocEntryId)
+            }
         }
     }
 
