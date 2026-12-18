@@ -3823,6 +3823,21 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         )
         self.assertEqual(relink.count('RUN_URL="https://github.com/Otzaria/LinkerToOtzaria'), 1)
 
+    def test_qa_validators_come_from_the_workflow_revision(self):
+        overlay = self.step("Overlay QA validators from the workflow revision")
+        checkout = self.step("Checkout immutable pipeline control scripts")
+        files = re.search(r"files=\(\n(.*?)\n          \)", overlay, re.S).group(1).split()
+        # Every validator file: a new check cannot stay on the pinned payload.
+        self.assertEqual(sorted(files), sorted(f"scripts/qa/{p.name}" for p in QA_DIR.glob("*.py")))
+        for file in files:
+            self.assertIn(f"            {file}\n", checkout)
+        self.assertIn('install -m 0644 ".pipeline-control/$file" "$file"', overlay)
+        self.assertIn("if: steps.resume.outputs.resume != 'true'", overlay)
+        self.assertLess(
+            self.workflow.index("      - name: Overlay QA validators from the workflow revision\n"),
+            self.workflow.index("      - name: QA — run §10 checks on the full DB (required)\n"),
+        )
+
     def test_qa_step_gates_reference_snapshot_drift(self):
         qa = self.step("QA — run §10 checks on the full DB (required)")
         common = (QA_DIR / "common.py").read_text(encoding="utf-8")
