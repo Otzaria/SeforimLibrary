@@ -592,7 +592,8 @@ class DatabaseGenerator(
                 runCatching {
                     processPriorityBooks(loadMetadata = { metadata })
                 }.onFailure { e ->
-                    if (e is CancellationException) throw e
+                    // A failed write leaves a partly written book: never continue past it.
+                    if (e is CancellationException || e is SQLException) throw e
                     logger.w(e) { "Failed processing priority list; continuing with full generation" }
                 }
 
@@ -728,7 +729,8 @@ class DatabaseGenerator(
 
                 runCatching { processPriorityBooks(loadMetadata = { metadata }) }
                     .onFailure { e ->
-                        if (e is CancellationException) throw e
+                        // A failed write leaves a partly written book: never continue past it.
+                        if (e is CancellationException || e is SQLException) throw e
                         logger.w(e) { "Failed processing priority list; continuing with full generation (phase 1)" }
                     }
                 processDirectoryWithBoundedInput(libraryPath, metadata)
