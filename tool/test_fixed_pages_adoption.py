@@ -267,6 +267,31 @@ class AdoptionTest(unittest.TestCase):
         self.assertEqual(self.active()[GENESIS]["recipe"]["generator"], "c" * 40)
         self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
 
+    def test_presentation_stays_in_editions_json_across_adoptions(self):
+        shown = {"group": {"id": "set", "title": "Set", "order": 1}, "primaryBooks": [101]}
+        self.write_active([{**spec_for(GENESIS, "a" * 40), "presentation": shown}, spec_for(EXODUS, "a" * 40)])
+        self.persist(list(self.active().values()))
+        registry = json.loads((self.root / "mikraot-gedolot/registry.json").read_text("utf-8"))
+        self.assertNotIn("presentation", registry["editions"][1])
+        self.assertEqual(self.active()[GENESIS]["presentation"], shown)
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        # Declaring it later is not a disagreement, and asks for no new build.
+        moved = {**shown, "firstSide": "right"}
+        self.write_active([{**self.active()[GENESIS], "presentation": moved}, self.active()[EXODUS]])
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(fp.validate_recipe(self.active()[GENESIS]),
+                         fp.validate_recipe(bridge.reviewed_part(self.active()[GENESIS])))
+        # A new build of both editions keeps the declaration of editions.json, not the candidate's.
+        updated = [{**spec_for(e, "a" * 40, rules=2), "presentation": shown} for e in (GENESIS, EXODUS)]
+        self.write_active([{**updated[0], "presentation": moved}, spec_for(EXODUS, "a" * 40, rules=2)])
+        directory, request = self.candidate(updated)
+        bridge.persist(self.root, directory, request)
+        self.assertEqual(self.active()[GENESIS]["presentation"], moved)
+        self.assertNotIn("presentation", self.active()[EXODUS])
+        self.assertEqual(self.active()[GENESIS]["recipe"]["rules"], {"rev": 2})
+        self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
+        self.assertEqual(bridge.plan_adoption(self.root, directory, request), {"write": {}, "delete": []})
+
     def test_retired_edition_is_removed_with_its_files(self):
         self.persist(list(self.active().values()))
         active = self.active()

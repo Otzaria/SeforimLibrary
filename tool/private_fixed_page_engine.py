@@ -485,6 +485,19 @@ def release_pin(tag, edition, data, entry):
             "decodedSha256": decoded, "inputHash": entry["inputHash"]}
 
 
+def reviewed_part(spec):
+    """An edition without `presentation`, which editions.json declares outside the reviewed build."""
+    return {k: v for k, v in spec.items() if k != "presentation"}
+
+
+def with_declared_presentation(spec, declared):
+    """[spec] with the presentation that editions.json declares for it, so adoption never drops it."""
+    spec = reviewed_part(spec)
+    if declared is not None and "presentation" in declared:
+        spec["presentation"] = declared["presentation"]
+    return spec
+
+
 def adopted_spec(spec, pin):
     """A reviewed registry entry as editions.json publishes it: pinned to a release asset, not to a path."""
     adopted = {k: v for k, v in spec.items() if k != "artifact"}
@@ -631,7 +644,7 @@ def _adoption(root, candidate, request):
         if not edition.startswith("mikra-") or edition in updates:
             continue
         if edition in family:
-            if spec != family[edition]:
+            if reviewed_part(spec) != reviewed_part(family[edition]):
                 raise ValueError(f"editions.json and the adopted registry disagree on {edition}")
         elif "artifact" in spec or "releaseAsset" in spec:
             raise ValueError(f"editions.json publishes {edition} without reviewed provenance")
@@ -643,10 +656,12 @@ def _adoption(root, candidate, request):
     if set(index) != set(family):
         raise ValueError("The adopted bundle manifest does not index every adopted edition")
     retired = set(family) - set(active) - set(updates)
-    new_family = {k: v for k, v in family.items() if k not in retired} | updates
+    new_family = {k: v for k, v in family.items() if k not in retired} | {
+        k: reviewed_part(v) for k, v in updates.items()}
     new_index = {k: v for k, v in index.items() if k in new_family and k not in updates} | {k: rid for k in updates}
-    new_active = [updates.get(spec["id"], spec) for spec in active_list["editions"]]
-    new_active += [updates[k] for k in sorted(set(updates) - set(active))]
+    declared = {k: with_declared_presentation(v, active.get(k)) for k, v in updates.items()}
+    new_active = [declared.get(spec["id"], spec) for spec in active_list["editions"]]
+    new_active += [declared[k] for k in sorted(set(updates) - set(active))]
     fp.registry_editions({"editions": new_active})
 
     write, delete = {}, set()
@@ -840,7 +855,7 @@ def verify_adopted(root):
         if published or family:
             raise ValueError("Adopted editions have no adopted bundle manifest")
         return {"editions": 0, "files": 0}
-    if published != set(family) or any(active[k] != family[k] for k in family):
+    if published != set(family) or any(reviewed_part(active[k]) != reviewed_part(family[k]) for k in family):
         raise ValueError("editions.json and the adopted registry disagree")
     for edition, spec in family.items():
         if "artifact" in spec or fp.release_asset_pin(spec) is None:
@@ -899,7 +914,7 @@ def verify_adopted(root):
                 raise ValueError(f"Adopted {edition} was built by a different engine than its recipe pins")
             if pin["tag"] != f"{FAMILY}-{rid}":
                 raise ValueError(f"Adopted {edition} is pinned to another release than its review's")
-        if adopted_spec(reviewed, pin) != spec:
+        if reviewed_part(adopted_spec(reviewed, pin)) != reviewed_part(spec):
             raise ValueError(f"Adopted {edition} differs from its reviewed registry entry")
         if (entry != by_edition[edition] or pin["repo"] != EDITIONS_REPO or pin["name"] != reviewed["artifact"]
                 or entry.get("artifact") != reviewed["artifact"] or pin["sha256"] != entry["sha256"]
@@ -999,7 +1014,8 @@ def seed_frozen(root, bundle, tag, output):
                 raise ValueError(f"The new seed of {edition} has another production receipt")
         if "artifact" in declared or "releaseAsset" in declared:
             raise ValueError(f"{edition} is already published")
-        if {k: v for k, v in spec.items() if k not in ("artifact", "productionReceipt")} != declared:
+        if reviewed_part({k: v for k, v in spec.items() if k not in ("artifact", "productionReceipt")}) \
+                != reviewed_part(declared):
             raise ValueError(f"The seed registry entry of {edition} differs from its declaration")
         if spec["artifact"] != name or entry.get("artifact") != name or listed[name]["sha256"] != entry["sha256"] \
                 or listed[name]["size"] != entry["size"]:
@@ -1008,7 +1024,7 @@ def seed_frozen(root, bundle, tag, output):
         check_release_asset(bundle / name, edition, entry)
         pin = {"repo": EDITIONS_REPO, "tag": tag, "name": name, "sha256": entry["sha256"], "bytes": entry["size"],
                "decodedSha256": entry["decodedSha256"], "inputHash": entry["inputHash"]}
-        updates[edition] = adopted_spec(spec, pin)
+        updates[edition] = adopted_spec(reviewed_part(spec), pin)
         assets[name] = bundle / name
 
     write, delete = {}, set()
@@ -1021,7 +1037,8 @@ def seed_frozen(root, bundle, tag, output):
     files = {"bundle-manifest.json": hashlib.sha256(manifest_bytes).hexdigest(),
              "registry.json": hashlib.sha256(registry_bytes).hexdigest()}
     _put(root, write, f"{review}/origin.json", canonical(seed_origin(tag, files)) + b"\n")
-    new_active = [updates.get(spec["id"], spec) for spec in active_list["editions"]]
+    declared = {k: with_declared_presentation(v, active[k]) for k, v in updates.items()}
+    new_active = [declared.get(spec["id"], spec) for spec in active_list["editions"]]
     _complete_family(root, write, delete, family, updates, {k: SEED_ORIGIN for k in updates}, new_active, lock)
     origin = {"kind": SEED_ORIGIN, "engine": SEED_ENGINE, "evidence": seed_origin(tag, files)["evidence"]}
     pins = {edition: spec["releaseAsset"] for edition, spec in updates.items()}

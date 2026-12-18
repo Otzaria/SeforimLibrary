@@ -355,8 +355,9 @@ class DeclaredEditionsTest(unittest.TestCase):
             spec = specs[approved["editionId"]]
             with self.subTest(edition=spec["id"]):
                 # Adopted from the frozen R031 seed: a release asset pin, never an artifact in the tree.
+                # presentation is declared here only, outside the reviewed build.
                 self.assertEqual({"id", "title", "books", "formatVersion", "recipe", "embedFonts",
-                                  "productionReceipt", "releaseAsset"}, set(spec))
+                                  "productionReceipt", "releaseAsset"}, set(spec) - {"presentation"})
                 pin = fp.release_asset_pin(spec)
                 self.assertEqual((pin["repo"], pin["tag"], pin["name"]),
                                  ("Otzaria/tzurat-hadaf-editions", "mikraot-gedolot-r031-2", spec["id"] + ".json.zst"))
