@@ -761,6 +761,8 @@ out=""; cache=""; checksum=""; graph=""
 while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift 2;; --cache) cache=$2; shift 2;;
   --checksum) checksum=$2; shift 2;; --graph) graph=$2; shift 2;; *) shift;; esac; done
 case "$script" in
+  */retrieval_pilot.py)
+    printf '{"applicable":%s}\n' "${PILOT_APPLICABLE:-true}" ;;
   */model_package.py)   # fetch: the verified package's directory on stdout
     if [ "${QA491_CACHE_MISSING:-}" = 1 ] && [ "$graph" = document.fp32.onnx ]; then exit 1; fi
     mkdir -p "$cache/$checksum"; : > "$cache/$checksum/$graph"; echo "$cache/$checksum" ;;
@@ -1390,6 +1392,15 @@ else:
         self.assertEqual(before,{p.name:(p.read_bytes(),p.stat().st_mtime_ns) for p in sample.iterdir()})
         self.assertLess(self.index_of(calls,"retrieval-pilot "),self.index_of(calls,"fixture-inference 1024 "))
         self.assertFalse(any("fixture-inference 0 " in c or (c.startswith("export ") and " --out " in c) for c in calls))
+
+    def test_auxiliary_only_plan_runs_full_validation_without_a_pilot(self):
+        p,calls=self.run_driver(TO_EMBED=1100,args=("--family",LEGACY),
+                                VECTORS_RETRIEVAL_PILOT="auto",PILOT_APPLICABLE="false")
+        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
+        self.assertIn("not applicable", p.stdout)
+        self.assertFalse(any(c.startswith("retrieval-pilot ") for c in calls))
+        self.assertTrue(any(c.startswith("validate-session ") for c in calls))
+        self.assertTrue((self.state/"qualifications/evidence"/(LEGACY+".json")).is_file())
 
     def test_no_inference_run_keeps_full_validation_without_a_retrieval_pilot(self):
         p,calls=self.run_driver(TO_EMBED=0,args=("--family",LEGACY),VECTORS_RETRIEVAL_PILOT="auto")

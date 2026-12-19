@@ -25,6 +25,8 @@ class ProfileQualification(unittest.TestCase):
         self.source.mkdir()
         (self.state / "bin/families/family").mkdir(parents=True)
         shutil.copyfile(HERE / "pipeline_state.py", self.source / "pipeline_state.py")
+        (self.source / "retrieval_pilot.py").write_text(
+            "import json, os; print(json.dumps({'applicable': os.environ.get('FIXTURE_AUXILIARY_ONLY') != '1'}))\n")
         self.production = self.source / "production.py"
         self.production.write_text("unchanged implementation\n")
         self.pin = self.source / "pins.env"
@@ -207,6 +209,12 @@ family_scope
         self.write_report(tag="v32")
         self.assert_ok(self.run_profile("record", "v32", VECTORS_RETRIEVAL_PILOT="false"))
         self.assertTrue(self.marker().is_file())
+
+    def test_auxiliary_only_plan_skips_pilot_without_qualifying_profile(self):
+        self.assert_ok(self.run_profile("prepare", FIXTURE_AUXILIARY_ONLY="1"))
+        self.assertEqual(self.probe()["pilot"], "")
+        self.assertFalse(self.calls.exists())
+        self.assertFalse(self.marker().exists())
 
     def test_only_exact_full_pass_scope_can_seal_profile(self):
         original = self.full_report()

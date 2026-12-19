@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import closing
 import hashlib
 import json
 import math
@@ -23,6 +24,8 @@ import os
 from pathlib import Path
 import shutil
 import struct
+import sqlite3
+import tempfile
 import subprocess
 import uuid
 
@@ -157,16 +160,8 @@ def source_plan(plan):
     return manifest, books, embed
 
 
-def subset_plan(source, destination, manifest, books, embed, digests):
-    """Stream the source once, retaining one native window-0 occurrence per key.
-
-    Repeated common keys cannot expand the pilot's occurrence count. Auxiliary
-    windows cannot be detached from unavailable first-window anchors. They are
-    excluded explicitly, with a minimum independently measured key count.
-    """
-    wanted = set(digests)
-    selected = {}
-    present = set()
+def source_records(source, manifest, books):
+    """Stream and validate native occurrence records without changing their anchors."""
     path = source / "records.bin"
     with path.open("rb") as stream:
         header = stream.read(16)
@@ -188,10 +183,80 @@ def subset_plan(source, destination, manifest, books, embed, digests):
             if width == 44:
                 require(row[10:12] == b"\0\0", "source record padding is not zero")
             last = position
-            if sha in wanted:
-                present.add(sha)
-            if window == 0 and sha in wanted and sha not in selected:
-                selected[sha] = (book, ordinal, flags, sha)
+            yield book, ordinal, window, flags, sha
+
+
+def applicability(plan):
+    """Find whether new keys have native first-window anchors, using bounded RAM.
+
+    An auxiliary-only plan cannot exercise the existing retrieval pilot. This is
+    an explicit non-applicable result, never a passing qualification. Production
+    G3/G4/G6 still decide whether the complete assembled family can be published.
+    """
+    plan = checked_path(str(plan), "plan", directory=True)
+    manifest, books, embed = source_plan(plan)
+    with tempfile.TemporaryDirectory(prefix="pilot-applicability-", dir=plan.parent) as temporary:
+        with closing(sqlite3.connect(str(Path(temporary) / "keys.sqlite"))) as database:
+            database.execute("PRAGMA cache_size=-4096")
+            database.execute("CREATE TABLE pending (digest BLOB PRIMARY KEY, "
+                             "native INTEGER NOT NULL DEFAULT 0, seen INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID")
+            for position, line in plan_reader.read_window(plan, embed, 0, embed["records"]):
+                record = vs.check_record(position, json.loads(line))
+                database.execute("INSERT INTO pending(digest) VALUES (?)", (record.digest,))
+            batch, seen = [], []
+            minimum = min(50, embed["records"])
+            native = 0
+
+            def mark():
+                nonlocal native
+                if batch:
+                    placeholders = ",".join("?" for _ in batch)
+                    native += database.execute(
+                        f"UPDATE pending SET native=1 WHERE native=0 AND digest IN ({placeholders})", batch).rowcount
+                    batch.clear()
+
+            def mark_seen():
+                if seen:
+                    placeholders = ",".join("?" for _ in seen)
+                    database.execute(f"UPDATE pending SET seen=1 WHERE seen=0 AND digest IN ({placeholders})", seen)
+                    seen.clear()
+
+            for _, _, window, _, digest in source_records(plan, manifest, books):
+                seen.append(digest)
+                if len(seen) == 500:
+                    mark_seen()
+                if window == 0:
+                    batch.append(digest)
+                    if len(batch) == 500:
+                        mark()
+                        if native >= minimum:
+                            break
+            mark()
+            mark_seen()
+            if native == 0:
+                require(database.execute("SELECT count(*) FROM pending WHERE seen=0").fetchone()[0] == 0,
+                        "a pending key is absent from the source plan records")
+    require(native == 0 or native >= minimum,
+            f"plan has only {native} native first-window keys; at least {minimum} are required before inference")
+    return {"applicable": native > 0, "native_first_window_keys_at_least": native,
+            "pending_keys": embed["records"], "requires_full_validation": True}
+
+
+def subset_plan(source, destination, manifest, books, embed, digests):
+    """Stream the source once, retaining one native window-0 occurrence per key.
+
+    Repeated common keys cannot expand the pilot's occurrence count. Auxiliary
+    windows cannot be detached from unavailable first-window anchors. They are
+    excluded explicitly, with a minimum independently measured key count.
+    """
+    wanted = set(digests)
+    selected = {}
+    present = set()
+    for book, ordinal, window, flags, sha in source_records(source, manifest, books):
+        if sha in wanted:
+            present.add(sha)
+        if window == 0 and sha in wanted and sha not in selected:
+            selected[sha] = (book, ordinal, flags, sha)
     require(present == wanted, "a sampled shard key is absent from the source plan records")
     minimum = min(50, len(wanted))
     require(len(selected) >= minimum,
@@ -201,7 +266,10 @@ def subset_plan(source, destination, manifest, books, embed, digests):
     original_books = sorted({row[0] for row in rows})
     remap = {old: new for new, old in enumerate(original_books)}
     destination.mkdir()
-    payload = bytearray(header[:8] + struct.pack("<Q", len(rows)))
+    with (source / "records.bin").open("rb") as stream:
+        magic = stream.read(8)
+    width = 40 if magic == b"OXVREC1\n" else 44
+    payload = bytearray(magic + struct.pack("<Q", len(rows)))
     for book, ordinal, flags, sha in rows:
         payload += struct.pack("<II", remap[book], ordinal)
         if width == 44:
@@ -427,9 +495,17 @@ def run(config_path: Path, committed_shard_path: Path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--shard", type=Path, required=True)
+    parser.add_argument("--check-plan", type=Path)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--shard", type=Path)
     args = parser.parse_args()
+    if args.check_plan:
+        if args.config or args.shard:
+            parser.error("--check-plan cannot be combined with --config or --shard")
+        print(json.dumps(applicability(args.check_plan), sort_keys=True))
+        return
+    if not args.config or not args.shard:
+        parser.error("--config and --shard are required for a pilot run")
     result = run(args.config, args.shard)
     print(json.dumps({key: result[key] for key in ("format", "passed", "binding", "counts", "cache_hit", "retrieval")}, sort_keys=True))
 
@@ -437,5 +513,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (PilotError, vs.ContractError, model_package.PackageError, OSError, ValueError, KeyError, TypeError) as error:
+    except (PilotError, vs.ContractError, model_package.PackageError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
         raise SystemExit(f"retrieval pilot failed: {error}")

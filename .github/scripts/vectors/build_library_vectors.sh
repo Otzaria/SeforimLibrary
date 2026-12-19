@@ -792,7 +792,7 @@ publish() {  # <release tag> <title> <notes file> <prerelease> <file>...: a draf
   local tag=$1 title=$2 notes=$3 prerelease=$4 f files=()
   shift 4
   for f in "$@"; do files+=(--file "$f"); done
-  measure publish "$CONTROL_PYTHON" "$HERE/release_transport.py" publish --repo "$REPO" --gh "$GH" \
+  measure publish "$CONTROL_PYTHON" "$HERE/release_transport.py" publish --recover-empty-draft --repo "$REPO" --gh "$GH" \
     --tag "$tag" --title "$title" --target "$TARGET" --prerelease "$prerelease" --notes "$notes" \
     --receipt "$FW/publication-$tag.json" --metrics "$METRICS" "${files[@]}"
 }
