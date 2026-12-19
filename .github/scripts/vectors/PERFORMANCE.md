@@ -158,7 +158,7 @@ Values in a sourced pin/profile file are configuration, not generic environment 
 | `OTZARIA_VECTOR_PLAN_BATCH_BYTES` | 256 MiB working-set target | Minimum accepted configured value is 1 MiB; one oversized book is processed alone. This is not an absolute RSS ceiling. |
 | `OTZARIA_VECTOR_CACHE_NAMESPACE_BYTES` | 8 GiB each namespace | Optional Rust cache admission; 0 prevents new entries but does not invalidate verified existing hits. |
 | `VECTORS_CACHE_GIB` / `VECTORS_RETAIN_WORK_GIB` | 24 / 40 | Combined source/expected/plan retention and completed-run retention; current and failed work remain protected. |
-| `VECTORS_INPUT_CACHE_GIB` | 20 | Producer local snapshot cache. Its own lock protects publication, restore and GC. |
+| `VECTORS_INPUT_CACHE_GIB` / `VECTORS_INPUT_CACHE_KEEP` | 20 / 2 | Producer local snapshot cache: byte budget and most recent snapshots kept, including the one published. Restore reads one exact tag; a miss downloads the verified release inputs. Its own lock protects publication, restore and GC. |
 
 `LIBRARY_VECTORS_PUBLISH=true` is the repository-variable opt-in for automatic publication. Manual dispatch selects its mode explicitly. `LIBRARY_VECTORS_PRERELEASE` defaults to `true`; Pardes requires a prerelease. The workflow timeout remains 12 hours normally and 72 hours for explicitly selected Pardes; this is a failure bound, not an expected runtime.
 

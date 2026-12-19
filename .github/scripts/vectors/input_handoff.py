@@ -85,7 +85,7 @@ def check_copy_space(path, needed):
 
 
 def publish(cache: Path, tag: str, index: Path, db: Path, provenance: Path,
-            max_bytes: int = 20 * 1024**3):
+            max_bytes: int = 20 * 1024**3, keep: int = 2):
     prov = json.loads(provenance.read_text())
     key = identity(prov, tag)
     if not (index / "meta.json").is_file() or not db.is_file():
@@ -98,6 +98,8 @@ def publish(cache: Path, tag: str, index: Path, db: Path, provenance: Path,
                                        separators=(",", ":")).encode()) + 1
     if allocation > max_bytes:
         raise ValueError(f"input snapshot {allocation} exceeds cache budget {max_bytes}")
+    if type(keep) is not int or keep < 1:
+        raise ValueError("input cache must keep at least the snapshot it publishes")
     with locked(cache):
         dest = cache / key
         # This lock excludes every publisher and restorer. A partial directory
@@ -110,13 +112,14 @@ def publish(cache: Path, tag: str, index: Path, db: Path, provenance: Path,
                 raise ValueError("same provenance names different producer input bytes")
         # Cache GC cannot race a restore: both hold the same lock. Only complete
         # cache entries are eligible; failed/staged data never counts as a hit.
+        # restore() reads one exact tag, so older snapshots beyond `keep` are never read.
         entries = sorted((p for p in cache.iterdir() if p != dest and p.is_dir()
                           and not p.is_symlink() and re.fullmatch(r"[0-9a-f]{64}", p.name)
                           and (p / "receipt.json").is_file()), key=lambda p: p.stat().st_mtime)
         used = sum(stored_bytes(p) for p in cache.iterdir() if p.name != ".lock")
         needed = 0 if dest.exists() else allocation
-        for entry in entries:
-            if used + needed <= max_bytes:
+        for position, entry in enumerate(entries):
+            if used + needed <= max_bytes and len(entries) - position < keep:
                 break
             previous = stored_bytes(entry)
             shutil.rmtree(entry)
@@ -192,11 +195,12 @@ def main():
     p.add_argument("--db", type=Path)
     p.add_argument("--out", type=Path)
     p.add_argument("--max-gib", type=int, default=20)
+    p.add_argument("--keep", type=int, default=2)
     a = p.parse_args()
     if a.action == "publish":
-        if a.index is None or a.db is None or a.max_gib < 1:
-            p.error("publish needs --index, --db and a positive cache budget")
-        print(publish(a.cache, a.tag, a.index, a.db, a.provenance, a.max_gib * 1024**3))
+        if a.index is None or a.db is None or a.max_gib < 1 or a.keep < 1:
+            p.error("publish needs --index, --db, a positive cache budget and --keep of at least 1")
+        print(publish(a.cache, a.tag, a.index, a.db, a.provenance, a.max_gib * 1024**3, a.keep))
     else:
         if a.out is None:
             p.error("restore needs --out")

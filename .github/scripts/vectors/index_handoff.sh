@@ -44,7 +44,7 @@ case "$action" in
     # budgeted as real bytes; reflinks are only an optional copy optimization.
     if ! python3 "$HERE/input_handoff.py" publish --cache "$state/input-cache" --tag "$tag" \
       --index "$work/index" --db "$work/books/seforim.db" --provenance "$work/parts/otzaria-library-index.provenance.json" \
-      --max-gib "${VECTORS_INPUT_CACHE_GIB:-20}"; then
+      --max-gib "${VECTORS_INPUT_CACHE_GIB:-20}" --keep "${VECTORS_INPUT_CACHE_KEEP:-2}"; then
       echo "::warning::local vector input handoff unavailable; vector job will use verified release downloads"
     fi
     ;;
