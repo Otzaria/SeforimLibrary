@@ -273,6 +273,13 @@ prepare_retrieval_pilot() {
     local JOURNAL=$STATE/qualifications CONTEXT=$FW/profile-context.json
     if stage_hit qualified-profile; then return 0; fi
   fi
+  local applicability
+  applicability=$("$PY" "$HERE/retrieval_pilot.py" --check-plan "$PLAN") || die "could not establish retrieval pilot applicability"
+  printf '%s\n' "$applicability" > "$FW/retrieval-pilot-applicability.json"
+  if [ "$(printf '%s' "$applicability" | jq -r '.applicable')" = false ]; then
+    echo "retrieval pilot: not applicable; no pending key has a native first-window anchor; full G3/G4/G6 remain required"
+    return 0
+  fi
   local r10=0.98 r50=0.99 entry values
   [ "${codec:-$DEFAULT_CODEC}" != rot192-i8i4 ] || r50=0.98
   for entry in ${G6_FLOORS:-}; do

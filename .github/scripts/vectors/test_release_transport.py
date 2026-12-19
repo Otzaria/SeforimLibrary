@@ -63,7 +63,10 @@ class FakeGitHub(rt.GitHub):
             data = Path(args[3]).read_bytes()
             self.put(tag, name, b"corrupt" if failure == "mismatch_after" else data)
         elif action == "edit":
-            self.releases[tag]["draft"] = False
+            if "--notes-file" in args:
+                self.releases[tag]["body"] = Path(args[args.index("--notes-file") + 1]).read_text()
+            else:
+                self.releases[tag]["draft"] = False
         elif action == "download":
             name = args[args.index("--pattern") + 1]
             output = Path(args[args.index("--output") + 1])
@@ -198,6 +201,55 @@ class Transport(TransportFixture):
         self.paths[0].write_bytes(self.paths[0].name.encode())
         self.assertTrue(self.publish()["published"])
         self.assertEqual(sum(args[1] == "upload" for args in self.mutations()), 3)
+
+    def test_empty_owned_draft_requires_explicit_recovery_then_publishes(self):
+        self.client.seed("vectors-v41", draft=True)
+        self.client.releases["vectors-v41"]["body"] = "<!-- otzaria-vector-intent:" + "f" * 64 + " -->"
+        with self.assertRaisesRegex(ValueError, "another publication identity"):
+            self.publish()
+        result = self.publish(recover_empty=True)
+        self.assertTrue(result["published"])
+        self.assertFalse(any(args[1] in ("create", "delete") for args in self.mutations()))
+
+    def test_lost_recovery_edit_response_is_reconciled_without_repeating_mutation(self):
+        self.client.seed("vectors-v41", draft=True)
+        self.client.releases["vectors-v41"]["body"] = "<!-- otzaria-vector-intent:" + "f" * 64 + " -->"
+        self.client.failures[("edit", "edit")] = ["timeout_after"]
+        self.assertTrue(self.publish(recover_empty=True)["published"])
+        self.assertEqual(sum("--notes-file" in args for args in self.mutations()), 1)
+
+    def test_empty_recovery_never_claims_foreign_target_policy_or_uploaded_data(self):
+        for change in ({"body": "unrelated draft"}, {"target_commitish": "b" * 40},
+                       {"prerelease": False}, {"asset": True}):
+            with self.subTest(change=change):
+                self.client.seed("vectors-v41", draft=True)
+                self.client.releases["vectors-v41"]["body"] = "<!-- otzaria-vector-intent:" + "f" * 64 + " -->"
+                if change == {"asset": True}:
+                    self.client.put("vectors-v41", "partial.bin", b"preserve")
+                else:
+                    self.client.releases["vectors-v41"].update(change)
+                self.client.actions.clear()
+                before = self.client.release("vectors-v41")
+                with self.assertRaisesRegex(ValueError, "empty draft changed|not owned"):
+                    self.publish(recover_empty=True)
+                self.assertEqual(self.client.release("vectors-v41"), before)
+                self.assertEqual(self.mutations(), [])
+
+    def test_recovery_rereads_and_refuses_an_interleaved_upload(self):
+        self.client.seed("vectors-v41", draft=True)
+        self.client.releases["vectors-v41"]["body"] = "<!-- otzaria-vector-intent:" + "f" * 64 + " -->"
+        release = self.client.release
+        calls = 0
+        def changed(tag):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                self.client.put(tag, "interleaved.bin", b"preserve")
+            return release(tag)
+        with mock.patch.object(self.client, "release", changed):
+            with self.assertRaisesRegex(ValueError, "empty draft changed"):
+                self.publish(recover_empty=True)
+        self.assertEqual(self.mutations(), [])
 
     def test_ambiguous_create_upload_and_finalize_are_reconciled_once(self):
         self.client.failures = {("create", "create"): ["timeout_after"],

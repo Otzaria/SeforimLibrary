@@ -309,8 +309,39 @@ def upload_files(client, tag, info, paths, expected, allow_append, metrics):
                                   "cache_hit": False})
 
 
+def recover_empty_draft(client, tag, info, marker, target, prerelease, notes):
+    """Rebind our abandoned empty shell while the caller holds the pipeline lock.
+
+    Never claim an unmarked draft or one containing any uploaded data. A fresh
+    read before mutation and reconciliation afterwards protect against a changed
+    shell; cooperating publishers must share the same existing global lease.
+    """
+    def empty_owned(value):
+        return (value is not None and value.get("id") == info.get("id")
+                and value.get("draft") is True and value.get("target_commitish") == target
+                and value.get("prerelease") is prerelease and not asset_map(value)
+                and re.search(r"<!-- otzaria-vector-intent:[0-9a-f]{64} -->", value.get("body") or ""))
+    latest = client.release(tag)
+    if not empty_owned(latest) or latest.get("body") != info.get("body"):
+        raise ValueError("empty draft changed or is not owned by this vector publisher")
+    with tempfile.TemporaryDirectory(prefix="vector-release-recovery-") as work:
+        description = Path(work) / "notes.md"
+        description.write_text(notes.read_text(encoding="utf-8") + "\n" + marker + "\n", encoding="utf-8")
+        try:
+            client.call(["release", "edit", tag, "--repo", client.repo,
+                         "--notes-file", str(description)], retry=False)
+        except RuntimeError:
+            checked = client.release(tag)
+            if not empty_owned(checked) or marker not in (checked.get("body") or ""):
+                raise
+    current = client.release(tag)
+    if not empty_owned(current) or marker not in (current.get("body") or ""):
+        raise ValueError("empty draft changed while recovering its publication intent")
+    return current
+
+
 def publish(client: GitHub, tag, title, target, notes: Path, prerelease: bool,
-            files, receipt: Path, metrics: Path | None = None, stage_only=False):
+            files, receipt: Path, metrics: Path | None = None, stage_only=False, recover_empty=False):
     paths, expected = local_files(files)
     intent = {"format": "otzaria-vector-publication-v1", "repository": client.repo,
               "tag": tag, "target": target, "prerelease": prerelease, "assets": expected}
@@ -320,7 +351,9 @@ def publish(client: GitHub, tag, title, target, notes: Path, prerelease: bool,
     if info is None:
         info = create_release(client, tag, title, target, notes, prerelease, marker, draft=True)
     if info.get("draft") and marker not in (info.get("body") or ""):
-        raise ValueError("existing draft has another publication identity; preserve it for review")
+        if not recover_empty:
+            raise ValueError("existing draft has another publication identity; preserve it for review")
+        info = recover_empty_draft(client, tag, info, marker, target, prerelease, notes)
     if info.get("target_commitish") != target or info.get("prerelease") is not prerelease:
         raise ValueError("existing release targets a different commit or prerelease policy")
     if set(asset_map(info)) - set(expected):
@@ -558,6 +591,8 @@ def main(argv=None):
     p.add_argument("--metrics", type=Path)
     p.add_argument("--file", action="append", default=[])
     p.add_argument("--stage-only", action="store_true")
+    p.add_argument("--recover-empty-draft", action="store_true",
+                   help="recover our empty draft; caller must hold the pipeline state lease")
     p.add_argument("--result", type=Path)
     p.add_argument("--identity-file", type=Path)
     p.add_argument("--library-version", type=int)
@@ -596,7 +631,7 @@ def main(argv=None):
             result = backup(client, a.tag, a.title, a.target, a.notes, a.file, a.receipt, a.metrics)
         else:
             result = publish(client, a.tag, a.title, a.target, a.notes, a.prerelease == "true",
-                             a.file, a.receipt, a.metrics, a.stage_only)
+                             a.file, a.receipt, a.metrics, a.stage_only, a.recover_empty_draft)
         if a.result:
             atomic_json(a.result, result)
         print(json.dumps(result, sort_keys=True))

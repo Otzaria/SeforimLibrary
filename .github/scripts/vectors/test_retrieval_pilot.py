@@ -339,6 +339,50 @@ class PilotContracts(unittest.TestCase):
         self.assertEqual(second["rotation_sha256"], hashlib.sha256(final.read_bytes()).hexdigest())
         self.assertEqual([c[0] for c in self.calls()].count("fit-rotation"), 1)
 
+    def test_applicability_counts_native_keys_and_preserves_production_inputs(self):
+        before = {p.name: p.read_bytes() for p in self.plan.iterdir() if p.is_file()}
+        result = pilot.applicability(self.plan)
+        self.assertTrue(result["applicable"])
+        self.assertGreaterEqual(result["native_first_window_keys_at_least"], 50)
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.plan.iterdir() if p.is_file()})
+        self.assertEqual(self.calls(), [])
+
+    def test_auxiliary_only_plan_is_not_applicable_but_sample_still_refuses_fabrication(self):
+        # All native keys are reused from the warehouse and absent from embed.jsonl.
+        native = hashlib.sha256(b"already in the shared warehouse").digest()
+        self.records = [(0, i, 0, 0, native) for i in range(64)]
+        self.records = [row for i, text in enumerate(self.texts)
+                        for row in ((0, i, 0, 0, native),
+                                    (0, i, 1, 0, hashlib.sha256(text.encode()).digest()))]
+        self.write_records()
+        result = pilot.applicability(self.plan)
+        self.assertFalse(result["applicable"])
+        self.assertEqual(result["native_first_window_keys_at_least"], 0)
+        self.assertTrue(result["requires_full_validation"])
+        self.assertFalse(self.out.exists())
+        self.assertEqual(self.calls(), [])
+
+    def test_insufficient_native_plan_is_refused_before_inference(self):
+        self.records = [row for i, pending in enumerate(self.records)
+                        for row in ((0, i, 0, 0, self.records[0][-1]),
+                                    (0, i, 1, 0, pending[-1]))]
+        self.write_records()
+        with self.assertRaisesRegex(pilot.PilotError, "before inference"):
+            pilot.applicability(self.plan)
+        self.assertEqual(self.calls(), [])
+
+    def test_nonapplicability_cannot_hide_keys_absent_from_source(self):
+        self.records = [(0, 0, 0, 0, hashlib.sha256(b"unrelated").digest())]
+        self.write_records()
+        with self.assertRaisesRegex(pilot.PilotError, "pending key is absent"):
+            pilot.applicability(self.plan)
+
+    def test_applicability_rejects_corrupt_source_instead_of_skipping(self):
+        with (self.plan / "records.bin").open("ab") as stream:
+            stream.write(b"broken")
+        with self.assertRaisesRegex(pilot.PilotError, "differs from its manifest"):
+            pilot.applicability(self.plan)
+
     def test_auxiliary_only_sample_is_refused_instead_of_fabricating_anchors(self):
         import shutil
         self.records = [(0, 0, 0, 0, self.records[0][-1]), (0, 0, 1, 0, self.records[1][-1])]
