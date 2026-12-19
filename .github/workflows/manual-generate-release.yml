@@ -2400,7 +2400,7 @@ jobs:
           fi
 
       - name: Authorize Otzaria Bot for private layout production
-        if: steps.private_layout_request.outputs.required == 'true'
+        if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         id: private_layout_bot
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
@@ -2416,7 +2416,7 @@ jobs:
       # No Actions artifacts in this workflow: the private engine reads the source subset
       # from a prerelease named by the request ID, which is removed after adoption.
       - name: Hand source snapshot to the private engine
-        if: steps.private_layout_request.outputs.required == 'true'
+        if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         id: private_layout_input
         env:
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -2430,7 +2430,7 @@ jobs:
             --input "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
 
       - name: Request or collect reviewed private layouts
-        if: steps.private_layout_request.outputs.required == 'true'
+        if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ steps.private_layout_bot.outputs.token }}
           INPUT_RELEASE: ${{ steps.private_layout_input.outputs.release }}
@@ -2447,7 +2447,7 @@ jobs:
             --report build/fixed-page-build-plan.json
 
       - name: Authorize Otzaria Bot to propose the reviewed layouts
-        if: steps.private_layout_request.outputs.required == 'true'
+        if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         id: private_layout_pr_bot
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
@@ -2462,7 +2462,7 @@ jobs:
       # release in the public editions repository, holding only the editions it rebuilt.
       # The installation of the bot must include Otzaria/tzurat-hadaf-editions.
       - name: Authorize Otzaria Bot to publish reviewed layout assets
-        if: steps.private_layout_request.outputs.required == 'true'
+        if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         id: private_layout_assets_bot
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
         with:
@@ -2477,7 +2477,7 @@ jobs:
       # new branch, proposed as a pull request, after the release holds the pinned assets.
       # The payload checkout itself stays at source_commit.
       - name: Propose reviewed private layouts as a pull request
-        if: steps.private_layout_request.outputs.required == 'true'
+        if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         env:
           BOT_TOKEN: ${{ steps.private_layout_pr_bot.outputs.token }}
           ASSETS_TOKEN: ${{ steps.private_layout_assets_bot.outputs.token }}
