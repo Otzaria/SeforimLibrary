@@ -464,21 +464,16 @@ elif "$CONTROL_PYTHON" "$HERE/input_handoff.py" restore --cache "$STATE/input-ca
   stage_seal inputs --input "$WORK/input-identity.json" --output "$INDEX" --output "$DB"
 else
 preserve_output "$WORK/index"; preserve_output "$DB"
-# Index parts and the index they expand to, then the index, the DB parts and the DB.
+# Each download is admitted with what it expands to: the parts are deleted after expansion.
 index_bytes=$(prov .indexUncompressedBytes); db_bytes=$(prov .seforimDbUncompressedBytes)
 [[ "$index_bytes" =~ ^[0-9]+$ ]] && [[ "$db_bytes" =~ ^[0-9]+$ ]] \
   || die "the index provenance states no indexUncompressedBytes/seforimDbUncompressedBytes: the input download cannot be admitted"
-index_assets=("$ARCHIVE"); db_assets=("$db_name")
-[ -z "$manifest" ] || mapfile -t index_assets < <(jq -r '.parts[].name' "$manifest")
-[ -z "$(printf '%s' "$db" | jq -r '.manifest // empty')" ] || mapfile -t db_assets < <(jq -r '.parts[].name' "$WORK/dl/$db_name.manifest.json")
-index_zst=$(asset_bytes "${index_assets[@]}") || die "the index archive's published sizes are unknown"
-db_zst=$(asset_bytes "${db_assets[@]}") || die "$db_name's published sizes are unknown"
-input_peak=$(( index_zst + index_bytes > index_bytes + db_zst + db_bytes ? index_zst + index_bytes : index_bytes + db_zst + db_bytes ))
-need_free_space "$WORK" "$input_peak" "the download of $TAG's index and database"
 # The parts' paths in an array, never split on whitespace: --state and --work may hold any character.
 parts=()
 if [ -z "$manifest" ]; then
   parts=("$WORK/dl/$ARCHIVE")
+  index_zst=$(asset_bytes "$ARCHIVE") || die "the release publishes no size of $ARCHIVE"
+  need_free_space "$WORK" "$((index_zst + index_bytes))" "the download of $TAG's index"
   fetch "$ARCHIVE"
 else
   while IFS= read -r part; do
@@ -486,6 +481,8 @@ else
     parts+=("$WORK/dl/$part")
   done < <(jq -r '.parts[].name' "$manifest")
   [ "${#parts[@]}" -gt 0 ] || die "the index manifest lists no parts"
+  index_zst=$(asset_bytes "${parts[@]##*/}") || die "the release publishes no size of every index part"
+  need_free_space "$WORK" "$((index_zst + index_bytes))" "the download of $TAG's index"
   for part in "${parts[@]}"; do fetch "${part##*/}"; done
 fi
 unpack_args=(); for part in "${parts[@]}"; do unpack_args+=(--input "$part"); done
@@ -507,9 +504,13 @@ if [ -n "$(printf '%s' "$db" | jq -r '.manifest // empty')" ]; then
     db_parts+=("$WORK/dl/$part")
   done < <(jq -r '.parts[].name' "$db_manifest")
   [ "${#db_parts[@]}" -gt 0 ] || die "$db_name.manifest.json lists no parts"
+  db_zst=$(asset_bytes "${db_parts[@]##*/}") || die "the release publishes no size of every $db_name part"
+  need_free_space "$WORK" "$((db_zst + db_bytes))" "the download of $TAG's database"
   for part in "${db_parts[@]}"; do fetch "${part##*/}"; done
 else
   db_parts=("$WORK/dl/$db_name")
+  db_zst=$(asset_bytes "$db_name") || die "the release publishes no size of $db_name"
+  need_free_space "$WORK" "$((db_zst + db_bytes))" "the download of $TAG's database"
   fetch "$db_name"
 fi
 unpack_args=(); for part in "${db_parts[@]}"; do unpack_args+=(--input "$part"); done
