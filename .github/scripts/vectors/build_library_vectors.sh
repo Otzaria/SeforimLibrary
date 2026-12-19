@@ -124,20 +124,33 @@ T0=$(date +%s)
 group() { local t="[+$(( $(date +%s) - T0 ))s]"; if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::group::$* $t"; else echo "== $* $t"; fi; }
 endgroup() { if [ "${GITHUB_ACTIONS:-}" = true ]; then echo "::endgroup::"; fi; }
 die() { echo "::error::$*"; exit 1; }
-need_free_space() {
-  local free_kb
-  free_kb=$(df -Pk "$STATE" | awk 'NR==2 {print $4}')
-  [ "$free_kb" -ge $((MIN_FREE_GB * 1024 * 1024)) ] || die "only $((free_kb / 1024 / 1024)) GiB free on $STATE, fewer than $MIN_FREE_GB"
+need_free_space() {  # <path> <additional bytes> <what>: those bytes plus the reserve, on path and its Windows host
+  local path=$1 need=$2 what=$3 free_kb need_kb host_path
+  [[ "$need" =~ ^[0-9]+$ ]] || die "cannot admit $what: its allocation '$need' is not a byte count"
+  need_kb=$(( (need + RESERVE_BYTES + 1023) / 1024 ))
+  free_kb=$(df -Pk "$path" | awk 'NR==2 {print $4}')
+  [ "$free_kb" -ge "$need_kb" ] || die "only $(gib $((free_kb * 1024))) GiB free on $path; $what needs $(gib "$need") GiB plus the $(gib "$RESERVE_BYTES") GiB reserve"
   # ext4's virtual capacity does not include the Windows volume that hosts its
-  # growing VHDX. Check that physical volume too before allocating more output.
-  local host_path=${VECTORS_HOST_FREE_PATH:-}
+  # growing VHDX. Bytes already inside the VHDX are paid; new ones may grow it.
+  host_path=${VECTORS_HOST_FREE_PATH:-}
   if [ -z "$host_path" ] && grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; then host_path=/mnt/c; fi
   if [ -n "$host_path" ]; then
     [ -d "$host_path" ] || die "Windows host storage path is unavailable: $host_path"
     free_kb=$(df -Pk "$host_path" | awk 'NR==2 {print $4}')
-    [ "$free_kb" -ge $((MIN_FREE_GB * 1024 * 1024)) ] \
-      || die "only $((free_kb / 1024 / 1024)) GiB free on Windows host $host_path, fewer than $MIN_FREE_GB; retained work is preserved"
+    [ "$free_kb" -ge "$need_kb" ] \
+      || die "only $(gib $((free_kb * 1024))) GiB free on Windows host $host_path; $what needs $(gib "$need") GiB plus the $(gib "$RESERVE_BYTES") GiB reserve; retained work is preserved"
   fi
+}
+gib() { awk -v b="$1" 'BEGIN { printf "%.1f", b / 1073741824 }'; }
+[ -z "${VECTORS_MIN_FREE_GB+set}" ] \
+  || die "VECTORS_MIN_FREE_GB is retired: each allocation is admitted at its computed size plus VECTORS_CAPACITY_RESERVE_GIB"
+RESERVE_BYTES=$(awk -v g="${VECTORS_CAPACITY_RESERVE_GIB:-2}" \
+  'BEGIN { if (g !~ /^[0-9]+([.][0-9]+)?$/) exit 1; printf "%.0f", g * 1073741824 }') \
+  || die "VECTORS_CAPACITY_RESERVE_GIB must be a nonnegative number of GiB, not '${VECTORS_CAPACITY_RESERVE_GIB:-}'"
+asset_bytes() {  # <asset name>...: the summed sizes this release publishes for exactly those assets
+  jq -er --args '[$ARGS.positional[] as $n | [.assets[] | select(.name == $n)]
+    | if length == 1 and (.[0].size | type == "number" and . >= 0 and floor == .) then .[0].size
+      else error("the release publishes no single sized asset \($n)") end] | add' "$@" < "$RELEASE_JSON"
 }
 onnx_runtime() {  # the venv's ONNX Runtime library, which embed-shard and the validator load
   local lib
@@ -218,8 +231,7 @@ for tool in jq sha256sum split tar; do command -v "$tool" >/dev/null || die "$to
 "$CONTROL_PYTHON" "$HERE/cache_retention.py" --state "$STATE" --current-work "$WORK" \
   --cache-gib "${VECTORS_CACHE_GIB:-24}" --work-gib "${VECTORS_RETAIN_WORK_GIB:-40}" \
   --report "$STATE/metrics/retention-$TAG-start.json" || die "could not safely account for retained work"
-MIN_FREE_GB=${VECTORS_MIN_FREE_GB:-$MIN_FREE_GB}
-need_free_space
+need_free_space "$STATE" 0 "the start of the build"
 # The warehouse, or none yet: then the first family plans every text and its add creates it. A
 # directory holding files but no warehouse.json is neither, and --create would empty it.
 for name in "${NAMES[@]}"; do
@@ -452,6 +464,17 @@ elif "$CONTROL_PYTHON" "$HERE/input_handoff.py" restore --cache "$STATE/input-ca
   stage_seal inputs --input "$WORK/input-identity.json" --output "$INDEX" --output "$DB"
 else
 preserve_output "$WORK/index"; preserve_output "$DB"
+# Index parts and the index they expand to, then the index, the DB parts and the DB.
+index_bytes=$(prov .indexUncompressedBytes); db_bytes=$(prov .seforimDbUncompressedBytes)
+[[ "$index_bytes" =~ ^[0-9]+$ ]] && [[ "$db_bytes" =~ ^[0-9]+$ ]] \
+  || die "the index provenance states no indexUncompressedBytes/seforimDbUncompressedBytes: the input download cannot be admitted"
+index_assets=("$ARCHIVE"); db_assets=("$db_name")
+[ -z "$manifest" ] || mapfile -t index_assets < <(jq -r '.parts[].name' "$manifest")
+[ -z "$(printf '%s' "$db" | jq -r '.manifest // empty')" ] || mapfile -t db_assets < <(jq -r '.parts[].name' "$WORK/dl/$db_name.manifest.json")
+index_zst=$(asset_bytes "${index_assets[@]}") || die "the index archive's published sizes are unknown"
+db_zst=$(asset_bytes "${db_assets[@]}") || die "$db_name's published sizes are unknown"
+input_peak=$(( index_zst + index_bytes > index_bytes + db_zst + db_bytes ? index_zst + index_bytes : index_bytes + db_zst + db_bytes ))
+need_free_space "$WORK" "$input_peak" "the download of $TAG's index and database"
 # The parts' paths in an array, never split on whitespace: --state and --work may hold any character.
 parts=()
 if [ -z "$manifest" ]; then
@@ -596,6 +619,11 @@ previous_base() {  # PREV_RELEASE: the assembled base of $PREV_TAG, kept beside 
   # As a device installs it: the manifest held to the digest published with it, then its files.
   "$GH" release download "$PREV_TAG" --repo "$REPO" --dir "$d" --pattern "$manifest" || return 1
   [ "$(sha256sum < "$d/$manifest" | cut -d' ' -f1)" = "$sha" ] || return 1
+  # Its parts (at most capacity.compression_bound of the segment) and the segment exist together.
+  local segment_bytes
+  segment_bytes=$(jq -er '.segment.size | select(type == "number" and . >= 0 and floor == .)' "$d/$manifest") \
+    || die "$PREV_TAG's manifest states no segment size: its base download cannot be admitted"
+  need_free_space "$FW" "$(( segment_bytes + segment_bytes + (segment_bytes + 127) / 128 + 16 * 1048576 ))" "the base of $PREV_TAG"
   while IFS= read -r f; do
     echo "$f" | grep -Eqx 'otzaria-vectors-[0-9a-f]{8}-v[0-9]+-base\.oxv\.zst(\.part-[0-9]+)?' || return 1
     "$GH" release download "$PREV_TAG" --repo "$REPO" --dir "$d" --pattern "$f" || return 1
@@ -643,7 +671,6 @@ previous_chain() {  # <prefix> <codec> <alias threshold>
   if ! previous_base; then
     PREV=""; no_delta "the base of $PREV_TAG could not be had to validate the delta on"; return 0
   fi
-  need_free_space   # with that base downloaded
   # A device that installed an older base and the deltas after it: the chain kept beside the ledger
   CHAIN=(); CHAIN_FROM=""
   if [ -f "$PREV/chain/base/release.json" ]; then
@@ -808,7 +835,7 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     CPU_AUDIT=(--allow-truncation)
   fi
   anchor=${FAMILY_CONFIGS%% *}; anchor=${anchor%%:*}; anchor=${anchor##*/}
-  need_free_space   # the families before this one hold space too
+  need_free_space "$WORK" 0 "family $name"   # its downloads, snapshot and stages admit their own bytes
   mkdir -p "$FW/shards" "$FW/files"
   export TMPDIR="$FW"   # every family temporary uses its admitted WORK volume
   local CONTEXT=$FW/context.json BUILD_CONTEXT=$FW/build-context.json
@@ -903,9 +930,16 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
       active_embed_window=${VECTORS_SHARD_RECORDS:-$active_embed_window}
       active_pilot_records=${VECTORS_PILOT_RECORDS:-1024}
       [ -z "$PILOT_CONFIG" ] || active_pilot_records=1024
-      shard_space=(--space-path "$WORK" --min-free-gb "$MIN_FREE_GB")
+      # Before each shard: that window's share of the estimate's shard bytes, as the embed admission charges it.
+      shard_bytes=$(jq -nr --slurpfile estimate "$FW/estimate.json" --argjson window "$active_embed_window" '$estimate[0]
+        | if (.shard_bytes | type) == "number" and (.vectors_to_embed | type) == "number" and .vectors_to_embed > 0
+          then (.shard_bytes * ([$window, .vectors_to_embed] | min) / .vectors_to_embed | ceil) + 4096
+          else error("the estimate sizes no shard") end') || die "the estimate of $name sizes no shard: embedding cannot be admitted"
+      shard_free_gib=$(( (shard_bytes + RESERVE_BYTES + 1073741823) / 1073741824 ))
+      echo "shard space: each shard needs $(gib "$shard_bytes") GiB plus the $(gib "$RESERVE_BYTES") GiB reserve ($shard_free_gib GiB free, rounded up)"
+      shard_space=(--space-path "$WORK" --min-free-gb "$shard_free_gib")
       work_host=${VECTORS_WORK_HOST_FREE_PATH:-${VECTORS_HOST_FREE_PATH:-}}
-      [ -z "$work_host" ] || shard_space+=(--host-path "$work_host" --host-min-free-gb "$MIN_FREE_GB")
+      [ -z "$work_host" ] || shard_space+=(--host-path "$work_host" --host-min-free-gb "$shard_free_gib")
       measure shard-recovery "$PY" "$HERE/shard_jobs.py" --plan "$PLAN" --shards "$FW/shards" \
         --window "$active_embed_window" --pilot-records "$active_pilot_records" --out "$FW/shard-jobs.json" "${shard_space[@]}"
       if [ "$(jq '.jobs | length' "$FW/shard-jobs.json")" -gt 0 ] || [ -n "$PILOT_CONFIG" ]; then

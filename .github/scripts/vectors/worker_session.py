@@ -88,8 +88,8 @@ def check_space(checks):
             raise vs.ContractError(f"storage path is unavailable: {path}")
         free = shutil.disk_usage(path).free
         if free < check["min_free_gb"] * 1024 ** 3:
-            raise vs.ContractError(f"only {free / 1024 ** 3:.1f} GiB free on {path}, "
-                                   f"fewer than {check['min_free_gb']}; retained work is preserved")
+            raise vs.ContractError(f"only {free / 1024 ** 3:.1f} GiB free on {path}, fewer than the "
+                                   f"{check['min_free_gb']} GiB the next shard needs with the reserve; retained work is preserved")
 
 
 class ImmutableInputs:
