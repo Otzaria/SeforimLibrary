@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 import io.github.kdroidfilter.seforimlibrary.core.models.Link
+import io.github.kdroidfilter.seforimlibrary.core.models.LinkAnchor
 import io.github.kdroidfilter.seforimlibrary.core.models.LinkCoverage
 import io.github.kdroidfilter.seforimlibrary.core.models.LinkRange
 import io.github.kdroidfilter.seforimlibrary.core.models.SuppressionReason
@@ -915,6 +916,70 @@ internal class SefariaLinksImporter(
         }
         repository.insertLinkRangesBatch(ranges)
         repository.insertLinkCoverageBatch(coverage)
+        return written
+    }
+
+    /**
+     * Stores Sefaria's in-text ref links ([resolveSefariaRefLinks]) as REFERENCE links whose
+     * anchors cover the anchor text. When Sefaria's links CSV already connects the two lines, the
+     * anchors go on that link instead of a duplicate, unless it hides a side an anchor sits on.
+     * Returns the links written.
+     */
+    suspend fun insertSefariaRefLinks(
+        links: List<SefariaRefLink>,
+        lineKeyToId: Map<Pair<String, Int>, Long>,
+        lineIdToBookId: Map<Long, Long>,
+        headingLineIds: Set<Long>,
+        bookMetaById: Map<Long, BookMeta>,
+    ): Int {
+        val typeId = bindings.upsertConnectionType(ConnectionType.REFERENCE.name)
+        val anchors = ArrayList<LinkAnchor>()
+        var written = 0
+        for (refLink in links) {
+            val sourceLine = lineKeyToId[refLink.source] ?: continue
+            val targetLine = lineKeyToId[refLink.target] ?: continue
+            if (sourceLine in headingLineIds || targetLine in headingLineIds) continue
+            val sourceBookId = lineIdToBookId[sourceLine] ?: continue
+            val targetBookId = lineIdToBookId[targetLine] ?: continue
+            val sourceSide = refLink.sourceAnchors.isNotEmpty()
+            val targetSide = refLink.targetAnchors.isNotEmpty()
+            val existingForward = repository.getLinkIdsBetweenLines(sourceLine, targetLine)
+            val existingBackward = repository.getLinkIdsBetweenLines(targetLine, sourceLine)
+            val hidden = repository.getSuppressedLinkSides(existingForward + existingBackward)
+            var forward = existingForward.filter { id ->
+                !(sourceSide && (id to 0) in hidden) && !(targetSide && (id to 1) in hidden)
+            }
+            val backward = existingBackward.filter { id ->
+                !(sourceSide && (id to 1) in hidden) && !(targetSide && (id to 0) in hidden)
+            }
+            if (forward.isEmpty() && backward.isEmpty()) {
+                val link = Link(
+                    id = bindings.allocator.linkId(sourceLine, targetLine, typeId),
+                    sourceBookId = sourceBookId,
+                    targetBookId = targetBookId,
+                    sourceLineId = sourceLine,
+                    targetLineId = targetLine,
+                    targetLineIndex = refLink.target.second,
+                    connectionType = ConnectionType.REFERENCE,
+                    baseProvenance = computeBaseProvenance(sourceBookId, bookMetaById[targetBookId]),
+                )
+                if (repository.insertLinksBatchReportingInserted(listOf(link)).single()) {
+                    linksWrittenByType.bump(ConnectionType.REFERENCE)
+                    written++
+                }
+                forward = listOf(link.id)
+            }
+            fun anchor(linkIds: List<Long>, spans: List<SefariaRefAnchor>, side: Int) {
+                for (linkId in linkIds) for (span in spans) {
+                    anchors += LinkAnchor(linkId = linkId, side = side, charStart = span.charStart, charEnd = span.charEnd)
+                }
+            }
+            anchor(forward, refLink.sourceAnchors, side = 0)
+            anchor(forward, refLink.targetAnchors, side = 1)
+            anchor(backward, refLink.sourceAnchors, side = 1)
+            anchor(backward, refLink.targetAnchors, side = 0)
+        }
+        anchors.chunked(SefariaImportTuning.LINK_BATCH_SIZE).forEach { repository.insertLinkAnchorsBatch(it) }
         return written
     }
 

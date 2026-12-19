@@ -241,7 +241,7 @@ internal class SefariaVersionsImporter(
                     lineId = lineId,
                     content = encodeBareAngleBrackets(content).let {
                         if (input.boldDashDibburim) SefariaTalmudDibburBold.bold(it) else it
-                    },
+                    }.let { stripSefariaRefLinks(it).content },
                     charCount = countVisibleChars(content),
                 )
             }

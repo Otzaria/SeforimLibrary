@@ -2624,6 +2624,15 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         }
     }
 
+    /** The (linkId, side) pairs of [linkIds] that carry a hidden-side verdict. */
+    suspend fun getSuppressedLinkSides(linkIds: Collection<Long>): Set<Pair<Long, Int>> = withContext(Dispatchers.IO) {
+        if (linkIds.isEmpty()) return@withContext emptySet()
+        linkIds.chunked(500).flatMapTo(HashSet()) { ids ->
+            database.linkRangeQueriesQueries.selectSuppressedSidesByLinkIds(ids).executeAsList()
+                .map { it.linkId to it.side.toInt() }
+        }
+    }
+
     suspend fun countLinkSuppressedSides(): Long = withContext(Dispatchers.IO) {
         database.linkRangeQueriesQueries.countSuppressedSides().executeAsOne()
     }
