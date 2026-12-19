@@ -23,7 +23,7 @@ import kotlin.system.exitProcess
  * - **Yachin** shows where each Boaz note attaches: every COMMENTARY link from a Yachin
  *   comment of the note's chapter to the note gets a point `link_anchor` labelled with
  *   the note's number. Sefaria's Yachin text prints no Boaz marker, so the anchor sits at
- *   the end of the linked Yachin line (after its last visible char, footnote bodies
+ *   the end of the linked Yachin line (after all its visible chars, footnote bodies
  *   included, like every `link_anchor` offset).
  * - **Yachin** gets a `Topic` structure, one leaf "משנה X" at the first comment of each
  *   mishna. The app injects a leaf as a section heading above that comment.
@@ -126,11 +126,11 @@ internal fun isYachinCommentOfChapter(yachinHeRef: String?, chapter: String, yac
 }
 
 /**
- * The anchor point at the end of a line: its visible chars up to the last non-blank one,
+ * The anchor point at the end of the full line: all its visible chars,
  * plus the visible chars of the footnote bodies moved out of it (they count at their place).
  */
 internal fun lineEndAnchorOffset(content: String, noteBodies: List<String>): Int =
-    countVisibleChars(content.trimEnd()) + noteBodies.sumOf { countVisibleChars(it) }
+    countVisibleChars(content) + noteBodies.sumOf { countVisibleChars(it) }
 
 /**
  * The mishna of each comment, by the links: the lowest linked mishna not before the

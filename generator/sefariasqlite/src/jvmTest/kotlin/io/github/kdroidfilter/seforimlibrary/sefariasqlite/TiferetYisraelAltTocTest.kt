@@ -58,11 +58,13 @@ class TiferetYisraelPlanTest {
     }
 
     @Test
-    fun `the Yachin anchor sits after the last visible char, footnote bodies included`() {
+    fun `the Yachin anchor sits at the full line end, footnote bodies included`() {
         assertEquals(13, lineEndAnchorOffset("<b>דיבור</b> – פירוש", emptyList()))
-        assertEquals(13, lineEndAnchorOffset("<b>דיבור</b> – פירוש  ", emptyList()))
+        assertEquals(15, lineEndAnchorOffset("<b>דיבור</b> – פירוש  ", emptyList()))
         assertEquals(14, lineEndAnchorOffset("<b>דיבור</b> &amp; פירוש:", emptyList()))
         assertEquals(17, lineEndAnchorOffset("<b>דיבור</b> – פירוש", listOf("<i>הערה</i>")))
+        // A removed terminal footnote leaves a meaningful space before its body.
+        assertEquals(9, lineEndAnchorOffset("text ", listOf("note")))
     }
 
     private fun comment(chapter: Int, vararg mishnayot: Int) =
