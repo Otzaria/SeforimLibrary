@@ -975,7 +975,8 @@ class Driver(unittest.TestCase):
         """The index provenance, shaped as v30's (build-library-index.yml); a change to None drops the field."""
         prov = {"schemaVersion": 1, "libraryReleaseTag": TAG, "seforimDbZstSha256": self.db_sha,
                 "indexArchive": "otzaria-library-index.tar.zst", "indexArchiveSha256": self.archive_sha,
-                "indexUncompressedBytes": self.fixture_index_bytes, "catalogueBooks": 7803, "indexSegments": 11,
+                "indexUncompressedBytes": self.fixture_index_bytes, "seforimDbUncompressedBytes": len(self.db_bytes),
+                "catalogueBooks": 7803, "indexSegments": 11,
                 "talmudBavliSha256": "c" * 64, "talmudVolumesDigest": "e" * 64, "talmudVolumes": 39,
                 "includesPdfBooks": False, "searchEngineVersion": "0.8.7",
                 "otzaria": {"repository": "Otzaria/otzaria", "ref": "dev", "sha": "d" * 40, "runId": None},
@@ -997,7 +998,7 @@ class Driver(unittest.TestCase):
                  OTZARIA_SEMANTIC_CLI=str(self.root / "bin" / "cli"), EXPORT_SEMANTIC_PLAN=str(self.root / "bin" / "export"),
                  VECTOR_PYTHON=str(self.root / "bin" / "py"), GH=str(self.root / "bin" / "gh"), ZSTD=str(self.root / "bin" / "zstd"),
                  VALIDATE_SEMANTIC_VECTORS=str(self.root / "bin" / "validate"),
-                 VECTORS_MIN_FREE_GB="0", VECTORS_CAPACITY_RESERVE_GIB="0", VECTORS_OVERLAP_UPLOADS="false",
+                 VECTORS_CAPACITY_RESERVE_GIB="0", VECTORS_OVERLAP_UPLOADS="false",
                  # Existing orchestration cases isolate their own behavior. The
                  # explicit auto/true pilot cases below exercise the new default.
                  VECTORS_RETRIEVAL_PILOT="false", VECTORS_PILOT_RECORDS="0",
@@ -1096,7 +1097,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         kept = work / "pardesqa491-windows-onnx/shards/s000/vectors.f32"
         kept.parent.mkdir(parents=True); kept.write_bytes(b"retained completed work")
         p, calls = self.run_driver(mode="base", args=("--family", "pardesqa491-windows-onnx", "--resume"),
-                                   VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_MIN_FREE_GB=1, HOST_FREE_KB=0, **df_env)
+                                   VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=1, HOST_FREE_KB=0, **df_env)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Windows host", p.stdout)
         self.assertEqual(kept.read_bytes(), b"retained completed work")
@@ -1105,9 +1106,46 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
     def test_compact_build_accepts_sufficient_physical_host_space(self):
         df_env = self.install_host_df_stub()
         p, calls = self.run_driver(TO_EMBED=65537, args=("--family", "pardesqa491-windows-onnx"),
-                                   VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_MIN_FREE_GB=1, HOST_FREE_KB=999999999, **df_env)
+                                   VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=1, HOST_FREE_KB=999999999, **df_env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
+
+    def test_a_25_gib_host_admits_a_build_whose_computed_needs_fit(self):
+        # Inputs, family and each shard need their computed bytes plus a 2 GiB reserve, not a fixed 40 GiB.
+        df_env = self.install_host_df_stub()
+        df_env["DF_FREE_KB"] = " ".join([str(25 * 1024 * 1024)] * 20)
+        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", "pardesqa491-windows-onnx"),
+                                   VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=2,
+                                   HOST_FREE_KB=25 * 1024 * 1024, **df_env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
+        jobs = [c for c in calls if "shard_jobs.py" in c]
+        self.assertTrue(jobs)
+        self.assertTrue(all("--min-free-gb 3 " in c and "--host-min-free-gb 3" in c for c in jobs), jobs)
+        self.assertIn("shard space: each shard needs", p.stdout)
+
+    def test_inputs_larger_than_the_host_fail_with_their_computed_need_before_any_download(self):
+        self.write_provenance(seforimDbUncompressedBytes=30 * 1024 ** 3)
+        df_env = self.install_host_df_stub()
+        p, calls = self.run_driver(VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=2,
+                                   HOST_FREE_KB=25 * 1024 * 1024, **df_env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(f"::error::only 25.0 GiB free on Windows host {self.root}; the download of {TAG}'s index "
+                      "and database needs 30.0 GiB plus the 2.0 GiB reserve; retained work is preserved", p.stdout)
+        self.assertFalse([c for c in calls if "part-000" in c or c.endswith("seforim-schema6.db.zst --clobber")], calls)
+
+    def test_inputs_without_their_uncompressed_sizes_are_refused(self):
+        self.write_provenance(seforimDbUncompressedBytes=None)
+        p, calls = self.run_driver()
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("states no indexUncompressedBytes/seforimDbUncompressedBytes", p.stdout)
+        self.assertFalse([c for c in calls if "part-000" in c])
+
+    def test_the_retired_absolute_floor_is_refused(self):
+        p, calls = self.run_driver(VECTORS_MIN_FREE_GB=40)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("VECTORS_MIN_FREE_GB is retired", p.stdout)
+        self.assertFalse([c for c in calls if "release download" in c])
 
     def test_compact_pardes_uses_one_exact_cpu_session_and_small_atomic_windows(self):
         name = "pardesqa491-windows-onnx"
@@ -2354,10 +2392,11 @@ else:
         (df / "df").write_text(STUB_DF)
         (df / "df").chmod(0o755)
         path = os.pathsep.join([str(df), str(self.root / "net"), os.environ["PATH"]])
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_MIN_FREE_GB=1,
-                                   DF_COUNT=self.root / "df-count", DF_FREE_KB="2000000 2000000 10")
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_CAPACITY_RESERVE_GIB=1,
+                                   DF_COUNT=self.root / "df-count", DF_FREE_KB="2000000 2000000 2000000 10")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("::error::only 0 GiB free on", p.stdout)
+        self.assertIn("::error::only 0.0 GiB free on", p.stdout)
+        self.assertIn(f"family {WINDOWS} needs 0.0 GiB plus the 1.0 GiB reserve", p.stdout)
         self.assertIn(f"vectors-{TAG} stay published", p.stdout)
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-{TAG} ")])
         self.assertFalse([c for c in calls if f"--model {self.model(WINDOWS)}" in c and "--identity-only" not in c])
@@ -2760,6 +2799,23 @@ else:
         self.assertEqual(len(chain), 1)
         self.assertIn(f"--release {fw / 'previous-ledger/previous-base'} --release {fw / 'delta'} ", chain[0])
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-windows-delta-{TAG} ")])
+
+    def test_a_previous_base_larger_than_the_host_fails_with_its_computed_need(self):
+        ledger = self.write_chain(keep_release=False)
+        stem = f"otzaria-vectors-{ledger.name}-v29-base"
+        manifest = self.root / "assets" / f"vectors-windows-{self.PREV}" / (stem + ".manifest.json")
+        body = json.loads(manifest.read_text())
+        body["segment"]["size"] = 15 * 1024 ** 3
+        manifest.write_bytes(json.dumps(body).encode())
+        published = json.loads((ledger / "published.json").read_text())
+        published["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        (ledger / "published.json").write_text(json.dumps(published))
+        df_env = self.install_host_df_stub()
+        p, calls = self.run_auto(VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=2,
+                                 HOST_FREE_KB=25 * 1024 * 1024, **df_env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(f"; the base of vectors-windows-{self.PREV} needs 30.1 GiB plus the 2.0 GiB reserve", p.stdout)
+        self.assertFalse([c for c in calls if f"--pattern {stem}.oxv.zst" in c])
 
     def test_a_backup_that_holds_more_than_a_ledger_or_a_base_that_does_not_hash_gives_a_base_alone(self):
         for case in ("escape", "link", "base"):
