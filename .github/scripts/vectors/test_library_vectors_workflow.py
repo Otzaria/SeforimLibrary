@@ -1124,15 +1124,15 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertTrue(all("--min-free-gb 3 " in c and "--host-min-free-gb 3" in c for c in jobs), jobs)
         self.assertIn("shard space: each shard needs", p.stdout)
 
-    def test_inputs_larger_than_the_host_fail_with_their_computed_need_before_any_download(self):
+    def test_a_database_larger_than_the_host_fails_with_its_computed_need_before_its_download(self):
         self.write_provenance(seforimDbUncompressedBytes=30 * 1024 ** 3)
         df_env = self.install_host_df_stub()
         p, calls = self.run_driver(VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=2,
                                    HOST_FREE_KB=25 * 1024 * 1024, **df_env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn(f"::error::only 25.0 GiB free on Windows host {self.root}; the download of {TAG}'s index "
-                      "and database needs 30.0 GiB plus the 2.0 GiB reserve; retained work is preserved", p.stdout)
-        self.assertFalse([c for c in calls if "part-000" in c or c.endswith("seforim-schema6.db.zst --clobber")], calls)
+        self.assertIn(f"::error::only 25.0 GiB free on Windows host {self.root}; the download of {TAG}'s database "
+                      "needs 30.0 GiB plus the 2.0 GiB reserve; retained work is preserved", p.stdout)
+        self.assertFalse([c for c in calls if "--pattern seforim-schema6.db.zst " in c + " "], calls)
 
     def test_inputs_without_their_uncompressed_sizes_are_refused(self):
         self.write_provenance(seforimDbUncompressedBytes=None)
@@ -2393,7 +2393,7 @@ else:
         (df / "df").chmod(0o755)
         path = os.pathsep.join([str(df), str(self.root / "net"), os.environ["PATH"]])
         p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_CAPACITY_RESERVE_GIB=1,
-                                   DF_COUNT=self.root / "df-count", DF_FREE_KB="2000000 2000000 2000000 10")
+                                   DF_COUNT=self.root / "df-count", DF_FREE_KB="2000000 2000000 2000000 2000000 10")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("::error::only 0.0 GiB free on", p.stdout)
         self.assertIn(f"family {WINDOWS} needs 0.0 GiB plus the 1.0 GiB reserve", p.stdout)
