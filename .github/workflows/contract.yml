@@ -25,6 +25,9 @@ jobs:
       DART_FIXTURE: seforim-library-updater/test/patch_tables_contract.json
       KOTLIN_HASH_FIXTURE: generator/common/src/jvmTest/resources/logical_hash_contract.json
       DART_HASH_FIXTURE: seforim-library-updater/test/logical_hash_contract.json
+      KOTLIN_HASH8_FIXTURE: generator/common/src/jvmTest/resources/logical_hash_contract_schema_8.json
+      DART_HASH8_FIXTURE: seforim-library-updater/test/logical_hash_contract_schema_8.json
+      SCHEMA8_CROSS_OUTPUT: ${{ github.workspace }}/build/schema8-cross
       KOTLIN_HASH7_FIXTURE: generator/common/src/jvmTest/resources/logical_hash_contract_schema_7.json
       DART_HASH7_FIXTURE: seforim-library-updater/test/logical_hash_contract_schema_7.json
       KOTLIN_VISIBILITY_FIXTURE: generator/sefariasqlite/src/jvmTest/resources/link_visibility_contract_v1.json
@@ -32,38 +35,23 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      # A coordinated contract change spans two repositories. On a PR, prefer
-      # a linked open companion PR by the same author; on push (or when none is
-      # linked) keep validating against the companion's default branch.
-      - name: Resolve linked updater PR
-        id: updater
-        env:
-          GH_TOKEN: ${{ github.token }}
+      # ci.yml targets otzaria PRs; these regressions must also run on schema-8 PRs.
+      - name: Validate contract workflow regressions
         run: |
-          set -euo pipefail
-          repo=Otzaria/otzaria_library_updater
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            marker="$GITHUB_REPOSITORY#${{ github.event.pull_request.number }}"
-            author='${{ github.event.pull_request.user.login }}'
-            number=$(gh api -X GET search/issues \
-              -f q="repo:$repo is:pr is:open author:$author \"$marker\"" \
-              --jq '.items[0].number // empty')
-            if [ -n "$number" ]; then
-              companion_repo=$(gh api "repos/$repo/pulls/$number" --jq .head.repo.full_name)
-              companion_ref=$(gh api "repos/$repo/pulls/$number" --jq .head.ref)
-              echo "repository=$companion_repo" >> "$GITHUB_OUTPUT"
-              echo "ref=$companion_ref" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          fi
-          echo "repository=$repo" >> "$GITHUB_OUTPUT"
-          echo "ref=main" >> "$GITHUB_OUTPUT"
+          python3 -c 'import yaml'
+          python3 .github/scripts/test_ci_workflows.py \
+            CiWorkflowTest.test_contract_consumer_is_reproducible_for_child_prs_and_pushes \
+            CiWorkflowTest.test_contract_rejects_missing_and_different_fixtures \
+            CiWorkflowTest.test_dart_contract_cannot_pass_on_skips_missing_inputs_or_failed_tests
 
+      # Pin the schema-8 format-2 consumer shared with updater PR #53.
+      # Reverse PR searches miss child PRs, and moving branches can change
+      # the contract independently of this producer. Update both together.
       - name: Checkout Otzaria/otzaria_library_updater (צד ה-Dart)
         uses: actions/checkout@v5
         with:
-          repository: ${{ steps.updater.outputs.repository }}
-          ref: ${{ steps.updater.outputs.ref }}
+          repository: Otzaria/otzaria_library_updater
+          ref: 3038d567d9e7f22b111e1a1586edb7ca59330bab
           path: seforim-library-updater
 
       - name: Checkout Otzaria/SefariaExport visibility contract
@@ -75,15 +63,18 @@ jobs:
       # נתיב שגוי חייב להיכשל בקול רם, לא להתדלג בשקט
       - name: Verify both fixtures exist
         run: |
+          set -euxo pipefail
           test -f "$KOTLIN_FIXTURE"
           test -f "$DART_FIXTURE"
           test -f "$KOTLIN_HASH_FIXTURE"
           test -f "$DART_HASH_FIXTURE"
+          test -f "$KOTLIN_HASH8_FIXTURE"
+          test -f "$DART_HASH8_FIXTURE"
           test -f "$KOTLIN_HASH7_FIXTURE"
           test -f "$DART_HASH7_FIXTURE"
           test -f "$KOTLIN_VISIBILITY_FIXTURE"
           test -f "$SEFARIA_VISIBILITY_FIXTURE"
-          echo "fixtures: 8 present"
+          echo "fixtures: 10 present"
 
       # השוואת בתים ישירה בין שני ה-fixtures — הבדיקה המקבילה בצד ה-Dart רצה ב-CI של ה-updater
       - name: cmp fixtures (byte-identical)
@@ -91,8 +82,9 @@ jobs:
           cmp "$KOTLIN_FIXTURE" "$DART_FIXTURE"
           cmp "$KOTLIN_HASH_FIXTURE" "$DART_HASH_FIXTURE"
           cmp "$KOTLIN_HASH7_FIXTURE" "$DART_HASH7_FIXTURE"
+          cmp "$KOTLIN_HASH8_FIXTURE" "$DART_HASH8_FIXTURE"
           cmp "$KOTLIN_VISIBILITY_FIXTURE" "$SEFARIA_VISIBILITY_FIXTURE"
-          echo "fixtures: 4 pairs byte-identical"
+          echo "fixtures: 5 pairs byte-identical"
 
       # cmp לבדו תופס רק סטייה בין שני ה-fixtures. שינוי ברשימת הטבלאות בצד Kotlin
       # שכן מתעדכן ב-fixture ה-Kotlini היה עובר בשקט — לכן מריצים גם את בדיקת החוזה
@@ -117,7 +109,7 @@ jobs:
         run: |
           set -uo pipefail
           rc=0
-          ./gradlew :generator-common:jvmTest --tests '*PatchTablesContractTest*' --tests '*LogicalHashContractTest*' --no-daemon || rc=$?
+          ./gradlew :generator-common:jvmTest --tests '*PatchTablesContractTest*' --tests '*LogicalHashContractTest*' --tests '*SchemaEightPatchTest*' --tests '*PatchTableColumnContractTest*' --no-daemon || rc=$?
           python3 - <<'PY' || rc=1
           import glob
           import xml.etree.ElementTree as ET
@@ -134,7 +126,7 @@ jobs:
               errors += int(root.get("errors", 0))
               skipped += int(root.get("skipped", 0))
           print(
-              f"tests: PatchTablesContractTest+LogicalHashContractTest {tests - failures - errors - skipped} passed, "
+              f"tests: Kotlin patch and hash contracts {tests - failures - errors - skipped} passed, "
               f"{failures + errors} failed, {skipped} skipped "
               f"({classes} test classes)"
           )
@@ -143,3 +135,27 @@ jobs:
               raise SystemExit(1)
           PY
           exit "$rc"
+
+      - name: Verify the Gradle stamp and fixed-page sync on schema 7 and 8
+        run: bash .github/scripts/test_fixed_page_gradle.sh
+
+      - uses: dart-lang/setup-dart@v1
+      - name: Apply Kotlin-produced schema-8 deltas with the Dart updater
+        working-directory: seforim-library-updater
+        env:
+          SEFORIM_LIBRARY_REPO: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          : "${SCHEMA8_CROSS_OUTPUT:?Kotlin-produced deltas are required}"
+          dart pub get
+          log="$RUNNER_TEMP/schema8-dart-contract.log"
+          dart test test/patch_tables_contract_test.dart test/logical_hash_contract_test.dart \
+            test/schema8_cross_language_test.dart -r expanded | tee "$log"
+          if grep -Eiq '(skipped|\+[0-9]+ ~[0-9]+)' "$log"; then
+            echo '::error::Dart contract tests must run without skips'
+            exit 1
+          fi
+          grep -q 'All tests passed!' "$log" || {
+            echo '::error::Dart contract tests reported no successful completion'
+            exit 1
+          }

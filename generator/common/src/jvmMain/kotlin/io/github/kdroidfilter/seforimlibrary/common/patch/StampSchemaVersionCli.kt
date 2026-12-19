@@ -3,7 +3,12 @@ package io.github.kdroidfilter.seforimlibrary.common.patch
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.db.BookContentHash
+import io.github.kdroidfilter.seforimlibrary.common.db.BookLeadsShelf
 import io.github.kdroidfilter.seforimlibrary.common.db.LineContentCompression
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.sql.Connection
@@ -47,6 +52,20 @@ fun main() {
     }
 }
 
+/** The working DB has no fixed-page tables. Create them only when it becomes a schema-8 release. */
+internal fun createFixedPageSchema(conn: Connection) {
+    val resource = checkNotNull(PatchTable::class.java.getResource("/fixed-page-schema.json"))
+    val schema = Json.parseToJsonElement(resource.readText()).jsonObject
+    conn.createStatement().use { st ->
+        for (table in schema.getValue("tables").jsonArray) {
+            st.execute(table.jsonObject.getValue("ddl").jsonPrimitive.content)
+        }
+        for (index in schema.getValue("indexes").jsonArray) {
+            st.execute(index.jsonPrimitive.content)
+        }
+    }
+}
+
 /** Writes release/schema metadata only after the DB satisfies that schema's table contract. */
 internal fun stampSchemaVersion(conn: Connection, dbVersion: Int, dbSchemaVersion: Int) {
     require(dbVersion >= 1) { "dbVersion=$dbVersion must be positive" }
@@ -55,10 +74,20 @@ internal fun stampSchemaVersion(conn: Connection, dbVersion: Int, dbSchemaVersio
     }
     check(conn.autoCommit) { "stampSchemaVersion requires an unowned JDBC connection" }
 
+    if (dbSchemaVersion < 8) {
+        val hasEditionTables = conn.createStatement().use { st ->
+            st.executeQuery(
+                "SELECT 1 FROM sqlite_master WHERE type='table' " +
+                    "AND name IN ('fixed_page_edition','fixed_page_dependency','fixed_page_source_book','fixed_page_page') LIMIT 1",
+            ).use { it.next() }
+        }
+        require(!hasEditionTables) { "Cannot stamp a database containing fixed-page tables as schema $dbSchemaVersion" }
+    }
+
     val requiredTables = when (dbSchemaVersion) {
         4, 5 -> setOf("line_ref", "line_dh")
         6 -> setOf("line_ref", "line_dh", "line_content", "version_line")
-        7 -> setOf("line_ref", "line_dh", "line_content", "version_line") + SCHEMA_7_TABLES
+        7, 8 -> setOf("line_ref", "line_dh", "line_content", "version_line") + SCHEMA_7_TABLES
         else -> emptySet()
     }
     val existingTables = if (requiredTables.isEmpty()) {
@@ -109,8 +138,17 @@ internal fun stampSchemaVersion(conn: Connection, dbVersion: Int, dbSchemaVersio
         }
     }
 
+    if (dbSchemaVersion >= 8) {
+        require(BookLeadsShelf.hasColumn(conn)) {
+            "Cannot stamp DB as schema $dbSchemaVersion; book.leadsShelf must exist as INTEGER NOT NULL DEFAULT 0"
+        }
+    }
+
     conn.autoCommit = false
     try {
+        if (dbSchemaVersion == 8) createFixedPageSchema(conn)
+        // An older schema's frozen contract has no book.leadsShelf (SCHEMA_8_COLUMNS).
+        if (dbSchemaVersion < 8) BookLeadsShelf.dropColumn(conn)
         // The stamp follows every line and line_note writer, so the hashes are computed here.
         if (dbSchemaVersion >= 7) BookContentHash.updateAll(conn)
         conn.prepareStatement(

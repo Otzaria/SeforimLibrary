@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import uuid
@@ -57,11 +58,18 @@ def validate(work, tag, model_path, package, window, warehouse, cli):
     index = work / 'complete-notes-index'
     rebuilt = read(index / 'build-provenance.json')
     require(rebuilt.get('format') == 'otzaria-semantic-index-rebuild' and rebuilt.get('version') == 1
-            and rebuilt.get('library_version') == version and rebuilt.get('db_schema_version') == 7
+            and rebuilt.get('library_version') == version and rebuilt.get('db_schema_version') in (7, 8)
             and rebuilt.get('ids_text_and_metadata_verified') is True
             and rebuilt.get('source_documents') == rebuilt.get('rebuilt_documents') > 0,
             'retained private index has no verified canonical rebuild')
     hashed(work / 'seforim.db', rebuilt['database_sha256'])
+    try:
+        with sqlite3.connect((work / 'seforim.db').resolve().as_uri() + '?mode=ro', uri=True) as db:
+            schema = db.execute("SELECT value FROM schema_meta WHERE key='db_schema_version'").fetchone()
+        require(schema is not None and int(schema[0]) == rebuilt['db_schema_version'],
+                'retained database schema differs from private index provenance')
+    except (sqlite3.Error, ValueError) as error:
+        raise vs.ContractError('retained database has no readable schema metadata') from error
     hashed(source / 'meta.json', rebuilt['source_index_meta_sha256'])
     hashed(source / 'otzaria_book_order.json', rebuilt['source_book_order_sha256'])
     require(read(source / 'otzaria_index_meta.json') == rebuilt['source_index_metadata'], 'source index metadata changed')

@@ -28,6 +28,7 @@ internal object ForDbEarlyCheck {
         parseDescriptionOverrides(downloadRequiredForDbFile("sefaria_metadata_changes.csv", logger))
         val descriptions = parseCategoryDescriptionOverrides(downloadRequiredForDbFile(CATEGORY_DESCRIPTIONS_FILE, logger))
         loadBookNoticeRows(logger)
+        downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)?.let(::parseShelfLeadingBooks)
         downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts)
         val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder).orEmpty()
         val categoryOrder = downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder).orEmpty()

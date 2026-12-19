@@ -36,6 +36,7 @@ data class CatalogCategory(
 /**
  * Simplified book representation for the catalog tree.
  * Contains only the essential information needed for navigation.
+ * @property leadsShelf Whether the book precedes its category's subcategories (schema 8).
  */
 @Serializable
 data class CatalogBook(
@@ -51,5 +52,6 @@ data class CatalogBook(
     @ProtoNumber(10) val hasSourceConnection: Boolean = false,
     @ProtoNumber(11) val hasCommentaryConnection: Boolean = false,
     @ProtoNumber(12) val hasOtherConnection: Boolean = false,
-    @ProtoNumber(13) val hasAltStructures: Boolean = false
+    @ProtoNumber(13) val hasAltStructures: Boolean = false,
+    @ProtoNumber(14) val leadsShelf: Boolean = false,
 )

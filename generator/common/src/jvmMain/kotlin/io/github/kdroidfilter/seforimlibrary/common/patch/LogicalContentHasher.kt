@@ -240,7 +240,11 @@ class LogicalContentHasher(
         }
 
         /** Current-schema default for build-time diagnostics and current DB tests. */
-        val DEFAULT_TABLES: List<String> = TABLES_SCHEMA_7
+        val TABLES_SCHEMA_8: List<String> = TABLES_SCHEMA_7.toMutableList().apply {
+            addAll(indexOf("schema_meta"), SCHEMA_8_TABLES)
+        }
+
+        val DEFAULT_TABLES: List<String> = TABLES_SCHEMA_8
 
         /** First schema whose rows are hashed in primary-key order, streamed from the PK index without a temp sort. */
         const val PK_ROW_ORDER_SCHEMA_VERSION: Int = 7
@@ -277,6 +281,7 @@ class LogicalContentHasher(
             5 -> TABLES_SCHEMA_5
             6 -> TABLES_SCHEMA_6
             7 -> TABLES_SCHEMA_7
+            8 -> TABLES_SCHEMA_8
             else -> error("Unsupported logical-hash schema version $schemaVersion")
         }
 
