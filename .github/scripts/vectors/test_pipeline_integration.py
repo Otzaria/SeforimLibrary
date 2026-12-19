@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -336,6 +337,45 @@ print(json.dumps({"catalogSha256": "0"*64 if os.environ.get("FIXTURE_CATALOG_BAD
         with mock.patch.dict(os.environ, self.environment), self.assertRaisesRegex(ValueError, "handoff digest mismatch"):
             input_handoff.restore(cache, self.tag, self.provenance_file, refused)
         self.assertEqual(list(refused.iterdir()), [])
+
+    def publish_tag(self, cache, tag, keep, mtime):
+        provenance = {**self.provenance, "libraryReleaseTag": tag}
+        path = self.root / f"provenance-{tag}.json"
+        path.write_text(json.dumps(provenance))
+        with mock.patch.dict(os.environ, self.environment):
+            snapshot = input_handoff.publish(cache, tag, self.work / "index", self.work / "books" / "seforim.db",
+                                             path, 1024 ** 3, keep)
+        os.utime(snapshot, (mtime, mtime))
+        return snapshot.name
+
+    def test_snapshot_count_is_bounded_to_the_newest_tags(self):
+        cache = self.state / "input-cache"
+        oldest = self.publish_tag(cache, "v41-20261201000000", 2, 1_000)
+        middle = self.publish_tag(cache, "v42-20261202000000", 2, 2_000)
+        # A staged copy, an unreceipted directory and foreign files are never collected by count.
+        (cache / ("f" * 64)).mkdir()
+        (cache / "notes.txt").write_text("operator note")
+        newest = self.publish_tag(cache, "v43-20261203000000", 2, 3_000)
+        kept = sorted(p.name for p in cache.iterdir() if p.name != ".lock")
+        self.assertEqual(kept, sorted([middle, newest, "f" * 64, "notes.txt"]))
+        self.assertNotIn(oldest, kept)
+        # Republishing a kept tag removes nothing more, and keep=1 retains only the published snapshot.
+        self.assertEqual(self.publish_tag(cache, "v43-20261203000000", 2, 3_000), newest)
+        self.assertTrue((cache / middle).is_dir())
+        latest = self.publish_tag(cache, "v44-20261204000000", 1, 4_000)
+        self.assertEqual(sorted(p.name for p in cache.iterdir() if re.fullmatch(r"[0-9a-f]{64}", p.name)
+                                and (p / "receipt.json").is_file()), [latest])
+
+    def test_snapshot_keep_below_one_is_refused_before_any_change(self):
+        cache = self.state / "input-cache"
+        kept = self.publish_tag(cache, "v41-20261201000000", 2, 1_000)
+        with self.assertRaisesRegex(ValueError, "at least the snapshot it publishes"):
+            self.publish_tag(cache, "v42-20261202000000", 0, 2_000)
+        self.assertTrue((cache / kept / "receipt.json").is_file())
+        result = self.run_handoff("publish", VECTORS_INPUT_CACHE_KEEP="0")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("--keep of at least 1", result.stderr)
+        self.assertIn("verified release downloads", result.stdout)
 
     def test_optional_snapshot_failure_does_not_delete_release_inputs(self):
         before = (self.work / "books" / "seforim.db").read_bytes()

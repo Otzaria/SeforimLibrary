@@ -990,6 +990,24 @@ sys.exit(1)
         self.assertNotIn('- < "$WORK/Dockerfile"', run)
         self.assertIn("has no certificate", run)
 
+    def test_superseded_images_and_stale_build_cache_are_pruned_after_the_build(self):
+        run = executed(self.index)
+        build = run.index('docker build --pull -t "$BUILDER_IMAGE" "$CONTEXT"')
+        prunes = [c for c in commands(self.index) if " prune " in f" {c} "]
+        self.assertEqual(prunes, [
+            "timeout --kill-after=30 10m docker image prune -a -f --filter label=org.otzaria.image=index-builder",
+            "timeout --kill-after=30 10m docker image prune -f --filter label=org.otzaria.image=index-runtime",
+            "timeout --kill-after=30 10m docker builder prune -f --filter until=720h",
+        ])
+        # After the image exists, before any container uses it; the current tag must survive.
+        self.assertTrue(all(build < run.index(c) < run.index("bounded_docker_run.sh") for c in prunes))
+        self.assertLess(run.index(prunes[-1]), run.index('docker image inspect "$BUILDER_IMAGE" > /dev/null'))
+        # Only labelled images: -a on the runtime label would remove the tag the job just built.
+        self.assertNotIn("system prune", run)
+        self.assertNotIn("docker rmi", run)
+        self.assertFalse([c for c in prunes if " -a " in c and "index-builder" not in c])
+        self.assertNotIn("|| echo", "\n".join(prunes))
+
     def test_only_a_fired_bound_is_reported_as_one(self):
         def bounded(docker_rc, present):
             with tempfile.TemporaryDirectory() as tmp:
