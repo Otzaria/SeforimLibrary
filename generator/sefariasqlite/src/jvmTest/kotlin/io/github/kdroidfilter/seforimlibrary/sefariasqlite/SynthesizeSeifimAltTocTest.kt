@@ -7,6 +7,7 @@ import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateSnapsho
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateWriter
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.IdTable
+import io.github.kdroidfilter.seforimlibrary.common.db.LineContentShape
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
 import io.github.kdroidfilter.seforimlibrary.core.models.Category
 import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
@@ -292,6 +293,56 @@ class SynthesizeSeifimAltTocIntegrationTest {
             readLinkedSeifimCandidateSnapshots(conn).single().markers
         }
         assertEquals(listOf(4L to "סעיף א", 6L to "סעיף ג"), markers.map { it.lineIndex to it.label })
+    }
+
+    @Test
+    fun `printed section fixes both synthesized label and declared base without collective metadata`() {
+        verifyIndependentSectionCorrection(paragraphAddress = false)
+    }
+
+    @Test
+    fun `paragraph comment is verified by main TOC before correcting label and provenance`() {
+        verifyIndependentSectionCorrection(paragraphAddress = true)
+    }
+
+    private fun verifyIndependentSectionCorrection(paragraphAddress: Boolean) = runBlocking {
+        val (baseId, bookId) = seedMiniDb(ambiguousFinalSeif = true)
+        val comment = repo.getLineByIndex(bookId, 6)!!
+        if (paragraphAddress) {
+            val siman = repo.getTocEntriesForBook(bookId).single { it.text == "סימן א" }
+            val heading = repo.insertTocEntry(
+                TocEntry(bookId = bookId, parentId = siman.id, text = "סעיף קטן ג", level = 3, lineId = comment.id),
+            )
+            repo.insertLineTocBatch(listOf(comment.id to heading))
+        }
+        DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            conn.createStatement().use { st ->
+                st.executeUpdate("UPDATE line SET heRef = 'שולחן ערוך, אורח חיים, א, א' WHERE bookId = $baseId AND lineIndex = 0")
+                st.executeUpdate("UPDATE link SET baseProvenance = 2")
+                if (paragraphAddress) {
+                    st.executeUpdate("UPDATE line SET heRef = 'משנה ברורה, א, ג, א' WHERE id = ${comment.id}")
+                } else {
+                    st.executeUpdate("UPDATE book SET collectiveTitleEn = NULL WHERE id = $bookId")
+                    val contentTable = if (LineContentShape.isSplit(conn)) "line_content" else "line"
+                    st.executeUpdate("UPDATE $contentTable SET content = '<b>סעיף ג</b> לעיל סעיף א' WHERE id = ${comment.id}")
+                }
+            }
+            val snapshots = readLinkedSeifimCandidateSnapshots(conn)
+            assertEquals(listOf("סעיף א", "סעיף ג"), snapshots.single().markers.map { it.label })
+            synthesizeSeifimAltTocs(conn, snapshots)
+            assertEquals(DeclaredBaseNarrowingResult(1, 1, 1), narrowDeclaredBasesToSeif(conn))
+            conn.prepareStatement(
+                "SELECT l.lineIndex, k.baseProvenance FROM link k JOIN line l ON l.id = k.sourceLineId WHERE k.targetLineId = ? ORDER BY l.lineIndex",
+            ).use { st ->
+                st.setLong(1, comment.id)
+                st.executeQuery().use { rs ->
+                    assertTrue(rs.next()); assertEquals(0L, rs.getLong(1)); assertEquals(0, rs.getInt(2))
+                    assertTrue(rs.next()); assertEquals(1L, rs.getLong(1)); assertEquals(2, rs.getInt(2))
+                }
+            }
+            assertTrue(readLinkedSeifimCandidateSnapshots(conn).isEmpty())
+            assertEquals(DeclaredBaseNarrowingResult(0, 0, 0), narrowDeclaredBasesToSeif(conn))
+        }
     }
 
     private fun attachEmptyBuildState(conn: java.sql.Connection): java.nio.file.Path {

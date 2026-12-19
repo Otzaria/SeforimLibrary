@@ -40,6 +40,8 @@ internal class SefariaBookPayloadReader(
     // ForDB/sefaria_author_changes.csv, applied to the author line in the body
     // so it reads exactly as the `author` table does. Identity by default.
     private val canonicalAuthorName: (String) -> String = { it },
+    // Reviewed fixes to `base_text_titles`; empty, so each schema is read as Sefaria ships it.
+    private val baseTextCorrections: SefariaBaseTextCorrections = SefariaBaseTextCorrections.Empty,
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -227,6 +229,8 @@ internal class SefariaBookPayloadReader(
     internal class BookHeader(
         val textPath: Path,
         val preferredPath: Path?,
+        /** All declared files, in order; [preferredPath] is the first. */
+        val preferredPaths: List<Path>,
         val textJson: JsonObject,
         val textElement: JsonElement,
         val schemaPath: Path,
@@ -262,13 +266,20 @@ internal class SefariaBookPayloadReader(
         schemaLookup: Map<String, Path>
     ): BookHeader? {
         val mergedJson = json.parseToJsonElement(textPath.readText()).jsonObject
-        val preferredPath = preferredVersions.resolve(
+        val preferredPaths = preferredVersions.resolve(
             mergedPath = textPath,
             enTitle = mergedJson["title"]?.stringOrNull(),
             heTitle = mergedJson["heTitle"]?.stringOrNull(),
         )
-        val textJson = preferredPath
-            ?.let { json.parseToJsonElement(it.readText()).jsonObject }
+        val preferredPath = preferredPaths.firstOrNull()
+        // The first declared file is the book's text (and its metadata); every
+        // later file fills only the addresses the earlier ones leave empty.
+        val textJson = preferredPaths
+            .map { json.parseToJsonElement(it.readText()).jsonObject }
+            .reduceOrNull { primary, fill ->
+                val text = mergeVersionTexts(primary["text"], fill["text"])
+                if (text == null) primary else JsonObject(primary + ("text" to text))
+            }
             ?: mergedJson
         val fileTitle = textJson["title"]?.stringOrNull()
         val fileHeTitle = textJson["heTitle"]?.stringOrNull()
@@ -323,7 +334,12 @@ internal class SefariaBookPayloadReader(
             listOf(he) + authorTitles.allNameForms(slug)
         } + authors).distinct()
 
-        val sameTractateHeTitle = sameTractateHeTitle(schemaJson, schemaObj, schemaDir, schemaLookup)
+        val declaredBaseTextTitles = baseTextCorrections.apply(
+            englishTitle,
+            schemaJson["base_text_titles"]?.jsonArray ?: schemaObj["base_text_titles"]?.jsonArray,
+            logger,
+        )
+        val sameTractateHeTitle = sameTractateHeTitle(declaredBaseTextTitles, schemaDir, schemaLookup)
         // merged.json "versions" is a list of [title, url] pairs. A single
         // entry means the merged text IS that version verbatim — the
         // precondition for exact charLevelData offsets.
@@ -343,8 +359,6 @@ internal class SefariaBookPayloadReader(
         val altStructures = SefariaAltNodeNameFixes.apply(englishTitle, parseAltStructures(schemaJson), logger)
         val rawDependence = extractRawDependence(schemaJson, schemaObj)
         val dependence = rawDependence?.let(::mapDependence)
-        val declaredBaseTextTitles = schemaJson["base_text_titles"]?.jsonArray
-            ?: schemaObj["base_text_titles"]?.jsonArray
         val declaredBaseTextTitleKeys = extractBaseTextTitleKeys(declaredBaseTextTitles)
         // When Sefaria didn't ship `base_text_titles` (≈ 74 books, e.g.
         // Nachalat Avot on Avot, Bartenura on Torah, Ralbag on Torah),
@@ -365,6 +379,7 @@ internal class SefariaBookPayloadReader(
         return BookHeader(
             textPath = textPath,
             preferredPath = preferredPath,
+            preferredPaths = preferredPaths,
             textJson = textJson,
             textElement = textElement,
             schemaPath = schemaPath,
@@ -460,7 +475,7 @@ internal class SefariaBookPayloadReader(
             versionsMeta = header.versionsMeta,
             sourceDirPath = textPath.parent?.toString(),
             schemaFilePath = header.schemaPath.toString(),
-            preferredVersionFileName = header.preferredPath?.fileName?.name,
+            preferredVersionFileNames = header.preferredPaths.map { it.fileName.name },
             categoriesEn = header.categoriesEn,
             boldDashDibburim = SefariaTalmudDibburBold.appliesTo(header.categoriesEn, header.dependence, lines),
             isReferenceWork = header.isReferenceWork,
@@ -563,13 +578,11 @@ internal class SefariaBookPayloadReader(
 
     /** The Hebrew title of the single Bavli tractate this book comments on, or null. */
     private fun sameTractateHeTitle(
-        schemaJson: JsonObject,
-        schemaObj: JsonObject,
+        declaredBaseTextTitles: JsonArray?,
         schemaDir: Path,
         schemaLookup: Map<String, Path>,
     ): String? {
-        val base = (schemaJson["base_text_titles"] ?: schemaObj["base_text_titles"]) as? JsonArray ?: return null
-        val baseTitle = when (val el = base.singleOrNull()) {
+        val baseTitle = when (val el = declaredBaseTextTitles?.singleOrNull()) {
             is JsonPrimitive -> el.contentOrNull
             is JsonObject -> el["en"]?.stringOrNull()
             else -> null
@@ -1186,13 +1199,15 @@ internal class SefariaBookPayloadReader(
                         originalStored
                     }
                     // Only the main text: editions are joined to it by ref and keep their own wording.
-                    val stored = if (lineKeyHashOverrides != null) {
+                    val withSeifMarkers = if (lineKeyHashOverrides != null) {
                         SefariaTurSeifMarkers.apply(
                             bookHeTitle, trimTrailingSeparators(heRefPrefix), unmarked, recordStats = !labels.repeatedWalk,
                         )
                     } else {
                         unmarked
                     }
+                    // Clean editions too, so version_line exposes the same clean text as the base.
+                    val stored = SefariaStrayPercentMarkers.apply(bookEnTitle, withSeifMarkers)
                     // Reproduce the old pipeline BEFORE the dashless repair: keeping
                     // a break can either enable or suppress that repair. Collapsing
                     // the final rendered line cannot undo an already inserted dash.
@@ -1299,7 +1314,7 @@ internal class SefariaBookPayloadReader(
         val selfLabeledBook = hasSelfLabeledSegments(bookEnTitle) || baseLetters != null
         val isReferenceable = referenceableSections.getOrNull(sectionNames.size - depth) ?: true
         val numbered = depth == 1 && isReferenceable && prefixesLeaf &&
-            (nonEmptyCount > 1 || lettersLoneLeaf) && !selfLabeledBook
+            (nonEmptyCount > 1 || lettersLoneLeaf) && !selfLabeledBook && !hasUnletteredParagraphs(bookEnTitle)
         val isNumberedParagraph = depth == 1 && hasNumberedParagraphs(bookEnTitle)
 
         // Items that drop the generated prefix because they already carry their own

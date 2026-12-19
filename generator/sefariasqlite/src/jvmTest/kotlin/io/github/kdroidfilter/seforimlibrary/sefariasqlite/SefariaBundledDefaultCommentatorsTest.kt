@@ -28,13 +28,23 @@ class SefariaBundledDefaultCommentatorsTest {
         )
     }
 
+    /** חושן משפט: סמ"ע לפני ש"ך, כסדר הדפוס (Otzaria/otzaria#7645). */
+    @Test
+    fun choshenMishpatListsSmaBeforeShach() {
+        val commentators = config["שולחן ערוך, חושן משפט"].orEmpty()
+        assertEquals(
+            listOf("מאירת עיניים על שולחן ערוך חושן משפט", "שפתי כהן על שולחן ערוך חושן משפט"),
+            commentators.take(2)
+        )
+    }
+
     @Test
     fun shulchanArukhListsBiurHaGraAsFourthAfterBeerHaGolah() {
         val parts = mapOf(
             "אורח חיים" to listOf("מגן אברהם", "טורי זהב על שולחן ערוך אורח חיים"),
             "יורה דעה" to listOf("שפתי כהן על שולחן ערוך יורה דעה", "טורי זהב על שולחן ערוך יורה דעה"),
             "אבן העזר" to listOf("חלקת מחוקק", "בית שמואל"),
-            "חושן משפט" to listOf("שפתי כהן על שולחן ערוך חושן משפט", "מאירת עיניים על שולחן ערוך חושן משפט")
+            "חושן משפט" to listOf("מאירת עיניים על שולחן ערוך חושן משפט", "שפתי כהן על שולחן ערוך חושן משפט")
         )
         parts.forEach { (part, firstTwo) ->
             assertEquals(

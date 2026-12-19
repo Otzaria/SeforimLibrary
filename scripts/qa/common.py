@@ -65,6 +65,51 @@ def default_priority_list_path():
         "generator", "sefariasqlite", "src", "jvmMain", "resources", "priority.txt"))
 
 
+def default_base_text_corrections_path():
+    return os.path.normpath(os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..",
+        "generator", "sefariasqlite", "src", "jvmMain", "resources", "base_text_corrections.tsv"))
+
+
+def load_base_text_corrections(path=None):
+    # שכפול SefariaBaseTextCorrections.parse: ספר → (הסרות, הוספות), בסדר הקובץ.
+    path = path or default_base_text_corrections_path()
+    if not os.path.isfile(path):
+        die(f"base_text_corrections.tsv לא נמצא: {path}")
+    corrections = {}
+    with open(path, encoding="utf-8-sig") as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.rstrip("\n")
+            if line.strip() == "" or line.lstrip().startswith("#"):
+                continue
+            cols = line.split("\t")
+            if len(cols) != 3 or any(c.strip() == "" or c != c.strip() for c in cols):
+                die(f"base_text_corrections.tsv:{n}: צפויות שלוש עמודות מופרדות ב-tab")
+            book, action, base = cols
+            if action not in ("add", "remove") or book == base:
+                die(f"base_text_corrections.tsv:{n}: שורה לא תקינה")
+            remove, add = corrections.setdefault(book, ([], []))
+            target = add if action == "add" else remove
+            if base in target or base in (remove if action == "add" else add):
+                die(f"base_text_corrections.tsv:{n}: {base} כפול או סותר עבור {book}")
+            target.append(base)
+    return corrections
+
+
+def apply_base_text_corrections(en_title, arr, corrections):
+    # שכפול SefariaBaseTextCorrections.apply: הסרה לפי שם אנגלי, ואז הוספה של מה שחסר.
+    if en_title not in corrections:
+        return arr
+    remove, add = corrections[en_title]
+
+    def title_of(el):
+        return el.get("en") if isinstance(el, dict) else el
+
+    out = [el for el in (arr if isinstance(arr, list) else []) if title_of(el) not in remove]
+    out += [b for b in add if all(title_of(el) != b for el in out)]
+    return out
+
+
 def load_priority_list(path):
     if not os.path.isfile(path):
         die(f"priority.txt לא נמצא: {path}")
@@ -163,10 +208,14 @@ class SchemaBook:
                  "categories_he")
 
 
-def _extract_base_text_keys(top, schema):
+def _declared_base_text_titles(top, schema):
     arr = top.get("base_text_titles")
     if not isinstance(arr, list):
         arr = schema.get("base_text_titles")
+    return arr
+
+
+def _extract_base_text_keys(arr):
     if not isinstance(arr, list):
         return []
     keys = []
@@ -229,8 +278,10 @@ KNOWN_UNREADABLE_SCHEMAS = {
 }
 
 
-def load_schema_books(schemas_dir):
+def load_schema_books(schemas_dir, base_text_corrections=None):
     # שכפול קריאת SefariaBookPayloadReader.kt: כותרות מ-schema המקונן, dependence/base מ-top עם fallback.
+    if base_text_corrections is None:
+        base_text_corrections = load_base_text_corrections()
     books = []
     known_skipped = []
     unreadable = []
@@ -279,7 +330,8 @@ def load_schema_books(schemas_dir):
         # כמו payload.categoriesHe: ‏flattenTalmudCategories(heCategories.map(sanitizeFolder)).
         b.categories_he = flatten_talmud_categories([sanitize_folder(c) for c in cats])
         b.raw_dependence = _extract_raw_dependence(top, schema)
-        b.declared_keys = _extract_base_text_keys(top, schema)
+        b.declared_keys = _extract_base_text_keys(apply_base_text_corrections(
+            en, _declared_base_text_titles(top, schema), base_text_corrections))
         b.alias_keys = _extract_alias_keys(top, schema)
         ch = _str_or_none(ct.get("he"))
         ce = _str_or_none(ct.get("en"))

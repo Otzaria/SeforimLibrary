@@ -161,6 +161,56 @@ def test_check2():
         _make_db(db_bad, books=books, bbt=[(10, 20), (10, 20), (20, 10)])
         rc, out = _run("check2_book_base_text.py", "--db", db_bad, "--sefaria-dir", schemas)
         _check("check2 fail על זוג עודף ב-DB", rc != 0, out.strip().splitlines()[-1:])
+        books_mixed = books + [(30, "ספר חיצוני", None, None, None, 0, 999, SRC_MOREBOOKS)]
+        db_ext = os.path.join(tmp, "ext.db")
+        _make_db(db_ext, books=books_mixed, bbt=[(10, 20), (30, 20)])
+        rc, out = _run("check2_book_base_text.py", "--db", db_ext, "--sefaria-dir", schemas)
+        _check("check2 pass: בסיס של ספר לא-Sefaria (ForDB) אינו עודף", rc == 0,
+               out.strip().splitlines()[-1:])
+
+
+# --- base_text_corrections.tsv: אותה הצהרה מתוקנת כמו ביבואן -------------------
+def test_base_text_corrections():
+    print("base_text_corrections: פענוח, החלה, ו-check2 מול הצהרה מתוקנת")
+    with tempfile.TemporaryDirectory() as tmp:
+        tsv = os.path.join(tmp, "c.tsv")
+        with open(tsv, "w", encoding="utf-8") as fh:
+            fh.write("# הערה\n\nBook\tremove\tWrong\nBook\tadd\tRight\n")
+        corrections = common.load_base_text_corrections(tsv)
+        got = common.apply_base_text_corrections(
+            "Book", ["First", {"en": "Wrong", "he": "שגוי"}], corrections)
+        _check("הסרה לפי שם אנגלי ואז הוספה, בסדר המוצהר", got == ["First", "Right"], got)
+        _check("ספר בלי תיקון נשאר כפי שהוא",
+               common.apply_base_text_corrections("Other", ["X"], corrections) == ["X"])
+        _check("הוספה לספר בלי הצהרה",
+               common.apply_base_text_corrections("Book", None, corrections) == ["Right"])
+        for bad in ("Book\tadd\n", "Book\treplace\tX\n", "Book\tadd\tX\nBook\tremove\tX\n"):
+            with open(tsv, "w", encoding="utf-8") as fh:
+                fh.write(bad)
+            rc = subprocess.run([sys.executable, "-c",
+                                 f"import sys;sys.path.insert(0,{_QA!r});import common;"
+                                 f"common.load_base_text_corrections({tsv!r})"],
+                                capture_output=True).returncode
+            _check(f"שורה לא תקינה נכשלת: {bad!r}", rc != 0)
+        _check("קובץ התיקונים ברפו נטען",
+               "Chidushei Agadot on Keritot" in common.load_base_text_corrections())
+
+        schemas = os.path.join(tmp, "schemas")
+        os.makedirs(schemas)
+        top = {"base_text_titles": ["Chullin"],
+               "schema": {"title": "Chidushei Agadot on Keritot", "heTitle": "חידושי אגדות על כריתות"}}
+        with open(os.path.join(schemas, "agadot.json"), "w", encoding="utf-8") as fh:
+            json.dump(top, fh, ensure_ascii=False)
+        _write_schema(schemas, "chullin.json", "Chullin", "חולין")
+        _write_schema(schemas, "keritot.json", "Keritot", "כריתות")
+        books = [(10, "חידושי אגדות על כריתות", None, None, None, 0, 999, SRC_SEFARIA),
+                 (20, "חולין", None, None, None, 1, 1, SRC_SEFARIA),
+                 (30, "כריתות", None, None, None, 1, 2, SRC_SEFARIA)]
+        for name, bbt, ok in (("corrected", [(10, 30)], True), ("as-shipped", [(10, 20)], False)):
+            db = os.path.join(tmp, f"{name}.db")
+            _make_db(db, books=books, bbt=bbt)
+            rc, out = _run("check2_book_base_text.py", "--db", db, "--sefaria-dir", schemas)
+            _check(f"check2 {name}: {'PASS' if ok else 'FAIL'}", (rc == 0) == ok, out.strip().splitlines()[-1:])
 
 
 # --- check6: pass + fail (matched==0, unmatched-with-meta) ---------------------
@@ -942,7 +992,7 @@ def test_book_split_inherits_source_schema():
 def main():
     for t in (test_primary_beats_earlier_alias, test_resolve_order,
               test_check8_schema6_line_content,
-              test_check2, test_check6, test_check6_missing_book_gate,
+              test_check2, test_base_text_corrections, test_check6, test_check6_missing_book_gate,
               test_book_split_inherits_source_schema,
               test_check7, test_check9_acronyms, test_check10_chapter_numbers,
               test_source_filter_regression, test_check5,

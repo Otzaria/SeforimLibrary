@@ -54,6 +54,12 @@ private val SELF_LABELED_SEGMENT_BOOKS = setOf("Mishnah Berurah")
 
 internal fun hasSelfLabeledSegments(bookEnTitle: String): Boolean = bookEnTitle in SELF_LABELED_SEGMENT_BOOKS
 
+// Responsa whose paragraphs are Sefaria segments that neither the Sefaria text nor
+// the print letters, so the generated "(letter) " label is not in the book (Otzaria/otzaria#7556).
+private val UNLETTERED_PARAGRAPH_BOOKS = setOf("Teshuvot Rashi")
+
+internal fun hasUnletteredParagraphs(bookEnTitle: String): Boolean = bookEnTitle in UNLETTERED_PARAGRAPH_BOOKS
+
 // Books whose unnamed ("Integer") segments are the printed numbered paragraphs (אותיות)
 // readers navigate by: each segment gets its "(letter) " label and its own TOC entry
 // (kdroidFilter/Zayit#509).

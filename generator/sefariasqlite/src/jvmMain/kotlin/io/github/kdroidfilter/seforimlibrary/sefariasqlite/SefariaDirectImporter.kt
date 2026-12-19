@@ -12,6 +12,7 @@ import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.LegacyLineKey
 import io.github.kdroidfilter.seforimlibrary.common.ids.LineOccurrenceCounter
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import io.github.kdroidfilter.seforimlibrary.core.models.Author
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
@@ -96,7 +97,10 @@ class SefariaDirectImporter(
 
         val authorTitles = SefariaAuthorTitles.load(dbRoot, json, logger)
         val preferredVersions = loadPreferredVersions(javaClass.classLoader, logger)
-        val bookPayloadReader = SefariaBookPayloadReader(json, logger, authorTitles, preferredVersions) { authorNames.canonical(it) }
+        val baseTextCorrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
+        val bookPayloadReader = SefariaBookPayloadReader(
+            json, logger, authorTitles, preferredVersions, { authorNames.canonical(it) }, baseTextCorrections,
+        )
         val schemaLookup = bookPayloadReader.buildSchemaLookup(schemaDir)
 
         // Resolve images for merged and per-version text before inlining them.
@@ -126,6 +130,9 @@ class SefariaDirectImporter(
         val scan = scanSefariaBooks(bookPayloadReader, mergedFiles, schemaDir, schemaLookup, blacklists)
         val blacklistResult = scan.blacklistResult
         logger.i { "Discovered ${scan.books.size} importable Sefaria books" }
+        baseTextCorrections.unusedBookTitles().takeIf { it.isNotEmpty() }?.let { unused ->
+            logger.w { "$BASE_TEXT_CORRECTIONS_RESOURCE: no schema for $unused" }
+        }
         if (blacklistResult.skippedTotal > 0) {
             logger.i {
                 "Skipped ${blacklistResult.skippedTotal} books by blacklist " +
@@ -418,13 +425,15 @@ class SefariaDirectImporter(
                     content, payload.enTitle, payload.sourceVersionTitle, refEntry?.ref,
                     payload.cleanShiftByLineIndex[idx], payload.generatedInsertionByLineIndex[idx],
                 )
-                if (corrected !== content) {
+                // Editorial "<…>" is stored as text; the precomputed charCount already counts it.
+                val visible = encodeBareAngleBrackets(corrected)
+                if (visible !== content) {
                     anchorCleanShifts = anchorCleanShifts + (
                         idx to cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[idx] ?: 0))
                     )
                 }
-                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(corrected) else corrected
-                if (storedContent !== corrected) boldedLineIndexes.set(idx)
+                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
+                if (storedContent !== visible) boldedLineIndexes.set(idx)
                 lineBatch += Line(
                     id = lineId,
                     bookId = bookId,

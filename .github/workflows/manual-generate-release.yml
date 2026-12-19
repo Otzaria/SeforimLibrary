@@ -729,6 +729,13 @@ jobs:
             scripts/qa/check2_book_base_text.py
             scripts/qa/check6_metadata_rowbyrow.py
             tool/fixed_page_gate.py
+            scripts/qa/check3_elucidation.py
+            scripts/qa/check5_import_metrics.py
+            scripts/qa/check7_provenance.py
+            scripts/qa/check8_integrity.py
+            scripts/qa/check9_acronyms.py
+            scripts/qa/check10_alt_toc_numbers.py
+            scripts/qa/run_all.py
           persist-credentials: false
 
       # PATH also applies read retries to downloads inside helper scripts.
@@ -2572,6 +2579,31 @@ jobs:
             -PscratchDir="$RUNNER_TEMP" \
             --no-daemon --stacktrace
           ls -l build/seforim.db
+
+      # QA validators follow the workflow revision, so a QA fix pushed after source
+      # selection reaches this build. Copied into the payload tree to keep the
+      # resources they resolve by relative path (priority list, corrections) pinned.
+      - name: Overlay QA validators from the workflow revision
+        if: steps.resume.outputs.resume != 'true'
+        run: |
+          set -euo pipefail
+          files=(
+            scripts/qa/common.py
+            scripts/qa/run_all.py
+            scripts/qa/check1_dependence_count.py
+            scripts/qa/check2_book_base_text.py
+            scripts/qa/check3_elucidation.py
+            scripts/qa/check5_import_metrics.py
+            scripts/qa/check6_metadata_rowbyrow.py
+            scripts/qa/check7_provenance.py
+            scripts/qa/check8_integrity.py
+            scripts/qa/check9_acronyms.py
+            scripts/qa/check10_alt_toc_numbers.py
+          )
+          for file in "${files[@]}"; do
+            test -f ".pipeline-control/$file"
+            install -m 0644 ".pipeline-control/$file" "$file"
+          done
 
       # ─── QA gate on the full DB (§10) ──────────────────────────────────────
       # Runs after LINKER inject so the DB is complete. --require-all makes any

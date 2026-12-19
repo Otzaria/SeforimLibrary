@@ -1509,6 +1509,19 @@ else:
         self.assertEqual(len(exports), 1)
         self.assertIn(f"--model {self.model(name)} ", exports[0])
         self.assertTrue(any(c.startswith(f"gh release edit {prefix}-{TAG} ") for c in calls))
+        worker = next(c for c in calls if "--model-kind daasp256" in c and "--shard-jobs" in c)
+        self.assertIn("--exact-cpu", worker)
+        self.assertNotIn("--autotune", worker)
+
+    def test_daas_large_plan_qualifies_gpu_against_the_document_graph(self):
+        name, _ = CATALOG_FAMILIES[0]
+        p, calls = self.run_driver(mode="base", TO_EMBED=100000, args=("--family", name), driver=DRIVER)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        worker = next(c for c in calls if "--model-kind daasp256" in c and "--shard-jobs" in c)
+        for arg in ("--device cuda", "--mode fp32", "--autotune", "--graph document.fp32.onnx",
+                    "--token-budget 8192", "--max-batch 64"):
+            self.assertIn(arg, worker)
+        self.assertNotIn("--device cpu", worker)
 
     def test_a_catalog_family_the_released_application_requires_is_built_automatically_once(self):
         name, prefix = CATALOG_FAMILIES[0]

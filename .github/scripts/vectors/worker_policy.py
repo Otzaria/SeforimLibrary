@@ -16,7 +16,7 @@ from worker_metrics import available_cpus
 import vector_shard as vs
 
 HERE = Path(__file__).resolve().parent
-SOURCES = ("embed_worker.py", "reference.py", "onnx_cpu_worker.py", "torch_bert.py",
+SOURCES = ("embed_worker.py", "reference.py", "onnx_cpu_worker.py", "torch_bert.py", "torch_daas.py",
            "vector_shard.py", "plan_reader.py", "model_package.py", "worker_metrics.py",
            "gpu_autotune.py", "worker_session.py", "worker_policy.py", "benchmark_worker.py")
 
@@ -138,7 +138,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--plan", type=Path, required=True)
     ap.add_argument("--profile", type=Path)
-    ap.add_argument("--model-kind", choices=("meivin", "pardesqa491"), default="meivin")
+    ap.add_argument("--model-kind", choices=("meivin", "pardesqa491", "daasp256"), default="meivin")
     ap.add_argument("--cpu-limit", type=int, default=50000)
     ap.add_argument("--backend-only", action="store_true")
     a = ap.parse_args()

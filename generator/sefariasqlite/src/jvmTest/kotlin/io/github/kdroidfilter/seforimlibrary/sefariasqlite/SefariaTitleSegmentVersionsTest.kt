@@ -96,7 +96,7 @@ class SefariaTitleSegmentVersionsTest {
             listOf(Edition(intro("<b>הקדמה</b>"), "A"), Edition(intro("נוסח אחר"), "B")),
             preferred = "A.json",
         )
-        assertEquals("A.json", result.payload.preferredVersionFileName)
+        assertEquals(listOf("A.json"), result.payload.preferredVersionFileNames)
         assertTrue(result.payload.titleSegmentHeadingLines.isEmpty())
         assertEquals(
             listOf("A" to "<b>הקדמה</b>", "A" to "גוף אחר", "B" to "נוסח אחר", "B" to "גוף אחר"),

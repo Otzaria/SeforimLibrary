@@ -80,6 +80,7 @@ fun main(args: Array<String>) = runBlocking {
         // appendOtzaria/processLinks would see no Havrouta anchors on a clean build.
         DriverManager.getConnection(jdbcUrl).use { conn ->
             extendCuratedHavroutaContinuations(conn, logger)
+            extendHavroutaSandwichRuns(conn, logger)
         }
 
         // After both steps, so flags include Hearot FOOTNOTES links.

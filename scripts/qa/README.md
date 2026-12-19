@@ -105,8 +105,15 @@ release יש להעביר `--require-all`: אז **כל** דילוג הופך א�
 (`book.sourceId → source.id`, ‏`source.name = 'Sefaria'`; אם השורה חסרה — כשל בקול).
 בלי הסינון, 5 ספרי MoreBooks ששמם (heRef) זהה במקרה ל-heTitle של schema דלפו להשוואה
 (check6 החזיר matched=5,826 מול 5,821 ספרי Sefaria בפועל) — ספר כזה גם היה עלול להיתפס
-כיעד רזולוציה ב-check2 ולנפח את expected ב-check1. ‏`book_base_text` (בדיקה 2) נקרא
-במלואו בכוונה: שורה של ספר לא-Sefaria שם היא באג ותופיע כ"עודף".
+כיעד רזולוציה ב-check2 ולנפח את expected ב-check1. ‏`book_base_text` (בדיקה 2) מושווה
+רק לשורות של ספרי Sefaria (לפי `bookId`): ספר ממקור אחר מקבל בסיס מ-`ForDB/book_base_texts.csv`
+ולא מה-schemas, ולכן שורותיו אינן עניין של הבדיקה.
+
+## הרצה ב-CI
+
+הסקריפטים ב-`scripts/qa` מועתקים בשלב `Overlay QA validators from the workflow revision` מגרסת
+ה-workflow אל עץ ה-payload לפני ה-QA, כך שתיקון QA שנדחף אחרי בחירת `source_commit` מגיע גם לבנייה
+נעולה. קובץ חדש ב-`scripts/qa` חייב להיכנס לרשימת השלב (טסט ה-contract נכשל אחרת).
 
 ## ספרי Sefaria שנוצרו מפיצול
 

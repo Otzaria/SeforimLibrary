@@ -136,6 +136,7 @@ fun main(args: Array<String>) {
     // the rename/move subset was valid.
     val generations = loadGenerationRows(logger)
     val bookInfoRecords = loadBookInfo(logger).orEmpty()
+    val baseTexts = downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts).orEmpty()
     val bulkMetadata = parseBulkMetadata(downloadRequiredForDbFile("all_metadata.json", logger))
     val descriptionOverrides = parseDescriptionOverrides(
         downloadRequiredForDbFile("sefaria_metadata_changes.csv", logger),
@@ -163,6 +164,9 @@ fun main(args: Array<String>) {
         ?.let(::parseGemaraDafRules).orEmpty()
     val shelfLeadingRows = downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)
         ?.let(::parseShelfLeadingBooks).orEmpty()
+    val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder).orEmpty()
+    val categoryOrder =
+        downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder).orEmpty()
 
     var departingTitles: Set<String> = emptySet()
     DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
@@ -230,12 +234,17 @@ fun main(args: Array<String>) {
                 )
                 val bindings = IdAllocatorBindings(allocator, repository)
                 failOnLostCategoryDescriptions(repository, categoryDescriptionOverrides, lostCategories)
+                applyBookBaseTexts(repository, baseTexts, retitledBooks, logger, checkRestoredQuoteTitles)
                 applyMetadata(repository, bindings, bulkMetadata, descriptionOverrides, retitledBooks, logger, checkRestoredQuoteTitles)
                 applyBookInfoExtensions(repository, bindings, bookInfoFields, retitledBooks, logger, checkRestoredQuoteTitles)
                 applyCategoryDescriptionOverrides(repository, categoryDescriptionOverrides, logger)
             } finally {
                 repository.close()
             }
+        }
+        // An unmatched order row only warns, here as in the build; a former book title fails.
+        DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
+            applyBookCategoryOrder(conn, bookOrder, categoryOrder, retitledBooks, logger, checkRestoredQuoteTitles)
         }
         // Warnings only: this DB is the last published one, without new or private books.
         // The build itself (seedBookNotices) fails on an unmatched protection row.
@@ -274,13 +283,14 @@ fun main(args: Array<String>) {
             "ForDB validation passed all real consumers: ${categoryRenames.size} category renames, " +
                 "${categoryMoves.size} category moves, ${bookRenames.size} book renames, " +
                 "${bookMoves.size} book moves, ${generations.size} generation rows, " +
-                "${bookInfoFields.size} book-info extension rows, " +
+                "${bookInfoFields.size} book-info extension rows, ${baseTexts.size} book-base-text rows, " +
                 "${bulkMetadata.size} bulk metadata rows, ${descriptionOverrides.size} description overrides, " +
                 "${categoryDescriptionOverrides.size} category-description overrides, " +
                 "${authorCanonicalNames.size} author renames, ${bookNotices.banners.size} banner rows, " +
                 "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
                 "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules, " +
-                "${shelfLeadingRows.size} shelf-leading overrides (${shelfLeading.leading} books lead). " +
+                "${shelfLeadingRows.size} shelf-leading overrides (${shelfLeading.leading} books lead), " +
+                "${bookOrder.size} book-order rows, ${categoryOrder.size} category-order rows. " +
                 "Original DB/buildstate untouched."
         }
     } finally {

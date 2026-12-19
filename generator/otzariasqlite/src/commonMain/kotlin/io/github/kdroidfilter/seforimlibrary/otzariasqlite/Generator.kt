@@ -8,6 +8,7 @@ import io.github.kdroidfilter.seforimlibrary.common.changes.OtzariaSourceHashCom
 import io.github.kdroidfilter.seforimlibrary.common.changes.TouchedBookDetector
 import io.github.kdroidfilter.seforimlibrary.common.changes.previousOtzariaImportKeys
 import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.CategoryLabels
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
@@ -17,6 +18,7 @@ import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import io.github.kdroidfilter.seforimlibrary.core.models.*
 import io.github.kdroidfilter.seforimlibrary.core.text.HebrewTextUtils
 import io.github.kdroidfilter.seforimlibrary.core.text.normalizeAuthorName
+import io.github.kdroidfilter.seforimlibrary.dao.repository.LinkWithIdRow
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
@@ -162,14 +164,16 @@ class DatabaseGenerator(
     }
     // Per-book stack of (level -> textId) used to derive a stable tocEntry ancestor path.
     private val tocAncestorStackByBook = mutableMapOf<Long, MutableMap<Int, Long>>()
-    private suspend fun stableTocEntryId(bookId: Long, level: Int, text: String, lineIndex: Int): Pair<Long, Long> {
-        // Use upsertTocText (allocate + insertTocTextWithId) so the id reserved
-        // by the allocator matches what's actually in the tocText table.
-        // Plain bindings.allocator.tocTextId(text) only reserves an id; the
-        // subsequent repo.insertTocText(text) used a non-allocator-aware
-        // INSERT OR IGNORE path and ended up with auto-increment ids — which
-        // broke the delta producer's stable-id invariant.
-        val textId = bindings.upsertTocText(text)
+    private fun stableTocEntryId(
+        bookId: Long,
+        level: Int,
+        text: String,
+        lineIndex: Int,
+        pendingTocTexts: MutableList<Pair<Long, String>>,
+    ): Pair<Long, Long> {
+        // Allocator-stable tocText id (as upsertTocText); a first-seen row is
+        // queued on pendingTocTexts and written with the next line batch.
+        val textId = bindings.reserveTocText(text, pendingTocTexts)
         val stack = tocAncestorStackByBook.getOrPut(bookId) { sortedMapOf() }
         // Drop deeper levels (we're climbing up).
         stack.keys.filter { it >= level }.forEach { stack.remove(it) }
@@ -591,7 +595,8 @@ class DatabaseGenerator(
                 runCatching {
                     processPriorityBooks(loadMetadata = { metadata })
                 }.onFailure { e ->
-                    if (e is CancellationException) throw e
+                    // A failed write leaves a partly written book: never continue past it.
+                    if (e is CancellationException || e is SQLException) throw e
                     logger.w(e) { "Failed processing priority list; continuing with full generation" }
                 }
 
@@ -727,7 +732,8 @@ class DatabaseGenerator(
 
                 runCatching { processPriorityBooks(loadMetadata = { metadata }) }
                     .onFailure { e ->
-                        if (e is CancellationException) throw e
+                        // A failed write leaves a partly written book: never continue past it.
+                        if (e is CancellationException || e is SQLException) throw e
                         logger.w(e) { "Failed processing priority list; continuing with full generation (phase 1)" }
                     }
                 processDirectoryWithBoundedInput(libraryPath, metadata)
@@ -1580,10 +1586,18 @@ class DatabaseGenerator(
         var lineBufferBytes = 0L
         val tocEntryLineIdUpdates = ArrayList<Pair<Long, Long>>()
         val lineTocEntryUpdates = ArrayList<Pair<Long, Long>>()
+        // TOC rows are batched like lines; written before the lines of the same flush.
+        val pendingTocTexts = ArrayList<Pair<Long, String>>()
+        val tocEntryBuffer = ArrayList<TocEntry>()
         // Line ticks: silent for small books, ≥10% (or 60 s) apart for large ones.
         val lineTicks = LineTickGate(totalLines = totalLines)
 
         suspend fun flushLineBatch() {
+            // Before the back-link updates below, which need these rows.
+            repository.insertTocTextsWithIdBatch(pendingTocTexts)
+            pendingTocTexts.clear()
+            repository.insertTocEntriesBatch(tocEntryBuffer)
+            tocEntryBuffer.clear()
             if (lineBuffer.isEmpty()) return
             repository.insertLinesBatch(lineBuffer)
             lineBuffer.clear()
@@ -1612,6 +1626,8 @@ class DatabaseGenerator(
             // Merged footnotes on a heading line must not leak into the TOC text
             val plainText = if (level > 0) cleanHtml(HearotCompanionMerge.stripFootnotes(line)) else ""
             val lineCharCount = countVisibleChars(line)
+            // Editorial "<…>" is stored as text; the line's ID still hashes the source line.
+            val storedLine = encodeBareAngleBrackets(line)
 
             if (level > 0) {
                 // A shallower heading closes every deeper one, or a level skip (h2 → h4) adopts a stale parent.
@@ -1622,7 +1638,8 @@ class DatabaseGenerator(
                 }
 
                 val parentId = (level - 1 downTo 1).firstNotNullOfOrNull { parentStack[it] }
-                val (currentTocEntryId, tocTextStableId) = stableTocEntryId(bookId, level, plainText, lineIndex)
+                val (currentTocEntryId, tocTextStableId) =
+                    stableTocEntryId(bookId, level, plainText, lineIndex, pendingTocTexts)
                 val currentLineId = lineIdFor(lineIndex, line)
 
                 tocEntryCount++
@@ -1641,7 +1658,8 @@ class DatabaseGenerator(
                     hasChildren = false  // Par défaut, sera mis à jour dans la deuxième passe
                 )
 
-                val tocEntryId = repository.insertTocEntry(tocEntry)
+                tocEntryBuffer.add(tocEntry)
+                val tocEntryId = currentTocEntryId
                 parentStack[level] = tocEntryId
                 lastChildByParent[parentId] = tocEntryId
                 currentOwningTocEntryId = tocEntryId
@@ -1652,7 +1670,7 @@ class DatabaseGenerator(
                         id = currentLineId,
                         bookId = bookId,
                         lineIndex = lineIndex,
-                        content = line,
+                        content = storedLine,
                         charCount = lineCharCount,
                     )
                 )
@@ -1670,7 +1688,7 @@ class DatabaseGenerator(
                         id = currentLineId,
                         bookId = bookId,
                         lineIndex = lineIndex,
-                        content = line,
+                        content = storedLine,
                         heRef = buildOtzariaRef(bookTitle, lineIndex),
                         charCount = lineCharCount,
                     )
@@ -2348,8 +2366,21 @@ class DatabaseGenerator(
         var anchorCount = 0
         var rangeCount = 0
         var coverageCount = 0
+        // Link rows in allocation order; nothing in this loop reads the link table.
+        val linkRows = ArrayList<LinkWithIdRow>()
+
+        suspend fun flushLinkRows() {
+            try {
+                repository.insertLinksWithIdBatch(linkRows)
+                linkRows.clear()
+            } catch (error: Exception) {
+                if (error is CancellationException) throw error
+                throw LinkBatchWriteFailure(error)
+            }
+        }
 
         suspend fun flushLinkBatch() {
+            flushLinkRows()
             try {
                 // Delete only once per link per file. A repeated link without an end
                 // must not erase the earlier row's range, including across batches.
@@ -2436,13 +2467,14 @@ class DatabaseGenerator(
                 }
                 // Stable link id keyed by (sourceLineId, targetLineId, connectionTypeId), like Sefaria.
                 val typeId = bindings.upsertConnectionType(storedType.name)
-                val linkId = bindings.insertLinkStable(
+                val linkId = bindings.queueLinkStable(
                     sourceBookId = if (flip) targetBook.id else sourceBook.id,
                     targetBookId = if (flip) sourceBook.id else targetBook.id,
                     sourceLineId = if (flip) targetLineId else sourceLineId,
                     targetLineId = if (flip) sourceLineId else targetLineId,
                     targetLineIndex = (if (flip) sourceLineIndex else targetLineIndex).toLong(),
                     connectionTypeId = typeId,
+                    pending = linkRows,
                 )
                 if (pointsFromNonBaseIntoBase) {
                     val legacyKey = LegacyAuthoredLinkKey(
@@ -2484,6 +2516,7 @@ class DatabaseGenerator(
             if (pendingTouchedIds.size + anchorBatch.size + rangeBatch.size + coverageBatch.size >= maxAuxiliaryRows) {
                 flushLinkBatch()
             }
+            if (linkRows.size >= maxAuxiliaryRows) flushLinkRows()
         }
         flushLinkBatch()
         if (anchorCount > 0) logger.i { "Inserted $anchorCount word-level anchors for $bookTitle" }

@@ -108,7 +108,7 @@ class SefariaMekhiltaTextCorrectionTest {
             assertEquals(EDITION, default.sourceVersionTitle)
             assertEquals(EDITION, default.singleVersionTitle)
             val preferred = payloads(
-                root, SefariaPreferredVersions(mapOf(normalizeTitleKey(BOOK)!! to "Hoffmann.json")),
+                root, SefariaPreferredVersions(mapOf(normalizeTitleKey(BOOK)!! to listOf("Hoffmann.json"))),
             ).single { it.enTitle == BOOK }
             assertEquals(EDITION, preferred.sourceVersionTitle)
             assertNull(preferred.singleVersionTitle)

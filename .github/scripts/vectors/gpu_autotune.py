@@ -69,7 +69,7 @@ def tune(model, ids, graph, package, cache_dir, log, reference_fn,
                    "try_sdpa": try_sdpa, "gpu": props.name, "vram_bytes": int(props.total_memory),
                    "torch": str(torch.__version__), "hip": str(torch.version.hip),
                    "ort": reference.version(), "source_sha256": {name: vector_shard.sha256_file(root / name)
-                       for name in ("gpu_autotune.py", "torch_bert.py", "reference.py", "embed_worker.py")}}
+                       for name in ("gpu_autotune.py", "torch_bert.py", "torch_daas.py", "reference.py", "embed_worker.py")}}
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_dir / (seal(fingerprint) + ".json")

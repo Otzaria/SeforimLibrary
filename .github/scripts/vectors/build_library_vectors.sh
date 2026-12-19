@@ -921,7 +921,12 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
           [ "${MODEL_WORKER_KIND:-meivin}" = pardesqa491 ] || worker_args+=(--exact-cpu)
         fi
         [ -z "${VECTORS_CPU_MEMORY_MIB:-}" ] || worker_args+=(--cpu-memory-mib "$VECTORS_CPU_MEMORY_MIB")
-        [ "${VECTORS_GPU_AUTOTUNE:-false}" != true ] || worker_args+=(--autotune)
+        if [ "$backend" = gpu ] && [ "$MODEL_WORKER_KIND" = daasp256 ]; then
+          # Qualify on this GPU against the pinned passage graph, starting with v41 FP32.
+          worker_args+=(--mode fp32 --autotune)
+        elif [ "${VECTORS_GPU_AUTOTUNE:-false}" = true ]; then
+          worker_args+=(--autotune)
+        fi
         [ "${VECTORS_GPU_SDPA:-false}" != true ] || worker_args+=(--try-sdpa)
         [ -z "$PILOT_CONFIG" ] || worker_args+=(--retrieval-pilot-config "$PILOT_CONFIG")
         # A qualified benchmark's exact configuration, restricted to worker

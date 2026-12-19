@@ -10,7 +10,7 @@
       "patch": "sidecar.patch",
       "repository": "Otzaria/otzaria-semantic-search",
       "revision": "e8b1af65b1d688a3a98787e3634e21f3807c0b9d",
-      "sha256": "b906042384a65f3048e19858027feb855cebdc08b983664143457d1583ee7228"
+      "sha256": "356db661757cbf9398d634f33c45c8dcaa2d095c0329f2b72ee2ac9d9f0f670a"
     }
   },
   "format": "otzaria-vector-dependencies-v1"

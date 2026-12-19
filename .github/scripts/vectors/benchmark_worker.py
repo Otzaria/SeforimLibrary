@@ -60,7 +60,7 @@ def _main(argv=None):
     ap.add_argument("--plan", type=Path, required=True)
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--graph", required=True)
-    ap.add_argument("--model-kind", choices=("meivin", "pardesqa491"), default="meivin")
+    ap.add_argument("--model-kind", choices=("meivin", "pardesqa491", "daasp256"), default="meivin")
     ap.add_argument("--output", type=Path, required=True)
     ap.add_argument("--work-dir", type=Path, help="scratch filesystem to benchmark (temporary vectors are removed)")
     ap.add_argument("--backends", choices=("cpu", "gpu", "both"), default="both")

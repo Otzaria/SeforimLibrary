@@ -205,6 +205,29 @@ class SefariaCleanSefariaLineTest {
     }
 
     @Test
+    fun beitYosefPercentCleanupKeepsNaturalKeysAndReferences() {
+        val schema = Json.parseToJsonElement(
+            """{"nodeType":"JaggedArrayNode","depth":1,"sectionNames":["Paragraph"],"addressTypes":["Integer"]}""",
+        ).jsonObject
+        val reader = SefariaBookPayloadReader(Json, Logger.withTag("SefariaCleanSefariaLineTest"))
+        val raw = "וכן [%א] דבר (%כא וכן כתב)"
+        val text = JsonArray(listOf(JsonPrimitive(raw), JsonPrimitive("טקסט רגיל")))
+        val before = reader.walkTextWithSchema(schema, text, "בית יוסף", "Another Book")
+        val after = reader.walkTextWithSchema(schema, text, "בית יוסף", "Beit Yosef")
+        assertEquals(before.refs.map { it.heRef to it.lineIndex }, after.refs.map { it.heRef to it.lineIndex })
+        assertEquals(before.headings, after.headings)
+        assertEquals(before.lines.size, after.lines.size)
+        val index = after.refs.first().lineIndex - 1
+        assertEquals("וכן [א] דבר (כא וכן כתב)", after.lines[index])
+        assertContentEquals(
+            IdAllocatorBindings.lineNaturalKeyHash(raw),
+            after.lineKeyHashOverrides.getValue(index),
+        )
+        assertTrue(lineWasModifiedByCleaning(after.cleanShifts.getValue(index)))
+        assertEquals(setOf(index), after.lineKeyHashOverrides.keys)
+    }
+
+    @Test
     fun translatorFootnotesAreScopedToNodaBiYehudahOrachChaim() {
         assertTrue(hasTranslatorFootnotes("Noda BiYehudah I, Orach Chaim,  1 20 "))
         assertFalse(hasTranslatorFootnotes("Noda BiYehudah I, Author's Introduction,  1 "))
