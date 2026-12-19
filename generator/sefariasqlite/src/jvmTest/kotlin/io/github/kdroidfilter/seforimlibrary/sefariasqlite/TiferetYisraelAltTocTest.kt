@@ -40,12 +40,31 @@ private fun letter(n: Int) = LETTERS[n - 1]
 class TiferetYisraelPlanTest {
 
     @Test
-    fun `a Boaz label is its Yachin comment letters, once each, in Yachin order`() {
-        assertEquals("יד", boazLabel("א", listOf("יכין כלים, א, יד, א"), "יכין כלים"))
-        // Ohalot Boaz 2:5 explains Yachin 2:27 and 2:30; a second paragraph of one comment is not a second letter.
-        assertEquals("כז, ל", boazLabel("ב", listOf("יכין אהלות, ב, כז, א", "יכין אהלות, ב, ל, א", "יכין אהלות, ב, ל, ב"), "יכין אהלות"))
-        assertNull(boazLabel("א", emptyList(), "יכין כלים"))
-        assertNull(boazLabel("א", listOf("יכין כלים, ב, ד, א", "יכין כלאים, א, א, א"), "יכין כלים"))
+    fun `a Boaz label is the note's own number in its chapter`() {
+        assertEquals(BoazNote("א", "ג"), boazNote("בועז על משנה ברכות, א, ג", "בועז על משנה ברכות"))
+        assertEquals(BoazNote("ב", "טו"), boazNote("בועז על משנה כלים, ב, טו", "בועז על משנה כלים"))
+        assertNull(boazNote("בועז על משנה כלים, ב, יה", "בועז על משנה כלים"), "not a canonical numeral")
+        assertNull(boazNote("בועז על משנה כלים, ב", "בועז על משנה כלים"))
+        assertNull(boazNote("בועז על משנה כלאים, א, א", "בועז על משנה כלים"))
+        assertNull(boazNote(null, "בועז על משנה כלים"))
+    }
+
+    @Test
+    fun `a note attaches only to a Yachin comment of its own chapter`() {
+        assertTrue(isYachinCommentOfChapter("יכין כלים, א, יד, א", "א", "יכין כלים"))
+        assertFalse(isYachinCommentOfChapter("יכין כלים, ב, ד, א", "א", "יכין כלים"))
+        assertFalse(isYachinCommentOfChapter("יכין כלאים, א, א, א", "א", "יכין כלים"))
+        assertFalse(isYachinCommentOfChapter("יכין כלים, א, יד", "א", "יכין כלים"))
+    }
+
+    @Test
+    fun `the Yachin anchor sits at the full line end, footnote bodies included`() {
+        assertEquals(13, lineEndAnchorOffset("<b>דיבור</b> – פירוש", emptyList()))
+        assertEquals(15, lineEndAnchorOffset("<b>דיבור</b> – פירוש  ", emptyList()))
+        assertEquals(14, lineEndAnchorOffset("<b>דיבור</b> &amp; פירוש:", emptyList()))
+        assertEquals(17, lineEndAnchorOffset("<b>דיבור</b> – פירוש", listOf("<i>הערה</i>")))
+        // A removed terminal footnote leaves a meaningful space before its body.
+        assertEquals(9, lineEndAnchorOffset("text ", listOf("note")))
     }
 
     private fun comment(chapter: Int, vararg mishnayot: Int) =
@@ -169,6 +188,8 @@ class TiferetYisraelAltTocIntegrationTest {
             // Boaz is also linked to the mishna; those links carry no Yachin letter.
             link(mishnaKelim, "משנה כלים, א, א", boazKelim, "בועז על משנה כלים, $note")
         }
+        // A link to a comment of another chapter is not where the note attaches.
+        link(yachinKelim, "יכין כלים, ב, א, א", boazKelim, "בועז על משנה כלים, א, ב")
 
         // Berakhot: Yachin 1:1:1 is linked to 1:1 and, as a cross-reference, to 1:4.
         val mishnaBerakhot = book("משנה ברכות")
@@ -252,21 +273,84 @@ class TiferetYisraelAltTocIntegrationTest {
             st.executeQuery().use { rs -> rs.next(); rs.getInt(1) }
         }
 
+    /** Point anchors of the Yachin → Boaz links: (Yachin heRef, charStart, charEnd, label), in Yachin order. */
+    private fun yachinAnchors(conn: Connection, boazBookId: Long): List<List<Any?>> =
+        conn.prepareStatement(
+            """
+            SELECT sl.heRef, a.charStart, a.charEnd, a.label, a.side
+            FROM link k JOIN link_anchor a ON a.linkId = k.id JOIN line sl ON sl.id = k.sourceLineId
+            JOIN book sb ON sb.id = k.sourceBookId
+            WHERE k.targetBookId = ? AND sb.collectiveTitleHe = 'יכין'
+            ORDER BY sl.lineIndex, a.label
+            """.trimIndent(),
+        ).use { st ->
+            st.setLong(1, boazBookId)
+            st.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(listOf(rs.getString(1), rs.getInt(2), rs.getObject(3), rs.getString(4), rs.getInt(5))) }
+            }
+        }
+
+    private fun structureHeTitle(conn: Connection, bookId: Long, key: String): String? =
+        conn.prepareStatement("SELECT heTitle FROM alt_toc_structure WHERE bookId = ? AND key = ?").use { st ->
+            st.setLong(1, bookId)
+            st.setString(2, key)
+            st.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        }
+
     @Test
-    fun `Boaz notes carry their Yachin letters and Yachin gets a heading per mishna`() {
+    fun `Boaz notes are numbered in their chapter, Yachin marks where each attaches, and Yachin gets a heading per mishna`() {
         seed()
         DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            // The Yachin comment כ of Kelim chapter א carries a footnote body moved out of its text.
+            conn.prepareStatement("INSERT INTO line_note (lineId, noteIndex, charPos, hasMarker, body) VALUES (?, 0, 5, 1, '<i>הערה</i>')").use { st ->
+                st.setLong(1, yachinKelim.lineIds.getValue("יכין כלים, א, כ, א"))
+                st.executeUpdate()
+            }
             val result = writeTiferetYisraelAltTocs(conn)
-            assertEquals(TiferetYisraelResult(boazBooks = 3, boazLeaves = 8, yachinBooks = 2, yachinLeaves = 6), result)
+            assertEquals(3, result.boazBooks)
+            assertEquals(10, result.boazLeaves)
+            assertEquals(2, result.yachinBooks)
+            assertEquals(6, result.yachinLeaves)
+            assertEquals(9, result.yachinAnchors)
+            assertEquals(1, result.otherChapterLinks)
 
-            assertEquals(listOf("יד", "טו", "יז", "יח", "כ", "ד"), leaves(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY))
+            // Every note is labelled with its own number in the chapter (Otzaria/otzaria#7611), linked or not.
+            assertEquals(listOf("א", "ב", "ג", "ד", "ה", "א", "ב", "א"), leaves(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY))
             val boaz = entries(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY)
-            // The unlinked note ב,ב has no leaf; chapter ג has none at all, so no container either.
-            assertEquals(listOf("פרק א", "פרק ב"), boaz.filter { it.hasChildren }.map { it.text })
+            assertEquals(listOf("פרק א", "פרק ב", "פרק ג"), boaz.filter { it.hasChildren }.map { it.text })
             val firstNote = lineIndexOf(conn, boazKelim.lineIds.getValue("בועז על משנה כלים, א, א"))
-            assertEquals(Row(boaz[1].id, boaz[0].id, "יד", 1, firstNote, false), boaz[1])
-            assertEquals(listOf("ה"), leaves(conn, boazBerakhot.bookId, SEIFIM_STRUCTURE_KEY))
-            assertEquals(listOf("כז, ל"), leaves(conn, boazOhalot.bookId, SEIFIM_STRUCTURE_KEY))
+            assertEquals(Row(boaz[1].id, boaz[0].id, "א", 1, firstNote, false), boaz[1])
+            assertEquals(listOf("א"), leaves(conn, boazBerakhot.bookId, SEIFIM_STRUCTURE_KEY))
+            assertEquals(listOf("ה"), leaves(conn, boazOhalot.bookId, SEIFIM_STRUCTURE_KEY))
+            assertEquals(BOAZ_STRUCTURE_HE_TITLE, structureHeTitle(conn, boazKelim.bookId, SEIFIM_STRUCTURE_KEY))
+            assertFalse("יכין" in BOAZ_STRUCTURE_HE_TITLE, "the labels are no longer Yachin letters")
+
+            // Yachin gets the note's number at the end of the comment it is linked to ("דיבור – פירוש" = 13
+            // visible chars; a footnote body counts at its place, like every link_anchor offset).
+            assertEquals(
+                listOf(
+                    listOf("יכין כלים, א, יד, א", 13, null, "א", 0),
+                    listOf("יכין כלים, א, טו, א", 13, null, "ב", 0),
+                    listOf("יכין כלים, א, יז, א", 13, null, "ג", 0),
+                    listOf("יכין כלים, א, יח, א", 13, null, "ד", 0),
+                    listOf("יכין כלים, א, כ, א", 17, null, "ה", 0),
+                    listOf("יכין כלים, ב, ד, א", 13, null, "א", 0),
+                ),
+                yachinAnchors(conn, boazKelim.bookId),
+            )
+            assertEquals(listOf(listOf<Any?>("יכין ברכות, א, ה, א", 13, null, "א", 0)), yachinAnchors(conn, boazBerakhot.bookId))
+            // A note on two Yachin comments is marked in both.
+            assertEquals(
+                listOf(listOf<Any?>("יכין אהלות, ב, כז, א", 5, null, "ה", 0), listOf<Any?>("יכין אהלות, ב, ל, א", 5, null, "ה", 0)),
+                yachinAnchors(conn, boazOhalot.bookId),
+            )
+            // The mishna's links to Boaz get no anchor.
+            conn.createStatement().use { st ->
+                st.executeQuery(
+                    "SELECT COUNT(*) FROM link_anchor a JOIN link k ON k.id = a.linkId WHERE k.sourceBookId NOT IN " +
+                        "(SELECT id FROM book WHERE collectiveTitleHe = 'יכין')",
+                ).use { rs -> rs.next(); assertEquals(0, rs.getInt(1)) }
+            }
 
             val yachin = entries(conn, yachinKelim.bookId, TOPIC_STRUCTURE_KEY)
             assertEquals(listOf("פרק א", "משנה א", "משנה ב", "פרק ב", "משנה א"), yachin.map { it.text })
@@ -327,12 +411,19 @@ class TiferetYisraelAltTocIntegrationTest {
                 st.executeQuery("SELECT lineId, structureId, altTocEntryId FROM line_alt_toc ORDER BY lineId, structureId")
                     .use { rs -> buildList { while (rs.next()) add(Triple(rs.getLong(1), rs.getLong(2), rs.getLong(3))) } }
             }
+            fun anchors() = conn.createStatement().use { st ->
+                st.executeQuery("SELECT linkId, side, charStart, charEnd, label FROM link_anchor ORDER BY linkId, side, charStart")
+                    .use { rs -> buildList { while (rs.next()) add((1..5).map { rs.getObject(it) }) } }
+            }
             val first = writeTiferetYisraelAltTocs(conn, AttachedBuildStateIds(conn))
             val entries = snapshot()
             val lineOwners = owners()
+            val linkAnchors = anchors()
+            assertEquals(9, linkAnchors.size)
             assertEquals(first, writeTiferetYisraelAltTocs(conn, AttachedBuildStateIds(conn)))
             assertEquals(entries, snapshot())
             assertEquals(lineOwners, owners())
+            assertEquals(linkAnchors, anchors())
             assertTrue(entries.any { (it[0] as Number).toLong() == other && it[2] == "Remez" })
         }
     }
@@ -370,6 +461,9 @@ class TiferetYisraelAltTocIntegrationTest {
                         "WHERE targetBookId IN (${boazKelim.bookId}, ${yachinKelim.bookId})",
                 )
                 st.executeUpdate("DELETE FROM link WHERE id IN (SELECT id FROM saved_links)")
+                // Boaz labels come from the notes' own refs, so without them its plan is empty.
+                st.executeUpdate("CREATE TEMP TABLE saved_refs AS SELECT id, heRef FROM line WHERE bookId = ${boazKelim.bookId}")
+                st.executeUpdate("UPDATE line SET heRef = NULL WHERE bookId = ${boazKelim.bookId}")
             }
             val emptied = rerun()
             for ((book, key) in books) {
@@ -389,7 +483,10 @@ class TiferetYisraelAltTocIntegrationTest {
             }
             assertEquals(emptied, rerun())
 
-            conn.createStatement().use { it.executeUpdate("INSERT INTO link SELECT * FROM saved_links") }
+            conn.createStatement().use {
+                it.executeUpdate("INSERT INTO link SELECT * FROM saved_links")
+                it.executeUpdate("UPDATE line SET heRef = (SELECT r.heRef FROM saved_refs r WHERE r.id = line.id) WHERE id IN (SELECT id FROM saved_refs)")
+            }
             assertEquals(first, rerun())
             for ((book, key) in books) {
                 assertEquals(initialEntries.getValue(book to key), entries(conn, book, key))
@@ -417,7 +514,7 @@ class TiferetYisraelAltTocIntegrationTest {
                 repo.getLineAltTocMappings(structure.id)
             }
             conn.createStatement().use { st ->
-                st.executeUpdate("DELETE FROM link WHERE targetBookId = ${boazKelim.bookId}")
+                st.executeUpdate("UPDATE line SET heRef = NULL WHERE bookId = ${boazKelim.bookId}")
                 // The Boaz pass clears its empty structure before the Yachin pass rejects this ambiguity.
                 st.executeUpdate(
                     "INSERT INTO book_base_text (bookId, baseBookId) VALUES (${yachinKelim.bookId}, ${yachinBerakhot.bookId})",

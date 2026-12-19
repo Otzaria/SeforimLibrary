@@ -518,13 +518,15 @@ tasks.register<JavaExec>("buildGemaraDafAltToc") {
     jvmArgs = listOf("-Xmx1g")
 }
 
-// Tiferet Yisrael: Yachin letters on Boaz notes, mishna headings in Yachin, from
-// COMMENTARY links. Owns those books' Seifim and Topic structures, so it runs last.
+// Tiferet Yisrael: Boaz notes numbered in their chapter, anchored at the Yachin comments
+// they are linked to, and mishna headings in Yachin, from COMMENTARY links. Owns those
+// books' Seifim and Topic structures and the Yachin-side anchors of the Yachin → Boaz
+// links, so it runs last.
 // Usage:
 //   ./gradlew :sefariasqlite:buildTiferetYisraelAltToc -PseforimDb=/path/to/seforim.db
 tasks.register<JavaExec>("buildTiferetYisraelAltToc") {
     group = "application"
-    description = "Build the Yachin-letter (Boaz) and mishna (Yachin) alt-TOCs of Tiferet Yisrael."
+    description = "Build the note-number (Boaz) and mishna (Yachin) alt-TOCs and the Yachin → Boaz anchors of Tiferet Yisrael."
 
     dependsOn("jvmJar")
     mainClass.set("io.github.kdroidfilter.seforimlibrary.sefariasqlite.TiferetYisraelAltTocPostProcessKt")
