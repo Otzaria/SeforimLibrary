@@ -1694,6 +1694,29 @@ jobs:
           echo "SNAPSHOT_RELEASE_CREATED_HERE=$created_here" >> "$GITHUB_ENV"
           echo "Published immutable snapshot release $tag (created_here=$created_here)"
 
+      # SAME-HOST HANDOFF. The Linker's relink job runs on this very machine, so it can
+      # read the snapshot from a content-addressed local path instead of downloading the
+      # ~1 GB pre-release back over the slow link (9 of the 16.5 relink minutes on run
+      # 50684677833). Strictly an optimisation: the Linker re-verifies the sha256 and
+      # falls back to the release, so a failure here costs time, never correctness.
+      - name: Hand the snapshot to the same-host Linker
+        if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
+        continue-on-error: true
+        env:
+          LINKER_HANDOFF_DIR: /opt/otzaria-cache/linker-handoff
+        run: |
+          set -euo pipefail
+          dest="$LINKER_HANDOFF_DIR/snapshots/$SNAPSHOT_ZST_SHA256"
+          mkdir -p "$dest"
+          chmod 0777 "$LINKER_HANDOFF_DIR" "$LINKER_HANDOFF_DIR/snapshots" "$dest" 2>/dev/null || true
+          tmp="$dest/lines_snapshot.db.zst.tmp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cp build/lines_snapshot.db.zst "$tmp"
+          [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$SNAPSHOT_ZST_SHA256" ]
+          mv -f "$tmp" "$dest/lines_snapshot.db.zst"
+          # Keep this one plus the previous; older handoffs only occupy disk.
+          ls -1dt "$LINKER_HANDOFF_DIR"/snapshots/*/ | tail -n +3 | xargs -r rm -rf
+          echo "snapshot handed to the same-host Linker: $dest"
+
       # Trigger the incremental relink on LinkerToOtzaria against THIS snapshot and wait.
       # Serial by design: the DB release depends on the relink succeeding — a linker
       # failure fails this build loudly instead of shipping a DB with silent gaps.
@@ -2094,6 +2117,8 @@ jobs:
           EXPECTED_RELINK_REQUEST_ID: ${{ steps.relink.outputs.request_id }}
           EXPECTED_RELINK_PARENT_RUN_ID: ${{ steps.relink.outputs.parent_run_id }}
           EXPECTED_RELINK_PARENT_RUN_ATTEMPT: ${{ steps.relink.outputs.parent_run_attempt }}
+          # Where the Linker's relink job retains its verified payload on this host.
+          LINKER_ARTIFACT_STORE_DIR: /opt/otzaria-cache/linker-stack/artifact-store-releases
         run: |
           set -euo pipefail
           rm -rf build/linker && mkdir -p build/linker
@@ -2112,14 +2137,24 @@ jobs:
               .schema_version==1 and .relink_request_id==$request and
               .relink_run_id==$run and .relink_run_attempt==$attempt
             ' "$POINTER" >/dev/null
-          gh release download "$LINKER_RELEASE_TAG" -R Otzaria/LinkerToOtzaria \
-            -p linker_links.zst -D build/linker
           REMOTE_PAYLOAD_DIGEST="$(gh api \
             "repos/Otzaria/LinkerToOtzaria/releases/tags/$LINKER_RELEASE_TAG" \
             --jq '.assets[]|select(.name=="linker_links.zst")|.digest')"
           [ "$REMOTE_PAYLOAD_DIGEST" = "sha256:$POINTER_PAYLOAD_SHA" ] || {
             echo "::error::Linker pointer differs from final release payload digest"; exit 1;
           }
+          # SAME-HOST PAYLOAD: the relink job retained the verified payload beside this
+          # runner. The immutable release's digest (checked above) is the authority; take
+          # the local bytes when they hash to it, else download exactly as before.
+          LOCAL_PAYLOAD="$LINKER_ARTIFACT_STORE_DIR/$POINTER_PAYLOAD_SHA/linker_links.zst"
+          if [ -f "$LOCAL_PAYLOAD" ] && [ "$(sha256sum "$LOCAL_PAYLOAD" | cut -d' ' -f1)" = "$POINTER_PAYLOAD_SHA" ]; then
+            echo "Linker payload: same-host copy $LOCAL_PAYLOAD (sha256 verified, no download)"
+            cp "$LOCAL_PAYLOAD" build/linker/linker_links.zst
+          else
+            echo "Linker payload: downloading $LINKER_RELEASE_TAG (no verified same-host copy)"
+            gh release download "$LINKER_RELEASE_TAG" -R Otzaria/LinkerToOtzaria \
+              -p linker_links.zst -D build/linker
+          fi
           # The relink manifest binds this payload to the exact inputs it was linked
           # against. Verify — fail-closed — that the payload matches its own digest, that
           # the relink used the selected original snapshot, and that it is the run we
