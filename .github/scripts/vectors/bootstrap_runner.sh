@@ -13,6 +13,7 @@
 #   bin/validate_semantic_vectors (+ .rev, .build)   the plugin's validator at PLUGIN_REV, with
 #                                          --features semantic: G6 runs the int8 query model
 #   bin/families/<name>/{model,chunking}.json   each family's identity and recipe at SIDECAR_REV
+#   bin/ivf/                               the sidecar's IVF tools (build_ivf.py, retrain_ivf.py) at SIDECAR_REV
 #   venv/                                  the worker's Python: PyTorch ROCm, ONNX Runtime, tokenizers
 #   model-cache/<checksum>/                seeded from --seed-model-dir (checksum-verified), or
 #                                          fetched by the worker on its first run
@@ -115,6 +116,8 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
       [ ! -d "$HERE/$config" ] || source="$HERE/$config"
       cp "$source/model.json" "$source/chunking.json" "$STATE/bin/families/${config##*/}/"
     done
+    rm -rf "$STATE/bin/ivf"
+    cp -r "$STATE/build/sidecar/$SIDECAR_CRATE/tools/ivf" "$STATE/bin/ivf"
   fi
   for binary in "${binaries[@]}"; do
     printf '%s\n' "$rev" > "$STATE/bin/$binary.rev.next"
@@ -186,6 +189,12 @@ if ! HSA_ENABLE_DXG_DETECTION=1 "$STATE/venv/bin/python" "$HERE/runtime_ready.py
   repair_runtime force
   # shellcheck disable=SC2086
   HSA_ENABLE_DXG_DETECTION=1 "$STATE/venv/bin/python" "$HERE/runtime_ready.py" smoke --receipt "$RUNTIME_RECEIPT" "$TORCH_PIN" $PY_PINS
+fi
+
+# FAISS for the IVF tools, beside the pins above, which stay as they are
+if ! "$STATE/venv/bin/python" -c 'import sys, faiss; sys.exit(faiss.__version__ != sys.argv[1])' "${IVF_FAISS_PIN#*==}" 2>/dev/null; then
+  # shellcheck disable=SC2086
+  "$STATE/venv/bin/python" -m pip install -q --find-links "$ROCM_WHEELS" "$IVF_FAISS_PIN" "$TORCH_PIN" $PY_PINS
 fi
 
 if [ -n "$SEED" ]; then

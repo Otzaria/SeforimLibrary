@@ -526,7 +526,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --codec) codec=$2; shift 2;; --rotation) rotation=$2; shift 2;; --alias-threshold) threshold=$2; shift 2;;
   --kind) kind=$2; shift 2;; --previous) previous=$2; shift 2;; --previous-version) prevver=$2; shift 2;; --keep-epoch) keep=1; shift;;
   --out) out=$2; shift 2;; --plan) plan=$2; shift 2;; --files) files+=("$2"); shift 2;; --verify) verify=1; shift;;
-  --report) report=$2; shift 2;;
+  --report) report=$2; shift 2;; --out-dir) outdir=$2; shift 2;;
   --release) release=$2; shift 2;;
   --warehouse) warehouse=$2; shift 2;; --create) create=1; shift;; --model) model=$2; shift 2;;
   --shards) shards+=("$2"); shift 2;; --processes) processes=$2; shift 2;; --repair) repair=1; shift;; *) shift;; esac; done
@@ -681,6 +681,8 @@ document['files']=[{'file':Path(p).name,'compression':'zstd','size':Path(p).stat
 Path(out).write_text(json.dumps(document,sort_keys=True))
 PY
     echo "=== stem ==="; echo "Manifest SHA-256 $(sha256sum < "$out" | cut -d' ' -f1)" ;;
+  release-ivf) cp "$release" "$out" ;;
+  strip-vectors) mkdir -p "$outdir"; printf 'vectorless' > "$outdir/stripped.oxv" ;;
   *) echo "stub cli: $sub" >&2; exit 90 ;;
 esac
 """
@@ -688,7 +690,8 @@ esac
 STUB_PY = r"""#!/usr/bin/env bash
 echo "py $*" >> "$CALLS"
 script=$1; shift
-case "$script" in */resume_compact.py|*/resume_complete_notes.py) exec "${REAL_PYTHON:-python3}" "$script" "$@";; esac
+case "$script" in */resume_compact.py|*/resume_complete_notes.py|*/build_ivf.py|*/retrain_ivf.py) exec "${REAL_PYTHON:-python3}" "$script" "$@";; esac
+case "$script" in */ivf_check.py) echo '{"self_hit_rate": 1.0}'; exit 0;; esac
 case "$script" in */worker_policy.py|*/shard_jobs.py|*/embed_worker.py)
   # Logical large-corpus orchestration only. Real cryptographic shard/job and
   # interruption recovery is covered with actual small records in worker tests.
@@ -1681,6 +1684,29 @@ else:
         p, _ = self.run_driver(TO_EMBED=0, FAIL_INDEX=1, **env)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("the key file or the release index of", p.stdout)
+
+    def test_a_dry_run_builds_and_checks_the_ivf_index_of_a_rot192_family_alone(self):
+        tools = self.root / "ivf"
+        tools.mkdir()
+        (tools / "build_ivf.py").write_text(
+            "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
+            "assert '--no-residual' in a and '--warehouse' in a, a\n"
+            "seg = Path(a[a.index('--segment') + 1])\n"
+            "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
+        (tools / "retrain_ivf.py").write_text("print('{}')\n")
+        p, calls = self.run_driver(TO_EMBED=0, IVF_TOOLS=tools)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        builds = [c for c in calls if "build_ivf.py" in c]
+        self.assertEqual(len(builds), 1, builds)                 # the windows family's rot192-i8i4 only
+        self.assertIn(f"/{FAMILIES[1][0]}/ivf/base/segment.oxv", builds[0])
+        order = [self.index_of(calls, n) for n in ("cli release-files", "build_ivf.py", "cli release-ivf",
+                                                   "ivf_check.py", "retrain_ivf.py check", "cli strip-vectors")]
+        self.assertEqual(order, sorted(order))
+        ivf = self.state / "work" / TAG / FAMILIES[1][0] / "ivf"
+        self.assertTrue((ivf / "base" / "release.ivf.json").is_file())
+        self.assertTrue((ivf / "vectorless" / "stripped.oxv").is_file())
+        self.assertFalse((self.state / "ivf").exists())         # a dry run keeps no quantizer
+        self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
 
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])
@@ -3077,7 +3103,9 @@ if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <des
       mkdir -p "$dest/crates/engine/config/models/$family"
       echo "{\"family_id\":\"$family\"}" > "$dest/crates/engine/config/models/$family/model.json"
       echo '{"chunking_version":1}' > "$dest/crates/engine/config/models/$family/chunking.json"
-    done ;;
+    done
+    mkdir -p "$dest/crates/engine/tools/ivf"
+    touch "$dest/crates/engine/tools/ivf/build_ivf.py" "$dest/crates/engine/tools/ivf/retrain_ivf.py" ;;
     *otzaria_search_engine*)   # the plugin's crate, its lock pinning LOCKED_SIDECAR
       mkdir -p "$dest/rust"
       echo "source = \"git+https://github.com/Otzaria/otzaria-semantic-search?rev=$LOCKED_SIDECAR#$LOCKED_SIDECAR\"" > "$dest/rust/Cargo.lock" ;;
@@ -3297,6 +3325,7 @@ esac
             self.assertEqual(json.loads((b / "families" / name / "model.json").read_text()), {"family_id": name})
             self.assertTrue((b / "families" / name / "chunking.json").exists())
         self.assertFalse((b / "family-model.json").exists() or (b / "chunking.json").exists())
+        self.assertTrue((b / "ivf" / "build_ivf.py").is_file() and (b / "ivf" / "retrain_ivf.py").is_file())
         self.assertFalse((self.state / "build").exists())        # the build directory goes
         p, calls = self.run_bootstrap()                            # and a second run builds nothing
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

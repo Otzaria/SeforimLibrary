@@ -109,6 +109,8 @@ BUILD_PLAN=${BUILD_PLAN:-$STATE/bin/build-plan}
 KEY_DELTA=${KEY_DELTA:-$STATE/bin/key-delta}
 RELEASE_INDEX=${RELEASE_INDEX:-$STATE/bin/release-index}
 KEYS=$STATE/keys   # the key file of each library version a publishing run built, v<N>.olk
+IVF_TOOLS=${IVF_TOOLS:-$STATE/bin/ivf}
+IVF_KEPT=$STATE/ivf   # <family>/base.ivf.{faiss,json}: the IVF index of the family's last published base, its deltas' quantizer
 PY=${VECTOR_PYTHON:-$STATE/venv/bin/python}
 GH=${GH:-gh}
 ZSTD=${ZSTD:-zstd}
@@ -839,6 +841,32 @@ release_keys() {  # the library's key file and the family's release index (S2, S
   "$RELEASE_INDEX" "$FW/release-index" --base-url ../ --out "$FW/release-index/index.json"
 }
 
+release_ivf() {  # the IVF index (SQ8, non-residual) of the base and delta, the set's list balance and the base's vectorless form, in $FW/ivf: built and checked, not published yet
+  local dir=$FW/ivf kept=$IVF_KEPT/$name/base.ivf.faiss indexes
+  need_free_space "$FW" "$((2 * $(stat -c %s "$FW/release/segment.oxv")))" "the IVF index of $RELEASE_TAG"
+  rm -rf "$dir"
+  mkdir -p "$dir/base"
+  ln -f "$FW/release/segment.oxv" "$FW/release/release.json" "$dir/base/"
+  measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
+    --no-residual --threads "$VECTOR_THREADS"
+  "$CLI" release-ivf --release "$dir/base/release.json" --index "$dir/base/segment.ivf.faiss" --out "$dir/base/release.ivf.json"
+  "$PY" "$HERE/ivf_check.py" "$dir/base/segment.ivf.faiss" | tee "$dir/base/check.json"
+  indexes=("$dir/base/segment.ivf.faiss")
+  if [ -n "$DELTA" ] && [ -f "$kept" ]; then
+    mkdir "$dir/delta"
+    ln -f "$FW/delta/segment.oxv" "$FW/delta/release.json" "$dir/delta/"
+    measure ivf-delta "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/delta/segment.oxv" --warehouse "$WAREHOUSE" \
+      --base-index "$kept" --threads "$VECTOR_THREADS"
+    "$CLI" release-ivf --release "$dir/delta/release.json" --index "$dir/delta/segment.ivf.faiss" --out "$dir/delta/release.ivf.json"
+    "$PY" "$HERE/ivf_check.py" "$dir/delta/segment.ivf.faiss" | tee "$dir/delta/check.json"
+    indexes=("$kept" "$dir/delta/segment.ivf.faiss")
+  fi
+  "$PY" "$IVF_TOOLS/retrain_ivf.py" check "${indexes[@]}" | tee "$dir/balance.json"
+  measure ivf-vectorless "$CLI" strip-vectors --segment "$dir/base/segment.oxv" --out-dir "$dir/vectorless"
+  echo "ivf: segment $(stat -c %s "$dir/base/segment.oxv") B; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
+    "vectorless segment $(find "$dir/vectorless" -name '*.oxv' -printf '%s') B"
+}
+
 build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or "">: steps 2 to 7 of one family, in a subshell of its own
   local name=$1 prefix=$2 codec=$3 threshold=$4
   local STAGE_SCOPE=$name
@@ -1102,6 +1130,17 @@ PY
     fi
   else
     echo "::warning::build-plan, key-delta or release-index is missing — run bootstrap_runner.sh; no key file for $RELEASE_TAG"
+  fi
+  if [ "${codec:-$DEFAULT_CODEC}" = rot192-i8i4 ]; then   # a codec a vectorless segment may keep
+    if [ -f "$IVF_TOOLS/build_ivf.py" ]; then
+      set +e; ( set -e; release_ivf ); ivf_status=$?; set -e
+      if [ "$ivf_status" -ne 0 ]; then
+        [ "$MODE" != dry-run ] || die "the IVF index of $RELEASE_TAG failed"
+        echo "::warning::the IVF index of $RELEASE_TAG failed; the vectors are published without it"
+      fi
+    else
+      echo "::warning::$IVF_TOOLS/build_ivf.py is missing — run bootstrap_runner.sh; no IVF index for $RELEASE_TAG"
+    fi
   fi
   endgroup
 
@@ -1414,6 +1453,13 @@ if [ "$MODE" != dry-run ]; then
     mkdir -p "$KEYS"; cp "$WORK/keys/v$VERSION.olk" "$KEYS/v$VERSION.olk.next"; mv "$KEYS/v$VERSION.olk.next" "$KEYS/v$VERSION.olk"
     find "$KEYS" -maxdepth 1 -name 'v*.olk' -printf '%f\n' | sort -t v -k2 -n | head -n -2 | while read -r f; do rm -f "$KEYS/$f"; done
   fi
+  for name in "${NAMES[@]}"; do   # the base's IVF index, the quantizer of the family's next delta
+    built=$WORK/$name/ivf/base/segment.ivf
+    [ -f "$built.faiss" ] && [ -f "$built.json" ] || continue
+    mkdir -p "$IVF_KEPT/$name"
+    cp --reflink=auto "$built.faiss" "$IVF_KEPT/$name/base.ivf.faiss.next"; cp "$built.json" "$IVF_KEPT/$name/base.ivf.json.next"
+    mv "$IVF_KEPT/$name/base.ivf.faiss.next" "$IVF_KEPT/$name/base.ivf.faiss"; mv "$IVF_KEPT/$name/base.ivf.json.next" "$IVF_KEPT/$name/base.ivf.json"
+  done
   "$CONTROL_PYTHON" - "$HERE" "$WORK/run-completed.json" "$TAG" "${NAMES[@]}" <<'PY'
 import sys,time
 from pathlib import Path
