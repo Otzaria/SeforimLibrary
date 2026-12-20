@@ -878,6 +878,10 @@ internal class SefariaBookPayloadReader(
         authors.forEach { output += it }
         headings += Heading(title = bookHeTitle, level = 0, lineIndex = 0)
 
+        val chumashRenames = SefariaChumashNodeTitles.renames(
+            schemaObj["nodes"]?.jsonArray.orEmpty().mapNotNull { (it as? JsonObject)?.get("heTitle")?.stringOrNull() },
+        )
+
         fun processNode(
             node: JsonObject,
             text: JsonElement?,
@@ -888,7 +892,7 @@ internal class SefariaBookPayloadReader(
             val empty = text.isTriviallyEmpty()
             val nodeTitle = node["heTitle"]?.stringOrNull()?.takeIf { it.isNotBlank() }?.let {
                 if (bookHeTitle == "שני לוחות הברית" && it == "'בית ה") "בית ה'" else it
-            }
+            }?.let { if (level == 1) chumashRenames[it] ?: it else it }
                 ?: node["title"]?.stringOrNull()?.takeIf { it.isNotBlank() }
             val hasTitle = nodeTitle != null
             if (hasTitle && level > 0) {
