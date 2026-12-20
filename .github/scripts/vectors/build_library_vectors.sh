@@ -862,6 +862,20 @@ release_ivf() {  # the IVF index (SQ8, non-residual) of the base and delta, the 
     indexes=("$kept" "$dir/delta/segment.ivf.faiss")
   fi
   "$PY" "$IVF_TOOLS/retrain_ivf.py" check "${indexes[@]}" | tee "$dir/balance.json"
+  # A retrain release (new centroids, every slot's list) when the set a delta makes asks for one;
+  # a dry run makes one of the base, to check the release a publishing run would make.
+  local retrain="" segments=()
+  if [ "${#indexes[@]}" -gt 1 ] && [ "${#CHAIN[@]}" -eq 0 ] && jq -e .retrain "$dir/balance.json" >/dev/null; then
+    retrain=$kept; segments=("$PREV_RELEASE/segment.oxv" "$dir/delta/segment.oxv")
+  elif [ "$MODE" = dry-run ]; then
+    retrain=$dir/base/segment.ivf.faiss; segments=("$dir/base/segment.oxv")
+  fi
+  if [ -n "$retrain" ]; then
+    measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "${segments[@]}" --index "$retrain" \
+      --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" --threads "$VECTOR_THREADS" --created-at "$CREATED"
+    "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" | tee "$dir/retrain/check.json"
+  fi
+  mkdir "$dir/vectorless"
   measure ivf-vectorless "$CLI" strip-vectors --segment "$dir/base/segment.oxv" --out-dir "$dir/vectorless"
   echo "ivf: segment $(stat -c %s "$dir/base/segment.oxv") B; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
     "vectorless segment $(find "$dir/vectorless" -name '*.oxv' -printf '%s') B"

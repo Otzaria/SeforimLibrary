@@ -682,7 +682,7 @@ Path(out).write_text(json.dumps(document,sort_keys=True))
 PY
     echo "=== stem ==="; echo "Manifest SHA-256 $(sha256sum < "$out" | cut -d' ' -f1)" ;;
   release-ivf) cp "$release" "$out" ;;
-  strip-vectors) mkdir -p "$outdir"; printf 'vectorless' > "$outdir/stripped.oxv" ;;
+  strip-vectors) [ -d "$outdir" ] || exit 91; printf 'vectorless' > "$outdir/stripped.oxv" ;;
   *) echo "stub cli: $sub" >&2; exit 90 ;;
 esac
 """
@@ -1693,14 +1693,17 @@ else:
             "assert '--no-residual' in a and '--warehouse' in a, a\n"
             "seg = Path(a[a.index('--segment') + 1])\n"
             "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
-        (tools / "retrain_ivf.py").write_text("print('{}')\n")
+        (tools / "retrain_ivf.py").write_text(
+            "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
+            "if a[0] == 'release': Path(a[a.index('--out-dir') + 1]).mkdir()\nprint('{\"retrain\": false}')\n")
         p, calls = self.run_driver(TO_EMBED=0, IVF_TOOLS=tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         builds = [c for c in calls if "build_ivf.py" in c]
         self.assertEqual(len(builds), 1, builds)                 # the windows family's rot192-i8i4 only
         self.assertIn(f"/{FAMILIES[1][0]}/ivf/base/segment.oxv", builds[0])
         order = [self.index_of(calls, n) for n in ("cli release-files", "build_ivf.py", "cli release-ivf",
-                                                   "ivf_check.py", "retrain_ivf.py check", "cli strip-vectors")]
+                                                   "ivf_check.py", "retrain_ivf.py check", "retrain_ivf.py release",
+                                                   "ivf_check.py --retrain", "cli strip-vectors")]
         self.assertEqual(order, sorted(order))
         ivf = self.state / "work" / TAG / FAMILIES[1][0] / "ivf"
         self.assertTrue((ivf / "base" / "release.ivf.json").is_file())
