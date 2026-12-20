@@ -23,11 +23,13 @@ for dependency in sidecar plugin; do
   python3 "$HERE/dependency_patches.py" apply --name "$dependency" --source "$work/$dependency"
 done
 
-cargo test --manifest-path "$work/sidecar/Cargo.toml" --locked --features mock-embedding
-cargo check --manifest-path "$work/sidecar/Cargo.toml" --locked --features onnx-backend --bin otzaria-semantic-search
+cargo test --manifest-path "$work/sidecar/Cargo.toml" -p otzaria-semantic-search --locked --features mock-embedding
+cargo check --manifest-path "$work/sidecar/Cargo.toml" -p otzaria-semantic-search --locked --features onnx-backend --bin otzaria-semantic-search
+cargo check --manifest-path "$work/sidecar/Cargo.toml" --locked -p build-plan -p key-delta -p release-index \
+  --bin build-plan --bin key-delta --bin release-index
 
-sidecar_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$work/sidecar")
-config=(--config "patch.\"https://github.com/$SIDECAR_REPO\".otzaria-semantic-search.path=$sidecar_path")
+sidecar_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$work/sidecar/$SIDECAR_CRATE")
+config=(--config "patch.\"$SIDECAR_PLUGIN_SOURCE\".otzaria-semantic-search.path=$sidecar_path")
 cd "$work/plugin/rust"
 cargo test --locked "${config[@]}" --no-default-features --features sqlite-bundled,semantic-mock \
   --bin export_semantic_plan --bin validate_semantic_vectors \

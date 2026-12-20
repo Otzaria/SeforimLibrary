@@ -1655,6 +1655,33 @@ else:
         self.assertFalse([c for c in calls if "release create" in c or "release upload" in c or "release edit" in c])
         self.assertFalse((self.state / "ledger").exists())
 
+    def test_a_dry_run_builds_the_key_file_and_each_familys_release_index_and_keeps_them_unpublished(self):
+        tools = {"build-plan": 'k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; echo keys > "$k"',
+                 "key-delta": '[ "$1" != pack ] || cp "$3" "$2/keys.olk"',
+                 "release-index": '[ -z "${FAIL_INDEX:-}" ] || exit 7; echo "{}" > "${@: -1}"'}
+        env = {}
+        for name, body in tools.items():
+            path = self.root / "bin" / name
+            path.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "$CALLS"\n{body}\n')
+            path.chmod(0o755)
+            env[name.upper().replace("-", "_")] = path
+        p, calls = self.run_driver(TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len([c for c in calls if c.startswith("build-plan --keys-only")]), 1)   # one per library
+        order = [self.index_of(calls, n) for n in ("cli release-files", "build-plan --keys-only", "key-delta verify",
+                                                   "key-delta pack", "release-index ")]
+        self.assertEqual(order, sorted(order))
+        for name, prefix in FAMILIES:
+            index = self.state / "work" / TAG / name / "release-index"
+            self.assertTrue((index / "index.json").is_file(), name)
+            self.assertTrue((index / f"{prefix}-{TAG}" / "keys.olk").is_file(), name)
+        self.assertFalse((self.state / "keys").exists())
+        self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
+        self.reset_execution()
+        p, _ = self.run_driver(TO_EMBED=0, FAIL_INDEX=1, **env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("the key file or the release index of", p.stdout)
+
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])
         p, calls = self.run_driver(TO_EMBED=n)
@@ -3045,11 +3072,11 @@ fi
 if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <dest>
   url=${@: -2:1}; dest=${@: -1}
   mkdir -p "$dest"
-  case "$url" in *otzaria-semantic-search*)
+  case "$url" in *SeforimLibrarySemanticSearch*)   # the workspace, its sidecar crate in crates/engine
     for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx; do
-      mkdir -p "$dest/config/models/$family"
-      echo "{\"family_id\":\"$family\"}" > "$dest/config/models/$family/model.json"
-      echo '{"chunking_version":1}' > "$dest/config/models/$family/chunking.json"
+      mkdir -p "$dest/crates/engine/config/models/$family"
+      echo "{\"family_id\":\"$family\"}" > "$dest/crates/engine/config/models/$family/model.json"
+      echo '{"chunking_version":1}' > "$dest/crates/engine/config/models/$family/chunking.json"
     done ;;
     *otzaria_search_engine*)   # the plugin's crate, its lock pinning LOCKED_SIDECAR
       mkdir -p "$dest/rust"
@@ -3210,11 +3237,12 @@ esac
         clones = [c for c in calls if c.startswith("git clone ")]
         self.assertEqual(len(clones), 2, clones)
         self.assertEqual(sum("otzaria_search_engine.git" in c for c in clones), 1)
-        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 2)
+        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 3)
         plugin = [c for c in calls if c.startswith("cargo ") and "export_semantic_plan" in c]
         self.assertEqual(len(plugin), 1)
         self.assertIn(self.PLUGIN_BUILD, plugin[0])
         self.assertIn('patch."https://github.com/Otzaria/otzaria-semantic-search".otzaria-semantic-search.path=', plugin[0])
+        self.assertIn('/build/sidecar/crates/engine"', plugin[0])
         self.assertFalse([c for c in calls if c.startswith("cargo ") and "build_semantic_index" in c])
         self.assertFalse((self.state / "build").exists())
         self.assertTrue((self.state / "compiler-cache" / "plugin-dependencies").exists())
@@ -3234,7 +3262,7 @@ esac
         cargo.write_text(STUB_CARGO + '\n[ "${bins[0]}" != export_semantic_plan ] || exit 19\n')
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 19, p.stdout + p.stderr)
-        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 2)
+        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 3)
         self.assertFalse((self.state / "bin" / "export_semantic_plan.rev").exists())
         self.assertFalse((self.state / "bin" / "validate_semantic_vectors.rev").exists())
         self.assertFalse((self.state / "build").exists())
@@ -3255,7 +3283,9 @@ esac
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         b = self.state / "bin"
         for name, rev, build in (
-                ("otzaria-semantic-search", PIN["SIDECAR_REV"], "--features onnx-backend --bin otzaria-semantic-search"),
+                ("otzaria-semantic-search", PIN["SIDECAR_REV"], "-p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search"),
+                *((tool, PIN["SIDECAR_REV"], "-p build-plan -p key-delta -p release-index --bin build-plan --bin key-delta --bin release-index")
+                  for tool in ("build-plan", "key-delta", "release-index")),
                 ("export_semantic_plan", PIN["PLUGIN_REV"], self.PLUGIN_BUILD),
                 ("validate_semantic_vectors", PIN["PLUGIN_REV"], self.PLUGIN_BUILD)):
             self.assertTrue(os.access(b / name, os.X_OK), name)

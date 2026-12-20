@@ -6,7 +6,7 @@ The upstream pins remain in [pins.env](../pins.env). [manifest.json](manifest.js
 
 | Dependency | Exact upstream base | Patch |
 | --- | --- | --- |
-| [Otzaria/otzaria-semantic-search](https://github.com/Otzaria/otzaria-semantic-search) | `e8b1af65b1d688a3a98787e3634e21f3807c0b9d` | [sidecar.patch](sidecar.patch) |
+| [Otzaria/SeforimLibrarySemanticSearch](https://github.com/Otzaria/SeforimLibrarySemanticSearch) (the sidecar crate in `crates/engine`) | `bc3f8bed0420224e02bf1c0dfac04bcec59b106a` | [sidecar.patch](sidecar.patch) |
 | [Otzaria/otzaria_search_engine](https://github.com/Otzaria/otzaria_search_engine) | `ee0555d14522fdf836cfd0aed52368aea6f6955c` | [plugin.patch](plugin.patch) |
 
 ## Scope and attribution
@@ -31,7 +31,7 @@ The plugin patch changes:
 - `rust/src/bin/export_semantic_plan.rs`: cheap `--identity-only`, canonical optional `--codec`, catalog producer and optional cache/metrics arguments.
 - `rust/src/bin/validate_semantic_vectors.rs`: independent multi-candidate topology validation sharing source/query preparation and a verified warehouse session, tiled runtime/exact scans and detailed timing. A 32 MiB process-local exact-result cache requires the complete verified live-entry digest and exact query-vector bits within the same locked warehouse snapshot; every candidate retains its own live-key verification, runtime scan and gates.
 - `rust/src/doc_store.rs`, exporter/validator tests and a focused ignored loader benchmark.
-- `rust/Cargo.lock`: the sidecar package changes from a git-source lock entry to the reviewed local path override. The dependency declared in `Cargo.toml` still names its immutable upstream revision. No absolute build-machine path is committed.
+- `rust/Cargo.lock`: the sidecar package changes from a git-source lock entry to the reviewed local path override, with the workspace crate's `libc` edge. The dependency declared in `Cargo.toml` still names its immutable upstream revision. No absolute build-machine path is committed.
 
 Model weights, package checksums, text identities, query-model one-text semantics and public vector/warehouse formats are not replaced by these patches. The implementation and acceptance map is in [PERFORMANCE.md](../PERFORMANCE.md); its remaining runner/GPU/corpus qualifications are not implied complete by the existence of the patch files.
 
@@ -42,7 +42,9 @@ Model weights, package checksums, text identities, query-model one-text semantic
 [bootstrap_runner.sh](../bootstrap_runner.sh) holds the persistent state lease, prepares fresh source trees under `STATE/build`, applies the patches, and builds:
 
 ```text
-sidecar: cargo build --release --locked --features onnx-backend --bin otzaria-semantic-search
+sidecar: cargo build --release --locked -p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search
+         cargo build --release --locked -p build-plan -p key-delta -p release-index
+           --bin build-plan --bin key-delta --bin release-index
 plugin:  cargo build --release --locked --features semantic
            --bin export_semantic_plan --bin validate_semantic_vectors
 ```
@@ -51,7 +53,7 @@ For the plugin, bootstrap adds a Cargo configuration equivalent to:
 
 ```toml
 [patch."https://github.com/Otzaria/otzaria-semantic-search"]
-otzaria-semantic-search = { path = "<the same patched sidecar checkout>" }
+otzaria-semantic-search = { path = "<the same patched sidecar checkout>/crates/engine" }
 ```
 
 This override is essential: all three executables must use the same reviewed sidecar implementation. The patched lockfile makes this build work with `--locked`; the build does not run an unconstrained dependency update. Runtime paths are supplied through a quoted Cargo configuration, not stored in the lockfile.

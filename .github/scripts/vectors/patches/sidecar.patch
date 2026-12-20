@@ -1,7 +1,7 @@
-diff --git a/src/distribution/alias.rs b/src/distribution/alias.rs
+diff --git a/crates/engine/src/distribution/alias.rs b/crates/engine/src/distribution/alias.rs
 index 9f9e533..8bfb39b 100644
---- a/src/distribution/alias.rs
-+++ b/src/distribution/alias.rs
+--- a/crates/engine/src/distribution/alias.rs
++++ b/crates/engine/src/distribution/alias.rs
 @@ -132,9 +132,33 @@ pub(crate) fn decide_with(
          return Ok(Aliases::none());
      }
@@ -63,10 +63,10 @@ index 9f9e533..8bfb39b 100644
      /// A short line takes its neighbour's vector only within its book, only from a line that
      /// is not short, and only past the threshold; the same plan decides the same way twice.
      #[test]
-diff --git a/src/distribution/assemble.rs b/src/distribution/assemble.rs
-index 46d034d..33153c5 100644
---- a/src/distribution/assemble.rs
-+++ b/src/distribution/assemble.rs
+diff --git a/crates/engine/src/distribution/assemble.rs b/crates/engine/src/distribution/assemble.rs
+index 4e47647..b836202 100644
+--- a/crates/engine/src/distribution/assemble.rs
++++ b/crates/engine/src/distribution/assemble.rs
 @@ -36,8 +36,10 @@ use crate::distribution::plan::{EmbedManifest, Plan, PlanRecords, EMBED_MANIFEST
  use crate::distribution::warehouse::Warehouse;
  use crate::errors::PackError;
@@ -83,7 +83,7 @@ index 46d034d..33153c5 100644
 @@ -103,14 +105,38 @@ pub struct AssembleReport {
      pub alias_min_cosine: Option<f64>,
  }
-
+ 
 +const DAAS_P256: &str = "otzaria/Daas-P256-v1";
 +const SOURCE_NORM: &str = "rot-head-source-norm-v1";
 +
@@ -125,7 +125,7 @@ index 46d034d..33153c5 100644
 @@ -385,7 +411,7 @@ pub fn assemble(request: &AssembleRequest<'_>) -> Result<AssembleReport, PackErr
          );
      }
-
+ 
 -    let codec = match (kept_epoch, &request.epoch) {
 +    let mut codec = match (kept_epoch, &request.epoch) {
          (Some(codec), _) => codec,
@@ -167,10 +167,10 @@ index 46d034d..33153c5 100644
      }
      sink.finish()
  }
-diff --git a/src/distribution/assemble_tests.rs b/src/distribution/assemble_tests.rs
+diff --git a/crates/engine/src/distribution/assemble_tests.rs b/crates/engine/src/distribution/assemble_tests.rs
 index 4e5740f..28f2896 100644
---- a/src/distribution/assemble_tests.rs
-+++ b/src/distribution/assemble_tests.rs
+--- a/crates/engine/src/distribution/assemble_tests.rs
++++ b/crates/engine/src/distribution/assemble_tests.rs
 @@ -175,6 +175,87 @@ impl Machine {
  
  const NEW: EpochChoice = EpochChoice::New(CodecSpec::I8SymVec);
@@ -505,11 +505,11 @@ index 4e5740f..28f2896 100644
      let shorts: Vec<ChunkKey> = p1
          .records
          .iter()
-diff --git a/src/distribution/estimate.rs b/src/distribution/estimate.rs
+diff --git a/crates/engine/src/distribution/estimate.rs b/crates/engine/src/distribution/estimate.rs
 new file mode 100644
 index 0000000..e890a62
 --- /dev/null
-+++ b/src/distribution/estimate.rs
++++ b/crates/engine/src/distribution/estimate.rs
 @@ -0,0 +1,137 @@
 +//! Conservative, plan-only feasibility bounds. No warehouse vectors or model are read.
 +//! A build is impossible only when its proved lower bound exceeds the format budget;
@@ -648,11 +648,11 @@ index 0000000..e890a62
 +        assembly_additional_upper_bytes: bytes(3 * upper + 2 * ledger_upper)?,
 +    })
 +}
-diff --git a/src/distribution/execution.rs b/src/distribution/execution.rs
+diff --git a/crates/engine/src/distribution/execution.rs b/crates/engine/src/distribution/execution.rs
 new file mode 100644
 index 0000000..814dfbf
 --- /dev/null
-+++ b/src/distribution/execution.rs
++++ b/crates/engine/src/distribution/execution.rs
 @@ -0,0 +1,9 @@
 +//! A single explicit budget for independent build-side vector operations.
 +pub(crate) fn vector_threads() -> usize {
@@ -663,10 +663,10 @@ index 0000000..814dfbf
 +    };
 +    requested.min(available).max(1)
 +}
-diff --git a/src/distribution/gates.rs b/src/distribution/gates.rs
-index 1d435e3..3bfa6ed 100644
---- a/src/distribution/gates.rs
-+++ b/src/distribution/gates.rs
+diff --git a/crates/engine/src/distribution/gates.rs b/crates/engine/src/distribution/gates.rs
+index 52162da..398b563 100644
+--- a/crates/engine/src/distribution/gates.rs
++++ b/crates/engine/src/distribution/gates.rs
 @@ -31,6 +31,7 @@ use crate::semantic::segment_set::{
      install_package, InstallExpectation, InstallSource, ReleaseManifest, SegmentSet,
  };
@@ -675,7 +675,7 @@ index 1d435e3..3bfa6ed 100644
  use std::cmp::Reverse;
  use std::collections::BinaryHeap;
  use std::path::{Path, PathBuf};
-@@ -142,11 +143,31 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -147,11 +148,31 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
      let alias_threshold = Ledger::open(dir, Some(manifest.to_library_version))
          .ok()
          .and_then(|ledger| ledger.manifest.alias_threshold);
@@ -707,7 +707,7 @@ index 1d435e3..3bfa6ed 100644
      );
      let gates = vec![
          g1(&manifest, &segment, &content),
-@@ -164,7 +185,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -169,7 +190,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
  
  /// What one pass over every slot found: each slot's codes against its warehouse vector's
  /// encoding, the clipped components, and the cosines of the sample.
@@ -717,7 +717,7 @@ index 1d435e3..3bfa6ed 100644
      slots: u64,
      tombstones: u64,
      foreign: u64,
-@@ -180,23 +202,21 @@ struct Content {
+@@ -185,23 +207,21 @@ struct Content {
      alias_min: Option<f64>,
  }
  
@@ -748,7 +748,7 @@ index 1d435e3..3bfa6ed 100644
          without_vector: 0,
          mismatched: 0,
          bad_scales: 0,
-@@ -206,29 +226,71 @@ fn content_pass(
+@@ -211,29 +231,71 @@ fn content_pass(
          alias_faults: 0,
          alias_min: None,
      };
@@ -840,7 +840,7 @@ index 1d435e3..3bfa6ed 100644
      let width = segment.key_len();
      for row in segment.occurrences().filter(|row| row.is_alias()) {
          content.aliases += 1;
-@@ -315,6 +377,8 @@ fn g1(manifest: &ReleaseManifest, segment: &Segment, content: &Content) -> Gate
+@@ -320,6 +382,8 @@ fn g1(manifest: &ReleaseManifest, segment: &Segment, content: &Content) -> Gate
      let components = content.slots * codec.clippable_components() as u64;
      let clip = if !codec.can_clip() {
          "no clipping in this codec".to_string()
@@ -849,7 +849,7 @@ index 1d435e3..3bfa6ed 100644
      } else if components == 0 {
          "no component to clip: the segment ships no vector".to_string()
      } else {
-@@ -792,45 +856,112 @@ impl<'a> ExactReference<'a> {
+@@ -797,45 +861,112 @@ impl<'a> ExactReference<'a> {
          self.entries.is_empty()
      }
  
@@ -991,10 +991,10 @@ index 1d435e3..3bfa6ed 100644
  /// A score and its key, ordered by score and then by key, reversed — so the better of two
  /// equal scores is the lower key.
  #[derive(Debug, Clone, Copy, PartialEq)]
-diff --git a/src/distribution/mod.rs b/src/distribution/mod.rs
+diff --git a/crates/engine/src/distribution/mod.rs b/crates/engine/src/distribution/mod.rs
 index bbdebe0..835a646 100644
---- a/src/distribution/mod.rs
-+++ b/src/distribution/mod.rs
+--- a/crates/engine/src/distribution/mod.rs
++++ b/crates/engine/src/distribution/mod.rs
 @@ -23,6 +23,8 @@ pub mod alias;
  pub mod assemble;
  pub mod builder;
@@ -1004,10 +1004,10 @@ index bbdebe0..835a646 100644
  pub(crate) mod files;
  pub mod gates;
  pub mod importer;
-diff --git a/src/distribution/warehouse.rs b/src/distribution/warehouse.rs
-index 514b22e..1340a1b 100644
---- a/src/distribution/warehouse.rs
-+++ b/src/distribution/warehouse.rs
+diff --git a/crates/engine/src/distribution/warehouse.rs b/crates/engine/src/distribution/warehouse.rs
+index e57f6df..55e4d94 100644
+--- a/crates/engine/src/distribution/warehouse.rs
++++ b/crates/engine/src/distribution/warehouse.rs
 @@ -174,20 +174,35 @@ pub struct Warehouse {
  }
  
@@ -1034,12 +1034,12 @@ index 514b22e..1340a1b 100644
              .write(true)
              .open(dir.join(LOCK))
              .map_err(io_error(format!("opening {}", dir.join(LOCK).display())))?;
--        match lock.try_lock() {
+-        match crate::file_lock::try_lock(&lock) {
 -            Ok(()) => Ok(Self(lock)),
 +        match if shared {
 +            lock.try_lock_shared()
 +        } else {
-+            lock.try_lock()
++            crate::file_lock::try_lock(&lock)
 +        } {
 +            Ok(()) => Ok(Self { file: lock, shared }),
              Err(std::fs::TryLockError::WouldBlock) => Err(malformed(format!(
@@ -1052,8 +1052,8 @@ index 514b22e..1340a1b 100644
      /// Unlocked, not only closed: a process spawned meanwhile shares the descriptor until it
      /// execs, and closing ours would leave the lock held by its copy.
      fn drop(&mut self) {
--        let _ = self.0.unlock();
-+        let _ = self.file.unlock();
+-        let _ = crate::file_lock::unlock(&self.0);
++        let _ = crate::file_lock::unlock(&self.file);
      }
  }
  
@@ -1123,10 +1123,10 @@ index 514b22e..1340a1b 100644
          drop(held);
          assert!(AppendLock::take(work.path()).is_ok());
          drop(inherited);
-diff --git a/src/distribution/warehouse_tests.rs b/src/distribution/warehouse_tests.rs
+diff --git a/crates/engine/src/distribution/warehouse_tests.rs b/crates/engine/src/distribution/warehouse_tests.rs
 index 227e515..c2d82d5 100644
---- a/src/distribution/warehouse_tests.rs
-+++ b/src/distribution/warehouse_tests.rs
+--- a/crates/engine/src/distribution/warehouse_tests.rs
++++ b/crates/engine/src/distribution/warehouse_tests.rs
 @@ -20,6 +20,24 @@ const POLICY: ShardPolicy = ShardPolicy {
      allow_non_semantic: true,
  };
@@ -1198,10 +1198,10 @@ index 227e515..c2d82d5 100644
  
      // Another package of the same family.
      let other = fixture.dir.join("other");
-diff --git a/src/main.rs b/src/main.rs
-index e1df908..5181c63 100644
---- a/src/main.rs
-+++ b/src/main.rs
+diff --git a/crates/engine/src/main.rs b/crates/engine/src/main.rs
+index ad4e53e..bc42dec 100644
+--- a/crates/engine/src/main.rs
++++ b/crates/engine/src/main.rs
 @@ -53,6 +53,8 @@ Commands:
    warehouse-add [options]             Check shards and add their vectors to a warehouse.
    warehouse-verify [options]          Re-hash a warehouse against its digests and check its
@@ -1211,7 +1211,7 @@ index e1df908..5181c63 100644
    fit-rotation [options]              Fit the rot192-i8i4 codec epoch on a warehouse's
                                        vectors, for a base assembled with --rotation.
    assemble [options]                  Assemble a base or a delta from a plan and the
-@@ -155,6 +157,16 @@ Options for 'warehouse-verify':
+@@ -161,6 +163,16 @@ Options for 'warehouse-verify':
                               and rebuild an index that is not the verified keys'. Data
                               that fails its digests is never repaired
  
@@ -1228,7 +1228,7 @@ index e1df908..5181c63 100644
  Options for 'fit-rotation':
    --warehouse <dir>          The warehouse to fit on
    --sample <N>               Vectors to fit on, evenly spaced (default: 200000)
-@@ -238,6 +250,7 @@ fn main() {
+@@ -259,6 +271,7 @@ fn main() {
  
      let command = args[1].to_lowercase();
      match command.as_str() {
@@ -1236,7 +1236,7 @@ index e1df908..5181c63 100644
          "version" | "-v" | "--version" => {
              println!("otzaria-semantic-search CLI {}", env!("CARGO_PKG_VERSION"));
              println!("Engine: Hybrid Tantivy + Local Vector Engine (ONNX models)");
-@@ -969,6 +982,36 @@ fn run_fit_rotation(args: &[String]) {
+@@ -1066,6 +1079,36 @@ fn run_fit_rotation(args: &[String]) {
      println!("Epoch SHA-256:   {digest}");
  }
  
@@ -1273,7 +1273,7 @@ index e1df908..5181c63 100644
  fn run_assemble(args: &[String]) {
      use otzaria_semantic_search::distribution::assemble::{
          assemble, read_rotation, AssembleRequest, EpochChoice, RELEASE_FILE,
-@@ -986,7 +1029,7 @@ fn run_assemble(args: &[String]) {
+@@ -1083,7 +1126,7 @@ fn run_assemble(args: &[String]) {
      let out = PathBuf::from(require_arg(args, "--out"));
      let plan = Plan::open(Path::new(&require_arg(args, "--plan")))
          .unwrap_or_else(|error| exit_with("Could not open the plan", error));
@@ -1282,10 +1282,10 @@ index e1df908..5181c63 100644
          .unwrap_or_else(|error| exit_with("Could not open the warehouse", error));
      print_verified(&warehouse);
      let previous = parse_arg(args, "--previous").map(|dir| {
-diff --git a/src/semantic/oxv/codec.rs b/src/semantic/oxv/codec.rs
-index 1910653..ae3a282 100644
---- a/src/semantic/oxv/codec.rs
-+++ b/src/semantic/oxv/codec.rs
+diff --git a/crates/engine/src/semantic/oxv/codec.rs b/crates/engine/src/semantic/oxv/codec.rs
+index 1a86c60..137f657 100644
+--- a/crates/engine/src/semantic/oxv/codec.rs
++++ b/crates/engine/src/semantic/oxv/codec.rs
 @@ -146,6 +146,8 @@ enum CodecKind {
  /// The parameters of `rot192-i8i4`.
  #[derive(Debug, Clone, PartialEq)]
@@ -1303,10 +1303,10 @@ index 1910653..ae3a282 100644
                  head,
                  tail,
                  scale: scale.into_boxed_slice(),
-@@ -554,6 +557,17 @@ impl Codec {
+@@ -561,6 +564,17 @@ impl Codec {
          }
      }
-
+ 
 +    /// Enable the v41 source-norm encoder only on an all-i8, full-width rotation.
 +    pub(crate) fn preserve_rotated_norm(&mut self) -> Result<(), String> {
 +        match &mut self.kind {
@@ -1321,7 +1321,7 @@ index 1910653..ae3a282 100644
      /// The codec's name, which is what a store identity declares as `vector_precision`.
      pub fn name(&self) -> &'static str {
          codec_name(self.id()).expect("an implemented codec has a name")
-@@ -648,6 +662,20 @@ impl Codec {
+@@ -655,6 +669,20 @@ impl Codec {
                          0
                      };
                  }
@@ -1342,10 +1342,10 @@ index 1910653..ae3a282 100644
                  let mut clipped = 0;
                  for (j, byte) in packed.iter_mut().enumerate() {
                      let mut nibbles = [0u8; 2];
-diff --git a/src/semantic/oxv/tests.rs b/src/semantic/oxv/tests.rs
-index c2f91de..a958d57 100644
---- a/src/semantic/oxv/tests.rs
-+++ b/src/semantic/oxv/tests.rs
+diff --git a/crates/engine/src/semantic/oxv/tests.rs b/crates/engine/src/semantic/oxv/tests.rs
+index 1cf7608..3519065 100644
+--- a/crates/engine/src/semantic/oxv/tests.rs
++++ b/crates/engine/src/semantic/oxv/tests.rs
 @@ -18,6 +18,58 @@ use std::path::Path;
  
  const DIM: usize = 16;
@@ -1405,10 +1405,10 @@ index c2f91de..a958d57 100644
  /// A delta with every kind of record: three books, primaries in all of them, extras of a
  /// key within its own book and across books, foreign records, tombstones.
  fn delta_books(random: &mut Random) -> Vec<TestBook> {
-diff --git a/src/semantic/oxv/writer.rs b/src/semantic/oxv/writer.rs
-index 930f36a..6eaf3e9 100644
---- a/src/semantic/oxv/writer.rs
-+++ b/src/semantic/oxv/writer.rs
+diff --git a/crates/engine/src/semantic/oxv/writer.rs b/crates/engine/src/semantic/oxv/writer.rs
+index 7dee80c..31f1ec4 100644
+--- a/crates/engine/src/semantic/oxv/writer.rs
++++ b/crates/engine/src/semantic/oxv/writer.rs
 @@ -8,9 +8,10 @@
  //! and written at the segment format's width: format 3 keeps their first eight.
  //!
@@ -1432,7 +1432,7 @@ index 930f36a..6eaf3e9 100644
  use crate::semantic::oxv::format::{
      align_up, default_format_version, foreign_len, key_len, occurrence_len, BookEntry,
      DirectoryEntry, Header, SectionKind, BLOCK_SIZE, EXTRA_LEN, FLAG_HAS_FOREIGN,
-@@ -832,6 +833,64 @@ impl VectorSink {
+@@ -880,6 +881,64 @@ impl VectorSink {
          pushed
      }
  
@@ -1497,10 +1497,10 @@ index 930f36a..6eaf3e9 100644
      /// Vectors pushed so far.
      pub fn written(&self) -> u64 {
          self.written
-diff --git a/tests/vector_build_cli.rs b/tests/vector_build_cli.rs
+diff --git a/crates/engine/tests/vector_build_cli.rs b/crates/engine/tests/vector_build_cli.rs
 index 3144d68..8b39b04 100644
---- a/tests/vector_build_cli.rs
-+++ b/tests/vector_build_cli.rs
+--- a/crates/engine/tests/vector_build_cli.rs
++++ b/crates/engine/tests/vector_build_cli.rs
 @@ -155,6 +155,51 @@ fn gates(release: &str) -> Vec<(String, bool)> {
          .collect()
  }

@@ -1,15 +1,18 @@
 diff --git a/rust/Cargo.lock b/rust/Cargo.lock
-index ea0c123..c727cc6 100644
+index ea0c123..d3a4e83 100644
 --- a/rust/Cargo.lock
 +++ b/rust/Cargo.lock
-@@ -1433,7 +1433,6 @@ dependencies = [
+@@ -1433,9 +1433,9 @@ dependencies = [
  [[package]]
  name = "otzaria-semantic-search"
  version = "0.1.0"
 -source = "git+https://github.com/Otzaria/otzaria-semantic-search?rev=343bdde659bec902bc81b11c4fa1647c2c1e401d#343bdde659bec902bc81b11c4fa1647c2c1e401d"
  dependencies = [
   "crc32fast",
++ "libc",
   "libloading",
+  "log",
+  "memmap2",
 diff --git a/rust/src/bin/export_semantic_plan.rs b/rust/src/bin/export_semantic_plan.rs
 index 4e2e8d8..c8a6a78 100644
 --- a/rust/src/bin/export_semantic_plan.rs

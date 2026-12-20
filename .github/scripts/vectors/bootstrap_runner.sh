@@ -7,6 +7,8 @@
 #   bin/otzaria-semantic-search (+ .rev, .build)   the sidecar CLI at SIDECAR_REV, a release build
 #                                          with onnx-backend, so its embed-shard embeds on the CPU
 #                                          (ONNX Runtime is the venv's libonnxruntime, loaded at run time)
+#   bin/build-plan, key-delta, release-index (+ .rev, .build)   the workspace's key file and
+#                                          release index tools at SIDECAR_REV
 #   bin/export_semantic_plan (+ .rev, .build)   the plugin's planner at PLUGIN_REV
 #   bin/validate_semantic_vectors (+ .rev, .build)   the plugin's validator at PLUGIN_REV, with
 #                                          --features semantic: G6 runs the int8 query model
@@ -93,8 +95,8 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
     # A Cargo config path override uses the exact same patched sidecar, with a
     # reviewed path-source Cargo.lock. Never resolve a moving upstream branch.
     local cargo_path
-    cargo_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$STATE/build/sidecar")
-    config=(--config "patch.\"https://github.com/$SIDECAR_REPO\".otzaria-semantic-search.path=$cargo_path")
+    cargo_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$STATE/build/sidecar/$SIDECAR_CRATE")
+    config=(--config "patch.\"$SIDECAR_PLUGIN_SOURCE\".otzaria-semantic-search.path=$cargo_path")
   fi
   (cd "$STATE/build/$dependency/$sub" && CARGO_TARGET_DIR="$STATE/compiler-cache" cargo build --release --locked "${config[@]}" "$@")
   # Stage every executable before replacing any. Invalidate the group's commit
@@ -109,7 +111,7 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
     for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
       config=${family%%:*}
       mkdir -p "$STATE/bin/families/${config##*/}"
-      local source="$STATE/build/sidecar/$config"
+      local source="$STATE/build/sidecar/$SIDECAR_CRATE/$config"
       [ ! -d "$HERE/$config" ] || source="$HERE/$config"
       cp "$source/model.json" "$source/chunking.json" "$STATE/bin/families/${config##*/}/"
     done
@@ -125,7 +127,9 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
   echo "${binaries[*]} at $rev: built"
 }
 
-build_bin otzaria-semantic-search "$SIDECAR_REPO" "$SIDECAR_REV" . --features onnx-backend --bin otzaria-semantic-search
+build_bin otzaria-semantic-search "$SIDECAR_REPO" "$SIDECAR_REV" . -p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search
+build_bin build-plan "$SIDECAR_REPO" "$SIDECAR_REV" . -p build-plan -p key-delta -p release-index \
+  --bin build-plan --bin key-delta --bin release-index
 if [ -n "$PLUGIN_REV" ]; then
   build_bin export_semantic_plan "$PLUGIN_REPO" "$PLUGIN_REV" rust --features semantic \
     --bin export_semantic_plan --bin validate_semantic_vectors

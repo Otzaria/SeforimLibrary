@@ -105,6 +105,10 @@ CLI=${OTZARIA_SEMANTIC_CLI:-$STATE/bin/otzaria-semantic-search}
 EXPORT=${EXPORT_SEMANTIC_PLAN:-$STATE/bin/export_semantic_plan}
 VALIDATE=${VALIDATE_SEMANTIC_VECTORS:-$STATE/bin/validate_semantic_vectors}
 BUILD_INDEX=${BUILD_SEMANTIC_INDEX:-$STATE/bin/build_semantic_index}
+BUILD_PLAN=${BUILD_PLAN:-$STATE/bin/build-plan}
+KEY_DELTA=${KEY_DELTA:-$STATE/bin/key-delta}
+RELEASE_INDEX=${RELEASE_INDEX:-$STATE/bin/release-index}
+KEYS=$STATE/keys   # the key file of each library version a publishing run built, v<N>.olk
 PY=${VECTOR_PYTHON:-$STATE/venv/bin/python}
 GH=${GH:-gh}
 ZSTD=${ZSTD:-zstd}
@@ -808,6 +812,33 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
   done
 }
 
+release_keys() {  # the library's key file and the family's release index (S2, S2a) in $FW/release-index: built and checked, not published yet
+  local keys=$WORK/keys/v$VERSION.olk previous="" best=0 v f dir
+  for f in "$KEYS"/v*.olk; do
+    v=${f##*/v}; v=${v%.olk}
+    if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -lt "$VERSION" ] && [ "$v" -gt "$best" ]; then best=$v; previous=$f; fi
+  done
+  if [ ! -f "$keys" ]; then
+    mkdir -p "$WORK/keys"
+    measure keys "$BUILD_PLAN" --keys-only --seforim-db "$DB" --library-version "$VERSION" --keys "$keys.next" \
+      ${previous:+--previous-keys "$previous"}
+    "$KEY_DELTA" verify "$keys.next"
+    mv "$keys.next" "$keys"
+  fi
+  rm -rf "$FW/release-index"
+  dir=$FW/release-index/$RELEASE_TAG
+  mkdir -p "$dir"
+  ln -f "${DATA[@]}" "$FW/files/$STEM.manifest.json" "$dir/"
+  "$KEY_DELTA" pack "$dir" "$keys"
+  if [ -n "$DELTA" ]; then
+    dir=$FW/release-index/$prefix-delta-$TAG
+    mkdir "$dir"
+    ln -f "${DELTA_DATA[@]}" "$FW/files/$DELTA_STEM.manifest.json" "$dir/"
+    if [ "$best" = "$PV" ]; then "$KEY_DELTA" pack "$dir" "$keys" "$previous"; fi
+  fi
+  "$RELEASE_INDEX" "$FW/release-index" --base-url ../ --out "$FW/release-index/index.json"
+}
+
 build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or "">: steps 2 to 7 of one family, in a subshell of its own
   local name=$1 prefix=$2 codec=$3 threshold=$4
   local STAGE_SCOPE=$name
@@ -1063,6 +1094,15 @@ PY
     DELTA_STEM=$STEM; DELTA_DATA=("${DATA[@]}"); DELTA_SHA=$MANIFEST_SHA
   fi
   release_files "$FW/release" release-files.log
+  if [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -x "$RELEASE_INDEX" ]; then
+    set +e; ( set -e; release_keys ); keys_status=$?; set -e
+    if [ "$keys_status" -ne 0 ]; then
+      [ "$MODE" != dry-run ] || die "the key file or the release index of $RELEASE_TAG failed"
+      echo "::warning::the key file or the release index of $RELEASE_TAG failed; the vectors are published without them"
+    fi
+  else
+    echo "::warning::build-plan, key-delta or release-index is missing — run bootstrap_runner.sh; no key file for $RELEASE_TAG"
+  fi
   endgroup
 
   if [ "$MODE" = dry-run ]; then
@@ -1369,6 +1409,11 @@ done
 finish_publisher
 trap - EXIT INT TERM
 if [ "$MODE" != dry-run ]; then
+  if [ -f "$WORK/keys/v$VERSION.olk" ]; then
+    # The next release's key delta is made from this one; the two newest are kept.
+    mkdir -p "$KEYS"; cp "$WORK/keys/v$VERSION.olk" "$KEYS/v$VERSION.olk.next"; mv "$KEYS/v$VERSION.olk.next" "$KEYS/v$VERSION.olk"
+    find "$KEYS" -maxdepth 1 -name 'v*.olk' -printf '%f\n' | sort -t v -k2 -n | head -n -2 | while read -r f; do rm -f "$KEYS/$f"; done
+  fi
   "$CONTROL_PYTHON" - "$HERE" "$WORK/run-completed.json" "$TAG" "${NAMES[@]}" <<'PY'
 import sys,time
 from pathlib import Path
