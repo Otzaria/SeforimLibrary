@@ -360,7 +360,9 @@ class DeclaredEditionsTest(unittest.TestCase):
         baseline = json.loads((mg.DATA / "approved-r031.json").read_text(encoding="utf-8"))
         manifest = json.loads((mg.DATA / "fonts.json").read_text(encoding="utf-8"))
         fonts = manifest["files"]
-        lock = json.loads((mg.ROOT / "fixed-pages/private-engine.json").read_text(encoding="utf-8"))
+        import private_fixed_page_engine as bridge
+        # Each recipe names the engine that produced its artifact (here the seed's), not the current lock.
+        engine = bridge.SEED_ENGINE["sha"]
         specs = fp.registry_editions(registry)
         self.assertEqual([baseline["books"][key]["editionId"] for key in mg.BOOKS], list(specs))
         for key in mg.BOOKS:
@@ -383,9 +385,9 @@ class DeclaredEditionsTest(unittest.TestCase):
                 self.assertEqual(sorted(approved["books"]), spec["books"])
                 self.assertTrue({str(book) for book in spec["books"]} <= set(baseline["sourceFingerprints"]))
                 fp.validate_recipe(spec)
-                self.assertEqual({"contract": 3, "generator": lock["sha"],
+                self.assertEqual({"contract": 3, "generator": engine,
                                   "rules": {"approvedTypographySha256": approved["approvedTypographySha256"]},
-                                  "renderer": approved["requiredRenderer"] + "+" + lock["sha"],
+                                  "renderer": approved["requiredRenderer"] + "+" + engine,
                                   "fonts": {font["file"]: font["sha256"] for font in fonts},
                                   "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"],
                                   "composeFonts": manifest["composeFonts"]},
