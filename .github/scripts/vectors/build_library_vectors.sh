@@ -861,8 +861,9 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
     "$KEY_DELTA" verify "$keys.next"
     mv "$keys.next" "$keys"
   fi
-  need_free_space "$FW" "$((4 * $(stat -c %s "$FW/release/segment.oxv")))" "the keyed layout of $RELEASE_TAG"
   rm -rf "$dir"
+  # At most a device set (a segment, gone before the IVF), then the IVF index and its parts
+  need_free_space "$FW" "$((2 * $(stat -c %s "$FW/release/segment.oxv")))" "the keyed layout of $RELEASE_TAG"
   mkdir -p "$dir/base" "$dir/files"
   ln -f "$keys" "$dir/files/keys.olk"
   key_extras "$dir/files/keys.oka" "$FW/release"   # a device that installs the base alone
