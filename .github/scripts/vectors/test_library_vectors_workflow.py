@@ -1672,14 +1672,18 @@ else:
             "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
         (tools / "retrain_ivf.py").write_text(
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
-            "if a[0] == 'release':\n    assert '--keys' in a, a\n    Path(a[a.index('--out-dir') + 1]).mkdir()\n"
+            "if a[0] == 'release':\n    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a\n    Path(a[a.index('--out-dir') + 1]).mkdir()\n"
             "print('{\"retrain\": false}')\n")
         stubs = {"build-plan": 'case " $* " in *" --keys-only "*) k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; '
                                '[ -z "${FAIL_KEYS:-}" ] || exit 7; echo keys > "$k";; '
                                '*) m=""; while [ $# -gt 0 ]; do [ "$1" != --model ] || m=$2; shift; done; '
                                'if grep -q test/keyed "$m"; then echo "Error: could not open the warehouse: none" >&2; '
                                'else echo "Error: the model\'s chunking_identity is 1" >&2; fi; exit 1;; esac',
-                 "key-delta": 'exit 0'}
+                 "key-delta": 'case "$1" in simulate-device) set=$2; [ ! -e "$set" ] || exit 9; shift 2; '
+                              'for r in "$@"; do [ -f "$r/release.json" ] && [ -f "$r/segment.oxv" ] || exit 8; done; mkdir "$set";; '
+                              'extras) [ -z "${FAIL_EXTRAS:-}" ] || exit 7; o=""; s=""; while [ $# -gt 0 ]; do '
+                              '[ "$1" != --out ] || o=$2; [ "$1" != --set ] || s=$2; shift; done; [ -d "$s" ] || exit 6; echo extras > "$o";; '
+                              'extras-delta) echo delta > "$4";; esac'}
         env = {"IVF_TOOLS": tools, "BUNDLED_FAMILIES": self.root / "bundled"}
         for name, body in stubs.items():
             path = self.root / "bin" / name
@@ -1701,7 +1705,13 @@ else:
         self.assertEqual(order, sorted(order))
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         stem = self.stem(WINDOWS)
-        self.assertTrue((files / "keys.olk").is_file())
+        self.assertTrue((files / "keys.olk").is_file() and (files / "keys.oka").is_file())
+        simulated = [c for c in calls if c.startswith("key-delta simulate-device ")]
+        self.assertEqual(len(simulated), 1, simulated)
+        self.assertTrue(simulated[0].endswith(f"/{WINDOWS}/release"), simulated[0])
+        self.assertIn(f"--version {int(TAG[1:].split('-')[0])} --out {files}/keys.oka", calls[self.index_of(calls, "key-delta extras --set")])
+        self.assertIn(f"--extras {files}/keys.oka", calls[self.index_of(calls, "retrain_ivf.py release")])
+        self.assertFalse((files.parent / "set").exists())
         self.assertTrue((files / f"{stem}.manifest.json").is_file())
         self.assertTrue(list(files.glob(f"{stem}.ivf.faiss.zst*")))
         self.assertFalse((self.state / "work" / TAG / LEGACY / "keyed").exists())
@@ -1725,6 +1735,61 @@ else:
                                        self.stem(name) + ".manifest.json"], name)
         self.assertTrue([c for c in calls if "build_ivf.py" in c])
         self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
+
+    def keyed_test_run(self, **env):
+        return self.run_driver(TO_EMBED=0, args=("--family", WINDOWS), **{**self.keyed_tools(), **env})
+
+    def test_the_keyed_test_publication_is_off_by_default(self):
+        p, calls = self.keyed_test_run()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if "release create" in c or "release upload" in c or "release edit" in c])
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, **self.keyed_tools())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for name, prefix in FAMILIES:
+            uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {prefix}-{TAG} ")]
+            self.assertEqual(uploads, [self.stem(name) + ".oxv.zst", "gates.json", "validation.json",
+                                       self.stem(name) + ".manifest.json"], name)
+        self.assertFalse([c for c in calls if "keyedtest" in c or "release upload vectors-test" in c])
+
+    def test_the_keyed_test_publication_uploads_exactly_the_keyed_base_to_its_test_tag(self):
+        prefix = "vectors-keyedtest-"
+        p, calls = self.keyed_test_run(KEYED_TEST_PREFIX=prefix)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        stem = self.stem(WINDOWS)
+        files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
+        parts = sorted(f.name for f in files.glob(f"{stem}.ivf.faiss.zst*"))
+        self.assertTrue(parts)
+        uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {prefix}{TAG} ")]
+        self.assertEqual(uploads, parts + ["keys.olk", "keys.oka", f"{stem}.manifest.json"])
+        created = calls[self.index_of(calls, f"gh release create {prefix}{TAG} ")]
+        self.assertIn("--prerelease=true", created)
+        notes = (self.state / "work" / TAG / WINDOWS / "keyed" / "notes-base.md").read_text()
+        sha = hashlib.sha256((files / f"{stem}.manifest.json").read_bytes()).hexdigest()
+        self.assertIn(f"Manifest: `{stem}.manifest.json`, SHA-256 `{sha}`", notes)
+        for key in ("keys.olk", "keys.oka"):
+            self.assertIn(f"`{key}`, SHA-256 `{hashlib.sha256((files / key).read_bytes()).hexdigest()}`", notes)
+        # nothing else: no real tag, no ledger, no kept keyed state
+        self.assertFalse([c for c in calls if ("release create" in c or "release upload" in c or "release edit" in c)
+                          and f" {prefix}{TAG} " not in c])
+        self.assertFalse([c for c in calls if f"{prefix}delta-" in c])
+        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
+
+    def test_the_keyed_test_publication_refuses_what_is_missing_or_not_a_test_prefix(self):
+        for env, message in (
+                ({"KEYED_TEST_PREFIX": "vectors-keyedtest-", "FAIL_EXTRAS": "1"}, "the keyed layout of"),
+                ({"KEYED_TEST_PREFIX": "vectors-windows-"}, "is not vectors-...test...-"),
+                ({"KEYED_TEST_PREFIX": "vectors-test-", "VECTORS_TEST_MODE": "base"}, "from a dry run only")):
+            with self.subTest(env=env):
+                self.reset_execution()
+                mode = env.pop("VECTORS_TEST_MODE", "dry-run")
+                p, calls = self.run_driver(mode=mode, TO_EMBED=0, args=("--family", WINDOWS), **{**self.keyed_tools(), **env})
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(message, p.stdout + p.stderr)
+                self.assertFalse([c for c in calls if "release upload" in c])
+        self.reset_execution()
+        p, calls = self.run_driver(TO_EMBED=0, KEYED_TEST_PREFIX="vectors-test-", **self.keyed_tools())
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("give --family <name>", p.stdout + p.stderr)
 
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])

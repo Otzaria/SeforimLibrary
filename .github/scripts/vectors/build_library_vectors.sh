@@ -278,6 +278,27 @@ if [ "$MODE" != dry-run ]; then
   echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
   echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
 fi
+# KEYED_TEST_PREFIX, off when empty: a dry run of one keyed family publishes its keyed layout to
+# <prefix><tag> (and <prefix>delta-<tag>), prereleases under a prefix no application reads.
+KEYED_TEST_PREFIX=${KEYED_TEST_PREFIX:-}
+if [ -n "$KEYED_TEST_PREFIX" ]; then
+  test_prefix='^vectors-[a-z0-9]+(-[a-z0-9]+)*-$'
+  [[ "$KEYED_TEST_PREFIX" =~ $test_prefix ]] && [[ "$KEYED_TEST_PREFIX" == *test* ]] \
+    || die "KEYED_TEST_PREFIX '$KEYED_TEST_PREFIX' is not vectors-...test...-"
+  # An application reads <prefix>-<tag> and <prefix>-delta-<tag> exactly: never those
+  for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
+    IFS=: read -r _ family_prefix _ <<< "$family"
+    case "$KEYED_TEST_PREFIX" in "$family_prefix-"|"$family_prefix-delta-")
+      die "KEYED_TEST_PREFIX '$KEYED_TEST_PREFIX' names the releases of $family_prefix";; esac
+  done
+  [ "$MODE" = dry-run ] || die "KEYED_TEST_PREFIX publishes from a dry run only, not mode $MODE"
+  [ "${#NAMES[@]}" -eq 1 ] || die "KEYED_TEST_PREFIX publishes one family's keyed layout: give --family <name>"
+  [ -n "$GH_OK" ] || die "KEYED_TEST_PREFIX publishes through gh, and gh is not authenticated"
+  "$CONTROL_PYTHON" "$HERE/release_transport.py" preflight --repo "$REPO" --gh "$GH"
+  TARGET=$("$GH" api "repos/$REPO/commits/$TAG" --jq .sha) || die "could not resolve the commit of $TAG"
+  echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
+  echo "keyed test: ${KEYED_TEST_PREFIX}$TAG at $TARGET, a prerelease no application reads"
+fi
 if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]] && [ ! -f "$RUN_CONTEXT" ] \
   && [ -d "$WORK" ] && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   [ -n "$RESUME" ] || die "retained compact Pardes work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
@@ -828,7 +849,7 @@ keyed_layout() {  # <model.json>: "legacy" for a family the released application
 
 release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/files: the IVF index's parts and manifest, the key file and key delta; built and checked, not published yet
   local dir=$FW/keyed keys=$WORK/keys/v$VERSION.olk kept=$IVF_KEPT/$name/base.ivf.faiss previous="" best=0 v f
-  local indexes=() retrain="" segments=()
+  local indexes=() retrain="" segments=() extras=""
   for f in "$KEYS"/v*.olk; do
     v=${f##*/v}; v=${v%.olk}
     if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -lt "$VERSION" ] && [ "$v" -gt "$best" ]; then best=$v; previous=$f; fi
@@ -840,11 +861,11 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
     "$KEY_DELTA" verify "$keys.next"
     mv "$keys.next" "$keys"
   fi
-  need_free_space "$FW" "$((3 * $(stat -c %s "$FW/release/segment.oxv")))" "the keyed layout of $RELEASE_TAG"
+  need_free_space "$FW" "$((4 * $(stat -c %s "$FW/release/segment.oxv")))" "the keyed layout of $RELEASE_TAG"
   rm -rf "$dir"
   mkdir -p "$dir/base" "$dir/files"
   ln -f "$keys" "$dir/files/keys.olk"
-  # keys.oka: `key-delta extras` reads a segment set, and no engine command installs a release into one
+  key_extras "$dir/files/keys.oka" "$FW/release"   # a device that installs the base alone
   ln -f "$FW/release/segment.oxv" "$FW/release/release.json" "$dir/base/"
   measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
     --no-residual --threads "$VECTOR_THREADS"
@@ -868,20 +889,71 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
     cmp -s "$dir/applied.olk" "$keys" || die "the key delta from v$PV does not rebuild the key file of v$VERSION"
     rm -f "$dir/applied.olk"
   fi
+  if [ -n "$DELTA" ]; then
+    # The device's chain, before and after the delta: their key extras and the delta between them
+    local chain=("${CHAIN[@]+${CHAIN[@]}}")
+    [ "${#chain[@]}" -gt 0 ] && [ -n "${chain[0]}" ] || chain=("$PREV_RELEASE")
+    VERSION=$PV key_extras "$dir/previous.oka" "${chain[@]}"
+    key_extras "$dir/delta.oka" "${chain[@]}" "$FW/delta"
+    "$KEY_DELTA" extras-delta "$dir/previous.oka" "$dir/delta.oka" "$dir/files/keys.okadelta"
+  fi
   "$PY" "$IVF_TOOLS/retrain_ivf.py" check "${indexes[@]}" | tee "$dir/balance.json"
   # A retrain release when the set a delta makes asks for one; a dry run makes one of the base, to check it.
   if [ "${#indexes[@]}" -gt 1 ] && [ "${#CHAIN[@]}" -eq 0 ] && jq -e .retrain "$dir/balance.json" >/dev/null; then
-    retrain=$kept; segments=("$PREV_RELEASE/segment.oxv" "$dir/delta/segment.oxv")
+    retrain=$kept; segments=("$PREV_RELEASE/segment.oxv" "$dir/delta/segment.oxv"); extras=$dir/delta.oka
   elif [ "$MODE" = dry-run ]; then
-    retrain=$dir/base/segment.ivf.faiss; segments=("$dir/base/segment.oxv")
+    retrain=$dir/base/segment.ivf.faiss; segments=("$dir/base/segment.oxv"); extras=$dir/files/keys.oka
   fi
   if [ -n "$retrain" ]; then
     measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "${segments[@]}" --keys "$keys" \
-      --index "$retrain" --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" --threads "$VECTOR_THREADS" --created-at "$CREATED"
+      --extras "$extras" --index "$retrain" --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" --threads "$VECTOR_THREADS" --created-at "$CREATED"
     "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" --keys "$keys" | tee "$dir/retrain/check.json"
   fi
   echo "keyed: segment $(stat -c %s "$FW/release/segment.oxv") B kept on the server; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
     "published: $(cd "$dir/files" && find . -maxdepth 1 -type f -printf '%f %s B, ' | sort)"
+}
+
+key_extras() {  # <out> <release dir>...: the key extras of the set a device holds after installing the releases, oldest first; VERSION its library version
+  local set=$FW/keyed/set
+  rm -rf "$set"
+  "$KEY_DELTA" simulate-device "$set" "${@:2}"
+  "$KEY_DELTA" extras --set "$set" --version "$VERSION" --out "$1"
+  rm -rf "$set"
+}
+
+keyed_assets() {  # <stem> <base|delta>: a keyed release's assets in upload order, the manifest last (the engine's release_assets.rs)
+  local manifest=$FW/keyed/files/$1.manifest.json f
+  [ -f "$manifest" ] || { echo "no keyed manifest $1.manifest.json" >&2; return 1; }
+  jq -r '.files[].file' "$manifest" | while IFS= read -r f; do echo "$FW/keyed/files/$f"; done
+  if jq -e '.ivf.rotation' "$manifest" >/dev/null; then echo "$FW/keyed/files/$1.ivf.rot"; fi
+  if [ "$2" = base ]; then printf '%s\n' "$FW/keyed/files/keys.olk" "$FW/keyed/files/keys.oka"
+  else printf '%s\n' "$FW/keyed/files/keys.kdelta" "$FW/keyed/files/keys.okadelta"; fi
+  echo "$manifest"
+}
+
+publish_keyed_test() {  # this dry run's keyed base (and delta) to KEYED_TEST_PREFIX's prereleases
+  local kind stem tag notes f assets
+  for kind in base delta; do
+    if [ "$kind" = base ]; then stem=$STEM; tag=$KEYED_TEST_PREFIX$TAG
+    else
+      [ -n "$DELTA" ] && [ -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ] || continue
+      stem=$DELTA_STEM; tag=${KEYED_TEST_PREFIX}delta-$TAG
+    fi
+    assets=()
+    while IFS= read -r f; do assets+=("$f"); done < <(keyed_assets "$stem" "$kind")
+    for f in "${assets[@]}"; do [ -f "$f" ] || die "the keyed $kind of $name lacks ${f##*/}; nothing published to $tag"; done
+    notes=$FW/keyed/notes-$kind.md
+    {
+      echo "TEST: the keyed layout of \`$name\` for library release $TAG ($kind). No application reads this tag."
+      echo
+      echo "Manifest: \`$stem.manifest.json\`, SHA-256 \`$(sha256sum < "$FW/keyed/files/$stem.manifest.json" | cut -d' ' -f1)\` — check it before trusting the files it lists."
+      for f in "${assets[@]}"; do
+        case "${f##*/}" in keys.*) echo; echo "\`${f##*/}\`, SHA-256 \`$(sha256sum < "$f" | cut -d' ' -f1)\`" ;; esac
+      done
+    } > "$notes"
+    publish "$tag" "Library vectors keyed test $TAG ($kind)" "$notes" true "${assets[@]}"
+    echo "keyed test: published $tag, ${#assets[@]} asset(s)"
+  done
 }
 
 keyed_files() {  # <dir> <stem>: the IVF index in <dir>, compressed and split as <stem>.ivf.faiss.zst*, and the manifest listing them
@@ -1166,6 +1238,10 @@ PY
   endgroup
 
   if [ "$MODE" = dry-run ]; then
+    if [ -n "$KEYED_TEST_PREFIX" ]; then
+      [ -d "$FW/keyed/files" ] || die "KEYED_TEST_PREFIX: $name is not built in the keyed layout"
+      group "7 publish the keyed test of $name"; publish_keyed_test; endgroup
+    fi
     # Receipts and atomic shards remain available for a no-op rerun or inspection.
     echo "dry run: built and verified $STEM ($name); nothing published, the ledger is not persisted; $(du -sh "$FW" | cut -f1) kept in $FW"
     return 0

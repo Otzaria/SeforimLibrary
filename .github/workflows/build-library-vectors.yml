@@ -68,6 +68,11 @@ on:
         options:
           - auto
           - 'false'
+      keyed_test_prefix:
+        description: 'Off when empty. With mode dry-run and one keyed family: also publish its keyed layout to <prefix><tag> (and <prefix>delta-<tag>), prereleases no application reads; a vectors-...test...- prefix'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -216,6 +221,7 @@ jobs:
       RESUME: ${{ inputs.resume }}
       # PERFORMANCE.md: false is the explicit operational opt-out; the full gates still run.
       VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
+      KEYED_TEST_PREFIX: ${{ inputs.keyed_test_prefix || '' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24

@@ -6,7 +6,7 @@ The upstream pins remain in [pins.env](../pins.env). [manifest.json](manifest.js
 
 | Dependency | Exact upstream base | Patch |
 | --- | --- | --- |
-| [Otzaria/SeforimLibrarySemanticSearch](https://github.com/Otzaria/SeforimLibrarySemanticSearch) (the sidecar crate in `crates/engine`) | `68992ea06bb304202d68939855591d1bc0220413` | [sidecar.patch](sidecar.patch) |
+| [Otzaria/SeforimLibrarySemanticSearch](https://github.com/Otzaria/SeforimLibrarySemanticSearch) (the sidecar crate in `crates/engine`) | `7b440d565fe3c68e744dd34f27f6babfc56ffa9b` | [sidecar.patch](sidecar.patch) |
 | [Otzaria/otzaria_search_engine](https://github.com/Otzaria/otzaria_search_engine) | `ee0555d14522fdf836cfd0aed52368aea6f6955c` | [plugin.patch](plugin.patch) |
 
 ## Scope and attribution
