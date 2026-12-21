@@ -2289,6 +2289,16 @@ jobs:
       # artefact RELEASE.md and the publishRelease guard document. The ~600 MB
       # .zst now also sits on the tmpfs through compress line text and VACUUM
       # (~12 GiB there), still below the ~15.2 GiB generation-time peak.
+      #
+      # T26: these exact bytes are uploaded as this release's
+      # seforim.db.buildstate.zst, so they are the NEXT build's allocator seed,
+      # which "Seed allocator from offset-1 release" looks up in the input
+      # cache by the sha256 the release publishes. Retaining them here spares
+      # that download (762,158,017 B, 4:45 on 2026-12-20). Best effort, like
+      # full_db_early.sh: a failed store only costs the download. An entry of a
+      # build that never publishes is never looked up and ages out (LRU, 8 GiB).
+      # build/ is its own tmpfs, so the store copies and never re-modes the
+      # file the early upload reads.
       - name: Compress buildstate for the release (zstd)
         if: steps.resume.outputs.resume != 'true'
         run: |
@@ -2297,6 +2307,13 @@ jobs:
           zstd -T"$(zstd_workers)" -10 -f \
             -o build/seforim.db.buildstate.zst build/seforim.db.buildstate
           ls -lh build/seforim.db.buildstate build/seforim.db.buildstate.zst
+          sha=$(sha256sum build/seforim.db.buildstate.zst | cut -d' ' -f1) || sha=""
+          if [[ "$sha" =~ ^[0-9a-f]{64}$ ]] && timeout --kill-after=5 180 \
+               python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$sha" --src build/seforim.db.buildstate.zst; then
+            echo "buildstate archive retained in the verified runner cache"
+          else
+            echo "::warning::buildstate archive cache unavailable; the next build downloads the published seed"
+          fi
 
       # The .zst is final from here on, so its upload rides along compress line
       # text, VACUUM, QA and the fan; the publish step reaps it first thing.
