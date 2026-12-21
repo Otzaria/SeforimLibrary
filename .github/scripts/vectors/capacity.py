@@ -191,6 +191,7 @@ def stage_budgets(estimate, *, backup_bytes=0, pending_upload_bytes=0):
     base = byte_count(estimate["base_upper_bytes"], "base_upper_bytes")
     backup_bytes = byte_count(backup_bytes, "backup_bytes")
     pending_upload_bytes = byte_count(pending_upload_bytes, "pending_upload_bytes")
+    ledger = max(0, (assembly - 3 * base + 1) // 2)   # assembly = 3*base + 2*ledger_upper
     return {
         "embed": shards,
         "warehouse": append,
@@ -199,11 +200,15 @@ def stage_budgets(estimate, *, backup_bytes=0, pending_upload_bytes=0):
         "persist": base + backup_bytes,
         "backup": compression_bound(backup_bytes),
         "overlap": pending_upload_bytes + assembly,
+        # Step 6 admits a keyed layout at 2 * segment.oxv (release_keyed) once the base
+        # release (segment and ledger) and its package exist; both stay for publication.
+        # Alone it is always below the assembly; beside them it can exceed it.
+        "keyed": base + ledger + compression_bound(base) + 2 * base,
     }
 
 
 def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
-                     backup_bytes=0):
+                     backup_bytes=0, keyed=False):
     """Additional storage after a plan exists and before any cold shard is made.
 
     Inputs, plans, frozen previous releases and existing warehouse data are
@@ -213,10 +218,13 @@ def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
     The current sidecar schema defines assembly = 3*base + 2*ledger_upper.
     All validator candidates are budgeted even though they currently run in
     sequence and clean their temporary installations between candidates.
+    ``keyed`` declares that step 6 builds the family's keyed layout.
     """
     if (not isinstance(estimate, dict) or type(estimate.get("schema_version")) is not int
             or estimate.get("schema_version") != 1):
         raise ValueError("cold preflight requires sidecar estimate schema_version 1")
+    if type(keyed) is not bool:
+        raise ValueError("keyed must be a boolean")
     values = {key: byte_count(estimate[key], key) for key in (
         "shard_bytes", "warehouse_append_bytes", "assembly_additional_upper_bytes",
         "base_upper_bytes", "vectors_to_embed", "dimension", "slots_upper")}
@@ -249,6 +257,8 @@ def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
         # base or a second installed delta for the longer chain candidate.
         "previous_and_chain_candidate_copies": 2 * chain + delta if chain else 0,
         "compressed_base_and_delta": compression_bound(base) + compression_bound(delta),
+        # Step 6's keyed layout, 2 * segment.oxv; its release and package are above.
+        "keyed_layout": 2 * base if keyed else 0,
         "full_ledger_backup": compression_bound(max(ledger, backup_bytes)),
         # The API may omit a digest. Publication then downloads one asset at a
         # time to authenticate it, in addition to already prepared local bytes.
@@ -394,11 +404,21 @@ def host_volume(explicit=None):
     return None
 
 
+def explain_refusal(report):
+    """Each volume short of the computed need, in words beside the JSON report."""
+    for item in report["checks"]:
+        if not item["passed"]:
+            print(f"capacity: {report['stage']} needs {item['additional_bytes']} B "
+                  f"({item['additional_bytes'] / GIB:.1f} GiB) plus the {item['reserve_bytes'] / GIB:.1f} GiB reserve; "
+                  f"only {item['free_bytes']} B ({item['free_bytes'] / GIB:.1f} GiB) free on {item['kind']} {item['path']}",
+                  file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--estimate", type=Path)
     parser.add_argument("--bytes", type=int, help="known additional allocation before a plan estimate exists")
-    parser.add_argument("--stage", choices=["preflight", "input", "snapshot", "plan", "embed", "warehouse", "assemble", "package", "publication", "persist", "backup", "overlap"], required=True)
+    parser.add_argument("--stage", choices=["preflight", "input", "snapshot", "plan", "embed", "warehouse", "assemble", "package", "publication", "persist", "backup", "overlap", "keyed"], required=True)
     parser.add_argument("--path", type=Path)
     parser.add_argument("--work-path", type=Path)
     parser.add_argument("--state-path", type=Path)
@@ -411,6 +431,8 @@ def main(argv=None):
     parser.add_argument("--reserve-gib", type=float, default=2)
     parser.add_argument("--backup-bytes", type=int, default=0)
     parser.add_argument("--pending-upload-bytes", type=int, default=0)
+    parser.add_argument("--keyed", action="store_true",
+                        help="preflight: step 6 builds the family's keyed layout; forecast it")
     parser.add_argument("--report", type=Path, required=True)
     args = parser.parse_args(argv)
     if (not math.isfinite(args.reserve_gib * GIB) or args.reserve_gib < 0
@@ -425,7 +447,8 @@ def main(argv=None):
         estimate = json.loads(args.estimate.read_text())
         # The full sum is reported as a forecast only; it also validates the estimate.
         budgets = cold_run_budgets(estimate, known_chain_bytes=args.known_chain_bytes,
-            warehouse_index_bytes=warehouse_index_size(args.warehouse_path), backup_bytes=args.backup_bytes)
+            warehouse_index_bytes=warehouse_index_size(args.warehouse_path), backup_bytes=args.backup_bytes,
+            keyed=args.keyed)
         same = (nearest_existing(args.work_path).stat().st_dev
                 == nearest_existing(args.state_path).stat().st_dev)
         admission = peak_stage_admission(estimate, same_filesystem=same, backup_bytes=args.backup_bytes)
@@ -439,6 +462,7 @@ def main(argv=None):
             "budgets": budgets, "checks": checks, "passed": all(item["passed"] for item in checks)}
         atomic_json(args.report, report)
         print(json.dumps(report, sort_keys=True))
+        explain_refusal(report)
         return 0 if report["passed"] else 2
     if not args.path:
         parser.error("per-stage checks require --path")
@@ -459,6 +483,7 @@ def main(argv=None):
               "passed": all(item["passed"] for item in checks)}
     atomic_json(args.report, report)
     print(json.dumps(report, sort_keys=True))
+    explain_refusal(report)
     return 0 if report["passed"] else 2
 
 

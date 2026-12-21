@@ -1969,6 +1969,24 @@ else:
         p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS), **env)
         self.assert_refused_before_work_for_the_keyed_layout(p, calls)
 
+    def test_the_keyed_gate_admits_only_a_keyed_layout_that_step_6_builds(self):
+        # the bundled (legacy) family on the same host: no keyed layout, so no keyed gate refuses it
+        env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
+        p, calls = self.run_driver(TO_EMBED=0, args=("--family", LEGACY), **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse((self.state / "work" / TAG / LEGACY / "capacity-keyed.json").exists())
+        # a publishing run builds the keyed layout only behind LIBRARY_VECTORS_KEYED, and admits it only then
+        tools, fw = self.keyed_tools(), self.state / "work" / TAG / WINDOWS
+        for switch, built in (({}, False), ({"LIBRARY_VECTORS_KEYED": "true"}, True)):
+            with self.subTest(switch=switch):
+                self.reset_execution(ledger=True)
+                p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **tools, **switch)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual((fw / "capacity-keyed.json").exists(), built)
+                self.assertEqual(bool([c for c in calls if "build_ivf.py" in c]), built)
+                if built:
+                    self.assertTrue(json.loads((fw / "capacity-keyed.json").read_text())["passed"])
+
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])
         p, calls = self.run_driver(TO_EMBED=n)

@@ -1098,6 +1098,20 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     stage_seal plan --input "$WORK/input-identity.json" --input "$FW/previous-decision.json" \
       --output "$PLAN" --output "$FW/plan-warehouse.json"
   fi
+  # Step 6 builds the keyed layout when it is published, and checks it in a dry run; a publishing run
+  # with LIBRARY_VECTORS_KEYED off spends neither the time nor the disk. Decided here, so that its
+  # bytes, beside the release and package it follows, are admitted before any work
+  KEYED_BUILD=""
+  if [ "$MODE" != dry-run ] && ! keyed_family "$prefix"; then
+    :
+  elif [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -f "$IVF_TOOLS/build_ivf.py" ] && [ -f "$BUNDLED_FAMILIES" ]; then
+    set +e; layout=$(keyed_layout "$FAMILY"); layout_status=$?; set -e
+    [ "$layout_status" -eq 0 ] || die "$name: no layout the engine publishes (above)"
+    [ "$layout" != keyed ] || KEYED_BUILD=1
+  else
+    echo "::warning::build-plan, key-delta, the IVF tools or the bundled family list is missing — run bootstrap_runner.sh; no keyed layout for $RELEASE_TAG"
+  fi
+  [ -z "$KEYED_BUILD" ] || capacity keyed
   endgroup
 
   # ─── 3 embed + 4 warehouse ───────────────────────────────────────────────
@@ -1285,24 +1299,15 @@ PY
     DELTA_STEM=$STEM; DELTA_DATA=("${DATA[@]}"); DELTA_SHA=$MANIFEST_SHA
   fi
   release_files "$FW/release" release-files.log
-  # The keyed layout is built when it is published, and checked by a dry run; a publishing run
-  # with LIBRARY_VECTORS_KEYED off spends neither the time nor the disk
-  if [ "$MODE" != dry-run ] && ! keyed_family "$prefix"; then
-    :
-  elif [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -f "$IVF_TOOLS/build_ivf.py" ] && [ -f "$BUNDLED_FAMILIES" ]; then
-    set +e; layout=$(keyed_layout "$FAMILY"); layout_status=$?; set -e
-    [ "$layout_status" -eq 0 ] || die "$name: no layout the engine publishes (above)"
-    if [ "$layout" = keyed ]; then
-      set +e; ( set -e; release_keyed ); keyed_status=$?; set -e
-      [ "$keyed_status" -eq 0 ] || die "the keyed layout of $RELEASE_TAG failed"
-      if keyed_family "$prefix" && [ -n "$DELTA" ] && [ ! -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ]; then
-        # No key file or quantizer of the chain kept here, or a retrain starts a new chain: devices take the base
-        echo "::warning::$prefix: no keyed delta from v$PV (no key file or quantizer of its chain kept in $STATE, or a new chain); $RELEASE_TAG is published as a base alone"
-        DELTA=""
-      fi
+  # The keyed layout, as step 2 decided and admitted it
+  if [ -n "$KEYED_BUILD" ]; then
+    set +e; ( set -e; release_keyed ); keyed_status=$?; set -e
+    [ "$keyed_status" -eq 0 ] || die "the keyed layout of $RELEASE_TAG failed"
+    if keyed_family "$prefix" && [ -n "$DELTA" ] && [ ! -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ]; then
+      # No key file or quantizer of the chain kept here, or a retrain starts a new chain: devices take the base
+      echo "::warning::$prefix: no keyed delta from v$PV (no key file or quantizer of its chain kept in $STATE, or a new chain); $RELEASE_TAG is published as a base alone"
+      DELTA=""
     fi
-  else
-    echo "::warning::build-plan, key-delta, the IVF tools or the bundled family list is missing — run bootstrap_runner.sh; no keyed layout for $RELEASE_TAG"
   fi
   endgroup
 

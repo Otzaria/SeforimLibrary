@@ -332,7 +332,8 @@ class CapacityPreflight(unittest.TestCase):
     def test_cli_persists_a_reviewable_failure_and_accepts_exact_boundary(self):
         args = self.arguments()
         stages = capacity.stage_budgets(self.estimate)
-        required = max(value for name, value in stages.items() if name != "overlap")
+        # a keyed family's layout has its own gate, before the preflight
+        required = max(value for name, value in stages.items() if name not in ("overlap", "keyed"))
         self.assertLess(required, sum(capacity.cold_run_budgets(self.estimate)[k]
                                       for k in ("work_bytes", "state_bytes")))
         for free, code in ((required - 1, 2), (required, 0)):
