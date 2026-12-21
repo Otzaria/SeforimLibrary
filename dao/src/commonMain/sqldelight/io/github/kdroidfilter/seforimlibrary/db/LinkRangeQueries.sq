@@ -38,6 +38,16 @@ SET reasonMask = excluded.reasonMask;
 selectSuppressedSidesByLinkIds:
 SELECT linkId, side, reasonMask FROM link_suppressed_side WHERE linkId IN ?;
 
+-- An explicit in-text REFERENCE anchor contributes visibility on its own side,
+-- just as a visible CSV contributor clears the accumulated hidden-side verdict.
+clearReferenceAnchorSuppressions:
+DELETE FROM link_suppressed_side
+WHERE linkId IN :linkIds AND side = :side
+  AND EXISTS (
+      SELECT 1 FROM link l JOIN connection_type ct ON ct.id = l.connectionTypeId
+      WHERE l.id = link_suppressed_side.linkId AND ct.name = 'REFERENCE'
+  );
+
 -- A section candidate may have merged with a range or changed type since import.
 clearPointCommentaryTargetSuppressions:
 DELETE FROM link_suppressed_side

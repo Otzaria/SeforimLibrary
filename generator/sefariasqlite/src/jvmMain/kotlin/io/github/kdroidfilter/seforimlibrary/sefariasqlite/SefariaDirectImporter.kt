@@ -262,6 +262,8 @@ class SefariaDirectImporter(
         val printedMarkerBooks = mutableListOf<SefariaInlineAnchors.BookInput>()
         val sparseBaseLines = mutableMapOf<String, List<String>>()
         val versionBooks = mutableListOf<SefariaVersionsImporter.BookInput>()
+        // Sefaria's in-text ref links, stripped from the stored lines (see SefariaRefLinks.kt).
+        val refLinkLines = mutableListOf<SefariaRefLinkLine>()
 
         // Before any book id is allocated.
         registerBookAliasesFromDescriptors(orderedDescriptors) { path ->
@@ -407,6 +409,7 @@ class SefariaDirectImporter(
             if (payload.enTitle in sparseBaseTitles) sparseBaseLines[bookPath] = payload.lines
             val boldedLineIndexes = BitSet()
             var anchorCleanShifts = payload.cleanShiftByLineIndex
+            val refLinkStrippedLines = mutableListOf<Int>()
 
             payload.lines.forEachIndexed { idx, content ->
                 precomputed.reserveOmittedLineOccurrences(bookId, idx, lineOccurrences, legacyLineOccurrences)
@@ -432,8 +435,15 @@ class SefariaDirectImporter(
                         idx to cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[idx] ?: 0))
                     )
                 }
-                val storedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
-                if (storedContent !== visible) boldedLineIndexes.set(idx)
+                val boldedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
+                if (boldedContent !== visible) boldedLineIndexes.set(idx)
+                // Sefaria ref links are stored as their text; the resolvable ones become links below.
+                val refLinks = stripSefariaRefLinks(boldedContent)
+                val storedContent = refLinks.content
+                if (storedContent !== boldedContent) refLinkStrippedLines += idx
+                if (refLinks.anchors.isNotEmpty()) {
+                    refLinkLines += SefariaRefLinkLine(bookPath, idx, refEntry?.ref, refLinks.anchors)
+                }
                 lineBatch += Line(
                     id = lineId,
                     bookId = bookId,
@@ -461,6 +471,12 @@ class SefariaDirectImporter(
                 }
             }
 
+            // Source-text offsets (char-level data) no longer fit a line that lost its ref links.
+            if (refLinkStrippedLines.isNotEmpty()) {
+                anchorCleanShifts = anchorCleanShifts + refLinkStrippedLines.associateWith {
+                    cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[it] ?: 0))
+                }
+            }
             anchorBookRefs += SefariaInlineAnchors.BookRef(
                 bookId, payload.enTitle, bookPath, payload.singleVersionTitle, anchorCleanShifts,
                 SefariaInlineAnchors.collectInlineLines(payload.lines, refsByLineIndex), boldedLineIndexes,
@@ -750,6 +766,20 @@ class SefariaDirectImporter(
                 lineKeyToId, lineIdToBookId, headingLineIds, bookMetaById,
             )
             logger.i { "Linked $parallelSections sections of parallel books" }
+            val refLinks = resolveSefariaRefLinks(
+                refLinkLines,
+                refsByCanonical,
+                refsByBase,
+                sefariaRefTitleRewriter(normalizedTitleToBookId) { bookMetaById[it]?.enTitle },
+            )
+            refLinkLines.clear()
+            val refLinksWritten = linksImporter.insertSefariaRefLinks(
+                refLinks.links, lineKeyToId, lineIdToBookId, headingLineIds, bookMetaById,
+            )
+            logger.i {
+                "Sefaria in-text ref links: wrote $refLinksWritten links for ${refLinks.links.size} line pairs; " +
+                    "left as text ${refLinks.skipped}"
+            }
             // After the anchors: they are counted as written links too.
             linkImportMetrics = linksImporter.metricsSnapshot()
             logger.i { "Links processed" }
