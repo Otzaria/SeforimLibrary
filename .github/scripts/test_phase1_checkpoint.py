@@ -262,14 +262,50 @@ class Phase1CheckpointTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("::error::Phase1 checkpoint: build/ still holds a refused restore: " + checkpoint.STAGE, out)
 
+    def test_an_interrupted_cleanup_stops_instead_of_running_generate(self):
+        self.saved()
+        with mock.patch.object(recovery, "hash_file", return_value=("0" * 64, None)), \
+             mock.patch.object(checkpoint.shutil, "rmtree", side_effect=recovery.Refused("interrupted cleanup")):
+            code, out = self.run_action("restore")
+        self.assertEqual((code, self.outputs()), (1, {}), out)
+        self.assertIn("cannot clean build/ after a refused restore (Refused)", out)
+        self.assertTrue((self.build / checkpoint.STAGE).is_dir())
+
     def test_an_existing_build_file_is_never_overwritten(self):
         self.saved()
         (self.build / "seforim.db").write_bytes(b"existing")
         code, out = self.run_action("restore")
-        self.assertEqual((code, self.outputs()), (0, {"restored": "false"}), out)
-        self.assertIn("build/ is not empty; a checkpoint never overwrites", out)
+        self.assertEqual((code, self.outputs()), (1, {}), out)
+        self.assertIn("::error::Phase1 checkpoint: build/ is not empty", out)
         self.assertEqual([p.name for p in self.build.iterdir()], ["seforim.db"])
         self.assertEqual((self.build / "seforim.db").read_bytes(), b"existing")
+
+    def test_a_cache_miss_never_starts_generate_with_existing_build_files(self):
+        for case in ("missing", "different-key"):
+            with self.subTest(case=case):
+                self.make_build()
+                if case == "different-key":
+                    self.saved()
+                    self.set_inputs(sefaria_tag="different-tag")
+                    self.make_build()
+                code, out = self.run_action("restore")
+                self.assertEqual((code, self.outputs()), (1, {}), out)
+                self.assertIn("::error::Phase1 checkpoint: build/ is not empty", out)
+                self.assertFalse((self.root / "env").exists())
+                self.assertEqual({p.name: p.read_bytes() for p in self.build.iterdir()}, self.built)
+
+    def test_a_missing_or_symlinked_build_target_stops_the_job(self):
+        self.saved()
+        self.build.rmdir()
+        for symlinked in (False, True):
+            with self.subTest(symlinked=symlinked):
+                if symlinked:
+                    self.build.symlink_to(self.host, target_is_directory=True)
+                code, out = self.run_action("restore")
+                self.assertEqual((code, self.outputs()), (1, {}), out)
+                self.assertIn("cannot verify an empty build/", out)
+                self.assertFalse((self.root / "env").exists())
+        self.assertEqual(list(self.host.iterdir()), [])
 
     def test_a_newer_release_a_replaced_seed_or_a_tight_tmpfs_takes_the_ordinary_path(self):
         self.saved()

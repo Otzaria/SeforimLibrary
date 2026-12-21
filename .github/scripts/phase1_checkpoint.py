@@ -349,10 +349,24 @@ def empty(build, published):
             (build / name).unlink(missing_ok=True)
         shutil.rmtree(build / STAGE, ignore_errors=True)
         left = os.listdir(build)
-    except OSError as error:
+    except (OSError, Refused) as error:
         raise Fatal(f"cannot clean build/ after a refused restore ({type(error).__name__})") from None
     if left:
         raise Fatal("build/ still holds a refused restore: " + ", ".join(sorted(left)))
+
+
+def require_empty_build(build):
+    """A cache miss may run Generate only on a verified empty target."""
+    try:
+        target = recovery.open_directory(build)
+        try:
+            left = os.listdir(target)
+        finally:
+            os.close(target)
+    except (OSError, Refused) as error:
+        raise Fatal(f"cannot verify an empty build/ ({type(error).__name__})") from None
+    if left:
+        raise Fatal("build/ is not empty; refusing to restore or run Generate: " + ", ".join(sorted(left)))
 
 
 def adopt(current, manifest, build):
@@ -360,7 +374,8 @@ def adopt(current, manifest, build):
     items = {item["name"]: item for item in manifest["files"]}
     target = recovery.open_directory(build)
     try:
-        need(not os.listdir(target), "build/ is not empty; a checkpoint never overwrites")
+        if os.listdir(target):
+            raise Fatal("build/ is not empty; refusing to restore or run Generate")
         published = []
         try:
             os.mkdir(STAGE, mode=0o700, dir_fd=target)
@@ -399,6 +414,10 @@ def adopt(current, manifest, build):
 
 
 def restore():
+    build = recovery.WORKSPACE / "build"
+    # Check even on a miss or a mismatched key: those paths continue into Seed
+    # and Generate, which must not consume files left by another attempt.
+    require_empty_build(build)
     base = root()
     current = base / "current"
     with lock(base):
@@ -411,7 +430,6 @@ def restore():
         # The manual recovery's own check: this db_version is still the unique next
         # release, and its seed is still the newest release with the recorded digest.
         recovery.check_releases(manifest)
-        build = recovery.WORKSPACE / "build"
         recovery.check_copy_budget(manifest, build)
         values = adopt(current, manifest, build)
     print(f"Phase1 checkpoint adopted: {manifest['release_tag']} (db_version {manifest['db_version']}) from run "

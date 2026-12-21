@@ -58,3 +58,8 @@ reviewed format; anything that does not match runs the ordinary build instead
 of stopping. There is one checkpoint at a time, replaced by the next save and
 kept after publishing. A requested `phase1_recovery` disables both automatic
 steps for that run.
+
+Automatic restore verifies that `build/` is an empty, real directory even when
+the checkpoint is absent or its key differs. An existing file or an inaccessible
+target stops the job without changing those files; it must never let the ordinary
+Seed/Generate path consume a partial build from another attempt.
