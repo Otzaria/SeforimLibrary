@@ -258,11 +258,14 @@ class DibburMatchedAnchorsTest {
         // Mishnah Tahorot 4:8 / Yachin 4:43:1–4:45:1. מה explains רבי יוסי,
         // not the earlier רבי יהודה: after מד is skipped its repeated טהור is ambiguous.
         val line = "(ח) סְפֵק טֻמְאָה צָפָה עַל פְּנֵי הַמַּיִם, בֵּין בַּכֵּלִים בֵּין בַּקַּרְקַע. רַבִּי שִׁמְעוֹן אוֹמֵר, בַּכֵּלִים, טָמֵא. וּבַקַּרְקַע, טָהוֹר. רַבִּי יְהוּדָה אוֹמֵר, סְפֵק יְרִידָתוֹ, טָמֵא. וּסְפֵק עֲלִיָּתוֹ, טָהוֹר. רַבִּי יוֹסֵי אוֹמֵר, אֲפִלּוּ אֵין שָׁם אֶלָּא מְלֹא אָדָם וְטֻמְאָה, טָהוֹר:"
-        val matches = DibburMatcher.matchInOrder(
+        fun ends(mem: String) = DibburMatcher.matchInOrder(
             DibburMatcher.words(line),
-            listOf("ספק ירידתו טמא", "ר' יוסי אומר אפי' אין שם", "טהור").map(DibburMatcher::tokens),
-        )
-        assertEquals(listOf(194, null, null), matches.map { it?.visEnd })
+            listOf("ספק ירידתו טמא", mem, "טהור").map(DibburMatcher::tokens),
+        ).map { it?.visEnd }
+        // A מד that is not in the line.
+        assertEquals(listOf(194, null, null), ends("ר' יוסי אומר כלום"))
+        // The real מד: `אפי'` is the base's `אֲפִלּוּ` (Otzaria/otzaria#7989); מה is R. Yossi's last טהור.
+        assertEquals(listOf(194, 264, 301), ends("ר' יוסי אומר אפי' אין שם"))
     }
 
     @Test
