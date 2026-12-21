@@ -353,54 +353,56 @@ class AnchorWordsTest(unittest.TestCase):
 
 
 class DeclaredEditionsTest(unittest.TestCase):
-    """fixed-pages/editions.json pins the five books to the frozen R031 seed release."""
+    """The five declared books retain reviewed provenance, including any remaining R031 seed editions."""
 
-    def test_declarations_match_the_reviewed_r031_recipes(self):
+    def test_declarations_match_their_reviewed_recipes(self):
         registry = json.loads((mg.ROOT / "fixed-pages/editions.json").read_text(encoding="utf-8"))
         baseline = json.loads((mg.DATA / "approved-r031.json").read_text(encoding="utf-8"))
         manifest = json.loads((mg.DATA / "fonts.json").read_text(encoding="utf-8"))
         fonts = manifest["files"]
-        lock = json.loads((mg.ROOT / "fixed-pages/private-engine.json").read_text(encoding="utf-8"))
+        import private_fixed_page_engine as bridge
+        adopted = json.loads((mg.DATA / "bundle-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(bridge.verify_adopted(mg.ROOT / "fixed-pages")["editions"], 5)
+        engine = bridge.SEED_ENGINE["sha"]
         specs = fp.registry_editions(registry)
         self.assertEqual([baseline["books"][key]["editionId"] for key in mg.BOOKS], list(specs))
         for key in mg.BOOKS:
             approved = baseline["books"][key]
             spec = specs[approved["editionId"]]
             with self.subTest(edition=spec["id"]):
-                # Adopted from the frozen R031 seed: a release asset pin, never an artifact in the tree.
+                # Every edition is a reviewed release asset, never an artifact in the tree.
                 self.assertEqual({"id", "title", "books", "formatVersion", "recipe", "embedFonts",
                                   "productionReceipt", "releaseAsset", "presentation"}, set(spec))
                 order = list(mg.BOOKS).index(key) + 1
                 self.assertEqual({"group": {"id": "mikraot-gedolot", "title": "מקראות גדולות", "order": order},
                                   "primaryBooks": [order]}, fp.declared_presentation(spec))
                 pin = fp.release_asset_pin(spec)
-                self.assertEqual((pin["repo"], pin["tag"], pin["name"]),
-                                 ("Otzaria/tzurat-hadaf-editions", "mikraot-gedolot-r031-2", spec["id"] + ".json.zst"))
-                self.assertEqual(approved["pagesSha256"], spec["productionReceipt"]["pagesSha256"])
+                self.assertEqual((pin["repo"], pin["name"]),
+                                 (bridge.EDITIONS_REPO, spec["id"] + ".json.zst"))
                 self.assertTrue(spec["id"].startswith("mikra-"))
                 self.assertTrue(spec["title"].startswith("מקראות גדולות — ספר "))
                 self.assertEqual(2, fp.edition_format(spec))
-                self.assertEqual(sorted(approved["books"]), spec["books"])
-                self.assertTrue({str(book) for book in spec["books"]} <= set(baseline["sourceFingerprints"]))
                 fp.validate_recipe(spec)
-                self.assertEqual({"contract": 3, "generator": lock["sha"],
-                                  "rules": {"approvedTypographySha256": approved["approvedTypographySha256"]},
-                                  "renderer": approved["requiredRenderer"] + "+" + lock["sha"],
-                                  "fonts": {font["file"]: font["sha256"] for font in fonts},
-                                  "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"],
-                                  "composeFonts": manifest["composeFonts"]},
-                                 spec["recipe"])
-                self.assertEqual([{k: font[k] for k in ("file", "license", "bold") if k in font} for font in fonts],
-                                 spec["embedFonts"])
+                if adopted["reviews"][spec["id"]] == bridge.SEED_ORIGIN:
+                    self.assertEqual(approved["pagesSha256"], spec["productionReceipt"]["pagesSha256"])
+                    self.assertEqual(sorted(approved["books"]), spec["books"])
+                    self.assertTrue({str(book) for book in spec["books"]} <= set(baseline["sourceFingerprints"]))
+                    self.assertEqual({"contract": 3, "generator": engine,
+                                      "rules": {"approvedTypographySha256": approved["approvedTypographySha256"]},
+                                      "renderer": approved["requiredRenderer"] + "+" + engine,
+                                      "fonts": {font["file"]: font["sha256"] for font in fonts},
+                                      "pageWidth": approved["pageWidth"], "pageHeight": approved["pageHeight"],
+                                      "composeFonts": manifest["composeFonts"]},
+                                     spec["recipe"])
+                    self.assertEqual([{k: font[k] for k in ("file", "license", "bold") if k in font} for font in fonts],
+                                     spec["embedFonts"])
                 for file, _ in fp.declared_fonts(spec).values():
                     self.assertEqual(spec["recipe"]["fonts"][file],
                                      mg.file_sha256(mg.ROOT / "fixed-pages/fonts" / file))
 
-    def test_adopted_tree_is_the_verified_r031_seed(self):
+    def test_adopted_tree_is_verified_and_has_no_local_artifacts(self):
         import private_fixed_page_engine as bridge
         self.assertEqual(bridge.verify_adopted(mg.ROOT / "fixed-pages")["editions"], 5)
-        manifest = json.loads((mg.DATA / "bundle-manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(set(manifest["reviews"].values()), {"frozen-r031-seed"})
         self.assertEqual(list(mg.DATA.rglob("*.json.zst")), [])
 
 

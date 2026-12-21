@@ -80,28 +80,99 @@ def api(endpoint, payload=None, raw=False):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
+ENGINE_KEYS = ("ref", "repo", "sha")
+
+
+def read_lock(path):
+    """private-engine.json: the engine that builds what needs building, and the editions it must lay out again.
+
+    The lock never invalidates an artifact by itself. An edition is rebuilt when its own pinned recipe
+    or sources changed, or when `rebuild` names it and an engine other than the locked one produced it.
+    """
+    lock = _json(Path(path).read_bytes())
+    if (not isinstance(lock, dict) or not set(ENGINE_KEYS) <= set(lock)
+            or set(lock) - {*ENGINE_KEYS, "rebuild"}
+            or not all(isinstance(lock[key], str) for key in ENGINE_KEYS)):
+        raise ValueError(f"private-engine.json must hold exactly {', '.join(ENGINE_KEYS)} and an optional rebuild")
+    rebuild = lock.get("rebuild", [])
+    if ("rebuild" in lock and (not isinstance(rebuild, list) or not rebuild
+                               or not all(isinstance(edition, str) and edition for edition in rebuild)
+                               or len(set(rebuild)) != len(rebuild))):
+        raise ValueError("private-engine.json rebuild must be a nonempty array of distinct edition IDs")
+    return {key: lock[key] for key in ENGINE_KEYS}, list(rebuild)
+
+
+def build_recipe(recipe, engine_sha):
+    """The recipe of a rebuild by engine_sha: the pinned recipe, produced by that engine.
+
+    Only the producing engine changes: generator, and the +revision of the renderer pin, which names it.
+    Every other pin (rules, fonts, renderer release, page size, contract) is the reviewed one.
+    """
+    import fixed_pages as fp
+    rebased = json.loads(json.dumps(recipe))
+    rebased["generator"] = engine_sha
+    rebased["renderer"] = f"{fp.version_text(fp.renderer_version(recipe['renderer']))}+{engine_sha}"
+    return rebased
+
+
+def build_spec(spec, engine_sha):
+    """A registry entry as the engine engine_sha rebuilds it."""
+    return {**spec, "recipe": build_recipe(spec["recipe"], engine_sha)}
+
+
+def build_editions(registry, plan, engine, rebuild):
+    """{edition: registry entry} of the editions to build, each rebased onto the locked engine.
+
+    needsBuild was decided against each edition's own pinned recipe, so a moved lock alone builds nothing.
+    """
+    import fixed_pages as fp
+    specs = fp.registry_editions(registry)
+    # Other private engines may be registered independently; this bridge owns only this family.
+    family = {k for k in specs if k.startswith("mikra-")}
+    required = {r["editionId"] for r in plan if r["needsBuild"] and r["editionId"] in family}
+    unknown = set(rebuild) - family
+    if unknown:
+        raise ValueError(f"private-engine.json rebuild names editions outside the registered family: {sorted(unknown)}")
+    for edition in sorted(set(rebuild) - required):
+        if specs[edition]["recipe"].get("generator") == engine["sha"]:
+            # Already laid out by the locked engine; the entry has served its purpose.
+            print(f"::notice::{edition} was already built by {engine['ref']}; its rebuild entry has no effect")
+        else:
+            required.add(edition)
+    return {edition: build_spec(specs[edition], engine["sha"]) for edition in sorted(required)}
+
+
 def prepare(db, registry_path, plan_path, lock_path, output, requester_repo, run_id, head_sha, library_sha):
+    import fixed_pages as fp
     registry = json.loads(registry_path.read_text("utf-8"))
     plan = json.loads(plan_path.read_text("utf-8"))
-    required = {r["editionId"]: r["inputHash"] for r in plan if r["needsBuild"]}
-    # Other private engines may be registered independently; this bridge owns only this family.
-    required = {k: v for k, v in required.items() if k.startswith("mikra-")}
-    if not required:
+    engine, rebuild = read_lock(lock_path)
+    builds = build_editions(registry, plan, engine, rebuild)
+    if not builds:
         return None
-    from mikraot_gedolot import export_engine_source
+    from mikraot_gedolot import export_engine_source, source_connection
     import zstandard
-    lock = json.loads(lock_path.read_text("utf-8"))
+    planned = {r["editionId"]: r["inputHash"] for r in plan}
+    specs = fp.registry_editions(registry)
+    with source_connection(db) as source:
+        cache, inputs = {}, fp.SourceInputs(source)
+        for edition in builds:
+            if fp.input_state(source, specs[edition], cache, inputs)[0] != planned.get(edition):
+                raise ValueError(f"The build plan of {edition} belongs to other inputs than this database")
+        required = {edition: fp.input_state(source, spec, cache, inputs)[0] for edition, spec in builds.items()}
+    # The engine reads the rebased entries: its candidate recipes and input hashes name the engine that ran.
+    handoff = {"editions": [builds.get(spec["id"], spec) for spec in registry["editions"]]}
     output.mkdir(parents=True, exist_ok=False)
     snapshot = output / "source.db"
-    export_engine_source(db, registry, snapshot)
+    export_engine_source(db, handoff, snapshot)
     try:
         with snapshot.open("rb") as src, (output / "source.db.zst").open("wb") as dest:
             zstandard.ZstdCompressor(level=9).copy_stream(src, dest)
     finally:
         snapshot.unlink(missing_ok=True)
-    shutil.copyfile(registry_path, output / "registry.json")
+    (output / "registry.json").write_bytes(canonical(handoff) + b"\n")
     request = {
-        "protocolVersion": 1, "mode": "rebuild", "engine": lock, "libraryCommit": library_sha,
+        "protocolVersion": 1, "mode": "rebuild", "engine": engine, "libraryCommit": library_sha,
         "requester": {"repo": requester_repo, "runId": run_id, "headSha": head_sha},
         "source": {"file": "source.db.zst", "sha256": file_hash(output / "source.db.zst"),
                    "registrySha256": file_hash(output / "registry.json")},
@@ -636,7 +707,7 @@ def _adoption(root, candidate, request):
     import fixed_pages as fp
     root = Path(root)
     receipt, receipt_bytes, data, reviewed = read_reviewed(Path(candidate), request)
-    lock = _json((root / "private-engine.json").read_bytes())
+    lock, _ = read_lock(root / "private-engine.json")
     if lock != request["engine"]:
         raise ValueError("private-engine.json no longer pins the engine that built this candidate")
     active_list, active, family, index, _ = load_family(root)
@@ -655,7 +726,8 @@ def _adoption(root, candidate, request):
             raise ValueError(f"editions.json publishes {edition} without reviewed provenance")
     for edition, spec in updates.items():
         registered = active.get(edition)
-        if registered is not None and (registered.get("recipe") != spec["recipe"]
+        # The candidate is the registered entry rebuilt by the request's engine, and nothing else.
+        if registered is not None and (build_recipe(registered["recipe"], request["engine"]["sha"]) != spec["recipe"]
                                        or registered.get("books") != spec["books"]):
             raise ValueError(f"Registry entry of {edition} changed after its build was requested")
     if set(index) != set(family):
@@ -980,9 +1052,8 @@ def seed_frozen(root, bundle, tag, output):
     root, bundle = Path(root), Path(bundle)
     if not fp.RELEASE_TAG.fullmatch(tag):
         raise ValueError(f"Invalid release tag {tag!r}")
-    lock = _json((root / "private-engine.json").read_bytes())
-    if lock != SEED_ENGINE:
-        raise ValueError("private-engine.json no longer pins the engine of the frozen R031 seed")
+    # The seed is bound to SEED_ENGINE through its manifest and recipes, whichever engine the lock selects now.
+    lock, _ = read_lock(root / "private-engine.json")
     manifest_bytes = (bundle / "bundle-manifest.json").read_bytes()
     registry_bytes = (bundle / "registry.json").read_bytes()
     manifest = _json(manifest_bytes)
@@ -1074,7 +1145,8 @@ def import_reviewed(db_path, registry_path, candidate, request, report_path):
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("BEGIN IMMEDIATE")
         for edition, expected in request["inputHashes"].items():
-            if fp.input_state(db, existing[edition], {})[0] != expected:
+            # prepare signed each requested entry as the request's engine rebuilds it.
+            if fp.input_state(db, build_spec(existing[edition], request["engine"]["sha"]), {})[0] != expected:
                 raise ValueError("Library inputs changed while layout review was pending")
         report = fp.sync(db, merged, registry_path.parent, artifact_dir=candidate, font_dir=candidate / "fonts")
         if any(row["needsBuild"] for row in report):
