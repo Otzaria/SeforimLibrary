@@ -893,7 +893,7 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
   # When the chain's lists ask for a retrain, it ships in this delta and this base takes its quantizer.
   # A fresh quantizer starts a new chain: the family's first keyed base, or a new epoch.
   local on_chain=""
-  if [ -n "$DELTA" ] && [ -f "$kept" ] && [ -f "$KEYS/v$PV.olk" ] && [ -f "$KEYS/v$PV.oka" ]; then
+  if [ -n "$DELTA" ] && [ -f "$kept" ] && [ -f "$IVF_KEPT/$name/v$PV.ivf.faiss" ] && [ -f "$KEYS/v$PV.olk" ] && [ -f "$KEYS/v$PV.oka" ]; then
     mkdir "$dir/delta"
     ln -f "$FW/delta/segment.oxv" "$FW/delta/release.json" "$dir/delta/"
     measure ivf-delta "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/delta/segment.oxv" --warehouse "$WAREHOUSE" \
@@ -909,7 +909,8 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
     # From the extras every device of v$PV holds (its base's, kept here) to this base's: a device that
     # takes the delta holds what one that installs the base does, and the next delta applies to both
     "$KEY_DELTA" extras-delta "$KEYS/v$PV.oka" "$dir/files/keys.oka" "$dir/files/keys.okadelta"
-    "$PY" "$IVF_TOOLS/retrain_ivf.py" check "$kept" "$dir/delta/segment.ivf.faiss" | tee "$dir/balance.json"
+    # The lists of v$PV's whole set on the chain's quantizer (a retrain's quantizer holds no vectors), then this delta's
+    "$PY" "$IVF_TOOLS/retrain_ivf.py" check "$IVF_KEPT/$name/v$PV.ivf.faiss" "$dir/delta/segment.ivf.faiss" | tee "$dir/balance.json"
     if retrain_asked; then
       # The retrain of v$VERSION ships in its delta; this base, and the chain's later deltas, take its quantizer
       local segments=() r

@@ -1889,6 +1889,9 @@ else:
         quantizer = f"--base-index {ivf / 'cd.quantizer.ivf.faiss'} "
         builds = [c for c in calls if "build_ivf.py" in c]
         self.assertEqual([quantizer in c + " " for c in builds], [True, True], builds)
+        # the lists checked are v29's whole set, not the retrain's empty quantizer
+        balance = calls[self.index_of(calls, "py " + str(tools["IVF_TOOLS"] / "retrain_ivf.py") + " check ")]
+        self.assertIn(f" check {ivf / 'v29.ivf.faiss'} ", balance)
         self.assertFalse((ivf / "ef.quantizer.ivf.faiss").exists())   # pruned: before the chain's base
         self.assertTrue((ivf / "cd.quantizer.ivf.faiss").exists())
 
