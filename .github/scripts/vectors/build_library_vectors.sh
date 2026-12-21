@@ -850,7 +850,6 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
 
 release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/files: the IVF index's parts and manifest, the key file and key delta; built and checked, not published yet
   local dir=$FW/keyed keys=$WORK/keys/v$VERSION.olk kept="" previous="" best=0 v f
-  local indexes=() retrain="" segments=() extras=""
   for f in "$KEYS"/v*.olk; do
     v=${f##*/v}; v=${v%.olk}
     if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -lt "$VERSION" ] && [ "$v" -gt "$best" ]; then best=$v; previous=$f; fi
@@ -868,7 +867,7 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
     echo "keyed: $RELEASE_TAG is published; its keyed layout is kept as built"
     return 0
   fi
-  # The device's chain before this delta, oldest first; its base's quantizer is the one the delta extends
+  # The quantizer of the chain this delta extends: its base's, the first of the device's chain
   local chain=()
   if [ -n "$DELTA" ]; then
     chain=("${CHAIN[@]+${CHAIN[@]}}")
@@ -882,44 +881,49 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
   ln -f "$keys" "$dir/files/keys.olk"
   key_extras "$dir/files/keys.oka" "$FW/release"   # a device that installs the base alone
   ln -f "$FW/release/segment.oxv" "$FW/release/release.json" "$dir/base/"
-  measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
-    --no-residual --threads "$VECTOR_THREADS"
-  "$CLI" release-ivf --release "$dir/base/release.json" --index "$dir/base/segment.ivf.faiss" --out "$dir/base/release.ivf.json"
-  "$PY" "$HERE/ivf_check.py" "$dir/base/segment.ivf.faiss" | tee "$dir/base/check.json"
-  keyed_files "$dir/base" "$STEM"
-  indexes=("$dir/base/segment.ivf.faiss")
-  if [ -n "$DELTA" ] && [ -f "$kept" ] && [ -f "$KEYS/v$PV.olk" ]; then
+  # While a chain is open, its bases and deltas share the chain base's quantizer (the engine installs a
+  # delta only on its set's quantizer), so a device on any base of the chain takes the next delta.
+  # A fresh quantizer starts a new chain: the family's first keyed base, a new epoch, or a retrain.
+  local on_chain=""
+  if [ -n "$DELTA" ] && [ -f "$kept" ] && [ -f "$KEYS/v$PV.olk" ] && [ -f "$KEYS/v$PV.oka" ]; then
     mkdir "$dir/delta"
     ln -f "$FW/delta/segment.oxv" "$FW/delta/release.json" "$dir/delta/"
     measure ivf-delta "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/delta/segment.oxv" --warehouse "$WAREHOUSE" \
       --base-index "$kept" --threads "$VECTOR_THREADS"
-    "$CLI" release-ivf --release "$dir/delta/release.json" --index "$dir/delta/segment.ivf.faiss" --out "$dir/delta/release.ivf.json"
-    "$PY" "$HERE/ivf_check.py" "$dir/delta/segment.ivf.faiss" | tee "$dir/delta/check.json"
-    keyed_files "$dir/delta" "$DELTA_STEM"
-    indexes=("$kept" "$dir/delta/segment.ivf.faiss")
+    "$PY" "$IVF_TOOLS/retrain_ivf.py" check "$kept" "$dir/delta/segment.ivf.faiss" | tee "$dir/balance.json"
+    if jq -e .retrain "$dir/balance.json" >/dev/null; then
+      echo "::warning::$name: the chain's lists ask for a retrain; $RELEASE_TAG starts a new chain on a fresh quantizer, with no delta"
+      rm -rf "$dir/delta"
+    else
+      on_chain=1
+      "$CLI" release-ivf --release "$dir/delta/release.json" --index "$dir/delta/segment.ivf.faiss" --out "$dir/delta/release.ivf.json"
+      "$PY" "$HERE/ivf_check.py" "$dir/delta/segment.ivf.faiss" | tee "$dir/delta/check.json"
+      keyed_files "$dir/delta" "$DELTA_STEM"
+      "$KEY_DELTA" delta "$KEYS/v$PV.olk" "$keys" "$dir/files/keys.kdelta"
+      "$KEY_DELTA" apply "$KEYS/v$PV.olk" "$dir/files/keys.kdelta" "$dir/applied.olk"   # as a device applies it
+      cmp -s "$dir/applied.olk" "$keys" || die "the key delta from v$PV does not rebuild the key file of v$VERSION"
+      rm -f "$dir/applied.olk"
+      # From the extras every device of v$PV holds (its base's, kept here) to this base's: a device that
+      # takes the delta holds what one that installs the base does, and the next delta applies to both
+      "$KEY_DELTA" extras-delta "$KEYS/v$PV.oka" "$dir/files/keys.oka" "$dir/files/keys.okadelta"
+    fi
   fi
-  if [ -n "$DELTA" ] && [ -f "$KEYS/v$PV.olk" ]; then
-    "$KEY_DELTA" delta "$KEYS/v$PV.olk" "$keys" "$dir/files/keys.kdelta"
-    "$KEY_DELTA" apply "$KEYS/v$PV.olk" "$dir/files/keys.kdelta" "$dir/applied.olk"   # as a device applies it
-    cmp -s "$dir/applied.olk" "$keys" || die "the key delta from v$PV does not rebuild the key file of v$VERSION"
-    rm -f "$dir/applied.olk"
+  if [ -n "$on_chain" ]; then
+    measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
+      --base-index "$kept" --threads "$VECTOR_THREADS"
+  else
+    measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
+      --no-residual --threads "$VECTOR_THREADS"
   fi
-  if [ -n "$DELTA" ]; then
-    # The device's chain, before and after the delta: their key extras and the delta between them
-    VERSION=$PV key_extras "$dir/previous.oka" "${chain[@]}"
-    key_extras "$dir/delta.oka" "${chain[@]}" "$FW/delta"
-    "$KEY_DELTA" extras-delta "$dir/previous.oka" "$dir/delta.oka" "$dir/files/keys.okadelta"
-  fi
-  "$PY" "$IVF_TOOLS/retrain_ivf.py" check "${indexes[@]}" | tee "$dir/balance.json"
-  # A retrain release when the set a delta makes asks for one; a dry run makes one of the base, to check it.
-  if [ "${#indexes[@]}" -gt 1 ] && [ "${#CHAIN[@]}" -eq 0 ] && jq -e .retrain "$dir/balance.json" >/dev/null; then
-    retrain=$kept; segments=("$PREV_RELEASE/segment.oxv" "$dir/delta/segment.oxv"); extras=$dir/delta.oka
-  elif [ "$MODE" = dry-run ]; then
-    retrain=$dir/base/segment.ivf.faiss; segments=("$dir/base/segment.oxv"); extras=$dir/files/keys.oka
-  fi
-  if [ -n "$retrain" ]; then
-    measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "${segments[@]}" --keys "$keys" \
-      --extras "$extras" --index "$retrain" --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" --threads "$VECTOR_THREADS" --created-at "$CREATED"
+  "$CLI" release-ivf --release "$dir/base/release.json" --index "$dir/base/segment.ivf.faiss" --out "$dir/base/release.ivf.json"
+  "$PY" "$HERE/ivf_check.py" "$dir/base/segment.ivf.faiss" | tee "$dir/base/check.json"
+  keyed_files "$dir/base" "$STEM"
+  [ -n "$on_chain" ] || "$PY" "$IVF_TOOLS/retrain_ivf.py" check "$dir/base/segment.ivf.faiss" | tee "$dir/balance.json"
+  # A dry run makes a retrain release of the base, to check the tool
+  if [ "$MODE" = dry-run ]; then
+    measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "$dir/base/segment.oxv" --keys "$keys" \
+      --extras "$dir/files/keys.oka" --index "$dir/base/segment.ivf.faiss" --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" \
+      --threads "$VECTOR_THREADS" --created-at "$CREATED"
     "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" --keys "$keys" | tee "$dir/retrain/check.json"
   fi
   echo "keyed: segment $(stat -c %s "$FW/release/segment.oxv") B kept on the server; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
@@ -1243,19 +1247,19 @@ PY
     DELTA_STEM=$STEM; DELTA_DATA=("${DATA[@]}"); DELTA_SHA=$MANIFEST_SHA
   fi
   release_files "$FW/release" release-files.log
-  if [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -f "$IVF_TOOLS/build_ivf.py" ] && [ -f "$BUNDLED_FAMILIES" ]; then
+  # The keyed layout is built when it is published, and checked by a dry run; a publishing run
+  # with LIBRARY_VECTORS_KEYED off spends neither the time nor the disk
+  if [ "$MODE" != dry-run ] && ! keyed_family "$prefix"; then
+    :
+  elif [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -f "$IVF_TOOLS/build_ivf.py" ] && [ -f "$BUNDLED_FAMILIES" ]; then
     set +e; layout=$(keyed_layout "$FAMILY"); layout_status=$?; set -e
-    if [ "$layout_status" -ne 0 ]; then
-      [ "$MODE" != dry-run ] || die "$name: no layout the engine publishes (above)"
-      echo "::warning::$name: no layout the engine publishes; its release is published as before"
-    elif [ "$layout" = keyed ]; then
+    [ "$layout_status" -eq 0 ] || die "$name: no layout the engine publishes (above)"
+    if [ "$layout" = keyed ]; then
       set +e; ( set -e; release_keyed ); keyed_status=$?; set -e
-      if [ "$keyed_status" -ne 0 ]; then
-        [ "$MODE" != dry-run ] && ! keyed_family "$prefix" || die "the keyed layout of $RELEASE_TAG failed"
-        echo "::warning::the keyed layout of $RELEASE_TAG failed; its release is published as before"
-      elif keyed_family "$prefix" && [ -n "$DELTA" ] && [ ! -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ]; then
-        # No key file or quantizer kept here from the chain: devices take the base
-        echo "::warning::$prefix: no keyed delta from v$PV (no key file or quantizer of its chain kept in $STATE); $RELEASE_TAG is published as a base alone"
+      [ "$keyed_status" -eq 0 ] || die "the keyed layout of $RELEASE_TAG failed"
+      if keyed_family "$prefix" && [ -n "$DELTA" ] && [ ! -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ]; then
+        # No key file or quantizer of the chain kept here, or a retrain starts a new chain: devices take the base
+        echo "::warning::$prefix: no keyed delta from v$PV (no key file or quantizer of its chain kept in $STATE, or a new chain); $RELEASE_TAG is published as a base alone"
         DELTA=""
       fi
     fi

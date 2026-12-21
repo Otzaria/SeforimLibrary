@@ -1673,7 +1673,7 @@ else:
         (tools / "retrain_ivf.py").write_text(
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
             "if a[0] == 'release':\n    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a\n    Path(a[a.index('--out-dir') + 1]).mkdir()\n"
-            "print('{\"retrain\": false}')\n")
+            "import os\nprint('{\"retrain\": %s}' % ('true' if os.environ.get('RETRAIN') else 'false'))\n")
         stubs = {"build-plan": 'case " $* " in *" --keys-only "*) k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; '
                                '[ -z "${FAIL_KEYS:-}" ] || exit 7; echo keys > "$k";; '
                                '*) m=""; while [ $# -gt 0 ]; do [ "$1" != --model ] || m=$2; shift; done; '
@@ -1734,7 +1734,7 @@ else:
             uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {prefix}-{TAG} ")]
             self.assertEqual(uploads, [self.stem(name) + ".oxv.zst", "gates.json", "validation.json",
                                        self.stem(name) + ".manifest.json"], name)
-        self.assertTrue([c for c in calls if "build_ivf.py" in c])
+        self.assertFalse([c for c in calls if "build_ivf.py" in c or "build-plan --keys-only" in c])   # off: not built
         self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
 
     @staticmethod
@@ -1757,7 +1757,7 @@ else:
                 stem = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30"
                 uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload vectors-windows-delta-{TAG} ")]
                 self.assertEqual(uploads, [stem + ".oxv.zst", "gates.json", "validation.json", stem + ".manifest.json"])
-                self.assertTrue([c for c in calls if "build_ivf.py" in c])          # built and checked, not published
+                self.assertFalse([c for c in calls if "build_ivf.py" in c or "key-delta" in c])   # off: not even built
                 self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
                 self.assertNotIn("keys.", (self.root / f"uploaded.tsv.notes.vectors-windows-{TAG}").read_text())
 
@@ -1812,8 +1812,13 @@ else:
         self.keyed_chain_state(28)   # no later delta extends it
         p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        delta_build = next(c for c in calls if "build_ivf.py" in c and "--base-index" in c)
-        self.assertIn(f"--base-index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} ", delta_build + " ")
+        # the delta and the new base on the chain base's quantizer: a device on either base takes the next delta
+        quantizer = f"--base-index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} "
+        builds = [c for c in calls if "build_ivf.py" in c]
+        self.assertEqual([("/delta/" in c, quantizer in c + " ") for c in builds], [(True, True), (False, True)], builds)
+        self.assertFalse([c for c in builds if "--no-residual" in c])
+        files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
+        self.assertTrue([c for c in calls if c.startswith(f"key-delta extras-delta {self.state / 'keys' / 'v29.oka'} {files / 'keys.oka'} ")])
         self.assertTrue([c for c in calls if c.startswith(f"key-delta delta {self.state / 'keys' / 'v29.olk'} ")])
         stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"vectors-windows-delta-{TAG}"
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
@@ -1831,6 +1836,22 @@ else:
         self.assertEqual(sorted(f.name for f in (self.state / "keys").iterdir()), ["v30.oka", "v30.olk"])
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()),
                          ["v29.ivf.faiss", "v29.ivf.json", "v30.ivf.faiss", "v30.ivf.json"])
+
+    def test_a_retrain_starts_a_new_chain_with_a_fresh_base_and_no_delta(self):
+        tools = self.keyed_tools()
+        self.write_chain()
+        self.keyed_chain_state(29)
+        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", RETRAIN="1", **tools)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("starts a new chain on a fresh quantizer", p.stdout)
+        base = [c for c in calls if "build_ivf.py" in c and "/keyed/base/" in c]
+        self.assertEqual(len(base), 1)
+        self.assertIn("--no-residual", base[0])
+        self.assertNotIn("--base-index", base[0])
+        self.assertFalse([c for c in calls if f"vectors-windows-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload"))])
+        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
+        self.assertEqual((published["kind"], published["to"]), ("base", 30))
+        self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()), ["v30.ivf.faiss", "v30.ivf.json"])
 
     def test_the_keyed_switch_publishes_a_base_alone_when_no_delta_state_is_kept(self):
         tools = self.keyed_tools()
