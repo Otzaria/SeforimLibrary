@@ -187,6 +187,28 @@ class RetentionContracts(Fixture):
             with self.assertRaisesRegex(ValueError, "nonnegative integer"):
                 cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: bad})
 
+    def test_namespace_trim_preserves_shared_payload_until_its_last_receipt(self):
+        roots = [self.root / "source", self.root / "plan"]
+        older, payload = self.receipt(roots[0], "old", b"shared" * 100, 1)
+        newer, _ = self.receipt(roots[0], "new", payload.read_bytes(), 2)
+        other, other_payload = self.receipt(roots[1], "other", b"shared" * 100, 3)
+        budget = payload.stat().st_size + newer.stat().st_size
+        result = cache_retention.collect_cache(roots, 2 * budget, budget)
+        self.assertEqual(result["removed_receipts"], 1)
+        self.assertFalse(older.exists())
+        self.assertTrue(all(path.exists() for path in (newer, payload, other, other_payload)))
+        self.assertEqual(result["bytes"], 2 * budget)
+
+    def test_combined_budget_still_applies_after_namespace_trim(self):
+        roots = [self.root / "source", self.root / "expected", self.root / "plan"]
+        pairs = [self.receipt(root, str(index), bytes([index]) * 100, index)
+                 for index, root in enumerate(roots)]
+        budget = sum(path.stat().st_size for path in pairs[-1])
+        result = cache_retention.collect_cache(roots, budget, budget)
+        self.assertEqual(result["removed_receipts"], 2)
+        self.assertEqual(result["bytes"], budget)
+        self.assertEqual([all(path.exists() for path in pair) for pair in pairs], [False, False, True])
+
     def test_namespace_bound_is_the_plugins(self):
         patch = (HERE / "patches/plugin.patch").read_text()
         constant = re.search(r"^\+const DEFAULT_NAMESPACE_BYTES: u64 = ([0-9 *]+);$", patch, re.M)
