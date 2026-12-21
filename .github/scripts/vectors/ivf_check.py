@@ -30,7 +30,7 @@ def check_retrain(directory, keys):
         raise SystemExit(f"{directory}: {len(manifests)} retrain manifests")
     m = json.loads(manifests[0].read_text())
     assert m["format"] == "otzaria-ivf-retrain" and m["formatVersion"] == 2, "not a retrain release"
-    assert hashlib.sha256(Path(keys).read_bytes()).hexdigest() == m["keysSha256"], "made for another key file"
+    assert Path(keys).read_bytes()[-32:].hex() == m["keysSha256"], "made for another key file"   # its trailer, the body's SHA-256
     assert m["codes"] == "sq8" and m["byResidual"] is False, "a retrain moves non-residual SQ8 codes only"
     blobs = {}
     for key in ("centroids", "assignment"):
