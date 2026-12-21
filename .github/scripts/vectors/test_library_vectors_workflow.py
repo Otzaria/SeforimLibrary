@@ -3297,7 +3297,7 @@ fi
 if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <dest>
   url=${@: -2:1}; dest=${@: -1}
   mkdir -p "$dest"
-  case "$url" in *SeforimLibrarySemanticSearch*)   # the workspace, its sidecar crate in crates/engine
+  case "$url" in *SeforimSemanticSearch*)   # the workspace, its sidecar crate in crates/engine
     for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx; do
       mkdir -p "$dest/crates/engine/config/models/$family"
       echo "{\"family_id\":\"$family\"}" > "$dest/crates/engine/config/models/$family/model.json"
