@@ -83,6 +83,7 @@ done
 DEFAULT_CODEC=i8-sym-vec    # the sidecar's, when FAMILY_CONFIGS names none
 LEDGER_BACKUPS=vectors-ledger
 MAX_CHAIN=8                 # the deltas a device applies after its base (the application's findDeltaChain)
+keyed_family() { [[ " ${KEYED_PREFIXES:-} " == *" $1 "* ]]; }   # <prefix>: published in the keyed layout
 delta_family() { [ "$MODE" = auto ] && [[ " ${DELTA_PREFIXES:-} " == *" $1 "* ]]; }
 if [ -n "$ALL" ] && [ "${#WANTED[@]}" -gt 0 ]; then
   echo "::error::--family all and --family ${WANTED[*]} together: give all, or the families to build"; exit 64
@@ -110,7 +111,7 @@ KEY_DELTA=${KEY_DELTA:-$STATE/bin/key-delta}
 BUNDLED_FAMILIES=${BUNDLED_FAMILIES:-$STATE/bin/bundled-families}   # the engine's: families the released application installs from the segment
 KEYS=$STATE/keys   # v<N>.olk: the key file each keyed delta is made from (kept once keyed releases are published)
 IVF_TOOLS=${IVF_TOOLS:-$STATE/bin/ivf}
-IVF_KEPT=$STATE/ivf   # <family>/base.ivf.{faiss,json}: the quantizer of the family's deltas (kept once keyed releases are published)
+IVF_KEPT=$STATE/ivf   # <family>/v<N>.ivf.{faiss,json}: the IVF index of base v<N>, whose quantizer the deltas of its chain extend (kept once keyed releases are published)
 PY=${VECTOR_PYTHON:-$STATE/venv/bin/python}
 GH=${GH:-gh}
 ZSTD=${ZSTD:-zstd}
@@ -158,6 +159,18 @@ asset_bytes() {  # <asset name>...: the summed sizes this release publishes for 
     | if length == 1 and (.[0].size | type == "number" and . >= 0 and floor == .) then .[0].size
       else error("the release publishes no single sized asset \($n)") end] | add' "$@" < "$RELEASE_JSON"
 }
+keyed_layout() {  # <model.json>: "legacy" for a family the released application installs from the segment, "keyed" for one whose text recipe the engine's build-plan takes; else why not, on stderr
+  local family_id out
+  family_id=$(jq -r .family_id "$1")
+  if grep -qxF -- "$family_id" "$BUNDLED_FAMILIES"; then echo legacy; return 0; fi
+  # build-plan checks the identity's recipe before it opens anything: past it, the missing warehouse
+  out=$("$BUILD_PLAN" --model "$1" --passage-quantization "$PASSAGE_QUANTIZATION" --seforim-db "$WORK/.none" \
+    --library-version 1 --out "$WORK/.none" --warehouse "$WORK/.none" 2>&1) || true
+  if [[ "$out" == *"could not open the warehouse"* ]]; then echo keyed; return 0; fi
+  echo "$family_id: the engine at $SIDECAR_REV takes no such text recipe; it needs an engine update: $out" >&2
+  return 1
+}
+
 onnx_runtime() {  # the venv's ONNX Runtime library, which embed-shard and the validator load
   local lib
   for lib in "$STATE"/venv/lib/python3*/site-packages/onnxruntime/capi/libonnxruntime.so.*; do
@@ -278,27 +291,27 @@ if [ "$MODE" != dry-run ]; then
   echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
   echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
 fi
-# KEYED_TEST_PREFIX, off when empty: a dry run of one keyed family publishes its keyed layout to
-# <prefix><tag> (and <prefix>delta-<tag>), prereleases under a prefix no application reads.
-KEYED_TEST_PREFIX=${KEYED_TEST_PREFIX:-}
-if [ -n "$KEYED_TEST_PREFIX" ]; then
-  test_prefix='^vectors-[a-z0-9]+(-[a-z0-9]+)*-$'
-  [[ "$KEYED_TEST_PREFIX" =~ $test_prefix ]] && [[ "$KEYED_TEST_PREFIX" == *test* ]] \
-    || die "KEYED_TEST_PREFIX '$KEYED_TEST_PREFIX' is not vectors-...test...-"
-  # An application reads <prefix>-<tag> and <prefix>-delta-<tag> exactly: never those
-  for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
-    IFS=: read -r _ family_prefix _ <<< "$family"
-    case "$KEYED_TEST_PREFIX" in "$family_prefix-"|"$family_prefix-delta-")
-      die "KEYED_TEST_PREFIX '$KEYED_TEST_PREFIX' names the releases of $family_prefix";; esac
-  done
-  [ "$MODE" = dry-run ] || die "KEYED_TEST_PREFIX publishes from a dry run only, not mode $MODE"
-  [ "${#NAMES[@]}" -eq 1 ] || die "KEYED_TEST_PREFIX publishes one family's keyed layout: give --family <name>"
-  [ -n "$GH_OK" ] || die "KEYED_TEST_PREFIX publishes through gh, and gh is not authenticated"
-  "$CONTROL_PYTHON" "$HERE/release_transport.py" preflight --repo "$REPO" --gh "$GH"
-  TARGET=$("$GH" api "repos/$REPO/commits/$TAG" --jq .sha) || die "could not resolve the commit of $TAG"
-  echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
-  echo "keyed test: ${KEYED_TEST_PREFIX}$TAG at $TARGET, a prerelease no application reads"
-fi
+# LIBRARY_VECTORS_KEYED, off unless true. On, a family the engine takes in the keyed layout publishes
+# that layout in place of its segment, as a base and a <prefix>-delta-<tag>, and keeps here the key
+# file and the IVF quantizer its next delta is made from. Switching it on moves devices to the keyed layout.
+LIBRARY_VECTORS_KEYED=${LIBRARY_VECTORS_KEYED:-false}
+KEYED_PREFIXES=""
+case "$LIBRARY_VECTORS_KEYED" in
+  false) ;;
+  true)
+    [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -f "$IVF_TOOLS/build_ivf.py" ] && [ -f "$BUNDLED_FAMILIES" ] \
+      || die "LIBRARY_VECTORS_KEYED: build-plan, key-delta, the IVF tools or the bundled family list is missing — run bootstrap_runner.sh"
+    for i in "${!NAMES[@]}"; do
+      select_model_profile "${NAMES[$i]}"
+      layout=$(keyed_layout "$STATE/bin/families/${NAMES[$i]}/model.json") || die "LIBRARY_VECTORS_KEYED: ${NAMES[$i]} has no layout the engine publishes"
+      [ "$layout" = keyed ] || continue
+      KEYED_PREFIXES="$KEYED_PREFIXES ${PREFIXES[$i]}"
+      [[ " ${DELTA_PREFIXES:-} " == *" ${PREFIXES[$i]} "* ]] || DELTA_PREFIXES="${DELTA_PREFIXES:+$DELTA_PREFIXES }${PREFIXES[$i]}"
+    done
+    select_model_profile ""
+    echo "keyed layout: published for${KEYED_PREFIXES:- no family}" ;;
+  *) die "LIBRARY_VECTORS_KEYED must be true or false, not '$LIBRARY_VECTORS_KEYED'" ;;
+esac
 if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]] && [ ! -f "$RUN_CONTEXT" ] \
   && [ -d "$WORK" ] && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   [ -n "$RESUME" ] || die "retained compact Pardes work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
@@ -835,20 +848,8 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
   done
 }
 
-keyed_layout() {  # <model.json>: "legacy" for a family the released application installs from the segment, "keyed" for one whose text recipe the engine's build-plan takes; else why not, on stderr
-  local family_id out
-  family_id=$(jq -r .family_id "$1")
-  if grep -qxF -- "$family_id" "$BUNDLED_FAMILIES"; then echo legacy; return 0; fi
-  # build-plan checks the identity's recipe before it opens anything: past it, the missing warehouse
-  out=$("$BUILD_PLAN" --model "$1" --passage-quantization "$PASSAGE_QUANTIZATION" --seforim-db "$WORK/.none" \
-    --library-version 1 --out "$WORK/.none" --warehouse "$WORK/.none" 2>&1) || true
-  if [[ "$out" == *"could not open the warehouse"* ]]; then echo keyed; return 0; fi
-  echo "$family_id: the engine at $SIDECAR_REV takes no such text recipe; it needs an engine update: $out" >&2
-  return 1
-}
-
 release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/files: the IVF index's parts and manifest, the key file and key delta; built and checked, not published yet
-  local dir=$FW/keyed keys=$WORK/keys/v$VERSION.olk kept=$IVF_KEPT/$name/base.ivf.faiss previous="" best=0 v f
+  local dir=$FW/keyed keys=$WORK/keys/v$VERSION.olk kept="" previous="" best=0 v f
   local indexes=() retrain="" segments=() extras=""
   for f in "$KEYS"/v*.olk; do
     v=${f##*/v}; v=${v%.olk}
@@ -860,6 +861,19 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
       ${previous:+--previous-keys "$previous"}
     "$KEY_DELTA" verify "$keys.next"
     mv "$keys.next" "$keys"
+  fi
+  # A published keyed release is never rebuilt: a new build would differ (createdAt) from what devices hold
+  if [ -f "$FW/publication-$RELEASE_TAG.json" ] && [ "$(jq -r .published "$FW/publication-$RELEASE_TAG.json")" = true ] \
+     && [ -f "$dir/files/$STEM.manifest.json" ]; then
+    echo "keyed: $RELEASE_TAG is published; its keyed layout is kept as built"
+    return 0
+  fi
+  # The device's chain before this delta, oldest first; its base's quantizer is the one the delta extends
+  local chain=()
+  if [ -n "$DELTA" ]; then
+    chain=("${CHAIN[@]+${CHAIN[@]}}")
+    [ "${#chain[@]}" -gt 0 ] && [ -n "${chain[0]}" ] || chain=("$PREV_RELEASE")
+    kept=$IVF_KEPT/$name/v$(jq -r .toLibraryVersion "${chain[0]}/release.json").ivf.faiss
   fi
   rm -rf "$dir"
   # At most a device set (a segment, gone before the IVF), then the IVF index and its parts
@@ -874,7 +888,7 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
   "$PY" "$HERE/ivf_check.py" "$dir/base/segment.ivf.faiss" | tee "$dir/base/check.json"
   keyed_files "$dir/base" "$STEM"
   indexes=("$dir/base/segment.ivf.faiss")
-  if [ -n "$DELTA" ] && [ -f "$kept" ]; then
+  if [ -n "$DELTA" ] && [ -f "$kept" ] && [ -f "$KEYS/v$PV.olk" ]; then
     mkdir "$dir/delta"
     ln -f "$FW/delta/segment.oxv" "$FW/delta/release.json" "$dir/delta/"
     measure ivf-delta "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/delta/segment.oxv" --warehouse "$WAREHOUSE" \
@@ -892,8 +906,6 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
   fi
   if [ -n "$DELTA" ]; then
     # The device's chain, before and after the delta: their key extras and the delta between them
-    local chain=("${CHAIN[@]+${CHAIN[@]}}")
-    [ "${#chain[@]}" -gt 0 ] && [ -n "${chain[0]}" ] || chain=("$PREV_RELEASE")
     VERSION=$PV key_extras "$dir/previous.oka" "${chain[@]}"
     key_extras "$dir/delta.oka" "${chain[@]}" "$FW/delta"
     "$KEY_DELTA" extras-delta "$dir/previous.oka" "$dir/delta.oka" "$dir/files/keys.okadelta"
@@ -931,31 +943,41 @@ keyed_assets() {  # <stem> <base|delta>: a keyed release's assets in upload orde
   else printf '%s\n' "$FW/keyed/files/keys.kdelta" "$FW/keyed/files/keys.okadelta"; fi
   echo "$manifest"
 }
-
-publish_keyed_test() {  # this dry run's keyed base (and delta) to KEYED_TEST_PREFIX's prereleases
-  local kind stem tag notes f assets
-  for kind in base delta; do
-    if [ "$kind" = base ]; then stem=$STEM; tag=$KEYED_TEST_PREFIX$TAG
-    else
-      [ -n "$DELTA" ] && [ -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ] || continue
-      stem=$DELTA_STEM; tag=${KEYED_TEST_PREFIX}delta-$TAG
-    fi
-    assets=()
-    while IFS= read -r f; do assets+=("$f"); done < <(keyed_assets "$stem" "$kind")
-    for f in "${assets[@]}"; do [ -f "$f" ] || die "the keyed $kind of $name lacks ${f##*/}; nothing published to $tag"; done
-    notes=$FW/keyed/notes-$kind.md
-    {
-      echo "TEST: the keyed layout of \`$name\` for library release $TAG ($kind). No application reads this tag."
-      echo
-      echo "Manifest: \`$stem.manifest.json\`, SHA-256 \`$(sha256sum < "$FW/keyed/files/$stem.manifest.json" | cut -d' ' -f1)\` — check it before trusting the files it lists."
-      for f in "${assets[@]}"; do
-        case "${f##*/}" in keys.*) echo; echo "\`${f##*/}\`, SHA-256 \`$(sha256sum < "$f" | cut -d' ' -f1)\`" ;; esac
-      done
-    } > "$notes"
-    publish "$tag" "Library vectors keyed test $TAG ($kind)" "$notes" true "${assets[@]}"
-    echo "keyed test: published $tag, ${#assets[@]} asset(s)"
+keyed_upload() {  # <base|delta> <stem> <release dir>: KEYED_UPLOAD, the keyed release's assets, its gate reports before the manifest
+  local f all=()
+  while IFS= read -r f; do all+=("$f"); done < <(keyed_assets "$2" "$1")
+  for f in "${all[@]}"; do [ -f "$f" ] || die "the keyed $1 of $name lacks ${f##*/}"; done
+  KEYED_UPLOAD=("${all[@]:0:${#all[@]}-1}" "$3/gates.json" "$3/validation.json")
+  [ ! -f "$3/validation-chain.json" ] || KEYED_UPLOAD+=("$3/validation-chain.json")
+  KEYED_UPLOAD+=("${all[-1]}")
+}
+keyed_notes() {  # <base|delta>: the key files' SHA-256, which no manifest lists
+  local f
+  if [ "$1" = base ]; then set -- keys.olk keys.oka; else set -- keys.kdelta keys.okadelta; fi
+  for f in "$@"; do echo; echo "\`$f\`, SHA-256 \`$(sha256sum < "$FW/keyed/files/$f" | cut -d' ' -f1)\`"; done
+}
+keyed_bytes() { jq '[.files[].size] | add' "$1"; }   # <keyed manifest>: what a device downloads
+keyed_delta_check() {  # the keyed delta extends this base's identity; a device takes it only at most half the base's download
+  local base=$FW/keyed/files/$STEM.manifest.json delta=$FW/keyed/files/$DELTA_STEM.manifest.json
+  [ "$(jq -r .identityDigest "$delta")" = "$(jq -r .identityDigest "$base")" ] \
+    || die "the keyed delta of $name names another identity than its base"
+  echo "keyed: the delta downloads $(keyed_bytes "$delta") B, the base $(keyed_bytes "$base") B"
+  [ $((2 * $(keyed_bytes "$delta"))) -le "$(keyed_bytes "$base")" ] \
+    || echo "::warning::the keyed delta of $name is past half its base's download: devices take the base"
+}
+prune_keyed_state() {  # key files and quantizers no later delta extends: all but this version's and its chain base's
+  local keep=" $VERSION " f v
+  [ ! -f "$LEDGER/chain/base/release.json" ] || keep="$keep$(jq -r .toLibraryVersion "$LEDGER/chain/base/release.json") "
+  for f in "$KEYS"/v*.olk "$KEYS"/v*.oka; do
+    [ -f "$f" ] || continue; v=${f##*/v}; v=${v%.*}
+    [ "$v" = "$VERSION" ] || rm -f "$f"   # the next key delta is made from this version's
+  done
+  for f in "$IVF_KEPT/$name"/v*.ivf.faiss "$IVF_KEPT/$name"/v*.ivf.json; do
+    [ -f "$f" ] || continue; v=${f##*/v}; v=${v%%.*}
+    [[ "$keep" == *" $v "* ]] || rm -f "$f"
   done
 }
+
 
 keyed_files() {  # <dir> <stem>: the IVF index in <dir>, compressed and split as <stem>.ivf.faiss.zst*, and the manifest listing them
   local parts=() f
@@ -1229,8 +1251,12 @@ PY
     elif [ "$layout" = keyed ]; then
       set +e; ( set -e; release_keyed ); keyed_status=$?; set -e
       if [ "$keyed_status" -ne 0 ]; then
-        [ "$MODE" != dry-run ] || die "the keyed layout of $RELEASE_TAG failed"
+        [ "$MODE" != dry-run ] && ! keyed_family "$prefix" || die "the keyed layout of $RELEASE_TAG failed"
         echo "::warning::the keyed layout of $RELEASE_TAG failed; its release is published as before"
+      elif keyed_family "$prefix" && [ -n "$DELTA" ] && [ ! -f "$FW/keyed/files/$DELTA_STEM.manifest.json" ]; then
+        # No key file or quantizer kept here from the chain: devices take the base
+        echo "::warning::$prefix: no keyed delta from v$PV (no key file or quantizer of its chain kept in $STATE); $RELEASE_TAG is published as a base alone"
+        DELTA=""
       fi
     fi
   else
@@ -1239,10 +1265,6 @@ PY
   endgroup
 
   if [ "$MODE" = dry-run ]; then
-    if [ -n "$KEYED_TEST_PREFIX" ]; then
-      [ -d "$FW/keyed/files" ] || die "KEYED_TEST_PREFIX: $name is not built in the keyed layout"
-      group "7 publish the keyed test of $name"; publish_keyed_test; endgroup
-    fi
     # Receipts and atomic shards remain available for a no-op rerun or inspection.
     echo "dry run: built and verified $STEM ($name); nothing published, the ledger is not persisted; $(du -sh "$FW" | cut -f1) kept in $FW"
     return 0
@@ -1289,6 +1311,13 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
   publication_budget "$capsule"
   capacity publication "$(jq -r '.budgets.work_bytes' "$FW/capacity-publication-forecast.json")"
 
+  # In the keyed layout: its IVF parts and key files in place of the segment, the gate reports kept
+  local keyed="" keyed_manifest=$FW/keyed/files/$STEM.manifest.json
+  if keyed_family "$prefix"; then
+    [ -f "$keyed_manifest" ] || die "$name publishes the keyed layout, and $RELEASE_TAG has none"
+    keyed=1
+  fi
+
   # ─── 7 publish the base, persist and back up the ledger, then the delta ──
   group "7 publish $RELEASE_TAG"
   base_upload_bytes=$(for value in "${DATA[@]}"; do stat -c %s "$value"; done | awk '{s+=$1} END {print s+0}')
@@ -1322,14 +1351,18 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
       echo "G3 certifies coverage of the windows this bounded recipe emits. It does not certify complete source text coverage or semantic recall; character counts cover standalone lines only, exclude short lines which borrow neighbour context, and duplicate window suppression can make the span count conservative."
       echo
     fi
-    echo "Manifest: \`$STEM.manifest.json\`, SHA-256 \`$MANIFEST_SHA\` — check it before trusting the files it lists."
+    echo "Manifest: \`$STEM.manifest.json\`, SHA-256 \`$([ -z "$keyed" ] && echo "$MANIFEST_SHA" || sha256sum < "$keyed_manifest" | cut -d' ' -f1)\` — check it before trusting the files it lists."
     echo
     echo "Gates: \`gates.json\` (assemble --verify) and \`validation.json\` (validate_semantic_vectors on the release index: G3, G4, G6)."
+    [ -z "$keyed" ] || keyed_notes base
   } > "$notes"
   if [ -f "$existing" ] && [ "$(jq -r .verified "$existing")" = true ]; then
     cp "$existing" "$FW/publication-$RELEASE_TAG.json.next"
     mv "$FW/publication-$RELEASE_TAG.json.next" "$FW/publication-$RELEASE_TAG.json"
     echo "published base matches exactly; repair local state without another upload"
+  elif [ -n "$keyed" ]; then
+    keyed_upload base "$STEM" "$FW/release"
+    publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${KEYED_UPLOAD[@]}"
   else
     publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
       "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
@@ -1372,7 +1405,9 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     mkdir "$pending/delta-$steps"
     cp --reflink=auto "$FW/delta/segment.oxv" "$FW/delta/release.json" "$pending/delta-$steps/"
   fi
-  jq -n --arg tag "$TAG" --arg release "$RELEASE_TAG" --arg manifest "$STEM.manifest.json" --arg sha "$MANIFEST_SHA" \
+  ledger_sha=$MANIFEST_SHA   # the manifest the release carries: in the keyed layout, the keyed one
+  [ -z "$keyed" ] || ledger_sha=$(jq -r --arg m "$STEM.manifest.json" '.assets[$m].sha256' "$FW/publication-$RELEASE_TAG.json")
+  jq -n --arg tag "$TAG" --arg release "$RELEASE_TAG" --arg manifest "$STEM.manifest.json" --arg sha "$ledger_sha" \
     --arg family "$name" --arg codec "${codec:-$DEFAULT_CODEC}" --arg package "$PASSAGE_PACKAGE_CHECKSUM" \
     --arg identity "$PLAN_IDENTITY" --argjson to "$VERSION" --arg threshold "$threshold" \
     --arg epoch "$(jq -r '.codec.params_sha256 // empty' "$FW/release/ledger-v$VERSION.manifest.json")" \
@@ -1394,6 +1429,15 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     echo "rotation: kept in $ROTATION_KEPT, epoch $(sha256sum < "$ROTATION_KEPT" | cut -d' ' -f1)"
   fi
   echo "published $RELEASE_TAG; ledger v$VERSION persisted in $LEDGER"
+  if [ -n "$keyed" ]; then
+    # What the family's next keyed delta is made from: this base's key file and quantizer
+    mkdir -p "$KEYS" "$IVF_KEPT/$name"
+    for f in "$FW/keyed/files/keys.olk:$KEYS/v$VERSION.olk" "$FW/keyed/files/keys.oka:$KEYS/v$VERSION.oka" \
+             "$FW/keyed/base/segment.ivf.faiss:$IVF_KEPT/$name/v$VERSION.ivf.faiss" "$FW/keyed/base/segment.ivf.json:$IVF_KEPT/$name/v$VERSION.ivf.json"; do
+      cp "${f%%:*}" "${f#*:}.next"; mv "${f#*:}.next" "${f#*:}"
+    done
+    echo "keyed: kept the key file and quantizer of v$VERSION in $STATE"
+  fi
   endgroup
 
   if [[ " ${DELTA_PREFIXES:-} " == *" $prefix "* ]]; then
@@ -1441,21 +1485,28 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
       echo
       echo "Family: \`$name\`, chunking identity \`$(jq -r .chunking_identity "$FAMILY")\`."
       echo
-      echo "Manifest: \`$DELTA_STEM.manifest.json\`, SHA-256 \`$DELTA_SHA\` — check it before trusting the files it lists."
+      echo "Manifest: \`$DELTA_STEM.manifest.json\`, SHA-256 \`$([ -z "$keyed" ] && echo "$DELTA_SHA" || sha256sum < "$FW/keyed/files/$DELTA_STEM.manifest.json" | cut -d' ' -f1)\` — check it before trusting the files it lists."
       echo
       echo "Gates: \`gates.json\` (assemble --verify) and \`validation.json\` (validate_semantic_vectors on the release index, the delta installed after the base of $PREV_TAG: G3, G4, G6)."
       [ ! -f "$FW/delta/validation-chain.json" ] \
         || echo "\`validation-chain.json\`: the same, installed at the end of a chain of $((${#CHAIN[@]} + 1)) releases from the base of v$CHAIN_FROM."
+      [ -z "$keyed" ] || keyed_notes delta
     } > "$FW/delta-notes.md"
     delta_files=("${DELTA_DATA[@]}" "$FW/delta/gates.json" "$FW/delta/validation.json")
     [ ! -f "$FW/delta/validation-chain.json" ] || delta_files+=("$FW/delta/validation-chain.json")
     # Always a prerelease: a delta is never a release of the library's history. The base is
     # published and the chain persisted already, so a delta that fails to publish costs devices
     # a base download, and nothing else.
+    if [ -n "$keyed" ]; then
+      keyed_delta_check
+      keyed_upload delta "$DELTA_STEM" "$FW/delta"
+      delta_files=("${KEYED_UPLOAD[@]}")
+    else
+      delta_files+=("$FW/files/$DELTA_STEM.manifest.json")
+    fi
     set +e
     ( set -e; PUBLISH_LEVEL=warning
-      publish "$prefix-delta-$TAG" "Library vectors delta $TAG" "$FW/delta-notes.md" true "${delta_files[@]}" \
-        "$FW/files/$DELTA_STEM.manifest.json" )
+      publish "$prefix-delta-$TAG" "Library vectors delta $TAG" "$FW/delta-notes.md" true "${delta_files[@]}" )
     published=$?
     set -e
     if [ "$published" -eq 0 ]; then
@@ -1464,7 +1515,9 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
         mv "$LEDGER/chain.pending" "$LEDGER/chain"
       fi
       [ -d "$LEDGER/chain" ] || die "published delta has no persisted verified chain; retained work needs recovery"
-      jq --arg tag "$prefix-delta-$TAG" --arg manifest "$DELTA_STEM.manifest.json" --arg sha "$DELTA_SHA" --argjson from "$PV" \
+      delta_ledger_sha=$DELTA_SHA
+      [ -z "$keyed" ] || delta_ledger_sha=$(jq -r --arg m "$DELTA_STEM.manifest.json" '.assets[$m].sha256' "$FW/publication-$prefix-delta-$TAG.json")
+      jq --arg tag "$prefix-delta-$TAG" --arg manifest "$DELTA_STEM.manifest.json" --arg sha "$delta_ledger_sha" --argjson from "$PV" \
         --slurpfile ledger "$FW/delta/ledger-v$VERSION.manifest.json" \
         '. + {kind: "delta", from: $from, delta_tag: $tag, delta_manifest: $manifest, delta_manifest_sha256: $sha,
               deltas_since_base: $ledger[0].deltas_since_base}' "$LEDGER/published.json" > "$LEDGER/published.json.next"
@@ -1477,6 +1530,7 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     endgroup
   fi
   prune_family_ledgers "$prefix" "$LEDGER"
+  [ -z "$keyed" ] || prune_keyed_state
   "$CONTROL_PYTHON" "$HERE/ledger_transaction.py" seal --next "$LEDGER" --publication "$FW/publication-$RELEASE_TAG.json"
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$FW/completed.json" \
     --value "tag=$RELEASE_TAG" --value "manifest=$MANIFEST_SHA" --file "$CONTEXT" --file "$LEDGER/published.json"

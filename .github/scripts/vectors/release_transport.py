@@ -245,6 +245,11 @@ def create_release(client, tag, title, target, notes, prerelease, marker, draft)
             if client.release(tag) is None:
                 raise
     info = client.release(tag)
+    for _ in range(6):   # a new draft can take a few seconds to be listed
+        if info is not None:
+            break
+        time.sleep(5)
+        info = client.release(tag)
     if info is None:
         raise RuntimeError("release creation returned without a readable release")
     return info
@@ -546,17 +551,26 @@ def inspect(client, tag, target, identity_file, library_version, library_release
     if not isinstance(files, list) or not files:
         raise ValueError("published manifest declares no data assets")
     names = [safe_name(row["file"]) for row in files]
-    single = [stem + ".oxv.zst"]
-    split = [stem + f".oxv.zst.part-{index:03d}" for index in range(len(files))]
+    # The keyed layout: the IVF index's parts in place of the segment's, beside the key files
+    ivf = manifest.get("ivf")
+    data, suffix = (ivf.get("index", {}), ".ivf.faiss.zst") if isinstance(ivf, dict) else (segment, ".oxv.zst")
+    single = [stem + suffix]
+    split = [stem + f"{suffix}.part-{index:03d}" for index in range(len(files))]
     if names != single and names != split:
         raise ValueError("published compressed parts are missing, duplicated or unordered")
     expected = {manifest_name: manifest_asset, "gates.json": gates_asset, "validation.json": validation_asset}
+    if isinstance(ivf, dict):
+        keyed = ["keys.olk", "keys.oka"] + ([stem + ".ivf.rot"] if ivf.get("rotation") else [])
+        if not set(keyed).issubset(assets):
+            raise ValueError("published keyed base lacks its key files or rotation")
+        for name in keyed:
+            expected[name] = {"size": assets[name]["size"], "sha256": client.digest(tag, assets[name])}
     for row in files:
         if (row.get("compression") != "zstd" or not valid_sha(row.get("sha256"))
                 or type(row.get("size")) is not int or row["size"] <= 0
-                or row.get("uncompressedSha256") != segment["sha256"]
-                or row.get("uncompressedSize") != segment["size"]):
-            raise ValueError("data asset declaration disagrees with the uncompressed segment")
+                or row.get("uncompressedSha256") != data.get("sha256")
+                or row.get("uncompressedSize") != data.get("size")):
+            raise ValueError("data asset declaration disagrees with the uncompressed segment or index")
         expected[row["file"]] = {"size": row["size"], "sha256": row["sha256"]}
     verify_assets(client, tag, info, expected)
     return {**result, "status": "verified", "verified": True, "identityDigest": identity_digest,

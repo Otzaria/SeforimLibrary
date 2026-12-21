@@ -442,6 +442,25 @@ class Inspection(TransportFixture):
                          {"gates.json", "validation.json", self.stem + ".manifest.json"})
         self.assertEqual(self.mutations(), [])
 
+    def test_a_keyed_base_is_verified_by_its_index_parts_and_key_files(self):
+        self.fixture()
+        data = b"compressed index bytes"
+        self.client.releases.clear()
+        self.manifest["ivf"] = {"index": {"size": 4321, "sha256": "9" * 64}, "nlist": 8}
+        self.manifest["files"] = [{"file": self.stem + ".ivf.faiss.zst", "compression": "zstd",
+                                   "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                                   "uncompressedSize": 4321, "uncompressedSha256": "9" * 64}]
+        self.client.seed("vectors-v41", {self.stem + ".ivf.faiss.zst": data, "keys.olk": b"keys", "keys.oka": b"extras"})
+        self.sync_reports()
+        result = self.inspect()
+        self.assertTrue(result["verified"])
+        self.assertEqual(set(result["assets"]), {self.stem + ".ivf.faiss.zst", "keys.olk", "keys.oka", "gates.json",
+                                                 "validation.json", self.stem + ".manifest.json"})
+        self.client.releases["vectors-v41"]["assets"] = [a for a in self.client.releases["vectors-v41"]["assets"]
+                                                         if a["name"] != "keys.oka"]
+        with self.assertRaisesRegex(ValueError, "lacks its key files"):
+            self.inspect()
+
     def test_absent_api_digest_streams_and_hashes_data(self):
         self.fixture()
         asset = self.client.releases["vectors-v41"]["assets"][0]

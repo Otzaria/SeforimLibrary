@@ -24,6 +24,8 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`. What it
 # publishes is a prerelease unless the repository variable LIBRARY_VECTORS_PRERELEASE is
 # "false": a prerelease stays out of update-release-manifest.yml and the database history.
+# Families the engine takes in the keyed layout publish it only when the repository variable
+# LIBRARY_VECTORS_KEYED is "true"; until then every family publishes its segment, as before.
 
 on:
   workflow_run:
@@ -68,11 +70,6 @@ on:
         options:
           - auto
           - 'false'
-      keyed_test_prefix:
-        description: 'Off when empty. With mode dry-run and one keyed family: also publish its keyed layout to <prefix><tag> (and <prefix>delta-<tag>), prereleases no application reads; a vectors-...test...- prefix'
-        type: string
-        required: false
-        default: ''
 
 permissions:
   contents: write
@@ -221,7 +218,8 @@ jobs:
       RESUME: ${{ inputs.resume }}
       # PERFORMANCE.md: false is the explicit operational opt-out; the full gates still run.
       VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
-      KEYED_TEST_PREFIX: ${{ inputs.keyed_test_prefix || '' }}
+      # Off unless "true": keyed families publish the keyed layout (build_library_vectors.sh, LIBRARY_VECTORS_KEYED)
+      LIBRARY_VECTORS_KEYED: ${{ vars.LIBRARY_VECTORS_KEYED || 'false' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
