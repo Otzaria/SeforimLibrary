@@ -162,6 +162,41 @@ class RetentionContracts(Fixture):
             cache_retention.collect_cache([root], 0)
         self.assertTrue(data.exists() and receipt.exists())
 
+    def test_each_namespace_is_trimmed_below_its_bound_within_the_combined_budget(self):
+        # The plugin admits nothing into a full namespace; the combined budget alone never frees one.
+        roots = [self.root / "source-cache/source", self.root / "source-cache/expected", self.root / "plan-cache"]
+        made = {}
+        for index, root in enumerate(roots):
+            made[root] = [self.receipt(root, f"{root.name}-{age}", bytes([index, age]) * 500, 10 * index + age)
+                          for age in range(4)]
+        entry = sum(path.stat().st_size for path in made[roots[0]][0])
+        result = cache_retention.collect_cache(roots, 1 << 30, 2 * entry)
+        for root in roots:
+            kept = [all(path.exists() for path in pair) for pair in made[root]]
+            self.assertEqual(kept, [False, False, True, True])  # least recently used first, per namespace
+            self.assertLessEqual(result["namespace_bytes"][root.relative_to(self.root).as_posix()], 2 * entry)
+        self.assertEqual(result["removed_receipts"], 6)
+        self.assertEqual(set(result["namespace_bytes"]), {"source-cache/source", "source-cache/expected", "plan-cache"})
+        self.assertEqual(result["bytes"], sum(result["namespace_bytes"].values()))
+
+    def test_namespace_limit_keeps_a_quarter_of_the_plugin_bound_free(self):
+        self.assertEqual(cache_retention.namespace_limit({}), 6 * cache_retention.GIB)
+        self.assertEqual(cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: "400"}), 300)
+        self.assertIsNone(cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: "0"}))
+        for bad in ("-1", "8GiB", ""):
+            with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+                cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: bad})
+
+    def test_namespace_bound_is_the_plugins(self):
+        patch = (HERE / "patches/plugin.patch").read_text()
+        constant = re.search(r"^\+const DEFAULT_NAMESPACE_BYTES: u64 = ([0-9 *]+);$", patch, re.M)
+        self.assertIsNotNone(constant, "plugin.patch no longer defines DEFAULT_NAMESPACE_BYTES")
+        product = 1
+        for factor in constant.group(1).split("*"):
+            product *= int(factor)
+        self.assertEqual(product, cache_retention.DEFAULT_NAMESPACE_BYTES)
+        self.assertIn(f'std::env::var("{cache_retention.NAMESPACE_BYTES_ENV}")', patch)
+
     def completed_work(self, parent, name, timestamp):
         work = parent / name
         (work / "checkpoints").mkdir(parents=True)
