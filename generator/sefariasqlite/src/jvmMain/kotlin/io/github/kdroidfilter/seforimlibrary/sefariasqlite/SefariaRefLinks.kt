@@ -20,8 +20,8 @@ import io.github.kdroidfilter.seforimlibrary.common.isHtmlTagStart
  * 66), so "…List of Questions on Topics 117" is the line of the 51st stored question. Guards keep
  * a broken ref from inventing a link:
  *
- *  - An anchor is dropped when its target, in another table, carries anchors back into the source's
- *    table and none of them names the source.
+ *  - In Talmud Eser HaSefirot's paired question/answer tables, an anchor is dropped when its
+ *    target carries anchors back into the source's table and none of them names the source.
  *  - A ref resolves only to its own address or a line inside it ("Book 22b:2" -> 22b:2:1). The
  *    links CSV's looser fallbacks (a missing segment falling back to its chapter's first line)
  *    would put a clickable anchor on the wrong passage.
@@ -145,6 +145,19 @@ private fun refItem(canonical: String): RefItem? =
         RefItem(m.groupValues[1], m.groupValues[2].toIntOrNull() ?: return null, m.groupValues[3].isNotEmpty())
     }
 
+private val TES_TABLE = Regex("""^(talmud eser hasefirot section [ivxlcdm]+) list of (questions|answers) on (.+)$""")
+
+/** Only TES's corresponding question/answer tables promise reciprocal item numbers. */
+private fun arePairedTesTables(source: String, target: String): Boolean {
+    val from = TES_TABLE.matchEntire(source) ?: return false
+    val to = TES_TABLE.matchEntire(target) ?: return false
+    return from.groupValues[1] == to.groupValues[1] && from.groupValues[3] == to.groupValues[3] &&
+        from.groupValues[2] != to.groupValues[2]
+}
+
+// A range dash belongs to the numeric address, never to a hyphenated book/node title.
+private val REF_ADDRESS_RANGE = Regex("""^(.+ \d+[ab]?(?::\d+[ab]?)*?)-\d+[ab]?(?::\d+[ab]?)*$""")
+
 private val TITLE_BOUNDARIES = charArrayOf(' ', ',')
 
 /**
@@ -203,16 +216,23 @@ internal fun resolveSefariaRefLinks(
     for (c in candidates) {
         val source = c.source
         val target = c.targetItem
-        // Only between two tables: within one ("see the next siman") a chain is no contradiction.
-        if (source != null && target != null && !target.deeper && target.table != source.table) {
+        // Ordinary citations may form chains, even between books. Only the paired
+        // TES tables give a contradictory return anchor any evidentiary value.
+        if (source != null && target != null && !target.deeper && arePairedTesTables(source.table, target.table)) {
             val back = pointsAt[target.table to target.number]?.filter { it.table == source.table && !it.deeper }
             if (!back.isNullOrEmpty() && back.none { it.number == source.number }) {
                 skip("target points elsewhere")
                 continue
             }
         }
-        val scope = citationRangeStart(c.target) ?: c.target
-        val entries = resolveRefs(c.target, refsByCanonical, refsByBase).filter { entry ->
+        val exact = refsByCanonical[c.target]?.takeIf { it.isNotEmpty() }
+        val scope = if (exact != null) c.target else REF_ADDRESS_RANGE.matchEntire(c.target)?.groupValues?.get(1) ?: c.target
+        val candidatesForScope = exact ?: refsByCanonical[scope]?.takeIf { it.isNotEmpty() }
+            ?: refsByBase[scope]?.let(::listOf)
+            ?: refsByCanonical["$scope:1"]?.takeIf { it.isNotEmpty() }
+            ?: (if (':' !in scope) refsByBase["$scope 1"]?.let(::listOf) else null)
+            ?: emptyList()
+        val entries = candidatesForScope.filter { entry ->
             val ref = canonicalCitation(entry.ref)
             ref == scope || ref.startsWith("$scope:") || ref.startsWith("$scope ")
         }

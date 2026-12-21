@@ -372,6 +372,116 @@ class SefariaRefLinksTest {
         assertEquals(2L, importer.metricsSnapshot().insertedByType.getValue("REFERENCE").written)
     }
 
+    @Test
+    fun hiddenReferenceContributesVisibilityOnlyOnItsAnchoredSides() = runBlocking {
+        for (anchoredSides in listOf(setOf(0), setOf(1), setOf(0, 1))) {
+            val driver = JdbcSqliteDriver(url = "jdbc:sqlite::memory:")
+            SeforimDb.Schema.create(driver)
+            val repo = SeforimRepository(":memory:", driver)
+            val sourceId = repo.insertSource("Sefaria-Test")
+            val catId = repo.insertCategory(Category(0, null, "ספרים", level = 0, order = 1))
+            repo.insertBook(
+                Book(
+                    id = 1, categoryId = catId, sourceId = sourceId, title = "ספר", heRef = "ספר",
+                    authors = emptyList(), pubPlaces = emptyList(), pubDates = emptyList(), heShortDesc = null,
+                    notesContent = null, order = 1f, topics = emptyList(), isBaseBook = false,
+                    totalLines = 8, hasAltStructures = false, hasTeamim = false, hasNekudot = false,
+                )
+            )
+            val lineKeyToId = (0 until 8).associate { (PATH to it) to 100L + it }
+            repo.insertLinesBatch((0 until 8).map { Line(id = 100L + it, bookId = 1, lineIndex = it, content = "$it", heRef = "$it") })
+            val bindings = IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo)
+            try {
+                val typeId = bindings.upsertConnectionType(ConnectionType.REFERENCE.name)
+                val old = Link(
+                    id = bindings.allocator.linkId(100, 102, typeId), sourceBookId = 1, targetBookId = 1,
+                    sourceLineId = 100, targetLineId = 102, targetLineIndex = 2,
+                    connectionType = ConnectionType.REFERENCE,
+                )
+                repo.insertLinksBatch(listOf(old))
+                repo.insertLinkSuppressedSidesBatch((0..1).map { LinkSuppressedSide(old.id, side = it, reasonMask = 1) })
+                val importer = SefariaLinksImporter(repo, bindings, Logger.withTag("SefariaRefLinksTest"))
+                val refLink = SefariaRefLink(
+                    PATH to 0, PATH to 2,
+                    if (0 in anchoredSides) listOf(SefariaRefAnchor("Book 2", 0, 1)) else emptyList(),
+                    if (1 in anchoredSides) listOf(SefariaRefAnchor("Book 1", 0, 1)) else emptyList(),
+                )
+                repeat(2) {
+                    assertEquals(0, importer.insertSefariaRefLinks(
+                        listOf(refLink), lineKeyToId, lineKeyToId.values.associateWith { 1L }, emptySet(), emptyMap(),
+                    ))
+                }
+                val visible = driver.getConnection().createStatement().use { st ->
+                    st.executeQuery(
+                        "SELECT count(*) FROM link_anchor a LEFT JOIN link_suppressed_side s " +
+                            "ON s.linkId=a.linkId AND s.side=a.side WHERE s.linkId IS NULL",
+                    ).use { rs -> rs.next(); rs.getInt(1) }
+                }
+                assertEquals(anchoredSides.size, visible, "Every in-text reference must have a visible anchor")
+                assertEquals((setOf(0, 1) - anchoredSides).map { old.id to it }.toSet(), repo.getSuppressedLinkSides(listOf(old.id)))
+                assertEquals(listOf(old.id), repo.getLinkIdsBetweenLines(100, 102))
+            } finally {
+                repo.close()
+            }
+        }
+    }
+
+    @Test
+    fun unrelatedCrossReferencesDoNotHaveToBeReciprocal() {
+        val a = RefEntry("Book A 1", "א", "a", 1)
+        val b = RefEntry("Book B 2", "ב", "b", 1)
+        val c = RefEntry("Book A 3", "ג", "a", 2)
+        val refs = listOf(a, b, c)
+        val result = resolveSefariaRefLinks(
+            listOf(
+                SefariaRefLinkLine("a", 0, a.ref, listOf(SefariaRefAnchor(b.ref, 0, 1))),
+                SefariaRefLinkLine("b", 0, b.ref, listOf(SefariaRefAnchor(c.ref, 0, 1))),
+            ),
+            refs.groupBy { canonicalCitation(it.ref) }, refs.associateBy { canonicalBase(it.ref) },
+        )
+        assertEquals(2, result.links.size, "A1 citing B2 and B2 citing A3 are independent legitimate citations")
+    }
+
+    @Test
+    fun exactHyphenatedTitleStillResolves() {
+        val entry = RefEntry("Book-With-Hyphen 1:1", "א", "target", 1)
+        val result = resolveSefariaRefLinks(
+            listOf(SefariaRefLinkLine("source", 0, "Source 1", listOf(SefariaRefAnchor(entry.ref, 0, 1)))),
+            mapOf(canonicalCitation(entry.ref) to listOf(entry)), mapOf(canonicalBase(entry.ref) to entry),
+        )
+        assertEquals(1, result.links.size)
+    }
+
+    @Test
+    fun hyphenatedTitlesSupportSectionsRangesAndWholeBookRefs() {
+        val fixture = Fixture().apply {
+            line(0, "Book-With-Hyphen 1:1:1")
+            line(1, "Book-With-Hyphen 1:2:1")
+            line(2, "Book-With-Hyphen 1:3:1")
+            line(3, "Whole-Book 1:1")
+            line(5, "Source 1", "Book-With-Hyphen 1:2")
+            line(6, "Source 2", "Book-With-Hyphen 1:2-3")
+            line(7, "Source 3", "Whole-Book")
+            line(8, "Source 4", "Book-With-Hyphen 1:99")
+        }
+        val result = fixture.resolve()
+        assertEquals(listOf(5 to 1, 6 to 1, 7 to 3), result.links.map { it.source.second to it.target.second })
+        assertEquals(mapOf("unresolved ref" to 1), result.skipped)
+    }
+
+    @Test
+    fun tesCitationsOutsideMatchingQuestionAnswerTablesNeedNotBeReciprocal() {
+        val fixture = Fixture().apply {
+            line(0, "$Q 1", "$A 2")
+            line(1, "$A 2:1", "Talmud Eser HaSefirot, Section III, List of Questions on Topics 3")
+            line(2, "Talmud Eser HaSefirot, Section III, List of Questions on Topics 3", "$A 4")
+            line(3, "$A 4:1")
+        }
+        val result = fixture.resolve()
+        assertEquals(3, result.links.size)
+        assertTrue(result.skipped.isEmpty())
+    }
+
     private companion object {
         const val PATH = "book"
         const val Q = "Talmud Eser HaSefirot, Section II, List of Questions on Topics"

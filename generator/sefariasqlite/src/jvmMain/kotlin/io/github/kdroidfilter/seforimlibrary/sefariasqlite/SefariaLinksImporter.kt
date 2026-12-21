@@ -923,6 +923,8 @@ internal class SefariaLinksImporter(
      * Stores Sefaria's in-text ref links ([resolveSefariaRefLinks]) as REFERENCE links whose
      * anchors cover the anchor text. When Sefaria's links CSV already connects the two lines, the
      * anchors go on that link instead of a duplicate, unless it hides a side an anchor sits on.
+     * If that hidden link is already the same REFERENCE, the explicit anchor contributes
+     * visibility on its side; its deterministic id cannot allocate a second row.
      * Returns the links written.
      */
     suspend fun insertSefariaRefLinks(
@@ -934,7 +936,15 @@ internal class SefariaLinksImporter(
     ): Int {
         val typeId = bindings.upsertConnectionType(ConnectionType.REFERENCE.name)
         val anchors = ArrayList<LinkAnchor>()
+        val pendingLinks = ArrayList<Link>(SefariaImportTuning.LINK_BATCH_SIZE)
+        val visibleReferenceSides = Array(2) { HashSet<Long>() }
         var written = 0
+        suspend fun flushLinks() {
+            val inserted = repository.insertLinksBatchReportingInserted(pendingLinks).count { it }
+            repeat(inserted) { linksWrittenByType.bump(ConnectionType.REFERENCE) }
+            written += inserted
+            pendingLinks.clear()
+        }
         for (refLink in links) {
             val sourceLine = lineKeyToId[refLink.source] ?: continue
             val targetLine = lineKeyToId[refLink.target] ?: continue
@@ -963,10 +973,10 @@ internal class SefariaLinksImporter(
                     connectionType = ConnectionType.REFERENCE,
                     baseProvenance = computeBaseProvenance(sourceBookId, bookMetaById[targetBookId]),
                 )
-                if (repository.insertLinksBatchReportingInserted(listOf(link)).single()) {
-                    linksWrittenByType.bump(ConnectionType.REFERENCE)
-                    written++
-                }
+                pendingLinks += link
+                if (sourceSide && (link.id to 0) in hidden) visibleReferenceSides[0] += link.id
+                if (targetSide && (link.id to 1) in hidden) visibleReferenceSides[1] += link.id
+                if (pendingLinks.size >= SefariaImportTuning.LINK_BATCH_SIZE) flushLinks()
                 forward = listOf(link.id)
             }
             fun anchor(linkIds: List<Long>, spans: List<SefariaRefAnchor>, side: Int) {
@@ -979,6 +989,8 @@ internal class SefariaLinksImporter(
             anchor(backward, refLink.sourceAnchors, side = 1)
             anchor(backward, refLink.targetAnchors, side = 0)
         }
+        if (pendingLinks.isNotEmpty()) flushLinks()
+        visibleReferenceSides.forEachIndexed { side, ids -> repository.clearReferenceAnchorSuppressions(ids, side) }
         anchors.chunked(SefariaImportTuning.LINK_BATCH_SIZE).forEach { repository.insertLinkAnchorsBatch(it) }
         return written
     }

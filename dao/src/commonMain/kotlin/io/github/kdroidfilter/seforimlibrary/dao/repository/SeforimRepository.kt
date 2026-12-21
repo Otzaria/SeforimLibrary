@@ -2633,6 +2633,16 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         }
     }
 
+    /** Marks [side] visible on REFERENCE links that gained an explicit in-text anchor. */
+    suspend fun clearReferenceAnchorSuppressions(linkIds: Collection<Long>, side: Int) = withContext(Dispatchers.IO) {
+        require(side == 0 || side == 1) { "Invalid link side: $side" }
+        database.transaction {
+            linkIds.chunked(500).forEach { ids ->
+                database.linkRangeQueriesQueries.clearReferenceAnchorSuppressions(ids, side.toLong())
+            }
+        }
+    }
+
     suspend fun countLinkSuppressedSides(): Long = withContext(Dispatchers.IO) {
         database.linkRangeQueriesQueries.countSuppressedSides().executeAsOne()
     }
