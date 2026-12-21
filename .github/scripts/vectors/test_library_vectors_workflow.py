@@ -1672,7 +1672,11 @@ else:
             "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
         (tools / "retrain_ivf.py").write_text(
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
-            "if a[0] == 'release':\n    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a\n    Path(a[a.index('--out-dir') + 1]).mkdir()\n"
+            "if a[0] == 'release':\n    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a\n"
+            "    out = Path(a[a.index('--out-dir') + 1]); out.mkdir()\n"
+            "    v = int(Path(a[a.index('--keys') + 1]).stem[1:]); rid = 'ab' * 16\n"
+            "    for ext in ('retrain.json', 'centroids.f32', 'assign.u16', 'quantizer.ivf.faiss'): (out / f'{rid}.{ext}').write_text(ext)\n"
+            "    (out / f'{rid}.quantizer.ivf.json').write_text('{\"segment\": {\"to_library_version\": %d}}' % v)\n"
             "import os\nprint('{\"retrain\": %s}' % ('true' if os.environ.get('RETRAIN') else 'false'))\n")
         stubs = {"build-plan": 'case " $* " in *" --keys-only "*) k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; '
                                '[ -z "${FAIL_KEYS:-}" ] || exit 7; echo keys > "$k";; '
@@ -1837,21 +1841,56 @@ else:
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()),
                          ["v29.ivf.faiss", "v29.ivf.json", "v30.ivf.faiss", "v30.ivf.json"])
 
-    def test_a_retrain_starts_a_new_chain_with_a_fresh_base_and_no_delta(self):
+    def test_a_retrain_ships_in_the_delta_and_the_new_base_takes_its_quantizer(self):
         tools = self.keyed_tools()
-        self.write_chain()
+        ledger = self.write_chain()
         self.keyed_chain_state(29)
         p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", RETRAIN="1", **tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("starts a new chain on a fresh quantizer", p.stdout)
-        base = [c for c in calls if "build_ivf.py" in c and "/keyed/base/" in c]
-        self.assertEqual(len(base), 1)
-        self.assertIn("--no-residual", base[0])
-        self.assertNotIn("--base-index", base[0])
-        self.assertFalse([c for c in calls if f"vectors-windows-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload"))])
-        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
-        self.assertEqual((published["kind"], published["to"]), ("base", 30))
-        self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()), ["v30.ivf.faiss", "v30.ivf.json"])
+        rid, work = "ab" * 16, self.state / "work" / TAG / WINDOWS / "keyed"
+        # made over the v30 set on the chain's quantizer: the chain's segments, then this delta
+        made = calls[self.index_of(calls, "py " + str(tools["IVF_TOOLS"] / "retrain_ivf.py") + " release ")]
+        self.assertIn(f"--index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} ", made)
+        self.assertIn(f"/{WINDOWS}/delta/segment.oxv --keys ", made)
+        # the delta on the chain's quantizer, the base on the retrain's
+        builds = [c for c in calls if "build_ivf.py" in c]
+        self.assertIn(f"--base-index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} ", next(c for c in builds if "/delta/" in c) + " ")
+        self.assertIn(f"--base-index {work / 'retrain' / (rid + '.quantizer.ivf.faiss')} ", next(c for c in builds if "/keyed/base/" in c) + " ")
+        # the retrain's files before the delta's gate reports and manifest; each named in the notes
+        stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"vectors-windows-delta-{TAG}"
+        retrain = [f"{rid}.retrain.json", f"{rid}.centroids.f32", f"{rid}.assign.u16"]
+        uploads = self.keyed_uploads(calls, dtag)
+        self.assertEqual(uploads[-8:], ["keys.kdelta", "keys.okadelta", *retrain, "gates.json", "validation.json", f"{stem}.manifest.json"])
+        notes = (self.root / f"uploaded.tsv.notes.{dtag}").read_text()
+        for name in retrain:
+            self.assertIn(f"`{name}`, SHA-256 `{hashlib.sha256((work / 'files' / name).read_bytes()).hexdigest()}`", notes)
+        self.assertFalse([n for n in self.keyed_uploads(calls, f"vectors-windows-{TAG}") if rid in n])   # not in the base
+        # counted in the delta's download
+        size = sum((work / "files" / n).stat().st_size for n in retrain) + sum(
+            r["size"] for r in json.loads((work / "files" / f"{stem}.manifest.json").read_text())["files"])
+        self.assertIn(f"keyed: the delta downloads {size} B", p.stdout)
+        # the chain's quantizer from here on is the retrain's, kept beside the chain base's
+        self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()),
+                         [f"{rid}.quantizer.ivf.faiss", f"{rid}.quantizer.ivf.json",
+                          "v29.ivf.faiss", "v29.ivf.json", "v30.ivf.faiss", "v30.ivf.json"])
+        self.assertEqual(json.loads((ledger / "published.json").read_text())["kind"], "delta")
+
+    def test_the_next_delta_extends_the_last_retrains_quantizer(self):
+        tools = self.keyed_tools()
+        self.write_chain()
+        self.keyed_chain_state(29)
+        ivf = self.state / "ivf" / WINDOWS
+        (ivf / "cd.quantizer.ivf.faiss").write_text("q")
+        (ivf / "cd.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 29}}))
+        (ivf / "ef.quantizer.ivf.faiss").write_text("q")   # an older chain's
+        (ivf / "ef.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 27}}))
+        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        quantizer = f"--base-index {ivf / 'cd.quantizer.ivf.faiss'} "
+        builds = [c for c in calls if "build_ivf.py" in c]
+        self.assertEqual([quantizer in c + " " for c in builds], [True, True], builds)
+        self.assertFalse((ivf / "ef.quantizer.ivf.faiss").exists())   # pruned: before the chain's base
+        self.assertTrue((ivf / "cd.quantizer.ivf.faiss").exists())
 
     def test_the_keyed_switch_publishes_a_base_alone_when_no_delta_state_is_kept(self):
         tools = self.keyed_tools()

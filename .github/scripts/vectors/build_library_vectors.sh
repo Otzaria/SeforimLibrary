@@ -867,12 +867,19 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
     echo "keyed: $RELEASE_TAG is published; its keyed layout is kept as built"
     return 0
   fi
-  # The quantizer of the chain this delta extends: its base's, the first of the device's chain
-  local chain=()
+  # The quantizer of the chain this delta extends: its base's, the first of the device's chain,
+  # or the last retrain's since that base
+  local chain=() from q m newest=-1
   if [ -n "$DELTA" ]; then
     chain=("${CHAIN[@]+${CHAIN[@]}}")
     [ "${#chain[@]}" -gt 0 ] && [ -n "${chain[0]}" ] || chain=("$PREV_RELEASE")
-    kept=$IVF_KEPT/$name/v$(jq -r .toLibraryVersion "${chain[0]}/release.json").ivf.faiss
+    from=$(jq -r .toLibraryVersion "${chain[0]}/release.json")
+    kept=$IVF_KEPT/$name/v$from.ivf.faiss
+    for q in "$IVF_KEPT/$name"/*.quantizer.ivf.json; do
+      [ -f "$q" ] || continue
+      m=$(jq -r .segment.to_library_version "$q")
+      if [ "$m" -ge "$from" ] && [ "$m" -le "$PV" ] && [ "$m" -gt "$newest" ]; then newest=$m; kept=${q%.json}.faiss; fi
+    done
   fi
   rm -rf "$dir"
   # At most a device set (a segment, gone before the IVF), then the IVF index and its parts
@@ -881,36 +888,47 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
   ln -f "$keys" "$dir/files/keys.olk"
   key_extras "$dir/files/keys.oka" "$FW/release"   # a device that installs the base alone
   ln -f "$FW/release/segment.oxv" "$FW/release/release.json" "$dir/base/"
-  # While a chain is open, its bases and deltas share the chain base's quantizer (the engine installs a
+  # While a chain is open, its bases and deltas share the chain's quantizer (the engine installs a
   # delta only on its set's quantizer), so a device on any base of the chain takes the next delta.
-  # A fresh quantizer starts a new chain: the family's first keyed base, a new epoch, or a retrain.
+  # When the chain's lists ask for a retrain, it ships in this delta and this base takes its quantizer.
+  # A fresh quantizer starts a new chain: the family's first keyed base, or a new epoch.
   local on_chain=""
   if [ -n "$DELTA" ] && [ -f "$kept" ] && [ -f "$KEYS/v$PV.olk" ] && [ -f "$KEYS/v$PV.oka" ]; then
     mkdir "$dir/delta"
     ln -f "$FW/delta/segment.oxv" "$FW/delta/release.json" "$dir/delta/"
     measure ivf-delta "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/delta/segment.oxv" --warehouse "$WAREHOUSE" \
       --base-index "$kept" --threads "$VECTOR_THREADS"
+    on_chain=$kept
+    "$CLI" release-ivf --release "$dir/delta/release.json" --index "$dir/delta/segment.ivf.faiss" --out "$dir/delta/release.ivf.json"
+    "$PY" "$HERE/ivf_check.py" "$dir/delta/segment.ivf.faiss" | tee "$dir/delta/check.json"
+    keyed_files "$dir/delta" "$DELTA_STEM"
+    "$KEY_DELTA" delta "$KEYS/v$PV.olk" "$keys" "$dir/files/keys.kdelta"
+    "$KEY_DELTA" apply "$KEYS/v$PV.olk" "$dir/files/keys.kdelta" "$dir/applied.olk"   # as a device applies it
+    cmp -s "$dir/applied.olk" "$keys" || die "the key delta from v$PV does not rebuild the key file of v$VERSION"
+    rm -f "$dir/applied.olk"
+    # From the extras every device of v$PV holds (its base's, kept here) to this base's: a device that
+    # takes the delta holds what one that installs the base does, and the next delta applies to both
+    "$KEY_DELTA" extras-delta "$KEYS/v$PV.oka" "$dir/files/keys.oka" "$dir/files/keys.okadelta"
     "$PY" "$IVF_TOOLS/retrain_ivf.py" check "$kept" "$dir/delta/segment.ivf.faiss" | tee "$dir/balance.json"
-    if jq -e .retrain "$dir/balance.json" >/dev/null; then
-      echo "::warning::$name: the chain's lists ask for a retrain; $RELEASE_TAG starts a new chain on a fresh quantizer, with no delta"
-      rm -rf "$dir/delta"
-    else
-      on_chain=1
-      "$CLI" release-ivf --release "$dir/delta/release.json" --index "$dir/delta/segment.ivf.faiss" --out "$dir/delta/release.ivf.json"
-      "$PY" "$HERE/ivf_check.py" "$dir/delta/segment.ivf.faiss" | tee "$dir/delta/check.json"
-      keyed_files "$dir/delta" "$DELTA_STEM"
-      "$KEY_DELTA" delta "$KEYS/v$PV.olk" "$keys" "$dir/files/keys.kdelta"
-      "$KEY_DELTA" apply "$KEYS/v$PV.olk" "$dir/files/keys.kdelta" "$dir/applied.olk"   # as a device applies it
-      cmp -s "$dir/applied.olk" "$keys" || die "the key delta from v$PV does not rebuild the key file of v$VERSION"
-      rm -f "$dir/applied.olk"
-      # From the extras every device of v$PV holds (its base's, kept here) to this base's: a device that
-      # takes the delta holds what one that installs the base does, and the next delta applies to both
-      "$KEY_DELTA" extras-delta "$KEYS/v$PV.oka" "$dir/files/keys.oka" "$dir/files/keys.okadelta"
+    if retrain_asked; then
+      # The retrain of v$VERSION ships in its delta; this base, and the chain's later deltas, take its quantizer
+      local segments=() r
+      for r in "${chain[@]}" "$FW/delta"; do segments+=("$r/segment.oxv"); done
+      measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "${segments[@]}" --keys "$keys" \
+        --extras "$dir/files/keys.oka" --index "$kept" --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" \
+        --threads "$VECTOR_THREADS" --created-at "$CREATED"
+      "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" --keys "$keys" | tee "$dir/retrain/check.json"
+      r=$(find "$dir/retrain" -maxdepth 1 -name '*.retrain.json' -printf '%f\n')
+      [ -n "$r" ] && [ "$(echo "$r" | wc -l)" -eq 1 ] || die "the retrain of v$VERSION wrote no single manifest"
+      r=${r%.retrain.json}
+      for f in retrain.json centroids.f32 assign.u16; do ln -f "$dir/retrain/$r.$f" "$dir/files/$r.$f"; done
+      on_chain=$dir/retrain/$r.quantizer.ivf.faiss
+      echo "keyed: the chain's lists ask for a retrain; $r ships in the delta of v$VERSION"
     fi
   fi
   if [ -n "$on_chain" ]; then
     measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
-      --base-index "$kept" --threads "$VECTOR_THREADS"
+      --base-index "$on_chain" --threads "$VECTOR_THREADS"
   else
     measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
       --no-residual --threads "$VECTOR_THREADS"
@@ -944,7 +962,7 @@ keyed_assets() {  # <stem> <base|delta>: a keyed release's assets in upload orde
   jq -r '.files[].file' "$manifest" | while IFS= read -r f; do echo "$FW/keyed/files/$f"; done
   if jq -e '.ivf.rotation' "$manifest" >/dev/null; then echo "$FW/keyed/files/$1.ivf.rot"; fi
   if [ "$2" = base ]; then printf '%s\n' "$FW/keyed/files/keys.olk" "$FW/keyed/files/keys.oka"
-  else printf '%s\n' "$FW/keyed/files/keys.kdelta" "$FW/keyed/files/keys.okadelta"; fi
+  else printf '%s\n' "$FW/keyed/files/keys.kdelta" "$FW/keyed/files/keys.okadelta"; keyed_retrain; fi
   echo "$manifest"
 }
 keyed_upload() {  # <base|delta> <stem> <release dir>: KEYED_UPLOAD, the keyed release's assets, its gate reports before the manifest
@@ -957,16 +975,28 @@ keyed_upload() {  # <base|delta> <stem> <release dir>: KEYED_UPLOAD, the keyed r
 }
 keyed_notes() {  # <base|delta>: the key files' SHA-256, which no manifest lists
   local f
-  if [ "$1" = base ]; then set -- keys.olk keys.oka; else set -- keys.kdelta keys.okadelta; fi
+  if [ "$1" = base ]; then set -- keys.olk keys.oka
+  else set -- keys.kdelta keys.okadelta; while IFS= read -r f; do set -- "$@" "${f##*/}"; done < <(keyed_retrain); fi
   for f in "$@"; do echo; echo "\`$f\`, SHA-256 \`$(sha256sum < "$FW/keyed/files/$f" | cut -d' ' -f1)\`"; done
 }
 keyed_bytes() { jq '[.files[].size] | add' "$1"; }   # <keyed manifest>: what a device downloads
+retrain_asked() { jq -e .retrain "$dir/balance.json" >/dev/null; }   # the chain's lists, after this delta
+keyed_retrain() {  # the retrain files a delta carries, in upload order
+  local m
+  for m in "$FW/keyed/files"/*.retrain.json; do
+    [ -f "$m" ] || continue
+    printf '%s\n' "$m" "${m%.retrain.json}.centroids.f32" "${m%.retrain.json}.assign.u16"
+  done
+}
 keyed_delta_check() {  # the keyed delta extends this base's identity; a device takes it only at most half the base's download
   local base=$FW/keyed/files/$STEM.manifest.json delta=$FW/keyed/files/$DELTA_STEM.manifest.json
   [ "$(jq -r .identityDigest "$delta")" = "$(jq -r .identityDigest "$base")" ] \
     || die "the keyed delta of $name names another identity than its base"
-  echo "keyed: the delta downloads $(keyed_bytes "$delta") B, the base $(keyed_bytes "$base") B"
-  [ $((2 * $(keyed_bytes "$delta"))) -le "$(keyed_bytes "$base")" ] \
+  local bytes f
+  bytes=$(keyed_bytes "$delta")
+  while IFS= read -r f; do bytes=$((bytes + $(stat -c %s "$f"))); done < <(keyed_retrain)   # a retrain downloads with it
+  echo "keyed: the delta downloads $bytes B, the base $(keyed_bytes "$base") B"
+  [ $((2 * bytes)) -le "$(keyed_bytes "$base")" ] \
     || echo "::warning::the keyed delta of $name is past half its base's download: devices take the base"
 }
 prune_keyed_state() {  # key files and quantizers no later delta extends: all but this version's and its chain base's
@@ -979,6 +1009,13 @@ prune_keyed_state() {  # key files and quantizers no later delta extends: all bu
   for f in "$IVF_KEPT/$name"/v*.ivf.faiss "$IVF_KEPT/$name"/v*.ivf.json; do
     [ -f "$f" ] || continue; v=${f##*/v}; v=${v%%.*}
     [[ "$keep" == *" $v "* ]] || rm -f "$f"
+  done
+  # a retrain's quantizer stays while its chain is open: made at or after the chain's base
+  local from=$VERSION
+  [ ! -f "$LEDGER/chain/base/release.json" ] || from=$(jq -r .toLibraryVersion "$LEDGER/chain/base/release.json")
+  for f in "$IVF_KEPT/$name"/*.quantizer.ivf.json; do
+    [ -f "$f" ] || continue
+    [ "$(jq -r .segment.to_library_version "$f")" -ge "$from" ] || rm -f "$f" "${f%.json}.faiss"
   done
 }
 
@@ -1439,6 +1476,10 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     for f in "$FW/keyed/files/keys.olk:$KEYS/v$VERSION.olk" "$FW/keyed/files/keys.oka:$KEYS/v$VERSION.oka" \
              "$FW/keyed/base/segment.ivf.faiss:$IVF_KEPT/$name/v$VERSION.ivf.faiss" "$FW/keyed/base/segment.ivf.json:$IVF_KEPT/$name/v$VERSION.ivf.json"; do
       cp "${f%%:*}" "${f#*:}.next"; mv "${f#*:}.next" "${f#*:}"
+    done
+    for f in "$FW/keyed/retrain"/*.quantizer.ivf.faiss; do   # a retrain's: the chain's quantizer from here on
+      [ -f "$f" ] || continue
+      for q in "$f" "${f%.faiss}.json"; do cp "$q" "$IVF_KEPT/$name/${q##*/}.next"; mv "$IVF_KEPT/$name/${q##*/}.next" "$IVF_KEPT/$name/${q##*/}"; done
     done
     echo "keyed: kept the key file and quantizer of v$VERSION in $STATE"
   fi
