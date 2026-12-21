@@ -9,10 +9,14 @@
 exit status) and appends one JSON record beneath $RUNNER_TEMP/step-metrics,
 isolated by GitHub run ID, attempt and job (or $RUNNER_TEMP/step-metrics.jsonl
 outside Actions):
-wall, CPU and max single-process RSS of the waited tree, sampled tree RSS and
-filesystem growth (vectors/resource_sampler.py), disk block I/O, host network
-bytes and, with --jvm, a GC summary per JVM from -Xlog:gc added through
-JAVA_TOOL_OPTIONS. Nothing is logged while the command runs. Measurement never
+wall, CPU, max single-process RSS and disk block I/O of the command's whole
+process tree, sampled tree RSS and filesystem growth
+(vectors/resource_sampler.py), host network bytes and, with --jvm, a GC summary
+per JVM from -Xlog:gc added through JAVA_TOOL_OPTIONS. On Linux the wrapper is
+a child subreaper: a descendant orphaned on the way (Gradle's single-use daemon
+when its client exits first) is reparented here and reaped as it exits, and one
+still running when the command exits adds its usage so far from /proc without
+being waited for. Nothing is logged while the command runs. Measurement never
 changes the command's outcome: every measurement failure is recorded and
 reported as a warning by `summary`, which renders the records into
 $GITHUB_STEP_SUMMARY (a table plus the raw JSON). begin/end time a span of
@@ -21,6 +25,7 @@ shell functions (wall and host network only; a span left open is reported).
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 import json
 import os
 from pathlib import Path
@@ -39,6 +44,7 @@ GC_PAUSE = re.compile(
     r"\((?P<cap>\d+)(?P<cu>[KMG])\) (?P<ms>[\d.]+)ms")
 GC_USING = re.compile(r"\bUsing (?P<name>[A-Za-z0-9 ]+)$")
 UNIT = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}
+PR_SET_CHILD_SUBREAPER = 36
 
 
 def metrics_dir() -> Path:
@@ -154,6 +160,91 @@ def gc_summary(path: Path) -> dict:
     return result
 
 
+def adopt_orphans() -> str | None:
+    """Make this wrapper the reaper of every descendant orphaned while the command runs.
+
+    RUSAGE_CHILDREN counts only descendants reaped up the chain to this process.
+    Without this a descendant whose parent exits first is reparented to init and
+    reaped there, its CPU, peak RSS and block I/O lost: Gradle's single-use daemon
+    did the whole of a 98-minute generate-db, recorded as cpu=10.6s (run 50295358837).
+    Returns why orphans cannot be counted, or None."""
+    if not sys.platform.startswith("linux"):
+        return "orphaned descendants not counted (no child subreaper on this OS)"
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+        return f"orphaned descendants not counted (prctl errno {ctypes.get_errno()})"
+    return None
+
+
+def wait_reaping(child) -> int:
+    """Wait for the command, reaping each adopted orphan as it exits so that none
+    lingers as a zombie (a `kill -0` liveness check sees it gone, as under init)."""
+    while True:
+        try:
+            pid, status, _ = os.wait4(-1, 0)
+        except ChildProcessError:
+            return child.wait()
+        if pid == child.pid:
+            child.returncode = os.waitstatus_to_exitcode(status)
+            return child.returncode
+
+
+def reap_exited() -> None:
+    while True:
+        try:
+            pid, _, _ = os.wait4(-1, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if pid == 0:
+            return
+
+
+def running_descendants(root_pid: int, proc_root=Path("/proc")) -> dict:
+    """Usage so far of the descendants still running (or exited, unreaped) when the
+    command exited. They are not waited for: a detached daemon may live on for hours.
+    Each adds its own CPU and that of the children it reaped, its peak RSS and its
+    block I/O (proc(5): the same accounting getrusage reads)."""
+    table = {}
+    with os.scandir(proc_root) as entries:
+        for entry in entries:
+            if not entry.name.isdecimal():
+                continue
+            try:
+                with open(Path(entry.path) / "stat", encoding="utf-8", errors="replace") as stream:
+                    # comm may hold spaces and ')': fields follow its last ')'.
+                    fields = stream.read().rsplit(")", 1)[1].split()
+                # ppid, utime, stime, cutime, cstime (fields 4 and 14-17 of proc(5)).
+                table[int(entry.name)] = (int(fields[1]), *map(int, fields[11:15]))
+            except (OSError, ValueError, IndexError):
+                continue  # exited meanwhile
+    children = defaultdict(list)
+    for pid, (parent, *_) in table.items():
+        children[parent].append(pid)
+    found, queue = [], list(children[root_pid])
+    while queue:
+        pid = queue.pop()
+        found.append(pid)
+        queue.extend(children[pid])
+    tick = os.sysconf("SC_CLK_TCK")
+    usage = {"processes": len(found), "user_s": 0.0, "system_s": 0.0, "max_rss_bytes": 0,
+             "read_bytes": 0, "write_bytes": 0, "unreadable": 0}
+    for pid in found:
+        _, utime, stime, cutime, cstime = table[pid]
+        usage["user_s"] += (utime + cutime) / tick
+        usage["system_s"] += (stime + cstime) / tick
+        try:
+            status = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
+            hwm = re.search(r"^VmHWM:\s+(\d+) kB", status, re.M)  # absent once a zombie
+            usage["max_rss_bytes"] = max(usage["max_rss_bytes"], int(hwm.group(1)) << 10 if hwm else 0)
+            io = dict(line.split(":", 1) for line in (proc_root / str(pid) / "io").read_text().splitlines())
+            usage["read_bytes"] += int(io["read_bytes"])
+            usage["write_bytes"] += int(io["write_bytes"])
+        except (OSError, ValueError, KeyError):
+            usage["unreadable"] += 1  # e.g. a setuid descendant's io; its CPU above still counts
+    return usage
+
+
 def append_record(record: dict) -> None:
     # One O_APPEND write per record: a background run and a step may append at once.
     data = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
@@ -186,6 +277,12 @@ def run(name: str, kind: str, jvm: bool, command: list) -> int:
     except Exception as error:
         errors.append(f"sampler start: {type(error).__name__}")
         sampler = None
+    try:
+        adopted = adopt_orphans()
+        if adopted:
+            errors.append(adopted)
+    except Exception as error:
+        errors.append(f"orphaned descendants not counted ({type(error).__name__})")
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     net_before = network_bytes()
     started, started_unix = time.monotonic(), time.time()
@@ -210,10 +307,11 @@ def run(name: str, kind: str, jvm: bool, command: list) -> int:
             watcher = JvmWatcher(sampler).start() if jvm else None
     except Exception as error:
         errors.append(f"sampler attach: {type(error).__name__}")
-    code = child.wait()
+    code = wait_reaping(child)
     wall = time.monotonic() - started
     for sig, handler in previous.items():
         signal.signal(sig, handler)
+    reap_exited()
     try:
         record = measure_record(name, kind, command, code, wall, started_unix, before, net_before,
                                 sampler, watcher, gc_dir, errors, received)
@@ -229,20 +327,30 @@ def run(name: str, kind: str, jvm: bool, command: list) -> int:
 def measure_record(name, kind, command, code, wall, started_unix, before, net_before,
                    sampler, watcher, gc_dir, errors, received):
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    errors, running = list(errors), None
+    if sys.platform.startswith("linux"):
+        try:
+            running = running_descendants(os.getpid())
+            if running["unreadable"]:
+                errors.append(f"{running['unreadable']} running descendant(s): peak RSS/disk I/O unreadable")
+        except Exception as error:
+            errors.append(f"running descendants: {type(error).__name__}")
+    extra = running or {"user_s": 0, "system_s": 0, "max_rss_bytes": 0, "read_bytes": 0, "write_bytes": 0}
     net_after = network_bytes()
     # ru_maxrss is KiB on Linux, bytes on macOS.
     scale = 1 if sys.platform == "darwin" else 1024
     record = {
         "format": FORMAT, "name": name, "kind": kind, "exit_code": code, "wall_s": round(wall, 3),
         "started_unix_s": round(started_unix, 3), "program": Path(command[0]).name,
-        "cpu_user_s": round(after.ru_utime - before.ru_utime, 3),
-        "cpu_system_s": round(after.ru_stime - before.ru_stime, 3),
-        "max_rss_bytes": after.ru_maxrss * scale,
-        "disk_read_bytes": (after.ru_inblock - before.ru_inblock) * 512,
-        "disk_write_bytes": (after.ru_oublock - before.ru_oublock) * 512,
+        "cpu_user_s": round(after.ru_utime - before.ru_utime + extra["user_s"], 3),
+        "cpu_system_s": round(after.ru_stime - before.ru_stime + extra["system_s"], 3),
+        "max_rss_bytes": max(after.ru_maxrss * scale, extra["max_rss_bytes"]),
+        "disk_read_bytes": (after.ru_inblock - before.ru_inblock) * 512 + extra["read_bytes"],
+        "disk_write_bytes": (after.ru_oublock - before.ru_oublock) * 512 + extra["write_bytes"],
+        "descendants_running_at_exit": None if running is None else running["processes"],
         "network_bytes": None if net_before is None or net_after is None else
         {"rx": net_after["rx"] - net_before["rx"], "tx": net_after["tx"] - net_before["tx"]},
-        "signals": received, "sampled": None, "jvms": None, "measurement_errors": list(errors),
+        "signals": received, "sampled": None, "jvms": None, "measurement_errors": errors,
     }
     if sampler is not None:
         try:

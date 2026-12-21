@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -94,6 +95,60 @@ class StepMetricsTest(unittest.TestCase):
             os.kill(pid, 9)
         except OSError:
             pass
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "process-tree accounting is Linux-only")
+    def test_orphans_are_reaped_as_they_exit_and_never_waited_for(self):
+        # An adopted orphan must not linger as a zombie while the command runs (a
+        # `kill -0` poll would never see it end), and a detached descendant that
+        # outlives the command neither delays the wrapper nor dies with it.
+        script = textwrap.dedent("""\
+            sh -c 'sleep 0.3 >/dev/null 2>&1 & echo $! > quick.pid'
+            for _ in $(seq 100); do kill -0 "$(cat quick.pid)" 2>/dev/null || break; sleep 0.1; done
+            kill -0 "$(cat quick.pid)" 2>/dev/null && exit 9
+            sh -c 'sleep 60 >/dev/null 2>&1 & echo $! > slow.pid'
+            """)
+        started = time.monotonic()
+        result = self.run_cli("run", "--name", "orphans", "--", "sh", "-c", script)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.returncode, 0, "an exited orphan stayed a zombie")
+        slow = int((self.tmp / "slow.pid").read_text())
+        self.addCleanup(self.kill_quietly, slow)
+        self.assertLess(elapsed, 30)
+        os.kill(slow, 0)  # still running after the wrapper returned
+        (record,) = self.records()
+        self.assertEqual(record["descendants_running_at_exit"], 1)
+        self.assertEqual(record["measurement_errors"], [])
+
+    def test_running_descendants_reads_only_the_tree_below_the_wrapper(self):
+        proc = self.tmp / "proc"
+
+        def process(pid, ppid, utime=0, stime=0, cutime=0, cstime=0, comm="x", hwm_kib=None, io=None):
+            path = proc / str(pid)
+            path.mkdir(parents=True)
+            fields = ["S", ppid] + [0] * 9 + [utime, stime, cutime, cstime] + [0] * 30
+            (path / "stat").write_text(f"{pid} ({comm}) " + " ".join(map(str, fields)))
+            (path / "status").write_text("Name:\tx\n" + (f"VmHWM:\t {hwm_kib} kB\n" if hwm_kib else ""))
+            if io:
+                (path / "io").write_text(f"rchar: 1\nread_bytes: {io[0]}\nwrite_bytes: {io[1]}\n")
+
+        process(100, 1)  # the wrapper
+        process(101, 100, utime=100, stime=10, cutime=200, cstime=20, comm="java) (x", hwm_kib=2048,
+                io=(4096, 8192))
+        process(102, 101, utime=5, stime=50, hwm_kib=4096)  # io unreadable, as for a setuid process
+        process(200, 1, utime=99999, hwm_kib=99999, io=(1, 1))  # not a descendant
+        (proc / "self").mkdir()
+        usage = step_metrics.running_descendants(100, proc)
+        tick = os.sysconf("SC_CLK_TCK")
+        self.assertEqual(usage["processes"], 2)
+        self.assertAlmostEqual(usage["user_s"], 305 / tick)
+        self.assertAlmostEqual(usage["system_s"], 80 / tick)
+        self.assertEqual(usage["max_rss_bytes"], 4096 << 10)
+        self.assertEqual((usage["read_bytes"], usage["write_bytes"], usage["unreadable"]), (4096, 8192, 1))
+
+    def test_a_platform_without_a_child_subreaper_says_what_is_not_counted(self):
+        with mock.patch.object(step_metrics.sys, "platform", "darwin"):
+            self.assertEqual(step_metrics.adopt_orphans(),
+                             "orphaned descendants not counted (no child subreaper on this OS)")
 
     def test_exit_status_follows_bash_for_signals_and_missing_commands(self):
         killed = self.run_cli("run", "--name", "killed", "--", sys.executable, "-c",
