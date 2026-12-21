@@ -2861,6 +2861,99 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             self.assertIn("::warning::buildstate archive cache unavailable", result.stdout)
             self.assertEqual(Path(tmp, "build/seforim.db.buildstate.zst").read_bytes(), published)
 
+    @staticmethod
+    def faulty_input_cache(control):
+        """input_cache.py whose `lookup` or `store` fails when CACHE_FAULT names it."""
+        control.mkdir(parents=True, exist_ok=True)
+        shutil.copy(SCRIPTS_DIR / "input_cache.py", control / "real_input_cache.py")
+        (control / "input_cache.py").write_text(textwrap.dedent("""\
+            import os, runpy, sys
+            from pathlib import Path
+            if os.environ.get("CACHE_FAULT") == sys.argv[1]:
+                sys.exit(f"injected {sys.argv[1]} fault")
+            real = str(Path(__file__).with_name("real_input_cache.py"))
+            sys.argv[0] = real
+            runpy.run_path(real, run_name="__main__")
+            """), encoding="utf-8")
+
+    def test_an_unusable_input_cache_never_fails_the_seed_step(self):
+        # The runner cache only spares a download (T26); the seed is verified
+        # against the published digest either way. A cache whose lookup errors,
+        # or whose store fails after a verified download, used to fail the build.
+        seed = self.step("Seed allocator from offset-1 release")
+        for call in ("lookup", "store"):
+            self.assertIn(f"timeout --kill-after=5 180 python3 .pipeline-control/.github/scripts/input_cache.py {call}", seed)
+        run = seed.split("        run: |\n", 1)[1].replace(
+            '${{ steps.discover.outputs.seed_tag }}', 'v41-20261126162443'
+        )
+        if shutil.which("zstd") is None:  # pragma: no cover - zstd ships on the runners
+            self.skipTest("zstd unavailable")
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+        for fault in ("lookup", "store"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.faulty_input_cache(Path(tmp, ".pipeline-control/.github/scripts"))
+                raw = Path(tmp, "state.raw")
+                raw.write_bytes(b"buildstate" * 100)
+                subprocess.run(["zstd", "-q", str(raw), "-o", str(Path(tmp, "seed.zst"))], check=True)
+                digest = hashlib.sha256(Path(tmp, "seed.zst").read_bytes()).hexdigest()
+                env_file = Path(tmp, "github_env")
+                result = self.run_body(
+                    run, tmp,
+                    {"RUNNER_TEMP": tmp, "GITHUB_ENV": str(env_file), "GITHUB_RUN_ID": "1",
+                     "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary",
+                     "PUBLISHED": "sha256:" + digest, "INPUT_CACHE_DIR": str(Path(tmp, "cache")),
+                     "CACHE_FAULT": fault},
+                    'case "$1 $2" in\n'
+                    '  "release download") cp "$RUNNER_TEMP/seed.zst" "$7"; echo downloaded >> "$RUNNER_TEMP/downloads" ;;\n'
+                    '  "api repos/Otzaria/SeforimLibrary/releases/tags/v41-20261126162443") echo "$PUBLISHED" ;;\n'
+                    '  *) return 90 ;;\n'
+                    'esac',
+                )
+                self.assertEqual(result.returncode, 0, (fault, result.stdout, result.stderr))
+                self.assertIn(f"::warning::input cache {fault} unavailable", result.stdout, fault)
+                self.assertEqual(Path(tmp, "downloads").read_text(), "downloaded\n", fault)
+                self.assertEqual(env_file.read_text(encoding="utf-8").splitlines()[-1],
+                                 f"ALLOCATOR_SEED_SHA256={digest}", fault)
+                self.assertEqual(Path(tmp, "build/seforim.db.buildstate").read_bytes(), raw.read_bytes(), fault)
+
+    def test_an_unusable_input_cache_never_fails_input_extraction(self):
+        # cached_input serves the Sefaria archive, the Otzaria asset and the ForDB
+        # archive; each is checked against its pin after a download either way.
+        step = self.step("Verify pinned lineage and extract exact inputs")
+        for call in ("lookup", "store"):
+            self.assertIn(f"timeout --kill-after=5 180 python3 .pipeline-control/.github/scripts/input_cache.py {call}", step)
+        function = "cached_input() {" + step.split("cached_input() {", 1)[1].split("\n          }\n", 1)[0] + "\n          }\n"
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+        payload = b"pinned archive bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            self.faulty_input_cache(Path(tmp, ".pipeline-control/.github/scripts"))
+            script = Path(tmp, "inputs.sh")
+            script.write_text(
+                "set -euo pipefail\n" + textwrap.dedent(function) +
+                'fetch() { [ "$ALLOW_FETCH" = yes ] || return 90; printf "pinned archive bytes" > "$DEST"; '
+                'echo fetched >> fetches; }\n'
+                'cached_input "$SHA" "$DEST" fetch\n', encoding="utf-8")
+
+            def run(dest, cache, fault="", allow_fetch="yes"):
+                return subprocess.run(
+                    ["bash", str(script)], cwd=tmp, capture_output=True, text=True,
+                    env={**os.environ, "SHA": sha, "DEST": dest, "CACHE_FAULT": fault,
+                         "ALLOW_FETCH": allow_fetch, "INPUT_CACHE_DIR": str(Path(tmp, cache))})
+
+            for fault in ("lookup", "store"):  # each against a cache of its own
+                result = run(f"via-{fault}", f"cache-{fault}", fault)
+                self.assertEqual(result.returncode, 0, (fault, result.stdout, result.stderr))
+                self.assertIn(f"::warning::input cache {fault} unavailable", result.stdout, fault)
+                self.assertEqual(Path(tmp, f"via-{fault}").read_bytes(), payload, fault)
+            self.assertEqual(Path(tmp, "fetches").read_text(), "fetched\nfetched\n")
+            # A working cache still stores after a miss and serves the next attempt.
+            self.assertEqual(run("b", "cache-ok").returncode, 0)
+            hit = run("c", "cache-ok", allow_fetch="no")
+            self.assertEqual(hit.returncode, 0, (hit.stdout, hit.stderr))
+            self.assertIn("input cache hit", hit.stdout)
+            self.assertEqual(Path(tmp, "c").read_bytes(), payload)
+
     def test_weekly_database_releases_default_to_final(self):
         prerelease_input = self.workflow.split("      prerelease:\n", 1)[1].split(
             "      source_commit:\n", 1
