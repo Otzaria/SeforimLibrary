@@ -2791,6 +2791,76 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                     # unzstd keeps the cache entry's 0444 mode; the generator rewrites this file.
                     self.assertTrue(Path(tmp, "build/seforim.db.buildstate").stat().st_mode & 0o200, case)
 
+    def test_the_published_buildstate_is_retained_as_the_next_builds_seed(self):
+        # T26: the build retains the .zst it publishes, under the sha256 the release
+        # will publish for it: the key the next build's seed lookup uses.
+        compress = self.step("Compress buildstate for the release (zstd)")
+        compress_run = compress.split("        run: |\n", 1)[1]
+        seed_run = self.step("Seed allocator from offset-1 release").split("        run: |\n", 1)[1].replace(
+            '${{ steps.discover.outputs.seed_tag }}', 'v41-20261126162443'
+        )
+        # Best effort, exactly like full_db_early.sh, and only once the .zst is written.
+        store = ('timeout --kill-after=5 180 \\\n'
+                 '               python3 .pipeline-control/.github/scripts/input_cache.py store'
+                 ' --sha256 "$sha" --src build/seforim.db.buildstate.zst; then\n')
+        self.assertIn(store, compress_run)
+        self.assertLess(compress_run.index("-o build/seforim.db.buildstate.zst"), compress_run.index(store))
+        self.assertIn("::warning::buildstate archive cache unavailable", compress_run)
+        if shutil.which("zstd") is None:  # pragma: no cover - zstd ships on the runners
+            self.skipTest("zstd unavailable")
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+
+        def workspace(root):
+            control = Path(root, ".pipeline-control/.github/scripts")
+            control.mkdir(parents=True)
+            for name in ("input_cache.py", "zstd_workers.sh"):
+                shutil.copy(SCRIPTS_DIR / name, control / name)
+            Path(root, "build").mkdir()
+
+        no_gh = "return 90"
+        cache = tempfile.TemporaryDirectory()
+        self.addCleanup(cache.cleanup)
+        with tempfile.TemporaryDirectory() as this_build, tempfile.TemporaryDirectory() as next_build:
+            workspace(this_build)
+            raw = Path(this_build, "build/seforim.db.buildstate")
+            raw.write_bytes(b"allocator state " * 4096)
+            result = self.run_body(compress_run, this_build, {"INPUT_CACHE_DIR": cache.name}, no_gh)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("buildstate archive retained in the verified runner cache", result.stdout)
+            published = Path(this_build, "build/seforim.db.buildstate.zst").read_bytes()
+            digest = hashlib.sha256(published).hexdigest()
+            self.assertEqual([p.name for p in Path(cache.name).glob("*.blob")], [f"{digest}.blob"])
+
+            # The next build, seeded from the release that published those bytes:
+            # a verified hit, and the stub refuses any download.
+            workspace(next_build)
+            env_file = Path(next_build, "github_env")
+            result = self.run_body(
+                seed_run, next_build,
+                {"RUNNER_TEMP": next_build, "GITHUB_ENV": str(env_file), "GITHUB_RUN_ID": "2",
+                 "GITHUB_RUN_ATTEMPT": "1", "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary",
+                 "PUBLISHED": "sha256:" + digest, "INPUT_CACHE_DIR": cache.name},
+                'case "$1 $2" in\n'
+                '  "api repos/Otzaria/SeforimLibrary/releases/tags/v41-20261126162443") echo "$PUBLISHED" ;;\n'
+                '  *) return 90 ;;\n'
+                'esac',
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(f"input cache hit: {digest[:12]}", result.stdout)
+            self.assertIn(f"ALLOCATOR_SEED_SHA256={digest}\n", env_file.read_text(encoding="utf-8"))
+            self.assertEqual(Path(next_build, "build/seforim.db.buildstate").read_bytes(), raw.read_bytes())
+
+        # An unusable cache warns; the build and the asset it uploads are unaffected.
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace(tmp)
+            Path(tmp, "build/seforim.db.buildstate").write_bytes(b"allocator state " * 4096)
+            blocked = Path(tmp, "cache-is-a-file")
+            blocked.write_text("", encoding="utf-8")
+            result = self.run_body(compress_run, tmp, {"INPUT_CACHE_DIR": str(blocked)}, no_gh)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("::warning::buildstate archive cache unavailable", result.stdout)
+            self.assertEqual(Path(tmp, "build/seforim.db.buildstate.zst").read_bytes(), published)
+
     def test_weekly_database_releases_default_to_final(self):
         prerelease_input = self.workflow.split("      prerelease:\n", 1)[1].split(
             "      source_commit:\n", 1
