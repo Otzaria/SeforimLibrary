@@ -1023,18 +1023,22 @@ jobs:
           mkdir -p "$INPUTS/sefaria-assets" "$INPUTS/sefaria-extract" "$INPUTS/otzaria-assets" "$INPUTS/otzaria-extract"
           # T26: a pinned archive comes from the digest-keyed runner cache, or is fetched,
           # verified against the pin and stored. Extraction is always fresh per attempt.
+          # The cache only spares a download, as in build-library-index: a lookup that
+          # errors or a store that fails is a warning, never a failed build, and every call
+          # is time-bounded (the cache's flock waits for any other job holding it).
           cached_input() {  # <sha256> <dest> <fetch-function>
             local rc=0
-            python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$1" --dest "$2" || rc=$?
+            timeout --kill-after=5 180 python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$1" --dest "$2" || rc=$?
             case "$rc" in
-              0) ;;
-              3)
-                "$3"
-                echo "$1  $2" | sha256sum -c -
-                python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$1" --src "$2"
-                ;;
-              *) echo "::error::input cache lookup failed (exit $rc)"; return 1 ;;
+              0) return 0 ;;
+              3) ;;
+              *) echo "::warning::input cache lookup unavailable (exit $rc); downloading the pinned input"
+                 rm -f "$2" ;;  # whatever a failed copy out of the cache left
             esac
+            "$3"
+            echo "$1  $2" | sha256sum -c -
+            timeout --kill-after=5 180 python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$1" --src "$2" \
+              || echo "::warning::input cache store unavailable; the verified input is used as downloaded"
           }
 
           gh release download "$SEFARIA_TAG" -R Otzaria/SefariaExport \
@@ -1329,15 +1333,20 @@ jobs:
             # T26: a verified copy in the runner's input cache spares the download;
             # the buildstate below is always a fresh unzstd of it, made writable
             # (unzstd keeps the 0444 mode of a cached, or just stored, archive).
+            # As in cached_input above, the cache never fails the build and is time-bounded.
             rc=0
-            python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$SEED_SHA" --dest "$SEED_ZST" || rc=$?
+            timeout --kill-after=5 180 python3 .pipeline-control/.github/scripts/input_cache.py lookup --sha256 "$SEED_SHA" --dest "$SEED_ZST" || rc=$?
+            if [ "$rc" -ne 0 ] && [ "$rc" -ne 3 ]; then
+              echo "::warning::input cache lookup unavailable (exit $rc); downloading the published seed"
+              rm -f "$SEED_ZST"  # whatever a failed copy out of the cache left
+              rc=3
+            fi
             if [ "$rc" -eq 3 ]; then
               gh release download "$SEED_TAG" --pattern 'seforim.db.buildstate.zst' -O "$SEED_ZST"
               echo "$SEED_SHA  $SEED_ZST" | sha256sum -c - || {
                 echo "::error::seed $SEED_TAG/$SEED_ASSET does not match the digest the release publishes"; exit 1; }
-              python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$SEED_SHA" --src "$SEED_ZST"
-            elif [ "$rc" -ne 0 ]; then
-              echo "::error::input cache lookup failed (exit $rc)"; exit 1
+              timeout --kill-after=5 180 python3 .pipeline-control/.github/scripts/input_cache.py store --sha256 "$SEED_SHA" --src "$SEED_ZST" \
+                || echo "::warning::input cache store unavailable; the verified seed is used as downloaded"
             fi
             unzstd -f "$SEED_ZST" -o build/seforim.db.buildstate
             chmod u+w build/seforim.db.buildstate
