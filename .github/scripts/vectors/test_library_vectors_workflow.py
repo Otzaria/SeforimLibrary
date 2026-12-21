@@ -1907,6 +1907,68 @@ else:
         self.assertEqual((published["kind"], published["to"]), ("base", 30))
         self.assertTrue((self.state / "keys" / "v30.olk").is_file())
 
+    def host_without_room_for_the_keyed_layout(self):
+        """Run 50734154492's host: room for the largest stage the early gates admit, none for the keyed layout.
+
+        Every capacity.py check sees exactly the largest single stage of its estimate free.
+        The Windows host then holds nothing once the keyed family's release and package exist:
+        by the estimate they take base + ledger + compression_bound(base) of it.
+        """
+        control = self.root / "bin/control-python"
+        control.write_text("#!" + sys.executable + "\n" + r'''
+import json,os,runpy,shutil,sys
+from pathlib import Path
+args=sys.argv[1:]
+if args and Path(args[0]).name=='capacity.py' and '--estimate' in args:
+    sys.path.insert(0,str(Path(args[0]).parent))
+    import capacity
+    estimate=json.loads(Path(args[args.index('--estimate')+1]).read_text())
+    free=capacity.peak_stage_admission(estimate,same_filesystem=True)['work_bytes']
+    original=shutil.disk_usage
+    shutil.disk_usage=lambda path: original(path)._replace(free=free)
+    sys.argv=args
+    runpy.run_path(args[0],run_name='__main__')
+else:
+    os.execv(sys.executable,[sys.executable,*args])
+''')
+        control.chmod(0o755)
+        df = self.root / "net/df"
+        df.write_text('#!/usr/bin/env bash\n'
+                      'free=999999999\n'
+                      'if [ "${!#}" = "$VECTORS_HOST_FREE_PATH" ] && compgen -G "$KEYED_FILES/*.manifest.json" >/dev/null; then free=0; fi\n'
+                      'echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+                      'echo "stub 999999999 1 $free 1% ${!#}"\n')
+        df.chmod(0o755)
+        return {"VECTORS_CONTROL_PYTHON": control, "VECTORS_HOST_FREE_PATH": self.root,
+                "KEYED_FILES": self.state / "work" / TAG / WINDOWS / "files"}
+
+    def assert_refused_before_work_for_the_keyed_layout(self, p, calls):
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        # refused at the early gate: no inference, assembly or keyed work, not at step 6
+        self.assertFalse([c for c in calls if "embed_worker.py" in c or "embed-shard" in c or "warehouse-add" in c
+                          or "cli assemble" in c or "build-plan --keys-only" in c], calls)
+        self.assertNotIn("::error::only 0.0 GiB free on Windows host", p.stdout)
+        fw = self.state / "work" / TAG / WINDOWS
+        estimate = json.loads((fw / "estimate.json").read_text())
+        base, assembly = estimate["base_upper_bytes"], estimate["assembly_additional_upper_bytes"]
+        # step 6's 2 * segment.oxv, beside the base release (segment and ledger) and its package
+        need = base + (assembly - 3 * base + 1) // 2 + base + (base + 127) // 128 + 16 * 1024 ** 2 + 2 * base
+        report = json.loads((fw / "capacity-keyed.json").read_text())
+        self.assertEqual((report["stage"], report["additional_bytes"], report["passed"]), ("keyed", need, False))
+        self.assertTrue(any(c["kind"] == "wsl_host" and not c["passed"] for c in report["checks"]), report)
+        self.assertIn(f"capacity: keyed needs {need} B", p.stdout + p.stderr)
+
+    def test_a_keyed_layout_that_cannot_fit_beside_its_release_is_refused_before_inference(self):
+        env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
+        p, calls = self.run_driver(TO_EMBED=5, args=("--family", WINDOWS), **env)
+        self.assert_refused_before_work_for_the_keyed_layout(p, calls)
+
+    def test_with_every_vector_in_the_warehouse_the_keyed_shortage_is_refused_before_assembly(self):
+        # run 50734154492: "To embed: 0", so no cold preflight; it failed at step 6 after assembly and validation
+        env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
+        p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS), **env)
+        self.assert_refused_before_work_for_the_keyed_layout(p, calls)
+
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])
         p, calls = self.run_driver(TO_EMBED=n)
