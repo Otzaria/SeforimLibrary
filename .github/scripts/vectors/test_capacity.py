@@ -361,6 +361,58 @@ class CapacityPreflight(unittest.TestCase):
                 self.assertEqual(json.loads(self.report.read_text())["admission"],
                                  {"work_bytes": work, "state_bytes": state})
 
+    # Run 50734154492 (daas-p256-e4l8-v2 at v44, dry run): its base_upper_bytes and ledger are
+    # solved exactly from its package (3861115102 B) and assemble (14705357263 B) admissions.
+    # Its segment.oxv was 3510500512 B; the Windows host fell from 21733740544 B free at the
+    # assemble gate to 12662083584 B once assembly, gates, validation and the package were done.
+    RUN_50734154492 = {"shard_bytes": 0, "warehouse_append_bytes": 0,
+                       "base_upper_bytes": 3814536817, "assembly_additional_upper_bytes": 14705357263}
+
+    def test_the_keyed_layout_is_charged_beside_the_release_and_package_it_follows(self):
+        stages = capacity.stage_budgets(self.RUN_50734154492)
+        self.assertEqual((stages["package"], stages["assemble"]), (3861115102, 14705357263))
+        base, ledger = 3814536817, 1630873406
+        release_and_package = base + ledger + stages["package"]
+        self.assertGreaterEqual(release_and_package, 21733740544 - 12662083584)   # the bound held on the host
+        # step 6 admits 2 * segment.oxv; the estimate bounds the segment by base_upper_bytes
+        self.assertEqual(stages["keyed"], release_and_package + 2 * base)
+        # alone below the largest stage, so the peak-stage preflight could never see it
+        self.assertLess(2 * base, stages["assemble"])
+        self.assertGreater(stages["keyed"], stages["assemble"])
+
+    def test_cli_refuses_a_host_with_room_for_assembly_but_not_for_the_keyed_layout(self):
+        estimate = self.root / "estimate.json"
+        estimate.write_text(json.dumps(self.RUN_50734154492))
+        def run(stage, free):
+            args = ["--stage", stage, "--estimate", str(estimate), "--path", str(self.work),
+                    "--reserve-gib", "2", "--report", str(self.root / f"capacity-{stage}.json")]
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error, \
+                 mock.patch.object(capacity, "host_volume", return_value=None), \
+                 self.volumes({}, {self.work: free}):
+                return capacity.main(args), error.getvalue()
+        # 18 GB: the assemble gate admits it, but after the release and package (9.07 GB of
+        # the run's host) 2 * 3510500512 B and the reserve no longer fit, so step 6 fails
+        self.assertEqual(run("assemble", 18 * 10 ** 9)[0], 0)
+        code, error = run("keyed", 18 * 10 ** 9)
+        self.assertEqual(code, 2)
+        self.assertIn("capacity: keyed needs 16935598959 B", error)
+        self.assertIn("only 18000000000 B", error)
+        # the run's own host before assembly holds the keyed layout of 2 * segment.oxv
+        self.assertEqual(run("keyed", 21733740544), (0, ""))
+
+    def test_the_cold_forecast_counts_the_keyed_layout_of_a_keyed_family(self):
+        plain = capacity.cold_run_budgets(self.estimate)
+        keyed = capacity.cold_run_budgets(self.estimate, keyed=True)
+        self.assertEqual(plain["work"]["keyed_layout"], 0)
+        self.assertEqual(keyed["work"]["keyed_layout"], 2 * self.estimate["base_upper_bytes"])
+        self.assertGreater(keyed["work_bytes"], plain["work_bytes"])
+        args = self.arguments() + ["--keyed"]
+        with redirect_stdout(io.StringIO()), mock.patch.object(capacity, "host_volume", return_value=None), \
+             self.volumes({self.work: 1, self.state: 1}, {self.work: 10 ** 12}):
+            self.assertEqual(capacity.main(args), 0)
+        self.assertEqual(json.loads(self.report.read_text())["budgets"]["work"]["keyed_layout"],
+                         2 * self.estimate["base_upper_bytes"])
+
     def test_publication_cli_requires_actual_bytes_and_checks_the_work_volume(self):
         report = self.work / "publication-capacity.json"
         args = ["--stage", "publication", "--path", str(self.work), "--reserve-gib", "0",
