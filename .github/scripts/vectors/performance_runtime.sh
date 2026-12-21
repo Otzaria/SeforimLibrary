@@ -92,6 +92,7 @@ capacity() {  # <stage> [known remaining bytes], after estimate.json exists
     local previous_bytes=0
     [ -z "${PREV:-}" ] || previous_bytes=$(du -sb "$PREV" | cut -f1)
     extra+=(--work-path "$WORK" --state-path "$STATE" --warehouse-path "$WAREHOUSE" --known-chain-bytes "$previous_bytes")
+    [ -z "${KEYED_BUILD:-}" ] || extra+=(--keyed)   # step 6's keyed layout, in the forecast
     [ -z "${VECTORS_WORK_HOST_FREE_PATH:-}" ] || extra+=(--work-host-path "$VECTORS_WORK_HOST_FREE_PATH")
     [ -z "${VECTORS_STATE_HOST_FREE_PATH:-}" ] || extra+=(--state-host-path "$VECTORS_STATE_HOST_FREE_PATH")
   fi
