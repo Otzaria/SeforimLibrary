@@ -34,6 +34,10 @@ INPUT_KEYS = ("runner_selection", "prerelease", "source_commit", "sefaria_tag",
 EXTRA_INPUTS = {"private_repo", "private_tag", "private_asset_sha256",
                 "relink_recovery_run_id", "phase1_recovery"}
 GIB = 1024 ** 3
+# Physically free on the Windows volume behind the WSL disk, and in the guest
+# workspace; phase1_checkpoint.py keeps the same two reserves when it writes.
+HOST_RESERVE = 40 * GIB
+GUEST_RESERVE = 20 * GIB
 CHUNK = 8 * 1024 * 1024
 METADATA_LIMIT = 64 * 1024
 COPY_DEADLINE = 30 * 60
@@ -270,8 +274,8 @@ def check_host():
         need(os.path.ismount(mount), "required Windows volume is not mounted")
     # This catches another host-full event before extraction/copy. It is a
     # reserve, not a promise that an arbitrary future Linker job fits on C:.
-    need(available(HOST_MOUNT) >= 40 * GIB, "Windows C: has less than the 40 GiB recovery reserve")
-    need(available(WORKSPACE) >= 20 * GIB, "guest workspace has less than the 20 GiB recovery reserve")
+    need(available(HOST_MOUNT) >= HOST_RESERVE, "Windows C: has less than the 40 GiB recovery reserve")
+    need(available(WORKSPACE) >= GUEST_RESERVE, "guest workspace has less than the 20 GiB recovery reserve")
 
 
 def check_checkouts(record):

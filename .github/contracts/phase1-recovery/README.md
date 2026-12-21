@@ -44,3 +44,22 @@ new Linker dispatch (with new run/request identity) or explicitly selected
 Linker recovery, Phase2, required QA, packaging and normal publication remain.
 This is separate from `release_checkpoint.py`: a later attempt may still resume
 its own sealed final-assets checkpoint with the same complete dispatch inputs.
+
+## Automatic checkpoint
+
+Without a selector, the local runner keeps the same six files by itself:
+`.github/scripts/phase1_checkpoint.py` saves them right after the Dump into
+`${XDG_CACHE_HOME:-~/.cache}/seforimlibrary/stage-checkpoints/phase1/current`,
+with a READY.json the runner wrote and hashed itself, and a later run restores
+them before Generate when its whole key matches: source commit, every pinned
+input, acronymizer, db_version and seed, the Phase1 workflow steps with the
+control scripts they run, and the toolchain. Only the trust differs from this
+reviewed format; anything that does not match runs the ordinary build instead
+of stopping. There is one checkpoint at a time, replaced by the next save and
+kept after publishing. A requested `phase1_recovery` disables both automatic
+steps for that run.
+
+Automatic restore verifies that `build/` is an empty, real directory even when
+the checkpoint is absent or its key differs. An existing file or an inaccessible
+target stops the job without changing those files; it must never let the ordinary
+Seed/Generate path consume a partial build from another attempt.
