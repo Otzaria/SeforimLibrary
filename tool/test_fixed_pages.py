@@ -437,7 +437,7 @@ class FixedPagesTest(unittest.TestCase):
         self.assertNotEqual(self.state(self.contract3()), self.state(explicit))
 
     def test_unknown_contract_is_rejected(self):
-        for value in (1, 4, "3", True, 3.0, None):
+        for value in (1, 5, "3", True, 3.0, None):
             with self.subTest(value=value):
                 spec = copy.deepcopy(self.spec)
                 spec["recipe"]["contract"] = value

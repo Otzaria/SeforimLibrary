@@ -87,7 +87,7 @@ def read_lock(path):
     """private-engine.json: the engine that builds what needs building, and the editions it must lay out again.
 
     The lock never invalidates an artifact by itself. An edition is rebuilt when its own pinned recipe
-    or sources changed, or when `rebuild` names it and an engine other than the locked one produced it.
+    or sources changed, or when `rebuild` names it and its recipe differs from the locked engine's build recipe.
     """
     lock = _json(Path(path).read_bytes())
     if (not isinstance(lock, dict) or not set(ENGINE_KEYS) <= set(lock)
@@ -116,8 +116,17 @@ def build_recipe(recipe, engine_sha):
 
 
 def build_spec(spec, engine_sha):
-    """A registry entry as the engine engine_sha rebuilds it."""
-    return {**spec, "recipe": build_recipe(spec["recipe"], engine_sha)}
+    """A registry entry as the engine engine_sha rebuilds it.
+
+    A contract 3 Torah edition moves to contract 4 when it is rebuilt: each whole-Torah book it
+    declares is then signed only for its own book of the Torah (mikraot_gedolot.torah_sections).
+    """
+    from mikraot_gedolot import torah_sections
+    recipe = build_recipe(spec["recipe"], engine_sha)
+    sections = torah_sections(spec)
+    if sections and recipe.get("contract") in (3, 4):
+        recipe["contract"], recipe["torahSections"] = 4, sections
+    return {**spec, "recipe": recipe}
 
 
 def build_editions(registry, plan, engine, rebuild):
@@ -134,9 +143,10 @@ def build_editions(registry, plan, engine, rebuild):
     if unknown:
         raise ValueError(f"private-engine.json rebuild names editions outside the registered family: {sorted(unknown)}")
     for edition in sorted(set(rebuild) - required):
-        if specs[edition]["recipe"].get("generator") == engine["sha"]:
-            # Already laid out by the locked engine; the entry has served its purpose.
-            print(f"::notice::{edition} was already built by {engine['ref']}; its rebuild entry has no effect")
+        if specs[edition]["recipe"] == build_spec(specs[edition], engine["sha"])["recipe"]:
+            # The same engine may still need to migrate an older input contract.
+            print(f"::notice::{edition} was already built by {engine['ref']} with the requested recipe; "
+                  "its rebuild entry has no effect")
         else:
             required.add(edition)
     return {edition: build_spec(specs[edition], engine["sha"]) for edition in sorted(required)}
@@ -727,7 +737,7 @@ def _adoption(root, candidate, request):
     for edition, spec in updates.items():
         registered = active.get(edition)
         # The candidate is the registered entry rebuilt by the request's engine, and nothing else.
-        if registered is not None and (build_recipe(registered["recipe"], request["engine"]["sha"]) != spec["recipe"]
+        if registered is not None and (build_spec(registered, request["engine"]["sha"])["recipe"] != spec["recipe"]
                                        or registered.get("books") != spec["books"]):
             raise ValueError(f"Registry entry of {edition} changed after its build was requested")
     if set(index) != set(family):

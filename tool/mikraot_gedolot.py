@@ -26,6 +26,16 @@ import fixed_pages as fp
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "fixed-pages" / "mikraot-gedolot"
 BOOKS = ("Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy")
+# Library books that span the whole Torah, each declared by all five editions: Targum Yerushalmi,
+# Siftei Chakhamim and Chizkuni. Their line references name the book of the Torah of each line.
+WHOLE_TORAH_BOOKS = (3234, 3435, 3698)
+TORAH_EDITIONS = {f"mikra-{key.lower()}-complete": section for key, section in zip(BOOKS, fp.TORAH_SECTIONS)}
+
+
+def torah_sections(spec):
+    """The contract 4 torahSections of an edition: each whole-Torah book it declares, signed for its own book."""
+    section = TORAH_EDITIONS.get(spec["id"])
+    return {} if section is None else {str(book): section for book in spec["books"] if book in WHOLE_TORAH_BOOKS}
 
 
 def file_sha256(path):
@@ -353,12 +363,24 @@ def format_2_coverage(payload, coverage, tally):
     return sorted(ranges.values(), key=lambda source: (source["bookId"], source["firstLine"], source["lastLine"]))
 
 
+def check_torah_sections(db, spec, coverage):
+    """Every line the engine took into its input lies in the Torah section that the edition signs."""
+    for book, section in fp.recipe_torah_sections(spec).items():
+        allowed = fp.torah_section_lines(db, book, section)
+        used = {line for source in coverage.values() if source["bookId"] == book
+                for line in range(source["firstLine"], source["lastLine"] + 1)}
+        if used - allowed:
+            raise ValueError(f"{spec['id']}: the engine used lines of book {book} outside its signed Torah "
+                             f"section: {sorted(used - allowed)[:10]}")
+
+
 def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     import zstandard
     if zstandard.__version__ != fp.PAYLOAD_ZSTANDARD_VERSION:
         raise ValueError(f"Artifact conversion requires zstandard=={fp.PAYLOAD_ZSTANDARD_VERSION}")
     input_book = json.loads((directory / "source-input.json").read_text(encoding="utf-8"))
     coverage = _coverage(input_book)
+    check_torah_sections(db, spec, coverage)
     # The token-rich private input can be much larger in memory than this index.
     del input_book
     source_ids, verified = set(spec["books"]), set()
