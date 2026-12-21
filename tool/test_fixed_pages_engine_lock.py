@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -190,6 +191,33 @@ class MixedSeedTest(unittest.TestCase):
         self.assertEqual(bridge.verify_adopted(self.root)["editions"], 2)
 
 
+class RepositoryDeclarationsTest(unittest.TestCase):
+    candidate = adoption.AdoptionTest.candidate
+
+    def test_declaration_checks_accept_a_reviewed_rebuild_beside_the_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.base = Path(directory)
+            self.root = self.base / "fixed-pages"
+            shutil.copytree(fp.ROOT / "fixed-pages", self.root)
+            self.engine, self.counter = NEW_ENGINE, 0
+            self.font_bytes = {path.name: path.read_bytes() for path in (self.root / "fonts").iterdir()
+                               if path.is_file()}
+            (self.root / "private-engine.json").write_bytes(bridge.canonical(NEW_ENGINE))
+            active = fp.registry_editions(self.root / "editions.json")
+            rebuilt = bridge.build_spec(active[GENESIS], NEW)
+            def licenses(manifest, files, request):
+                files["LICENSE"] = (self.root / bridge.FAMILY / "LICENSE").read_bytes()
+                manifest["files"] = {name: {"sha256": adoption.sha(data), "size": len(data)}
+                                     for name, data in files.items()}
+            candidate, request = self.candidate([rebuilt], change=licenses)
+            bridge.persist(self.root, candidate, request)
+            suite = unittest.defaultTestLoader.loadTestsFromTestCase(conversion.DeclaredEditionsTest)
+            with mock.patch.object(mg, "ROOT", self.base), mock.patch.object(mg, "DATA", self.root / bridge.FAMILY):
+                result = unittest.TestResult()
+                suite.run(result)
+            self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+
+
 class MovedLockBuildTest(unittest.TestCase):
     """prepare, the private conversion, import and adoption agree on the rebased recipe and its input hash."""
 
@@ -249,7 +277,7 @@ class MovedLockBuildTest(unittest.TestCase):
         mg.write_json(self.case.book / "source-input.json", prepared)
         mg.write_json(self.case.book / "manifest.json", {
             "engineCommit": NEW, "pageCount": 1, "requiredRenderer": "0.2.0",
-            "sourceFingerprints": mg.source_fingerprints(self.fixture.db, [101, 102]),
+            "sourceFingerprints": mg.source_fingerprints(self.fixture.db, spec["books"]),
             "pagesSha256": mg.file_sha256(self.case.book / "pages.ndjson"),
             "inputSha256": mg.file_sha256(self.case.book / "source-input.json"),
             "payloadSequenceSha256": self.case.sequence})
