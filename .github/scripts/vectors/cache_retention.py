@@ -180,7 +180,10 @@ def collect_work(root, current, limit, keep=2):
             data = {}
         # A finished dry run publishes nothing and records no family completion, so before
         # its own marker existed no tree it left was ever collectable, whatever its tag.
-        dry_run = data.get("format") == DRY_RUN_FORMAT and isinstance(data.get("tag"), str)
+        # Its marker covers only the families it built: unfinished work of any other keeps the tree.
+        dry_run = (data.get("format") == DRY_RUN_FORMAT and isinstance(data.get("tag"), str)
+                   and isinstance(data.get("families"), list)
+                   and not set(pending_families(path, data["tag"])) - set(data["families"]))
         if not dry_run and (data.get("format") != "otzaria-complete-run-v1" or not isinstance(data.get("tag"), str)
                 or not (path / "checkpoints/run-context.json").is_file() or pending_families(path, data["tag"])):
             pending_bytes += size
@@ -225,7 +228,12 @@ def mark_complete(work, tag, families):
 
 def mark_dry_run(work, tag, families):
     """A dry run that finished every family: its tree is collectable like a completed run
-    once it is no longer current. A later run in the same tree renames the marker away first."""
+    once it is no longer current. A later run in the same tree renames the marker away first.
+    Like mark_complete, an unfinished family it did not build (a failed base run's) keeps it."""
+    pending = sorted(set(pending_families(work, tag)) - set(families))
+    if pending:
+        (work / "run-completed.json").unlink(missing_ok=True)
+        return {"complete": False, "dry_run": True, "retained_pending_families": pending}
     atomic_json(work / "run-completed.json", {"format": DRY_RUN_FORMAT, "tag": tag,
                 "families": families, "completed_at": time.time()})
     return {"complete": True, "dry_run": True, "families": families}

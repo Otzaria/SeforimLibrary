@@ -328,6 +328,29 @@ class RetentionContracts(Fixture):
         self.assertEqual(collected["removed"], ["v43"])
         self.assertFalse(dry.exists())
 
+    def test_a_dry_run_never_releases_another_familys_unfinished_work(self):
+        # A failed base run left "windows" unfinished; a later dry run of "anchor" in the same
+        # tree must not make it collectable, either by its own marker or by a forged one.
+        root = self.root / "work"
+        tree = root / "v43"
+        for family in ("windows", "anchor"):
+            (tree / family / "plan").mkdir(parents=True)
+        shard = tree / "windows" / "shards" / "s000" / "vectors.f32"
+        shard.parent.mkdir(parents=True)
+        shard.write_bytes(b"paid inference of a failed base run")
+        refused = cache_retention.mark_dry_run(tree, "v43", ["anchor"])
+        self.assertEqual(refused, {"complete": False, "dry_run": True, "retained_pending_families": ["windows"]})
+        self.assertFalse((tree / "run-completed.json").exists())
+        (tree / "run-completed.json").write_text(json.dumps(
+            {"format": cache_retention.DRY_RUN_FORMAT, "tag": "v43", "families": ["anchor"]}))
+        result = cache_retention.collect_work(root, root / "v44", 0, keep=0)
+        self.assertEqual(result["removed"], [])
+        self.assertGreater(result["pending_bytes"], 0)
+        self.assertEqual(shard.read_bytes(), b"paid inference of a failed base run")
+        # The same dry run of both families finished them both: its tree is then collectable.
+        self.assertTrue(cache_retention.mark_dry_run(tree, "v43", ["windows", "anchor"])["complete"])
+        self.assertEqual(cache_retention.collect_work(root, root / "v44", 0, keep=0)["removed"], ["v43"])
+
     def test_the_cli_reports_retained_collection_before_work_collection(self):
         state = self.root / "state"
         work = state / "work" / "v44"
