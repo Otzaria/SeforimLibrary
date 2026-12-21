@@ -48,6 +48,53 @@ class StepMetricsTest(unittest.TestCase):
         self.assertGreaterEqual(record["max_rss_bytes"], 64 << 20)
         self.assertIsNone(record["jvms"])
 
+    # Like Gradle's client and its single-use daemon: the daemon does the work,
+    # the client takes the result and exits without reaping the daemon, which
+    # may still be stopping (argv[1]: seconds it lingers) or already gone but
+    # unreaped (argv[2]: seconds the client lingers). Prints the daemon's pid.
+    ORPHANING_CLIENT = textwrap.dedent("""\
+        import os, subprocess, sys, time
+        daemon = '''
+        import os, sys, time
+        heap = bytearray(96 << 20)
+        start = time.process_time()
+        while time.process_time() - start < 1.5:
+            pass
+        os.write(int(sys.argv[1]), b"r")
+        time.sleep(float(sys.argv[2]))
+        '''
+        r, w = os.pipe()
+        child = subprocess.Popen([sys.executable, "-c", daemon, str(w), sys.argv[1]], pass_fds=(w,),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("daemon", child.pid, flush=True)
+        os.close(w)
+        os.read(r, 1)
+        time.sleep(float(sys.argv[2]))
+        os._exit(0)
+        """)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "process-tree accounting is Linux-only")
+    def test_a_descendant_orphaned_by_its_parent_still_counts(self):
+        # Run 50295358837: a 98-minute Gradle generate-db was recorded as cpu=10.6s,
+        # max_rss=133MiB — the client JVM only; the daemon that did the build was gone.
+        for name, daemon_linger, client_linger in (("still-running", "5", "0"), ("exited-unreaped", "0", "0.5")):
+            with self.subTest(name):
+                result = self.run_cli("run", "--name", name, "--", sys.executable, "-c",
+                                      self.ORPHANING_CLIENT, daemon_linger, client_linger)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                daemon = int(result.stdout.split()[1])
+                self.addCleanup(self.kill_quietly, daemon)
+                record = [r for r in self.records() if r["name"] == name][0]
+                self.assertGreaterEqual(record["cpu_user_s"] + record["cpu_system_s"], 1.4, record)
+                self.assertGreaterEqual(record["max_rss_bytes"], 96 << 20, record)
+
+    @staticmethod
+    def kill_quietly(pid):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+
     def test_exit_status_follows_bash_for_signals_and_missing_commands(self):
         killed = self.run_cli("run", "--name", "killed", "--", sys.executable, "-c",
                               "import os, signal; os.kill(os.getpid(), signal.SIGTERM)")
