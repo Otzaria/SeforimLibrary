@@ -64,7 +64,7 @@ index 9f9e533..8bfb39b 100644
      /// is not short, and only past the threshold; the same plan decides the same way twice.
      #[test]
 diff --git a/crates/engine/src/distribution/assemble.rs b/crates/engine/src/distribution/assemble.rs
-index 4e47647..b836202 100644
+index 312e984..a93cade 100644
 --- a/crates/engine/src/distribution/assemble.rs
 +++ b/crates/engine/src/distribution/assemble.rs
 @@ -36,8 +36,10 @@ use crate::distribution::plan::{EmbedManifest, Plan, PlanRecords, EMBED_MANIFEST
@@ -167,8 +167,22 @@ index 4e47647..b836202 100644
      }
      sink.finish()
  }
+@@ -772,11 +807,11 @@ pub fn release_with_files(
+     out: &Path,
+ ) -> Result<(ReleaseManifest, String), PackError> {
+     let mut manifest: ReleaseManifest = crate::distribution::files::read_json(release)?;
++    // A release with no IVF index downloads as its segment, as before the keyed layout.
+     let index = manifest
+         .ivf
+         .as_ref()
+-        .map(|ivf| ivf.index.clone())
+-        .ok_or_else(|| malformed(format!("{} names no IVF index", release.display())))?;
++        .map_or_else(|| manifest.segment.clone(), |ivf| ivf.index.clone());
+     manifest.files = files
+         .iter()
+         .map(|path| {
 diff --git a/crates/engine/src/distribution/assemble_tests.rs b/crates/engine/src/distribution/assemble_tests.rs
-index 4e5740f..28f2896 100644
+index 1fa5ccc..2e0840f 100644
 --- a/crates/engine/src/distribution/assemble_tests.rs
 +++ b/crates/engine/src/distribution/assemble_tests.rs
 @@ -175,6 +175,87 @@ impl Machine {
@@ -259,7 +273,24 @@ index 4e5740f..28f2896 100644
  fn v1() -> Vec<(&'static str, &'static [usize])> {
      // Text 2 twice in one book; text 1 in two books.
      vec![(A, &[1, 2, 3, 2, 4]), (B, &[5, 1, 6, 7]), (C, &[8, 11])]
-@@ -1022,6 +1103,227 @@ fn the_exact_reference_finds_a_vector_itself() {
+@@ -967,6 +1048,16 @@ fn a_changed_release_fails_its_gates_and_files_are_listed() {
+     assert!(machine.verify(&p1, "base1", None).passed());
+ 
+     let release = base.out_dir.join(RELEASE_FILE);
++    let segment_part = machine.dir.join("x.oxv.zst");
++    std::fs::write(&segment_part, b"segment").unwrap();
++    let (legacy, _) = release_with_files(
++        &release,
++        &[segment_part],
++        "zstd",
++        &machine.dir.join("s.manifest.json"),
++    )
++    .unwrap();
++    assert_eq!(legacy.files[0].uncompressed_sha256, legacy.segment.sha256);
+     let index = machine.dir.join("x.ivf.faiss");
+     let segment = Segment::open(&base.out_dir.join(SEGMENT_FILE)).unwrap();
+     crate::semantic::ivf::fixture::index_of_segment(&segment, None, 2, &index).unwrap();
+@@ -1028,6 +1119,227 @@ fn the_exact_reference_finds_a_vector_itself() {
      assert_eq!(recall(&keys[..1], &keys), 1.0 / 3.0);
  }
  
@@ -487,7 +518,7 @@ index 4e5740f..28f2896 100644
  /// A vector bit flipped after a base was assembled: assembly, the gates and G6's exact
  /// reference refuse the warehouse, naming the batch.
  #[test]
-@@ -1819,6 +2121,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
+@@ -1825,6 +2137,17 @@ fn short_lines_share_a_neighbours_vector_end_to_end() {
      assert_eq!((base.alias_records, base.alias_keys), (2, 2));
      assert!(base.alias_min_cosine.unwrap() > 0.99);
      assert_eq!(base.ledger.alias_threshold, Some(0.99));
@@ -664,7 +695,7 @@ index 0000000..814dfbf
 +    requested.min(available).max(1)
 +}
 diff --git a/crates/engine/src/distribution/gates.rs b/crates/engine/src/distribution/gates.rs
-index 52162da..398b563 100644
+index 1d435e3..3bfa6ed 100644
 --- a/crates/engine/src/distribution/gates.rs
 +++ b/crates/engine/src/distribution/gates.rs
 @@ -31,6 +31,7 @@ use crate::semantic::segment_set::{
@@ -675,7 +706,7 @@ index 52162da..398b563 100644
  use std::cmp::Reverse;
  use std::collections::BinaryHeap;
  use std::path::{Path, PathBuf};
-@@ -147,11 +148,31 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -142,11 +143,31 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
      let alias_threshold = Ledger::open(dir, Some(manifest.to_library_version))
          .ok()
          .and_then(|ledger| ledger.manifest.alias_threshold);
@@ -707,7 +738,7 @@ index 52162da..398b563 100644
      );
      let gates = vec![
          g1(&manifest, &segment, &content),
-@@ -169,7 +190,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
+@@ -164,7 +185,8 @@ pub fn verify_release(request: &VerifyRequest<'_>) -> Result<GateReport, PackErr
  
  /// What one pass over every slot found: each slot's codes against its warehouse vector's
  /// encoding, the clipped components, and the cosines of the sample.
@@ -717,7 +748,7 @@ index 52162da..398b563 100644
      slots: u64,
      tombstones: u64,
      foreign: u64,
-@@ -185,23 +207,21 @@ struct Content {
+@@ -180,23 +202,21 @@ struct Content {
      alias_min: Option<f64>,
  }
  
@@ -748,7 +779,7 @@ index 52162da..398b563 100644
          without_vector: 0,
          mismatched: 0,
          bad_scales: 0,
-@@ -211,29 +231,71 @@ fn content_pass(
+@@ -206,29 +226,71 @@ fn content_pass(
          alias_faults: 0,
          alias_min: None,
      };
@@ -840,7 +871,7 @@ index 52162da..398b563 100644
      let width = segment.key_len();
      for row in segment.occurrences().filter(|row| row.is_alias()) {
          content.aliases += 1;
-@@ -320,6 +382,8 @@ fn g1(manifest: &ReleaseManifest, segment: &Segment, content: &Content) -> Gate
+@@ -315,6 +377,8 @@ fn g1(manifest: &ReleaseManifest, segment: &Segment, content: &Content) -> Gate
      let components = content.slots * codec.clippable_components() as u64;
      let clip = if !codec.can_clip() {
          "no clipping in this codec".to_string()
@@ -849,7 +880,7 @@ index 52162da..398b563 100644
      } else if components == 0 {
          "no component to clip: the segment ships no vector".to_string()
      } else {
-@@ -797,45 +861,112 @@ impl<'a> ExactReference<'a> {
+@@ -792,45 +856,112 @@ impl<'a> ExactReference<'a> {
          self.entries.is_empty()
      }
  
@@ -1199,7 +1230,7 @@ index 227e515..c2d82d5 100644
      // Another package of the same family.
      let other = fixture.dir.join("other");
 diff --git a/crates/engine/src/main.rs b/crates/engine/src/main.rs
-index ad4e53e..bc42dec 100644
+index a41f14f..6643ee2 100644
 --- a/crates/engine/src/main.rs
 +++ b/crates/engine/src/main.rs
 @@ -53,6 +53,8 @@ Commands:
@@ -1211,7 +1242,7 @@ index ad4e53e..bc42dec 100644
    fit-rotation [options]              Fit the rot192-i8i4 codec epoch on a warehouse's
                                        vectors, for a base assembled with --rotation.
    assemble [options]                  Assemble a base or a delta from a plan and the
-@@ -161,6 +163,16 @@ Options for 'warehouse-verify':
+@@ -159,6 +161,16 @@ Options for 'warehouse-verify':
                               and rebuild an index that is not the verified keys'. Data
                               that fails its digests is never repaired
  
@@ -1228,7 +1259,7 @@ index ad4e53e..bc42dec 100644
  Options for 'fit-rotation':
    --warehouse <dir>          The warehouse to fit on
    --sample <N>               Vectors to fit on, evenly spaced (default: 200000)
-@@ -259,6 +271,7 @@ fn main() {
+@@ -253,6 +265,7 @@ fn main() {
  
      let command = args[1].to_lowercase();
      match command.as_str() {
@@ -1236,7 +1267,7 @@ index ad4e53e..bc42dec 100644
          "version" | "-v" | "--version" => {
              println!("otzaria-semantic-search CLI {}", env!("CARGO_PKG_VERSION"));
              println!("Engine: Hybrid Tantivy + Local Vector Engine (ONNX models)");
-@@ -1066,6 +1079,36 @@ fn run_fit_rotation(args: &[String]) {
+@@ -986,6 +999,36 @@ fn run_fit_rotation(args: &[String]) {
      println!("Epoch SHA-256:   {digest}");
  }
  
@@ -1273,7 +1304,7 @@ index ad4e53e..bc42dec 100644
  fn run_assemble(args: &[String]) {
      use otzaria_semantic_search::distribution::assemble::{
          assemble, read_rotation, AssembleRequest, EpochChoice, RELEASE_FILE,
-@@ -1083,7 +1126,7 @@ fn run_assemble(args: &[String]) {
+@@ -1003,7 +1046,7 @@ fn run_assemble(args: &[String]) {
      let out = PathBuf::from(require_arg(args, "--out"));
      let plan = Plan::open(Path::new(&require_arg(args, "--plan")))
          .unwrap_or_else(|error| exit_with("Could not open the plan", error));
@@ -1343,7 +1374,7 @@ index 1a86c60..137f657 100644
                  for (j, byte) in packed.iter_mut().enumerate() {
                      let mut nibbles = [0u8; 2];
 diff --git a/crates/engine/src/semantic/oxv/tests.rs b/crates/engine/src/semantic/oxv/tests.rs
-index 1cf7608..3519065 100644
+index d9ed3f9..cd18433 100644
 --- a/crates/engine/src/semantic/oxv/tests.rs
 +++ b/crates/engine/src/semantic/oxv/tests.rs
 @@ -18,6 +18,58 @@ use std::path::Path;
@@ -1406,7 +1437,7 @@ index 1cf7608..3519065 100644
  /// key within its own book and across books, foreign records, tombstones.
  fn delta_books(random: &mut Random) -> Vec<TestBook> {
 diff --git a/crates/engine/src/semantic/oxv/writer.rs b/crates/engine/src/semantic/oxv/writer.rs
-index 7dee80c..31f1ec4 100644
+index 011a08b..f9d7ec9 100644
 --- a/crates/engine/src/semantic/oxv/writer.rs
 +++ b/crates/engine/src/semantic/oxv/writer.rs
 @@ -8,9 +8,10 @@
@@ -1432,7 +1463,7 @@ index 7dee80c..31f1ec4 100644
  use crate::semantic::oxv::format::{
      align_up, default_format_version, foreign_len, key_len, occurrence_len, BookEntry,
      DirectoryEntry, Header, SectionKind, BLOCK_SIZE, EXTRA_LEN, FLAG_HAS_FOREIGN,
-@@ -880,6 +881,64 @@ impl VectorSink {
+@@ -832,6 +833,64 @@ impl VectorSink {
          pushed
      }
  
@@ -1498,7 +1529,7 @@ index 7dee80c..31f1ec4 100644
      pub fn written(&self) -> u64 {
          self.written
 diff --git a/crates/engine/tests/vector_build_cli.rs b/crates/engine/tests/vector_build_cli.rs
-index 3144d68..8b39b04 100644
+index 8aa21d6..3864761 100644
 --- a/crates/engine/tests/vector_build_cli.rs
 +++ b/crates/engine/tests/vector_build_cli.rs
 @@ -155,6 +155,51 @@ fn gates(release: &str) -> Vec<(String, bool)> {

@@ -25,8 +25,7 @@ done
 
 cargo test --manifest-path "$work/sidecar/Cargo.toml" -p otzaria-semantic-search --locked --features mock-embedding
 cargo check --manifest-path "$work/sidecar/Cargo.toml" -p otzaria-semantic-search --locked --features onnx-backend --bin otzaria-semantic-search
-cargo check --manifest-path "$work/sidecar/Cargo.toml" --locked -p build-plan -p key-delta -p release-index \
-  --bin build-plan --bin key-delta --bin release-index
+cargo check --manifest-path "$work/sidecar/Cargo.toml" --locked -p build-plan -p key-delta --bin build-plan --bin key-delta
 
 sidecar_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$work/sidecar/$SIDECAR_CRATE")
 config=(--config "patch.\"$SIDECAR_PLUGIN_SOURCE\".otzaria-semantic-search.path=$sidecar_path")

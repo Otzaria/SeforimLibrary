@@ -1,15 +1,16 @@
 """A built IVF index searched as a client does: its own codes, decoded, find themselves.
 
     ivf_check.py <index.ivf.faiss> [--queries N] [--k K] [--min-hit RATE]
-    ivf_check.py --retrain <dir>
+    ivf_check.py --retrain <dir> --keys <key file>
 
 Reads the index as clients do (IO_FLAG_MMAP_IFC), at the nprobe it stores, and searches N
 codes drawn from its lists with a fixed seed; prints the share whose own id is in the top K,
 with the list sizes' spread, as JSON. Exits 1 below --min-hit.
 
 With --retrain, checks the retrain release retrain_ivf.py wrote in <dir> as a device's install
-reads it: the manifest's files at their sizes and SHA-256, one list below nlist for every slot
-of its segments, and the quantizer for the next deltas on the same centroids and SQ ranges.
+reads it: the manifest's files at their sizes and SHA-256, its key file's, one list below nlist
+for every window of that file, and the quantizer for the next deltas on the same centroids and
+SQ ranges.
 """
 import argparse
 import hashlib
@@ -22,13 +23,14 @@ import faiss
 import numpy as np
 
 
-def check_retrain(directory):
+def check_retrain(directory, keys):
     directory = Path(directory)
     manifests = sorted(directory.glob("*.retrain.json"))
     if len(manifests) != 1:
         raise SystemExit(f"{directory}: {len(manifests)} retrain manifests")
     m = json.loads(manifests[0].read_text())
-    assert m["format"] == "otzaria-ivf-retrain" and m["formatVersion"] == 1, "not a retrain release"
+    assert m["format"] == "otzaria-ivf-retrain" and m["formatVersion"] == 2, "not a retrain release"
+    assert hashlib.sha256(Path(keys).read_bytes()).hexdigest() == m["keysSha256"], "made for another key file"
     assert m["codes"] == "sq8" and m["byResidual"] is False, "a retrain moves non-residual SQ8 codes only"
     blobs = {}
     for key in ("centroids", "assignment"):
@@ -38,15 +40,15 @@ def check_retrain(directory):
     d, nlist = m["d"], m["nlist"]
     assert len(blobs["centroids"]) == 4 * nlist * d, "centroids are not nlist x d f32"
     lists = np.frombuffer(blobs["assignment"], "<u2")
-    assert len(lists) == sum(s["slots"] for s in m["segments"]), "not one list for every slot"
-    assert int(lists.max()) < nlist, "a slot on a list past nlist"
+    assert len(lists) == m["windows"], "not one list for every window of the key file"
+    assert int(lists.max()) < nlist, "a window on a list past nlist"
     read = faiss.read_index(str(directory / f"{m['retrainId']}.quantizer.ivf.faiss"))
     quantizer = faiss.extract_index_ivf(read)
     centroids = quantizer.quantizer.reconstruct_n(0, nlist)
     assert quantizer.nlist == nlist and quantizer.d == d and quantizer.ntotal == 0 and not quantizer.by_residual
     assert centroids.astype("<f4").tobytes() == blobs["centroids"], "the quantizer is not on the release's centroids"
     sizes = np.bincount(lists, minlength=nlist)
-    return {"retrain_id": m["retrainId"], "segments": len(m["segments"]), "slots": int(len(lists)), "nlist": nlist,
+    return {"retrain_id": m["retrainId"], "windows": int(len(lists)), "nlist": nlist,
             "lists_before": m["lists"]["before"], "lists_after_max_over_mean": round(float(sizes.max() / sizes.mean()), 3),
             "shipped": m["shipped"], "timings": m["timings"]}
 
@@ -55,12 +57,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("index")
     p.add_argument("--retrain", action="store_true")
+    p.add_argument("--keys")
     p.add_argument("--queries", type=int, default=500)
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--min-hit", type=float, default=0.9)
     a = p.parse_args(argv)
     if a.retrain:
-        print(json.dumps(check_retrain(a.index)))
+        print(json.dumps(check_retrain(a.index, a.keys)))
         return 0
     index = faiss.read_index(a.index, faiss.IO_FLAG_MMAP_IFC)
     ivf = faiss.downcast_index(faiss.extract_index_ivf(index))

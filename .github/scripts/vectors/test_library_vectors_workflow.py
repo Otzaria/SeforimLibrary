@@ -1658,58 +1658,73 @@ else:
         self.assertFalse([c for c in calls if "release create" in c or "release upload" in c or "release edit" in c])
         self.assertFalse((self.state / "ledger").exists())
 
-    def test_a_dry_run_builds_the_key_file_and_each_familys_release_index_and_keeps_them_unpublished(self):
-        tools = {"build-plan": 'k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; echo keys > "$k"',
-                 "key-delta": '[ "$1" != pack ] || cp "$3" "$2/keys.olk"',
-                 "release-index": '[ -z "${FAIL_INDEX:-}" ] || exit 7; echo "{}" > "${@: -1}"'}
-        env = {}
-        for name, body in tools.items():
-            path = self.root / "bin" / name
-            path.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "$CALLS"\n{body}\n')
-            path.chmod(0o755)
-            env[name.upper().replace("-", "_")] = path
-        p, calls = self.run_driver(TO_EMBED=0, **env)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(len([c for c in calls if c.startswith("build-plan --keys-only")]), 1)   # one per library
-        order = [self.index_of(calls, n) for n in ("cli release-files", "build-plan --keys-only", "key-delta verify",
-                                                   "key-delta pack", "release-index ")]
-        self.assertEqual(order, sorted(order))
-        for name, prefix in FAMILIES:
-            index = self.state / "work" / TAG / name / "release-index"
-            self.assertTrue((index / "index.json").is_file(), name)
-            self.assertTrue((index / f"{prefix}-{TAG}" / "keys.olk").is_file(), name)
-        self.assertFalse((self.state / "keys").exists())
-        self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
-        self.reset_execution()
-        p, _ = self.run_driver(TO_EMBED=0, FAIL_INDEX=1, **env)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("the key file or the release index of", p.stdout)
-
-    def test_a_dry_run_builds_and_checks_the_ivf_index_of_a_rot192_family_alone(self):
+    def keyed_tools(self, keyed=WINDOWS):
+        """The engine's tools as stubs: build-plan takes the recipe of `keyed`'s family alone."""
+        model = self.model(keyed)
+        model.write_text(json.dumps({**json.loads(model.read_text()), "family_id": "test/keyed"}))
+        (self.root / "bundled").write_text("stub\n")
         tools = self.root / "ivf"
-        tools.mkdir()
+        tools.mkdir(exist_ok=True)
         (tools / "build_ivf.py").write_text(
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
-            "assert '--no-residual' in a and '--warehouse' in a, a\n"
+            "assert '--warehouse' in a and ('--no-residual' in a) != ('--base-index' in a), a\n"
             "seg = Path(a[a.index('--segment') + 1])\n"
             "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
         (tools / "retrain_ivf.py").write_text(
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
-            "if a[0] == 'release': Path(a[a.index('--out-dir') + 1]).mkdir()\nprint('{\"retrain\": false}')\n")
-        p, calls = self.run_driver(TO_EMBED=0, IVF_TOOLS=tools)
+            "if a[0] == 'release':\n    assert '--keys' in a, a\n    Path(a[a.index('--out-dir') + 1]).mkdir()\n"
+            "print('{\"retrain\": false}')\n")
+        stubs = {"build-plan": 'case " $* " in *" --keys-only "*) k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; '
+                               '[ -z "${FAIL_KEYS:-}" ] || exit 7; echo keys > "$k";; '
+                               '*) m=""; while [ $# -gt 0 ]; do [ "$1" != --model ] || m=$2; shift; done; '
+                               'if grep -q test/keyed "$m"; then echo "Error: could not open the warehouse: none" >&2; '
+                               'else echo "Error: the model\'s chunking_identity is 1" >&2; fi; exit 1;; esac',
+                 "key-delta": 'exit 0'}
+        env = {"IVF_TOOLS": tools, "BUNDLED_FAMILIES": self.root / "bundled"}
+        for name, body in stubs.items():
+            path = self.root / "bin" / name
+            path.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "$CALLS"\n{body}\n')
+            path.chmod(0o755)
+            env[name.upper().replace("-", "_")] = path
+        return env
+
+    def test_a_dry_run_builds_the_keyed_layout_of_a_family_the_engine_takes_and_publishes_nothing(self):
+        p, calls = self.run_driver(TO_EMBED=0, **self.keyed_tools())
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(len([c for c in calls if c.startswith("build-plan --keys-only")]), 1)
         builds = [c for c in calls if "build_ivf.py" in c]
-        self.assertEqual(len(builds), 1, builds)                 # the windows family's rot192-i8i4 only
-        self.assertIn(f"/{FAMILIES[1][0]}/ivf/base/segment.oxv", builds[0])
-        order = [self.index_of(calls, n) for n in ("cli release-files", "build_ivf.py", "cli release-ivf",
-                                                   "ivf_check.py", "retrain_ivf.py check", "retrain_ivf.py release",
-                                                   "ivf_check.py --retrain", "cli strip-vectors")]
+        self.assertEqual(len(builds), 1, builds)                  # the keyed family's alone
+        self.assertIn(f"/{WINDOWS}/keyed/base/segment.oxv", builds[0])
+        order = [self.index_of(calls, n) for n in ("cli release-files", "build-plan --keys-only", "key-delta verify",
+                                                   "build_ivf.py", "cli release-ivf", "ivf_check.py", "retrain_ivf.py check",
+                                                   "retrain_ivf.py release", "ivf_check.py --retrain")]
         self.assertEqual(order, sorted(order))
-        ivf = self.state / "work" / TAG / FAMILIES[1][0] / "ivf"
-        self.assertTrue((ivf / "base" / "release.ivf.json").is_file())
-        self.assertTrue((ivf / "vectorless" / "stripped.oxv").is_file())
-        self.assertFalse((self.state / "ivf").exists())         # a dry run keeps no quantizer
+        files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
+        stem = self.stem(WINDOWS)
+        self.assertTrue((files / "keys.olk").is_file())
+        self.assertTrue((files / f"{stem}.manifest.json").is_file())
+        self.assertTrue(list(files.glob(f"{stem}.ivf.faiss.zst*")))
+        self.assertFalse((self.state / "work" / TAG / LEGACY / "keyed").exists())
+        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
         self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
+
+    def test_a_family_whose_recipe_the_engine_lacks_is_refused_loudly(self):
+        env = self.keyed_tools()
+        (self.root / "bundled").write_text("someone else\n")
+        p, calls = self.run_driver(TO_EMBED=0, **env)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("needs an engine update", p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if "build_ivf.py" in c])
+
+    def test_a_publishing_run_keeps_the_legacy_release_and_publishes_nothing_keyed(self):
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, **self.keyed_tools())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for name, prefix in FAMILIES:
+            uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {prefix}-{TAG} ")]
+            self.assertEqual(uploads, [self.stem(name) + ".oxv.zst", "gates.json", "validation.json",
+                                       self.stem(name) + ".manifest.json"], name)
+        self.assertTrue([c for c in calls if "build_ivf.py" in c])
+        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
 
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])
@@ -3107,8 +3122,9 @@ if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <des
       echo "{\"family_id\":\"$family\"}" > "$dest/crates/engine/config/models/$family/model.json"
       echo '{"chunking_version":1}' > "$dest/crates/engine/config/models/$family/chunking.json"
     done
-    mkdir -p "$dest/crates/engine/tools/ivf"
-    touch "$dest/crates/engine/tools/ivf/build_ivf.py" "$dest/crates/engine/tools/ivf/retrain_ivf.py" ;;
+    mkdir -p "$dest/crates/engine/tools/ivf" "$dest/crates/api/src"
+    touch "$dest/crates/engine/tools/ivf/build_ivf.py" "$dest/crates/engine/tools/ivf/retrain_ivf.py"
+    printf 'const BUNDLED_FAMILIES: [&str; 2] = [\n    "a/b",\n    "c/d@1",\n];\n' > "$dest/crates/api/src/catalog.rs" ;;
     *otzaria_search_engine*)   # the plugin's crate, its lock pinning LOCKED_SIDECAR
       mkdir -p "$dest/rust"
       echo "source = \"git+https://github.com/Otzaria/otzaria-semantic-search?rev=$LOCKED_SIDECAR#$LOCKED_SIDECAR\"" > "$dest/rust/Cargo.lock" ;;
@@ -3315,8 +3331,8 @@ esac
         b = self.state / "bin"
         for name, rev, build in (
                 ("otzaria-semantic-search", PIN["SIDECAR_REV"], "-p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search"),
-                *((tool, PIN["SIDECAR_REV"], "-p build-plan -p key-delta -p release-index --bin build-plan --bin key-delta --bin release-index")
-                  for tool in ("build-plan", "key-delta", "release-index")),
+                *((tool, PIN["SIDECAR_REV"], "-p build-plan -p key-delta --bin build-plan --bin key-delta")
+                  for tool in ("build-plan", "key-delta")),
                 ("export_semantic_plan", PIN["PLUGIN_REV"], self.PLUGIN_BUILD),
                 ("validate_semantic_vectors", PIN["PLUGIN_REV"], self.PLUGIN_BUILD)):
             self.assertTrue(os.access(b / name, os.X_OK), name)
@@ -3329,6 +3345,7 @@ esac
             self.assertTrue((b / "families" / name / "chunking.json").exists())
         self.assertFalse((b / "family-model.json").exists() or (b / "chunking.json").exists())
         self.assertTrue((b / "ivf" / "build_ivf.py").is_file() and (b / "ivf" / "retrain_ivf.py").is_file())
+        self.assertEqual((b / "bundled-families").read_text().split(), ["a/b", "c/d@1"])
         self.assertFalse((self.state / "build").exists())        # the build directory goes
         p, calls = self.run_bootstrap()                            # and a second run builds nothing
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)

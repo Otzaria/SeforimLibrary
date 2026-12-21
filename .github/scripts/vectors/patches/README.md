@@ -6,7 +6,7 @@ The upstream pins remain in [pins.env](../pins.env). [manifest.json](manifest.js
 
 | Dependency | Exact upstream base | Patch |
 | --- | --- | --- |
-| [Otzaria/SeforimLibrarySemanticSearch](https://github.com/Otzaria/SeforimLibrarySemanticSearch) (the sidecar crate in `crates/engine`) | `bc3f8bed0420224e02bf1c0dfac04bcec59b106a` | [sidecar.patch](sidecar.patch) |
+| [Otzaria/SeforimLibrarySemanticSearch](https://github.com/Otzaria/SeforimLibrarySemanticSearch) (the sidecar crate in `crates/engine`) | `68992ea06bb304202d68939855591d1bc0220413` | [sidecar.patch](sidecar.patch) |
 | [Otzaria/otzaria_search_engine](https://github.com/Otzaria/otzaria_search_engine) | `ee0555d14522fdf836cfd0aed52368aea6f6955c` | [plugin.patch](plugin.patch) |
 
 ## Scope and attribution
@@ -22,6 +22,7 @@ Additional sidecar changes are:
 - `src/distribution/alias.rs`: bounded decoded-source/neighbor reuse without changing alias decisions.
 - `src/distribution/warehouse.rs`: shared snapshot lock and fully held reimport no-op; existing committed-data verification and crash repair remain required.
 - `src/distribution/estimate.rs`, `src/main.rs`: plan-only conservative size/disk estimates and CLI reporting.
+- `src/distribution/assemble.rs`: `release-files` lists a release with no IVF index by its segment, as the families the released application installs are published.
 - Corresponding exactness, corruption, lock, byte-compatibility, estimate and CLI tests. The upstream scan benchmark remains available in `benches/vector_search.rs`.
 
 The plugin patch changes:
@@ -43,8 +44,7 @@ Model weights, package checksums, text identities, query-model one-text semantic
 
 ```text
 sidecar: cargo build --release --locked -p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search
-         cargo build --release --locked -p build-plan -p key-delta -p release-index
-           --bin build-plan --bin key-delta --bin release-index
+         cargo build --release --locked -p build-plan -p key-delta --bin build-plan --bin key-delta
 plugin:  cargo build --release --locked --features semantic
            --bin export_semantic_plan --bin validate_semantic_vectors
 ```

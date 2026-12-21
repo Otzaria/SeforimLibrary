@@ -107,10 +107,10 @@ VALIDATE=${VALIDATE_SEMANTIC_VECTORS:-$STATE/bin/validate_semantic_vectors}
 BUILD_INDEX=${BUILD_SEMANTIC_INDEX:-$STATE/bin/build_semantic_index}
 BUILD_PLAN=${BUILD_PLAN:-$STATE/bin/build-plan}
 KEY_DELTA=${KEY_DELTA:-$STATE/bin/key-delta}
-RELEASE_INDEX=${RELEASE_INDEX:-$STATE/bin/release-index}
-KEYS=$STATE/keys   # the key file of each library version a publishing run built, v<N>.olk
+BUNDLED_FAMILIES=${BUNDLED_FAMILIES:-$STATE/bin/bundled-families}   # the engine's: families the released application installs from the segment
+KEYS=$STATE/keys   # v<N>.olk: the key file each keyed delta is made from (kept once keyed releases are published)
 IVF_TOOLS=${IVF_TOOLS:-$STATE/bin/ivf}
-IVF_KEPT=$STATE/ivf   # <family>/base.ivf.{faiss,json}: the IVF index of the family's last published base, its deltas' quantizer
+IVF_KEPT=$STATE/ivf   # <family>/base.ivf.{faiss,json}: the quantizer of the family's deltas (kept once keyed releases are published)
 PY=${VECTOR_PYTHON:-$STATE/venv/bin/python}
 GH=${GH:-gh}
 ZSTD=${ZSTD:-zstd}
@@ -814,8 +814,21 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
   done
 }
 
-release_keys() {  # the library's key file and the family's release index (S2, S2a) in $FW/release-index: built and checked, not published yet
-  local keys=$WORK/keys/v$VERSION.olk previous="" best=0 v f dir
+keyed_layout() {  # <model.json>: "legacy" for a family the released application installs from the segment, "keyed" for one whose text recipe the engine's build-plan takes; else why not, on stderr
+  local family_id out
+  family_id=$(jq -r .family_id "$1")
+  if grep -qxF -- "$family_id" "$BUNDLED_FAMILIES"; then echo legacy; return 0; fi
+  # build-plan checks the identity's recipe before it opens anything: past it, the missing warehouse
+  out=$("$BUILD_PLAN" --model "$1" --passage-quantization "$PASSAGE_QUANTIZATION" --seforim-db "$WORK/.none" \
+    --library-version 1 --out "$WORK/.none" --warehouse "$WORK/.none" 2>&1) || true
+  if [[ "$out" == *"could not open the warehouse"* ]]; then echo keyed; return 0; fi
+  echo "$family_id: the engine at $SIDECAR_REV takes no such text recipe; it needs an engine update: $out" >&2
+  return 1
+}
+
+release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/files: the IVF index's parts and manifest, the key file and key delta; built and checked, not published yet
+  local dir=$FW/keyed keys=$WORK/keys/v$VERSION.olk kept=$IVF_KEPT/$name/base.ivf.faiss previous="" best=0 v f
+  local indexes=() retrain="" segments=()
   for f in "$KEYS"/v*.olk; do
     v=${f##*/v}; v=${v%.olk}
     if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -lt "$VERSION" ] && [ "$v" -gt "$best" ]; then best=$v; previous=$f; fi
@@ -827,30 +840,17 @@ release_keys() {  # the library's key file and the family's release index (S2, S
     "$KEY_DELTA" verify "$keys.next"
     mv "$keys.next" "$keys"
   fi
-  rm -rf "$FW/release-index"
-  dir=$FW/release-index/$RELEASE_TAG
-  mkdir -p "$dir"
-  ln -f "${DATA[@]}" "$FW/files/$STEM.manifest.json" "$dir/"
-  "$KEY_DELTA" pack "$dir" "$keys"
-  if [ -n "$DELTA" ]; then
-    dir=$FW/release-index/$prefix-delta-$TAG
-    mkdir "$dir"
-    ln -f "${DELTA_DATA[@]}" "$FW/files/$DELTA_STEM.manifest.json" "$dir/"
-    if [ "$best" = "$PV" ]; then "$KEY_DELTA" pack "$dir" "$keys" "$previous"; fi
-  fi
-  "$RELEASE_INDEX" "$FW/release-index" --base-url ../ --out "$FW/release-index/index.json"
-}
-
-release_ivf() {  # the IVF index (SQ8, non-residual) of the base and delta, the set's list balance and the base's vectorless form, in $FW/ivf: built and checked, not published yet
-  local dir=$FW/ivf kept=$IVF_KEPT/$name/base.ivf.faiss indexes
-  need_free_space "$FW" "$((2 * $(stat -c %s "$FW/release/segment.oxv")))" "the IVF index of $RELEASE_TAG"
+  need_free_space "$FW" "$((3 * $(stat -c %s "$FW/release/segment.oxv")))" "the keyed layout of $RELEASE_TAG"
   rm -rf "$dir"
-  mkdir -p "$dir/base"
+  mkdir -p "$dir/base" "$dir/files"
+  ln -f "$keys" "$dir/files/keys.olk"
+  # keys.oka: `key-delta extras` reads a segment set, and no engine command installs a release into one
   ln -f "$FW/release/segment.oxv" "$FW/release/release.json" "$dir/base/"
   measure ivf-base "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$dir/base/segment.oxv" --warehouse "$WAREHOUSE" \
     --no-residual --threads "$VECTOR_THREADS"
   "$CLI" release-ivf --release "$dir/base/release.json" --index "$dir/base/segment.ivf.faiss" --out "$dir/base/release.ivf.json"
   "$PY" "$HERE/ivf_check.py" "$dir/base/segment.ivf.faiss" | tee "$dir/base/check.json"
+  keyed_files "$dir/base" "$STEM"
   indexes=("$dir/base/segment.ivf.faiss")
   if [ -n "$DELTA" ] && [ -f "$kept" ]; then
     mkdir "$dir/delta"
@@ -859,26 +859,38 @@ release_ivf() {  # the IVF index (SQ8, non-residual) of the base and delta, the 
       --base-index "$kept" --threads "$VECTOR_THREADS"
     "$CLI" release-ivf --release "$dir/delta/release.json" --index "$dir/delta/segment.ivf.faiss" --out "$dir/delta/release.ivf.json"
     "$PY" "$HERE/ivf_check.py" "$dir/delta/segment.ivf.faiss" | tee "$dir/delta/check.json"
+    keyed_files "$dir/delta" "$DELTA_STEM"
     indexes=("$kept" "$dir/delta/segment.ivf.faiss")
   fi
+  if [ -n "$DELTA" ] && [ -f "$KEYS/v$PV.olk" ]; then
+    "$KEY_DELTA" delta "$KEYS/v$PV.olk" "$keys" "$dir/files/keys.kdelta"
+    "$KEY_DELTA" apply "$KEYS/v$PV.olk" "$dir/files/keys.kdelta" "$dir/applied.olk"   # as a device applies it
+    cmp -s "$dir/applied.olk" "$keys" || die "the key delta from v$PV does not rebuild the key file of v$VERSION"
+    rm -f "$dir/applied.olk"
+  fi
   "$PY" "$IVF_TOOLS/retrain_ivf.py" check "${indexes[@]}" | tee "$dir/balance.json"
-  # A retrain release (new centroids, every slot's list) when the set a delta makes asks for one;
-  # a dry run makes one of the base, to check the release a publishing run would make.
-  local retrain="" segments=()
+  # A retrain release when the set a delta makes asks for one; a dry run makes one of the base, to check it.
   if [ "${#indexes[@]}" -gt 1 ] && [ "${#CHAIN[@]}" -eq 0 ] && jq -e .retrain "$dir/balance.json" >/dev/null; then
     retrain=$kept; segments=("$PREV_RELEASE/segment.oxv" "$dir/delta/segment.oxv")
   elif [ "$MODE" = dry-run ]; then
     retrain=$dir/base/segment.ivf.faiss; segments=("$dir/base/segment.oxv")
   fi
   if [ -n "$retrain" ]; then
-    measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "${segments[@]}" --index "$retrain" \
-      --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" --threads "$VECTOR_THREADS" --created-at "$CREATED"
-    "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" | tee "$dir/retrain/check.json"
+    measure ivf-retrain "$PY" "$IVF_TOOLS/retrain_ivf.py" release --segments "${segments[@]}" --keys "$keys" \
+      --index "$retrain" --warehouse "$WAREHOUSE" --out-dir "$dir/retrain" --threads "$VECTOR_THREADS" --created-at "$CREATED"
+    "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" --keys "$keys" | tee "$dir/retrain/check.json"
   fi
-  mkdir "$dir/vectorless"
-  measure ivf-vectorless "$CLI" strip-vectors --segment "$dir/base/segment.oxv" --out-dir "$dir/vectorless"
-  echo "ivf: segment $(stat -c %s "$dir/base/segment.oxv") B; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
-    "vectorless segment $(find "$dir/vectorless" -name '*.oxv' -printf '%s') B"
+  echo "keyed: segment $(stat -c %s "$FW/release/segment.oxv") B kept on the server; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
+    "published: $(cd "$dir/files" && find . -maxdepth 1 -type f -printf '%f %s B, ' | sort)"
+}
+
+keyed_files() {  # <dir> <stem>: the IVF index in <dir>, compressed and split as <stem>.ivf.faiss.zst*, and the manifest listing them
+  local parts=() f
+  "$CONTROL_PYTHON" "$HERE/artifact_io.py" pack --source "$1/segment.ivf.faiss" --out "$FW/keyed/files/$2.ivf.faiss.zst" \
+    --limit "$PART_SIZE" --zstd "$ZSTD" --threads "${VECTORS_COMPRESS_THREADS:-2}" --level "${VECTORS_COMPRESS_LEVEL:-10}" \
+    --receipt "$1/pack.json"
+  while IFS= read -r -d '' f; do parts+=(--files "$f"); done < <(find "$FW/keyed/files" -maxdepth 1 -name "$2.ivf.faiss.zst*" -print0 | sort -z)
+  "$CLI" release-files --release "$1/release.ivf.json" --compression zstd "${parts[@]}" --out "$FW/keyed/files/$2.manifest.json"
 }
 
 build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or "">: steps 2 to 7 of one family, in a subshell of its own
@@ -1136,25 +1148,20 @@ PY
     DELTA_STEM=$STEM; DELTA_DATA=("${DATA[@]}"); DELTA_SHA=$MANIFEST_SHA
   fi
   release_files "$FW/release" release-files.log
-  if [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -x "$RELEASE_INDEX" ]; then
-    set +e; ( set -e; release_keys ); keys_status=$?; set -e
-    if [ "$keys_status" -ne 0 ]; then
-      [ "$MODE" != dry-run ] || die "the key file or the release index of $RELEASE_TAG failed"
-      echo "::warning::the key file or the release index of $RELEASE_TAG failed; the vectors are published without them"
+  if [ -x "$BUILD_PLAN" ] && [ -x "$KEY_DELTA" ] && [ -f "$IVF_TOOLS/build_ivf.py" ] && [ -f "$BUNDLED_FAMILIES" ]; then
+    set +e; layout=$(keyed_layout "$FAMILY"); layout_status=$?; set -e
+    if [ "$layout_status" -ne 0 ]; then
+      [ "$MODE" != dry-run ] || die "$name: no layout the engine publishes (above)"
+      echo "::warning::$name: no layout the engine publishes; its release is published as before"
+    elif [ "$layout" = keyed ]; then
+      set +e; ( set -e; release_keyed ); keyed_status=$?; set -e
+      if [ "$keyed_status" -ne 0 ]; then
+        [ "$MODE" != dry-run ] || die "the keyed layout of $RELEASE_TAG failed"
+        echo "::warning::the keyed layout of $RELEASE_TAG failed; its release is published as before"
+      fi
     fi
   else
-    echo "::warning::build-plan, key-delta or release-index is missing — run bootstrap_runner.sh; no key file for $RELEASE_TAG"
-  fi
-  if [ "${codec:-$DEFAULT_CODEC}" = rot192-i8i4 ]; then   # a codec a vectorless segment may keep
-    if [ -f "$IVF_TOOLS/build_ivf.py" ]; then
-      set +e; ( set -e; release_ivf ); ivf_status=$?; set -e
-      if [ "$ivf_status" -ne 0 ]; then
-        [ "$MODE" != dry-run ] || die "the IVF index of $RELEASE_TAG failed"
-        echo "::warning::the IVF index of $RELEASE_TAG failed; the vectors are published without it"
-      fi
-    else
-      echo "::warning::$IVF_TOOLS/build_ivf.py is missing — run bootstrap_runner.sh; no IVF index for $RELEASE_TAG"
-    fi
+    echo "::warning::build-plan, key-delta, the IVF tools or the bundled family list is missing — run bootstrap_runner.sh; no keyed layout for $RELEASE_TAG"
   fi
   endgroup
 
@@ -1462,18 +1469,6 @@ done
 finish_publisher
 trap - EXIT INT TERM
 if [ "$MODE" != dry-run ]; then
-  if [ -f "$WORK/keys/v$VERSION.olk" ]; then
-    # The next release's key delta is made from this one; the two newest are kept.
-    mkdir -p "$KEYS"; cp "$WORK/keys/v$VERSION.olk" "$KEYS/v$VERSION.olk.next"; mv "$KEYS/v$VERSION.olk.next" "$KEYS/v$VERSION.olk"
-    find "$KEYS" -maxdepth 1 -name 'v*.olk' -printf '%f\n' | sort -t v -k2 -n | head -n -2 | while read -r f; do rm -f "$KEYS/$f"; done
-  fi
-  for name in "${NAMES[@]}"; do   # the base's IVF index, the quantizer of the family's next delta
-    built=$WORK/$name/ivf/base/segment.ivf
-    [ -f "$built.faiss" ] && [ -f "$built.json" ] || continue
-    mkdir -p "$IVF_KEPT/$name"
-    cp --reflink=auto "$built.faiss" "$IVF_KEPT/$name/base.ivf.faiss.next"; cp "$built.json" "$IVF_KEPT/$name/base.ivf.json.next"
-    mv "$IVF_KEPT/$name/base.ivf.faiss.next" "$IVF_KEPT/$name/base.ivf.faiss"; mv "$IVF_KEPT/$name/base.ivf.json.next" "$IVF_KEPT/$name/base.ivf.json"
-  done
   "$CONTROL_PYTHON" - "$HERE" "$WORK/run-completed.json" "$TAG" "${NAMES[@]}" <<'PY'
 import sys,time
 from pathlib import Path

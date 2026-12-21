@@ -9,8 +9,8 @@
     "sidecar": {
       "patch": "sidecar.patch",
       "repository": "Otzaria/SeforimLibrarySemanticSearch",
-      "revision": "bc3f8bed0420224e02bf1c0dfac04bcec59b106a",
-      "sha256": "cf4f45a126d599c86460b7d79da5f6dd5a9e057a3ec4515c4c0fd482b25837af"
+      "revision": "68992ea06bb304202d68939855591d1bc0220413",
+      "sha256": "a88fcfb5fef568278f1c6a455c36289ff65c3563edb27ce48e3ef37b4a7a29c4"
     }
   },
   "format": "otzaria-vector-dependencies-v1"

@@ -7,8 +7,9 @@
 #   bin/otzaria-semantic-search (+ .rev, .build)   the sidecar CLI at SIDECAR_REV, a release build
 #                                          with onnx-backend, so its embed-shard embeds on the CPU
 #                                          (ONNX Runtime is the venv's libonnxruntime, loaded at run time)
-#   bin/build-plan, key-delta, release-index (+ .rev, .build)   the workspace's key file and
-#                                          release index tools at SIDECAR_REV
+#   bin/build-plan, key-delta (+ .rev, .build)   the workspace's key file tools at SIDECAR_REV
+#   bin/bundled-families                   the engine's families the released application installs
+#                                          from the segment, one family_id a line, at SIDECAR_REV
 #   bin/export_semantic_plan (+ .rev, .build)   the plugin's planner at PLUGIN_REV
 #   bin/validate_semantic_vectors (+ .rev, .build)   the plugin's validator at PLUGIN_REV, with
 #                                          --features semantic: G6 runs the int8 query model
@@ -118,6 +119,9 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
     done
     rm -rf "$STATE/bin/ivf"
     cp -r "$STATE/build/sidecar/$SIDECAR_CRATE/tools/ivf" "$STATE/bin/ivf"
+    sed -n '/^const BUNDLED_FAMILIES/,/];/p' "$STATE/build/sidecar/crates/api/src/catalog.rs" \
+      | grep -o '"[^"]*"' | tr -d '"' > "$STATE/bin/bundled-families"
+    [ -s "$STATE/bin/bundled-families" ] || { echo "no BUNDLED_FAMILIES in the engine's catalog.rs" >&2; exit 1; }
   fi
   for binary in "${binaries[@]}"; do
     printf '%s\n' "$rev" > "$STATE/bin/$binary.rev.next"
@@ -131,8 +135,7 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
 }
 
 build_bin otzaria-semantic-search "$SIDECAR_REPO" "$SIDECAR_REV" . -p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search
-build_bin build-plan "$SIDECAR_REPO" "$SIDECAR_REV" . -p build-plan -p key-delta -p release-index \
-  --bin build-plan --bin key-delta --bin release-index
+build_bin build-plan "$SIDECAR_REPO" "$SIDECAR_REV" . -p build-plan -p key-delta --bin build-plan --bin key-delta
 if [ -n "$PLUGIN_REV" ]; then
   build_bin export_semantic_plan "$PLUGIN_REPO" "$PLUGIN_REV" rust --features semantic \
     --bin export_semantic_plan --bin validate_semantic_vectors
