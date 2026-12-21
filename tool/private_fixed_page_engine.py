@@ -116,8 +116,17 @@ def build_recipe(recipe, engine_sha):
 
 
 def build_spec(spec, engine_sha):
-    """A registry entry as the engine engine_sha rebuilds it."""
-    return {**spec, "recipe": build_recipe(spec["recipe"], engine_sha)}
+    """A registry entry as the engine engine_sha rebuilds it.
+
+    A contract 3 Torah edition moves to contract 4 when it is rebuilt: each whole-Torah book it
+    declares is then signed only for its own book of the Torah (mikraot_gedolot.torah_sections).
+    """
+    from mikraot_gedolot import torah_sections
+    recipe = build_recipe(spec["recipe"], engine_sha)
+    sections = torah_sections(spec)
+    if sections and recipe.get("contract") in (3, 4):
+        recipe["contract"], recipe["torahSections"] = 4, sections
+    return {**spec, "recipe": recipe}
 
 
 def build_editions(registry, plan, engine, rebuild):
@@ -727,7 +736,7 @@ def _adoption(root, candidate, request):
     for edition, spec in updates.items():
         registered = active.get(edition)
         # The candidate is the registered entry rebuilt by the request's engine, and nothing else.
-        if registered is not None and (build_recipe(registered["recipe"], request["engine"]["sha"]) != spec["recipe"]
+        if registered is not None and (build_spec(registered, request["engine"]["sha"])["recipe"] != spec["recipe"]
                                        or registered.get("books") != spec["books"]):
             raise ValueError(f"Registry entry of {edition} changed after its build was requested")
     if set(index) != set(family):

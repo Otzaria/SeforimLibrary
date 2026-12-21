@@ -20,7 +20,10 @@ SCHEMA = json.loads((ROOT / "fixed-page-schema.json").read_text(encoding="utf-8"
 # Contract 2 signs every library table reachable from a declared book. Contract 3
 # signs only the book identity and line content a layout consumes; a recipe opts in.
 DEFAULT_CONTRACT = 2
-CONTRACTS = (2, 3)
+CONTRACTS = (2, 3, 4)
+# Contract 4: a book that spans the five books of the Torah may be signed for one of them (recipe torahSections).
+TORAH_SECTIONS = ("בראשית", "שמות", "ויקרא", "במדבר", "דברים")
+HEBREW_NUMERAL = re.compile("(?!$)ת*[קרש]?(?:טו|טז|[יכלמנסעפצ]?[א-ט]?)")
 # Edition IDs name artifact files in an artifact directory, so they must be plain file names.
 FILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 # Format 1 stores the page JSON as text with one coverage record per run. Format 2
@@ -405,19 +408,49 @@ def fingerprint(db, book_id, inputs=None):
     return hasher.hexdigest()
 
 
-def consumed_fingerprint(db, book_id, inputs=None):
-    """Contract 3: the book identity and each decoded line, nothing derived from them."""
+def in_torah_section(title, reference, section):
+    """Whether a line of the book `title` belongs to its Torah section `section` (contract 4).
+
+    Only a line whose heRef names another of the five books, followed by numeric coordinates only
+    ("<title>, <other book>, <chapter>, <verse>[, <comment>]"), belongs to that other section. Every other
+    line - this section's, an introduction, a heading or any line without a reference - belongs to every
+    section, so each section's signature is a superset of the lines its edition can lay out.
+    """
+    if reference is None:
+        return True
+    parts = [part.strip() for part in reference.split(",")]
+    return not (len(parts) >= 4 and parts[0] == title and parts[1] in TORAH_SECTIONS and parts[1] != section
+                and all(HEBREW_NUMERAL.fullmatch(part) for part in parts[2:]))
+
+
+def consumed_fingerprint(db, book_id, inputs=None, section=None):
+    """Contract 3: the book identity and each decoded line, nothing derived from them.
+
+    Contract 4 may sign one Torah section of the book: its name, and only the lines of that section.
+    """
     inputs = inputs or SourceInputs(db)
     book = db.execute("SELECT id,title FROM book WHERE id=?", (book_id,)).fetchone()
     if book is None:
         raise ValueError(f"Missing source book {book_id}")
     hasher = hashlib.sha256()
     hasher.update(b"B" + canonical(list(book)).encode() + b"\n")
+    if section is not None:
+        hasher.update(b"S" + canonical(section).encode() + b"\n")
     rows = db.execute(f"SELECT l.lineIndex,l.heRef,{inputs.line_text} FROM line l {inputs.line_join} "
                       "WHERE l.bookId=? ORDER BY l.lineIndex,l.id", (book_id,))
     for index, reference, text in rows:
-        hasher.update(b"L" + canonical([index, reference, inputs.decode(text)]).encode() + b"\n")
+        if section is None or in_torah_section(book[1], reference, section):
+            hasher.update(b"L" + canonical([index, reference, inputs.decode(text)]).encode() + b"\n")
     return hasher.hexdigest()
+
+
+def torah_section_lines(db, book_id, section):
+    """The lineIndex of every line that the contract 4 signature of `section` of the book covers."""
+    book = db.execute("SELECT title FROM book WHERE id=?", (book_id,)).fetchone()
+    if book is None:
+        raise ValueError(f"Missing source book {book_id}")
+    return {index for index, reference in db.execute("SELECT lineIndex,heRef FROM line WHERE bookId=?", (book_id,))
+            if in_torah_section(book[0], reference, section)}
 
 
 def links_fingerprint(db, book_ids, types, inputs):
@@ -450,16 +483,31 @@ def recipe_contract(recipe):
 
 
 def recipe_links(recipe):
-    """The connection types a contract 3 recipe signs, or None. Contract 2 already signs every link."""
+    """The connection types a contract 3 or 4 recipe signs, or None. Contract 2 already signs every link."""
     if "links" not in recipe:
         return None
-    if recipe_contract(recipe) != 3:
-        raise ValueError("Recipe links require contract 3")
+    if recipe_contract(recipe) < 3:
+        raise ValueError("Recipe links require contract 3 or 4")
     types = recipe["links"]
     if (not isinstance(types, list) or not types or not all(isinstance(name, str) and name for name in types)
             or len(set(types)) != len(types)):
         raise ValueError("Recipe links must be an array of distinct connection types")
     return types
+
+
+def recipe_torah_sections(spec):
+    """{book ID: Torah section} that a contract 4 recipe signs; {} otherwise."""
+    recipe = spec["recipe"]
+    if "torahSections" not in recipe:
+        return {}
+    if recipe_contract(recipe) != 4:
+        raise ValueError("Recipe torahSections require contract 4")
+    sections = recipe["torahSections"]
+    books = {str(book): book for book in spec["books"]}
+    if (not isinstance(sections, dict) or not sections or not set(sections) <= set(books)
+            or not all(value in TORAH_SECTIONS for value in sections.values())):
+        raise ValueError("Recipe torahSections must map declared books to one of the five books of the Torah")
+    return {books[key]: value for key, value in sections.items()}
 
 
 def renderer_version(value):
@@ -485,6 +533,7 @@ def validate_recipe(spec):
     renderer_version(recipe["renderer"])
     recipe_contract(recipe)
     recipe_links(recipe)
+    recipe_torah_sections(spec)
     compose = recipe.get("composeFonts")
     # The fonts the layout was computed with, when they differ from the display pins in `fonts`.
     if compose is not None and (not isinstance(compose, dict) or not compose or not all(
@@ -512,13 +561,17 @@ def format_state(value, spec):
 def input_state(db, spec, cache, inputs=None):
     encoded_recipe = validate_recipe(spec)
     contract = recipe_contract(spec["recipe"])
-    book_fingerprint = consumed_fingerprint if contract == 3 else fingerprint
+    sections = recipe_torah_sections(spec)
     inputs = inputs or SourceInputs(db)
     sources = []
     for book_id in spec["books"]:
-        key = (contract, book_id)
+        # Contract 3 and an unsectioned contract 4 book sign the same lines; the state names the contract.
+        key = (contract, book_id, sections.get(book_id)) if contract == 4 else (contract, book_id)
         if key not in cache:
-            cache[key] = book_fingerprint(db, book_id, inputs)
+            if contract == 2:
+                cache[key] = fingerprint(db, book_id, inputs)
+            else:
+                cache[key] = consumed_fingerprint(db, book_id, inputs, sections.get(book_id))
         sources.append([book_id, cache[key]])
     state = format_state({"contract": contract, "recipe": spec["recipe"], "inputs": sources}, spec)
     links = recipe_links(spec["recipe"])
