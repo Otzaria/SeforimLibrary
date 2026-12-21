@@ -3043,9 +3043,11 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         apply_links = self.step("Apply LINKER links (Phase-2)")
 
         self.assertIn("if: inputs.relink_recovery_run_id == ''", publish)
-        # Relink-only recovery still dumps; a separately verified Phase1 backup
-        # already supplies the exact compressed snapshot and its digest.
-        self.assertIn("        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''\n", dump)
+        # Relink-only recovery still dumps; a separately verified Phase1 backup, or
+        # an adopted automatic Phase1 checkpoint, already supplies the exact
+        # compressed snapshot and its digest.
+        self.assertIn("        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''"
+                      " && steps.phase1_checkpoint.outputs.restored != 'true'\n", dump)
         self.assertEqual(dump.count("if:"), 1)
         self.assertIn(
             'echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst', dump
@@ -4174,6 +4176,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_input_cache",
             "test_release_checkpoint",
             "test_phase1_recovery",
+            "test_phase1_checkpoint",
             "test_gh_retry_shim",
         ]
         positions = [step.index(suite) for suite in suites]

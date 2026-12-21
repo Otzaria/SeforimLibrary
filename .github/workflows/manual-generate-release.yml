@@ -239,6 +239,7 @@ jobs:
             test_input_cache \
             test_release_checkpoint \
             test_phase1_recovery \
+            test_phase1_checkpoint \
             test_gh_retry_shim; do
             log="$RUNNER_TEMP/$suite.log"
             if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
@@ -715,6 +716,7 @@ jobs:
             .github/scripts
             .github/host
             .github/contracts
+            .github/workflows/manual-generate-release.yml
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt
@@ -1229,16 +1231,42 @@ jobs:
             echo "stable_tag=$STABLE_TAG" >> "$GITHUB_OUTPUT"
           fi
 
+      # #183: a retry repeated Generate and Dump even when nothing they read had
+      # changed. Runs 50180204770 and 50295358837 (17-18.12) built SOURCE_COMMIT
+      # 3850004d with the same acronymizer 20261217.90 and ForDB a26fad9a83e6 —
+      # only the workflow's QA validator had been fixed — and spent 98 minutes of
+      # Generate (+4 of Dump) twice; 50638222501 and 50677581451 (20.12) did the
+      # same for 73d55919. "Save the automatic Phase1 checkpoint" now keeps the
+      # six post-Dump files on the runner's disk. A run whose key matches (inputs,
+      # pins, acronymizer, db_version + seed, the Phase1 steps and the control
+      # scripts they run, toolchain; never the run or the workflow commit) restores
+      # them here, re-hashing every byte, and adopts that build's release tag. Any
+      # difference or error is one line and the ordinary path. A requested manual
+      # recovery (phase1_recovery) always wins: both automatic steps stand aside.
+      - name: Restore the automatic Phase1 checkpoint
+        id: phase1_checkpoint
+        if: inputs.runner_selection == 'local' && inputs.phase1_recovery == '' && steps.resume.outputs.resume != 'true' && steps.discover.outputs.has_prev == 'true'
+        timeout-minutes: 20
+        env:
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+          DISCOVER_DB_VERSION: ${{ steps.discover.outputs.db_version }}
+          DISCOVER_SEED_TAG: ${{ steps.discover.outputs.seed_tag }}
+        run: python3 .pipeline-control/.github/scripts/phase1_checkpoint.py restore
+
       - name: Compute release tag (v<dbVersion>-<timestamp>)
         id: release_meta
         env:
           RESUME: ${{ steps.resume.outputs.resume }}
           RESUMED_TAG: ${{ steps.resume.outputs.release_tag }}
+          PHASE1_TAG: ${{ steps.phase1_checkpoint.outputs.release_tag }}
           DB_VERSION: ${{ steps.discover.outputs.db_version }}
         run: |
           set -euo pipefail
           if [ "$RESUME" = true ]; then
             TAG="$RESUMED_TAG"
+          elif [ -n "$PHASE1_TAG" ]; then
+            # The restored Phase1 was generated with -PreleaseName=$PHASE1_TAG.
+            TAG="$PHASE1_TAG"
           else
             TAG="v${DB_VERSION}-$(date -u +"%Y%m%d%H%M%S")"
           fi
@@ -1257,7 +1285,7 @@ jobs:
         run: python3 .pipeline-control/.github/scripts/phase1_recovery.py restore
 
       - name: Restore exact acronymizer for Phase1 QA
-        if: inputs.phase1_recovery != '' && steps.resume.outputs.resume != 'true'
+        if: (inputs.phase1_recovery != '' || steps.phase1_checkpoint.outputs.restored == 'true') && steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
         run: |
@@ -1270,7 +1298,7 @@ jobs:
           echo "$ACRONYMIZER_SHA256  $target" | sha256sum -c -
 
       - name: Seed allocator from offset-1 release
-        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''
+        if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == '' && steps.phase1_checkpoint.outputs.restored != 'true'
         run: |
           set -euo pipefail
           SEED_TAG="${{ steps.discover.outputs.seed_tag }}"
@@ -1382,7 +1410,7 @@ jobs:
       # "The operation was canceled"). Reading the DB from disk keeps the peak
       # bounded; the indexing stays well within budget.
       - name: Generate Seforim Database
-        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''
+        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == '' && steps.phase1_checkpoint.outputs.restored != 'true'
         run: |
           # -PlinkerSidecar makes the Sefaria import dump the RefEntry→lineId sidecar
           # this build's LINKER Phase-2 needs (see next step).
@@ -1440,7 +1468,7 @@ jobs:
       # (delta — minutes), and Phase-2 injects the fresh artifacts back into this same DB.
       # The published release therefore always carries a COMPLETE link set (no one-cycle lag).
       - name: Dump lines snapshot for the linker
-        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == ''
+        if: steps.resume.outputs.resume != 'true' && inputs.phase1_recovery == '' && steps.phase1_checkpoint.outputs.restored != 'true'
         run: |
           set -euo pipefail
           # zstd policy, stated once for both compress steps in this job:
@@ -1500,6 +1528,23 @@ jobs:
           # Pin the snapshot handoff: the relink verifies the release asset it downloads
           # against this digest, so it can only link the exact snapshot we produced.
           echo "SNAPSHOT_ZST_SHA256=$(sha256sum build/lines_snapshot.db.zst | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      # #183: the six Phase1 files, exactly as Phase-2 will first read them, onto the
+      # runner's disk before anything can fail: the relink, Phase-2, private layouts
+      # (run 50638222501), QA (run 50180204770) or publish. Replaces the previous
+      # checkpoint, stays after publishing until the next save, and never fails the
+      # build: no room above the guest and C: reserves is a warning. continue-on-error
+      # and the step timeout bound even a hung copy to minutes of a run.
+      - name: Save the automatic Phase1 checkpoint (durable)
+        if: inputs.runner_selection == 'local' && inputs.phase1_recovery == '' && steps.resume.outputs.resume != 'true' && steps.discover.outputs.has_prev == 'true' && steps.phase1_checkpoint.outputs.restored != 'true'
+        continue-on-error: true
+        timeout-minutes: 20
+        env:
+          DISPATCH_INPUTS_JSON: ${{ toJSON(inputs) }}
+          DISCOVER_DB_VERSION: ${{ steps.discover.outputs.db_version }}
+          DISCOVER_SEED_TAG: ${{ steps.discover.outputs.seed_tag }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
+        run: python3 .pipeline-control/.github/scripts/phase1_checkpoint.py save
 
       # Publish the ~1 GB snapshot outside Actions artifact storage.  Its tag is
       # content-addressed, so a repeated build either reuses byte-identical content or
