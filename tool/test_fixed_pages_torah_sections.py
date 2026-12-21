@@ -7,6 +7,7 @@ import unittest
 import fixed_pages as fp
 import mikraot_gedolot as mg
 import private_fixed_page_engine as bridge
+import test_fixed_pages_engine_lock as engine_lock
 
 CHIZKUNI = 3698
 GENESIS_ID, EXODUS_ID = "mikra-genesis-complete", "mikra-exodus-complete"
@@ -193,7 +194,7 @@ class TorahEditionsTest(unittest.TestCase):
         for edition, value in self.specs.items():
             with self.subTest(edition=edition):
                 built = bridge.build_spec(value, ENGINE)
-                self.assertEqual(3, value["recipe"]["contract"])
+                self.assertIn(value["recipe"]["contract"], (3, 4))
                 self.assertEqual(4, built["recipe"]["contract"])
                 self.assertEqual(mg.torah_sections(value), built["recipe"]["torahSections"])
                 self.assertEqual({**bridge.build_recipe(value["recipe"], ENGINE), "contract": 4,
@@ -203,6 +204,19 @@ class TorahEditionsTest(unittest.TestCase):
                 self.assertEqual({k: v for k, v in value.items() if k != "recipe"},
                                  {k: v for k, v in built.items() if k != "recipe"})
 
+    def test_explicit_rebuild_migrates_the_contract_with_the_same_engine(self):
+        value = copy.deepcopy(self.specs[GENESIS_ID])
+        value["recipe"]["contract"] = 3
+        value["recipe"].pop("torahSections", None)
+        registry = {"editions": [value]}
+        engine = {"sha": value["recipe"]["generator"], "ref": "engine-r031-v2"}
+        plan = [{"editionId": GENESIS_ID, "needsBuild": False}]
+        self.assertEqual({}, bridge.build_editions(registry, plan, engine, []))
+        builds = bridge.build_editions(registry, plan, engine, [GENESIS_ID])
+        self.assertEqual({GENESIS_ID}, set(builds))
+        self.assertEqual(4, builds[GENESIS_ID]["recipe"]["contract"])
+        self.assertEqual({}, bridge.build_editions({"editions": list(builds.values())}, plan, engine, [GENESIS_ID]))
+
     def test_other_editions_and_contracts_are_only_rebased(self):
         value = next(iter(self.specs.values()))
         for other in ({**value, "id": "other-edition"}, {**value, "books": [1, 2]},
@@ -210,6 +224,53 @@ class TorahEditionsTest(unittest.TestCase):
             with self.subTest(edition=other["id"], books=other["books"], contract=other["recipe"]["contract"]):
                 self.assertEqual(bridge.build_recipe(other["recipe"], ENGINE),
                                  bridge.build_spec(copy.deepcopy(other), ENGINE)["recipe"])
+
+
+class SectionedBuildTest(unittest.TestCase):
+    def test_migration_import_adoption_and_other_section_edits(self):
+        case = engine_lock.MovedLockBuildTest()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        db = case.fixture.db
+        db.execute("INSERT INTO book VALUES (?,?,?)", (CHIZKUNI, TITLE, 44))
+        db.executemany("INSERT INTO line VALUES (?,?,?,?,?)", [
+            (4001, CHIZKUNI, 0, f"{TITLE}, {BERESHIT}, א, א, א", "genesis comment"),
+            (4002, CHIZKUNI, 1, f"{TITLE}, {SHEMOT}, א, א, א", "exodus comment")])
+        db.commit()
+        baseline = json.loads(case.case.baseline.read_text("utf-8"))
+        baseline["books"]["Genesis"]["books"].append(CHIZKUNI)
+        baseline["sourceFingerprints"] = mg.source_fingerprints(db, [101, 102, CHIZKUNI])
+        mg.write_json(case.case.baseline, baseline)
+        prepared_path = case.case.book / "source-input.json"
+        prepared = json.loads(prepared_path.read_text("utf-8"))
+        prepared["streams"].append({"title": TITLE, "bookId": CHIZKUNI, "segments": [{
+            "lineIndex": 0, "coverage": {"bookId": CHIZKUNI, "title": TITLE, "firstLine": 0, "lastLine": 0,
+                "contentSha256": fp.digest(fp.canonical([[0, "genesis comment"]]))}}]})
+        mg.write_json(prepared_path, prepared)
+        baseline["books"]["Genesis"]["inputSha256"] = mg.file_sha256(prepared_path)
+        mg.write_json(case.case.baseline, baseline)
+
+        case.test_changed_source_is_built_by_the_locked_engine_and_adopted_with_its_recipe()
+        root = case.fixture.base / "repo/fixed-pages"
+        spec = fp.registry_editions(root / "editions.json")[GENESIS_ID]
+        self.assertEqual(4, spec["recipe"]["contract"])
+        self.assertEqual({str(CHIZKUNI): BERESHIT}, spec["recipe"]["torahSections"])
+        state = fp.input_state(db, spec, {})[0]
+        pages = db.execute("SELECT payload FROM fixed_page_page").fetchall()
+        db.execute("UPDATE line SET content='exodus correction' WHERE id=4002")
+        db.execute("UPDATE book SET contentHash=45 WHERE id=?", (CHIZKUNI,))
+        db.commit()
+        self.assertEqual(state, fp.input_state(db, spec, {})[0])
+        report = fp.sync(db, root / "editions.json", root, release_dir=case.fixture.base / "bundle")
+        db.commit()
+        self.assertFalse(report[0]["needsBuild"])
+        self.assertEqual(pages, db.execute("SELECT payload FROM fixed_page_page").fetchall())
+        self.assertEqual("45", db.execute("SELECT contentHash FROM fixed_page_dependency WHERE bookId=?",
+                                           (CHIZKUNI,)).fetchone()[0])
+        db.execute("UPDATE line SET content='genesis correction' WHERE id=4001")
+        db.commit()
+        self.assertNotEqual(state, fp.input_state(db, spec, {})[0])
+        self.assertTrue(fp.sync(db, root / "editions.json", root)[0]["needsBuild"])
 
 
 if __name__ == "__main__":

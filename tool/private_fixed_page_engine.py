@@ -87,7 +87,7 @@ def read_lock(path):
     """private-engine.json: the engine that builds what needs building, and the editions it must lay out again.
 
     The lock never invalidates an artifact by itself. An edition is rebuilt when its own pinned recipe
-    or sources changed, or when `rebuild` names it and an engine other than the locked one produced it.
+    or sources changed, or when `rebuild` names it and its recipe differs from the locked engine's build recipe.
     """
     lock = _json(Path(path).read_bytes())
     if (not isinstance(lock, dict) or not set(ENGINE_KEYS) <= set(lock)
@@ -143,9 +143,10 @@ def build_editions(registry, plan, engine, rebuild):
     if unknown:
         raise ValueError(f"private-engine.json rebuild names editions outside the registered family: {sorted(unknown)}")
     for edition in sorted(set(rebuild) - required):
-        if specs[edition]["recipe"].get("generator") == engine["sha"]:
-            # Already laid out by the locked engine; the entry has served its purpose.
-            print(f"::notice::{edition} was already built by {engine['ref']}; its rebuild entry has no effect")
+        if specs[edition]["recipe"] == build_spec(specs[edition], engine["sha"])["recipe"]:
+            # The same engine may still need to migrate an older input contract.
+            print(f"::notice::{edition} was already built by {engine['ref']} with the requested recipe; "
+                  "its rebuild entry has no effect")
         else:
             required.add(edition)
     return {edition: build_spec(specs[edition], engine["sha"]) for edition in sorted(required)}
