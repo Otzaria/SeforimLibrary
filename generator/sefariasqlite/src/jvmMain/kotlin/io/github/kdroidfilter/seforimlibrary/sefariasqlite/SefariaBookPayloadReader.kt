@@ -890,19 +890,29 @@ internal class SefariaBookPayloadReader(
             heRefPrefix: String
         ) {
             val empty = text.isTriviallyEmpty()
-            val nodeTitle = node["heTitle"]?.stringOrNull()?.takeIf { it.isNotBlank() }?.let {
+            val sourceNodeTitle = node["heTitle"]?.stringOrNull()?.takeIf { it.isNotBlank() }?.let {
                 if (bookHeTitle == "שני לוחות הברית" && it == "'בית ה") "בית ה'" else it
-            }?.let { if (level == 1) chumashRenames[it] ?: it else it }
+            }
                 ?: node["title"]?.stringOrNull()?.takeIf { it.isNotBlank() }
+            val nodeTitle = sourceNodeTitle?.let { if (level == 1) chumashRenames[it.trim()] ?: it else it }
             val hasTitle = nodeTitle != null
             if (hasTitle && level > 0) {
                 val tag = headingTagForLevel(level)
                 if (empty) omittedLineIndices += output.size
+                // A display correction must preserve the heading's line key and the
+                // ancestor path used by every TOC entry below it.
+                if (nodeTitle != sourceNodeTitle) {
+                    lineKeyHashOverrides?.set(
+                        output.size,
+                        IdAllocatorBindings.lineNaturalKeyHash("${tag.first}$sourceNodeTitle${tag.second}"),
+                    )
+                }
                 output += "${tag.first}$nodeTitle${tag.second}"
                 headings += Heading(
                     title = nodeTitle,
                     level = level,
-                    lineIndex = output.size - 1
+                    lineIndex = output.size - 1,
+                    keyTitleOverride = sourceNodeTitle.takeIf { it != nodeTitle },
                 )
             }
 
@@ -969,8 +979,8 @@ internal class SefariaBookPayloadReader(
                 recordParagraphLines(node, firstRefIndex)
                 if (empty) {
                     omittedLineIndices.addAll(firstContentLine until output.size)
-                } else if (foldTitleSegments && nodeTitle != null && level > 0 && firstContentLine < output.size &&
-                    repeatsNodeTitle(output[firstContentLine], nodeTitle)
+                } else if (foldTitleSegments && sourceNodeTitle != null && level > 0 && firstContentLine < output.size &&
+                    repeatsNodeTitle(output[firstContentLine], sourceNodeTitle)
                 ) {
                     val firstRef = refs.asReversed().firstOrNull { it.lineIndex == firstContentLine + 1 }
                     if (firstRef != null && firstRef.ref !in preservedTitleRefs) {
