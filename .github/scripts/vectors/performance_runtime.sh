@@ -61,6 +61,15 @@ stage_seal() {  # <stage> --input path... --output path...
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" seal --journal "$JOURNAL" --name "${STAGE_SCOPE:-input}:$stage" --context "$(stage_context "$stage")" "$@"
 }
 
+discard_input() {  # A digest-pinned input about to be replaced: input-cache or its release holds it.
+  # Retaining these moved a 2.55 GB index and a 4.44 GB DB into retained.* on every
+  # rerun (runs 50698568734..50739021845); they diagnose nothing the digest does not.
+  local path=$1
+  [ -e "$path" ] || [ -L "$path" ] || return 0
+  rm -rf -- "$path"
+  echo "discarded replaced input $path"
+}
+
 preserve_output() {  # Uncommitted/stale results stay available for diagnosis.
   local path=$1 dest
   [ -e "$path" ] || return 0

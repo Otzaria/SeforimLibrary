@@ -499,11 +499,11 @@ if stage_hit inputs --input "$WORK/input-identity.json"; then
   echo "input: retained index and database content verified"
 elif "$CONTROL_PYTHON" "$HERE/input_handoff.py" restore --cache "$STATE/input-cache" --tag "$TAG" \
     --provenance "$provenance" --out "$WORK/handoff"; then
-  preserve_output "$WORK/index"; preserve_output "$DB"
+  discard_input "$WORK/index"; discard_input "$DB"
   mv "$WORK/handoff/index" "$WORK/index"; mv "$WORK/handoff/seforim.db" "$DB"; rmdir "$WORK/handoff"
   stage_seal inputs --input "$WORK/input-identity.json" --output "$INDEX" --output "$DB"
 else
-preserve_output "$WORK/index"; preserve_output "$DB"
+discard_input "$WORK/index"; discard_input "$DB"
 # Each download is admitted with what it expands to: the parts are deleted after expansion.
 index_bytes=$(prov .indexUncompressedBytes); db_bytes=$(prov .seforimDbUncompressedBytes)
 [[ "$index_bytes" =~ ^[0-9]+$ ]] && [[ "$db_bytes" =~ ^[0-9]+$ ]] \
@@ -1645,16 +1645,17 @@ for i in "${!NAMES[@]}"; do
 done
 finish_publisher
 trap - EXIT INT TERM
-if [ "$MODE" != dry-run ]; then
-  "$CONTROL_PYTHON" - "$HERE" "$WORK/run-completed.json" "$TAG" "${NAMES[@]}" <<'PY'
+# A finished dry run marks its tree too, so it is collected like a completed run once
+# another tree is current; until now no dry-run tree was ever collectable.
+"$CONTROL_PYTHON" - "$HERE" "$WORK/run-completed.json" "$TAG" "$MODE" "${NAMES[@]}" <<'PY'
 import sys,time
 from pathlib import Path
 sys.path.insert(0,sys.argv[1])
-from cache_retention import mark_complete
+from cache_retention import mark_complete, mark_dry_run
 import json
-print(json.dumps(mark_complete(Path(sys.argv[2]).parent,sys.argv[3],sys.argv[4:])))
+mark = mark_dry_run if sys.argv[4] == "dry-run" else mark_complete
+print(json.dumps(mark(Path(sys.argv[2]).parent,sys.argv[3],sys.argv[5:])))
 PY
-fi
 "$CONTROL_PYTHON" "$HERE/cache_retention.py" --state "$STATE" --current-work "$WORK" \
   --cache-gib "${VECTORS_CACHE_GIB:-24}" --work-gib "${VECTORS_RETAIN_WORK_GIB:-40}" \
   --report "$STATE/metrics/retention-$TAG-complete.json"

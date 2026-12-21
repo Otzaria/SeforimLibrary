@@ -246,6 +246,103 @@ class RetentionContracts(Fixture):
         self.assertTrue(current.exists() and pending.exists())
         self.assertEqual(second["pending_bytes"], len(b"preserved failed work"))
 
+    def retained(self, work, name, payload, timestamp):
+        path = work / name
+        (path / "shards").mkdir(parents=True)
+        (path / "shards" / "data").write_bytes(payload)
+        os.utime(path, ns=(timestamp, timestamp))
+        return path
+
+    def test_retained_copies_keep_only_the_newest_within_the_bound_in_every_tree(self):
+        root = self.root / "work"
+        current = root / "v44"
+        (current / "checkpoints").mkdir(parents=True)
+        (current / "checkpoints" / "run-context.json").write_text("{}")
+        (current / "index").mkdir()
+        (current / "index" / "segment").write_bytes(b"live input")
+        oldest = self.retained(current, "retained.aaaaaaaa", b"o" * 10, 1)
+        middle = self.retained(current, "retained.bbbbbbbb", b"m" * 10, 2)
+        newest = self.retained(current, "retained.cccccccc", b"n" * 10, 3)
+        pending = root / "pending"
+        (pending / "plan").mkdir(parents=True)
+        stale = self.retained(pending, "retained.dddddddd", b"p" * 10, 4)
+        result = cache_retention.collect_retained(root, keep=1, limit=1 << 20)
+        self.assertEqual(sorted(result["removed"]), ["v44/retained.aaaaaaaa", "v44/retained.bbbbbbbb"])
+        self.assertEqual(result["removed_bytes"], 20)
+        self.assertFalse(oldest.exists() or middle.exists())
+        self.assertTrue(newest.exists() and stale.exists())
+        # Only retained.* copies go: the live input, checkpoints and the pending plan stay.
+        self.assertEqual((current / "index" / "segment").read_bytes(), b"live input")
+        self.assertTrue((current / "checkpoints" / "run-context.json").is_file() and (pending / "plan").is_dir())
+
+    def test_a_retained_copy_over_the_bound_is_removed_even_when_newest(self):
+        root = self.root / "work"
+        work = root / "v44"
+        work.mkdir(parents=True)
+        big = self.retained(work, "retained.eeeeeeee", b"x" * 64, 1)
+        result = cache_retention.collect_retained(root, keep=1, limit=63)
+        self.assertEqual(result["removed"], ["v44/retained.eeeeeeee"])
+        self.assertFalse(big.exists())
+        self.assertEqual(cache_retention.collect_retained(root, keep=0, limit=0)["removed"], [])
+
+    def test_retained_collection_never_follows_links_or_removes_their_targets(self):
+        root = self.root / "work"
+        work = root / "v44"
+        work.mkdir(parents=True)
+        outside = self.root / "model-cache"
+        outside.mkdir()
+        (outside / "model.onnx").write_bytes(b"pinned model")
+        copy = self.retained(work, "retained.ffffffff", b"y", 1)
+        try:
+            (copy / "bin").symlink_to(outside, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not permitted here")
+        linked = root / "v44" / "retained.gggggggg"
+        linked.symlink_to(outside, target_is_directory=True)
+        result = cache_retention.collect_retained(root, keep=0, limit=0)
+        self.assertEqual(result["removed"], ["v44/retained.ffffffff"])
+        self.assertEqual((outside / "model.onnx").read_bytes(), b"pinned model")
+        self.assertTrue(linked.is_symlink())
+
+    def test_negative_retained_bounds_are_refused(self):
+        with self.assertRaises(ValueError):
+            cache_retention.collect_retained(self.root, keep=-1)
+        with self.assertRaises(ValueError):
+            cache_retention.collect_retained(self.root, limit=-1)
+
+    def test_a_finished_dry_run_tree_is_collected_once_it_is_not_current(self):
+        root = self.root / "work"
+        dry = root / "v43"
+        (dry / "anchor" / "plan").mkdir(parents=True)
+        (dry / "anchor" / "shards").mkdir()
+        (dry / "anchor" / "shards" / "data").write_bytes(b"unpublished dry-run shards")
+        before = cache_retention.collect_work(root, root / "v44", 0, keep=0)
+        self.assertEqual(before["removed"], [])
+        self.assertGreater(before["pending_bytes"], 0)
+        marked = cache_retention.mark_dry_run(dry, "v43", ["anchor"])
+        self.assertTrue(marked["complete"] and marked["dry_run"])
+        protected = cache_retention.collect_work(root, dry, 0, keep=0)
+        self.assertEqual(protected["removed"], [])
+        self.assertTrue(dry.is_dir())
+        collected = cache_retention.collect_work(root, root / "v44", 0, keep=0)
+        self.assertEqual(collected["removed"], ["v43"])
+        self.assertFalse(dry.exists())
+
+    def test_the_cli_reports_retained_collection_before_work_collection(self):
+        state = self.root / "state"
+        work = state / "work" / "v44"
+        work.mkdir(parents=True)
+        self.retained(work, "retained.hhhhhhhh", b"z" * 8, 1)
+        self.retained(work, "retained.iiiiiiii", b"z" * 8, 2)
+        report = self.root / "report.json"
+        with mock.patch.object(sys, "argv", ["cache_retention.py", "--state", str(state), "--current-work", str(work),
+                                             "--report", str(report)]), contextlib.redirect_stdout(io.StringIO()):
+            cache_retention.main()
+        result = json.loads(report.read_text())
+        self.assertEqual(result["retained"]["removed"], ["v44/retained.hhhhhhhh"])
+        self.assertEqual(result["retained"]["keep_per_tree"], 1)
+        self.assertEqual(result["work"]["current_run_protected"], str(work))
+
     def test_completion_marker_requires_every_existing_family_and_ignores_archived_outputs(self):
         work = self.root / "work"
         for name in ("selected", "unrelated", "retained.stale"):
