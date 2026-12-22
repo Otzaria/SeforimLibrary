@@ -2319,6 +2319,33 @@ else:
                 p, calls = self.run_driver(mode="base", TO_EMBED=0)
                 self.assert_refused_before_the_parts(p, calls, needle)
 
+    def test_a_rerun_from_other_code_keeps_the_inputs_and_their_catalog(self):
+        args = ("--family", LEGACY)
+        driver = self.unpinned_driver()
+        p, _ = self.run_driver(TO_EMBED=0, args=args, driver=driver)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        database = self.state / "work" / TAG / "seforim.db"
+
+        def rerun(change):
+            self.calls.unlink()
+            change()
+            p, calls = self.run_driver(TO_EMBED=0, args=args, driver=driver)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(database.read_bytes(), self.db_bytes)
+            self.assertTrue([c for c in calls if c.startswith("export ") and "--model" in c and " --out " in c], "the plan was not made again")
+            return ([c for c in calls if ".part-" in c or "seforim-schema6.db.zst" in c],
+                    [c for c in calls if "--source-catalog-out" in c])
+
+        def edit(name):
+            path = driver.parent / name
+            return lambda: path.write_text(path.read_text() + "\n# another commit\n")
+
+        self.assertEqual(rerun(edit("embed_worker.py")), ([], []))
+        downloads, catalogs = rerun(edit("artifact_io.py"))
+        self.assertEqual((len(downloads), len(catalogs)), (3, 1), downloads)
+        downloads, _ = rerun(lambda: (edit("embed_worker.py")(), database.write_bytes(b"damaged")))
+        self.assertEqual(len(downloads), 3, downloads)
+
     def test_an_index_published_whole_is_built_without_a_manifest(self):
         assets = self.root / "assets" / TAG
         parts = sorted(assets.glob("otzaria-library-index.tar.zst.part-*"))

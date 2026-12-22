@@ -76,6 +76,7 @@ VECTORS_RESOURCE_PATHS='{}'
 . "$FIXTURE_RUNTIME"
 . "$HERE/pins.env"
 ''' + run_context + r'''
+if declare -F input_stage_contexts > /dev/null; then input_stage_contexts; fi
 if [ "$FIXTURE_SCOPE" = family ]; then
   FW=$WORK/family
   FAMILY=$FW/model.json
@@ -122,6 +123,87 @@ fi
         self.pins.write_text(self.pins.read_text().replace("=2000", "=4000"))
         for stage in ("inputs", "source-catalog"):
             self.assert_passes(self.run_stage(stage, scope="input"))
+
+    def copy_sources(self):
+        """The real scripts, and an exporter with the receipts bootstrap leaves beside it."""
+        for path in [*HERE.glob("*.py"), *HERE.glob("*.sh")]:
+            shutil.copyfile(path, self.source / path.name)
+        shutil.copytree(HERE / "patches", self.source / "patches")
+        (self.state / "bin").mkdir()
+        for suffix in ("", ".rev", ".build", ".patches"):
+            (self.state / "bin" / ("export" + suffix)).write_text("fixture exporter" + suffix)
+
+    # What decides the bytes of the released index and database on disk, and of their catalog.
+    # capacity.py only admits a copy; it is bound because input_handoff.py loads it.
+    INPUT_FILES = ("artifact_io.py", "input_handoff.py", "capacity.py", "pipeline_state.py")
+    CATALOG_FILES = ("performance_runtime.sh", "dependency_patches.py", "patches/manifest.json")
+
+    def test_input_stages_survive_code_that_cannot_change_their_output(self):
+        self.copy_sources()
+        for stage in ("inputs", "source-catalog", "plan"):
+            self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+        deciding = {*self.INPUT_FILES, *self.CATALOG_FILES}
+        for path in [*self.source.glob("*.py"), *self.source.glob("*.sh")]:
+            if path.name not in deciding:
+                path.write_text(path.read_text() + "\n# another commit\n")
+        self.pins.write_text(self.pins.read_text().replace("CPU_THREADS=2", "CPU_THREADS=3"))
+        for stage in ("inputs", "source-catalog"):
+            with self.subTest(stage=stage):
+                self.assert_passes(self.run_stage(stage, scope="input"))
+        self.assertEqual(self.run_stage("plan", scope="input").returncode, 1)
+
+    def test_input_stages_are_rebuilt_when_anything_that_decides_their_output_changes(self):
+        self.copy_sources()
+        export = self.state / "bin/export"
+        driver = self.source / "build_library_vectors.sh"
+        catalog_only = [self.source / name for name in self.CATALOG_FILES] + [
+            export, *(export.with_name("export" + suffix) for suffix in (".rev", ".build", ".patches"))]
+        for path in [self.source / name for name in self.INPUT_FILES] + [driver] + catalog_only:
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                for stage in ("inputs", "source-catalog"):
+                    self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+                # The driver counts through the section that prepares the inputs.
+                path.write_bytes(original.replace(b"ARCHIVE=otzaria-library-index.tar.zst\n", b"ARCHIVE=another.tar.zst\n")
+                                 if path == driver else original + b"\n")
+                self.assertNotEqual(path.read_bytes(), original)
+                self.assertEqual(self.run_stage("source-catalog", scope="input").returncode, 1)
+                self.assertEqual(self.run_stage("inputs", scope="input").returncode, 0 if path in catalog_only else 1)
+                path.write_bytes(original)
+        for stage in ("inputs", "source-catalog"):
+            self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+        (self.work / "output").write_text("damaged output")
+        for stage in ("inputs", "source-catalog"):
+            self.assertEqual(self.run_stage(stage, scope="input").returncode, 1)
+
+    def test_input_stages_whose_inputs_cannot_be_named_keep_the_full_context(self):
+        for why in ("no input section in the driver", "an exporter that cannot be hashed"):
+            with self.subTest(why):
+                shutil.rmtree(self.source); self.source.mkdir()
+                shutil.rmtree(self.state / "bin", ignore_errors=True)
+                self.pins.write_text("CPU_THREADS=2\n")
+                self.copy_sources()
+                driver = self.source / "build_library_vectors.sh"
+                stage = "source-catalog"
+                if why.startswith("no input"):
+                    driver.write_text(driver.read_text().replace("# ─── 1 index ", "# ─── index "))
+                    stage = "inputs"
+                else:
+                    (self.state / "bin/export").rename(self.state / "bin/real")
+                    (self.state / "bin/export").symlink_to(self.state / "bin/real")
+                self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+                self.assert_passes(self.run_stage(stage, scope="input"))
+                path = self.source / "embed_worker.py"
+                path.write_text(path.read_text() + "\n# another commit\n")
+                self.assertEqual(self.run_stage(stage, scope="input").returncode, 1)
+
+    def test_every_module_the_input_stages_load_is_bound(self):
+        # resource_sampler.py only measures the commands, and cannot reach their output.
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import artifact_io, input_handoff, dependency_patches; "
+                  "print(*(m.__file__.rsplit('/', 1)[1] for m in list(sys.modules.values()) "
+                  "if (getattr(m, '__file__', None) or '').startswith(sys.argv[1])))")
+        loaded = subprocess.run([sys.executable, "-B", "-c", script, str(HERE)], check=True, text=True, capture_output=True)
+        self.assertEqual(set(loaded.stdout.split()), {*self.INPUT_FILES, "dependency_patches.py"})
 
     def test_nonvalidation_pin_model_input_output_or_implementation_change_invalidates_build(self):
         for target, replacement in ((self.pins, "CPU_THREADS=3\n"),
