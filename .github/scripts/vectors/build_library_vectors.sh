@@ -494,6 +494,7 @@ done
 select_model_profile ""
 "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$WORK/input-identity.json" \
   --value "tag=$TAG" --value "index=$archive_sha" --value "database=$db_sha" --value "created=$CREATED" --file "$provenance"
+input_stage_contexts
 INDEX=$WORK/index/index; DB=$WORK/seforim.db
 # What a restore killed midway, or a crash between the moves below, left behind. Nothing reads it
 # back, no other run holds STATE/.lock, and restore refuses every later run while it is there.
