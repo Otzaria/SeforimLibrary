@@ -306,6 +306,66 @@ class MovedLockBuildTest(unittest.TestCase):
         self.assertEqual({}, bridge.build_editions(json.loads((root / "editions.json").read_text("utf-8")), again,
                                                    NEW_ENGINE, [GENESIS]))
 
+    def early_repo(self):
+        """A registry whose Genesis pin went stale, as the freshly generated database shows it."""
+        first = self.convert(self.fixture.base / "first", OLD)
+        spec = {k: v for k, v in first["registry"]["editions"][0].items() if k != "artifact"}
+        entry = first["manifest"]["editions"][0]
+        spec["releaseAsset"] = {"repo": bridge.EDITIONS_REPO, "tag": "mikraot-gedolot-old", "name": GENESIS + ".json.zst",
+                                "sha256": entry["sha256"], "bytes": entry["size"],
+                                "decodedSha256": entry["decodedSha256"], "inputHash": entry["inputHash"]}
+        root = self.fixture.base / "repo/fixed-pages"
+        (root / "fonts").mkdir(parents=True)
+        (root / "fonts/Font.ttf").write_bytes(b"font")
+        mg.write_json(root / "editions.json", {"editions": [spec]})
+        mg.write_json(root / "private-engine.json", NEW_ENGINE)
+        return root
+
+    def write_phase2(self):
+        """What the release writes between generation and the release step, on the edition's own lines."""
+        db = self.fixture.db
+        line, book = db.execute("SELECT id,bookId FROM line WHERE id=1002").fetchone()
+        db.execute("CREATE TABLE IF NOT EXISTS connection_type(id INTEGER PRIMARY KEY,name TEXT NOT NULL UNIQUE)")
+        db.execute("CREATE TABLE IF NOT EXISTS link(id INTEGER PRIMARY KEY,sourceBookId INTEGER,targetBookId INTEGER,"
+                   "sourceLineId INTEGER,targetLineId INTEGER,connectionTypeId INTEGER)")
+        db.execute("INSERT OR IGNORE INTO connection_type(id,name) VALUES (99,'LINKER')")
+        columns = [row[1] for row in db.execute("PRAGMA table_info(link)")]
+        values = {"id": 990001, "sourceBookId": book, "targetBookId": book, "sourceLineId": line, "targetLineId": line,
+                  "connectionTypeId": 99, "targetLineIndex": 0}
+        used = [c for c in columns if c in values]
+        db.execute(f"INSERT INTO link({','.join(used)}) VALUES ({','.join('?' * len(used))})", [values[c] for c in used])
+        db.execute("INSERT INTO schema_meta VALUES ('otzaria.generation_ids.v1','{}')")
+        db.commit()
+
+    def test_early_request_is_kept_only_for_the_same_signed_inputs(self):
+        root = self.early_repo()
+        db = self.fixture.db
+        registry = json.loads((root / "editions.json").read_text("utf-8"))
+        self.assertEqual([r["needsBuild"] for r in bridge.early_plan(self.fixture.path, registry)], [False])
+        db.execute("UPDATE line SET content='new next paragraph' WHERE id=1002")
+        db.commit()
+        before = self.fixture.path.read_bytes()
+        plan = self.fixture.base / "plan.json"
+        plan.write_text(json.dumps(bridge.early_plan(self.fixture.path, registry)), "utf-8")
+        run = lambda out, reuse=None: bridge.prepare(self.fixture.path, root / "editions.json", plan, root / "private-engine.json",
+            self.fixture.base / out, "Otzaria/SeforimLibrary", 7, "b" * 40, "b" * 40, reuse)
+        early = run("early")
+        self.assertEqual(self.fixture.path.read_bytes(), before)
+        self.write_phase2()
+        fresh = run("fresh")
+        self.assertEqual(fresh["inputHashes"], early["inputHashes"])
+        self.assertNotEqual(fresh["requestId"], early["requestId"])
+        shutil.copytree(self.fixture.base / "early", self.fixture.base / "other")
+        kept = run("late", self.fixture.base / "early")
+        self.assertEqual(kept, early)
+        self.assertFalse((self.fixture.base / "early").exists())
+        bridge.input_digests(self.fixture.base / "late", kept)
+        db.execute("UPDATE line SET content='later text' WHERE id=1002"); db.commit()
+        plan.write_text(json.dumps(bridge.early_plan(self.fixture.path, registry)), "utf-8")
+        again = run("late2", self.fixture.base / "other")
+        self.assertNotEqual(again["inputHashes"], early["inputHashes"])
+        self.assertTrue((self.fixture.base / "other").exists())
+
     def test_plan_from_other_inputs_is_refused(self):
         first = self.convert(self.fixture.base / "first", OLD)
         spec = {k: v for k, v in first["registry"]["editions"][0].items() if k != "artifact"}
