@@ -1555,6 +1555,75 @@ jobs:
           RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
         run: python3 .pipeline-control/.github/scripts/phase1_checkpoint.py save
 
+      # A layout rebuild takes a private build and a human approval, so ask as soon as the
+      # line text is final and let both overlap the relink and Phase-2. Never fails the build:
+      # the full check, collection and import still run after Phase-2, and keep this request
+      # only if it asks for exactly the same build. After the checkpoint save, so a restored
+      # Phase1 asks again for the same request and finds its build.
+      - name: Prepare an early private layout request
+        id: early_layout_request
+        if: steps.resume.outputs.resume != 'true' && inputs.fixed_page_editions_repo == ''
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          CONTROL_SHA: ${{ github.sha }}
+          LIBRARY_SHA: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          grep -q '"early-plan"' tool/private_fixed_page_engine.py 2>/dev/null || {
+            echo "source_commit has no early layout request"; exit 0; }
+          early="$RUNNER_TEMP/fixed-page-early-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          rm -rf -- "$early"
+          mkdir "$early"
+          python3 -m pip install --disable-pip-version-check --no-deps --target "$early/python" zstandard==0.25.0
+          export PYTHONPATH="$early/python${PYTHONPATH:+:$PYTHONPATH}"
+          python3 tool/private_fixed_page_engine.py early-plan \
+            --db build/seforim.db --registry fixed-pages/editions.json --output "$early/plan.json"
+          python3 tool/private_fixed_page_engine.py prepare \
+            --db build/seforim.db --registry fixed-pages/editions.json \
+            --plan "$early/plan.json" --lock fixed-pages/private-engine.json \
+            --output "$early/input" --head-sha "$CONTROL_SHA" --library-sha "$LIBRARY_SHA"
+          if [ -f "$early/input/request.json" ]; then
+            echo "::warning::this build needs a private layout build, and an approval if the layout changed: $(jq -r '.editions | join(", ")' "$early/input/request.json")"
+          fi
+
+      - name: Authorize Otzaria Bot for the early layout request
+        if: steps.early_layout_request.outputs.required == 'true'
+        id: early_layout_bot
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: |
+            SeforimLibrary
+            tzurat-hadaf-data
+          permission-actions: write
+          permission-contents: read
+
+      - name: Request private layouts early
+        if: steps.early_layout_bot.outputs.token != ''
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          BOT_TOKEN: ${{ steps.early_layout_bot.outputs.token }}
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          REQUEST_ID: ${{ steps.early_layout_request.outputs.request_id }}
+        run: |
+          set -euo pipefail
+          early="$RUNNER_TEMP/fixed-page-early-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [ "$RELEASE_TOKEN_KIND" = cross-repo ]; then GH_TOKEN="$CROSS_REPO_TOKEN"; else GH_TOKEN="$AUTOMATIC_TOKEN"; fi
+          export GH_TOKEN
+          python3 tool/private_fixed_page_engine.py publish-input --input "$early/input" --repo "$GITHUB_REPOSITORY"
+          status=0
+          GH_TOKEN="$BOT_TOKEN" python3 tool/private_fixed_page_engine.py ensure \
+            --request "$early/input/request.json" --input-release "fixed-page-input-$REQUEST_ID" \
+            --output "$early/reviewed" --wait-seconds 0 || status=$?
+          # 75: requested and pending, as expected. The release step collects it.
+          [ "$status" = 75 ] || exit "$status"
+
       # Publish the ~1 GB snapshot outside Actions artifact storage.  Its tag is
       # content-addressed, so a repeated build either reuses byte-identical content or
       # fails closed; the Linker never resolves a moving "Latest" pointer.  This early
@@ -2496,7 +2565,10 @@ jobs:
               --target "$RUNNER_TEMP/fixed-page-python-$GITHUB_RUN_ID" zstandard==0.25.0
             export PYTHONPATH="$RUNNER_TEMP/fixed-page-python-$GITHUB_RUN_ID${PYTHONPATH:+:$PYTHONPATH}"
             echo "PYTHONPATH=$PYTHONPATH" >> "$GITHUB_ENV"
-            python3 tool/private_fixed_page_engine.py prepare \
+            early="$RUNNER_TEMP/fixed-page-early-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/input"
+            REUSE=()
+            if [ -d "$early" ]; then REUSE=(--reuse "$early"); fi
+            python3 tool/private_fixed_page_engine.py prepare "${REUSE[@]}" \
               --db build/seforim.db --registry fixed-pages/editions.json \
               --plan build/fixed-page-build-plan.json --lock fixed-pages/private-engine.json \
               --output "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID" \
@@ -2534,6 +2606,12 @@ jobs:
           export GH_TOKEN
           python3 tool/private_fixed_page_engine.py publish-input \
             --input "$RUNNER_TEMP/fixed-page-private-input-$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+          # Still here: the early request was not kept, so nothing will adopt its handoff.
+          stale="$RUNNER_TEMP/fixed-page-early-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT/input/request.json"
+          if [ -f "$stale" ]; then
+            python3 tool/private_fixed_page_engine.py withdraw-input --request "$stale" --repo "$GITHUB_REPOSITORY" \
+              || echo "::warning::could not withdraw the unused early layout input"
+          fi
 
       - name: Request or collect reviewed private layouts
         if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
@@ -3512,6 +3590,7 @@ jobs:
             "$RUNNER_TEMP/lines-snapshot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.db" \
             "$RUNNER_TEMP/manual-links-inputs-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             "$RUNNER_TEMP/fixed-page-editions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            "$RUNNER_TEMP/fixed-page-early-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             "$RUNNER_TEMP/fixed-page-adoption-${GITHUB_RUN_ID}" \
             "$RUNNER_TEMP/fixed-page-release-${GITHUB_RUN_ID}"; do
             [ -e "$leftover" ] || continue

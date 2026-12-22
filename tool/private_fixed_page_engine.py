@@ -152,7 +152,43 @@ def build_editions(registry, plan, engine, rebuild):
     return {edition: build_spec(specs[edition], engine["sha"]) for edition in sorted(required)}
 
 
-def prepare(db, registry_path, plan_path, lock_path, output, requester_repo, run_id, head_sha, library_sha):
+def early_plan(db, registry):
+    """The plan the release step will reach, from a fresh database and without writing to it; None if unknown.
+
+    Between generation and that step only LINKER links, the line encoding and generation IDs change. Contract 3
+    and 4 sign neither, unless a recipe names link types: any other registry waits for the release step.
+    """
+    import fixed_pages as fp
+    from fixed_page_release_assets import current_states
+    specs = {k: v for k, v in fp.registry_editions(registry).items() if k.startswith("mikra-")}
+    pins = {edition: fp.release_asset_pin(spec) for edition, spec in specs.items()}
+    if None in pins.values() or any(fp.recipe_contract(spec["recipe"]) < 3 or fp.recipe_links(spec["recipe"])
+                                    for spec in specs.values()):
+        return None
+    states = current_states(db, specs)
+    if None in states.values():
+        return None
+    return [{"editionId": edition, "inputHash": state, "needsBuild": state != pins[edition]["inputHash"]}
+            for edition, state in states.items()]
+
+
+def early_request(directory, expected, registry_sha):
+    """The request already made from this run's fresh database, if it asks for exactly the same build."""
+    try:
+        request = validate_request(_json((directory / "request.json").read_bytes()))
+        input_digests(directory, request)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        print(f"::notice::no reusable early layout request ({type(error).__name__})")
+        return None
+    if ({k: v for k, v in request.items() if k not in ("source", "requestId")} != expected
+            or request["source"]["registrySha256"] != registry_sha):
+        print("::warning::the early layout request asked for another build; requesting again")
+        return None
+    return request
+
+
+def prepare(db, registry_path, plan_path, lock_path, output, requester_repo, run_id, head_sha, library_sha,
+            reuse=None):
     import fixed_pages as fp
     registry = json.loads(registry_path.read_text("utf-8"))
     plan = json.loads(plan_path.read_text("utf-8"))
@@ -172,6 +208,19 @@ def prepare(db, registry_path, plan_path, lock_path, output, requester_repo, run
         required = {edition: fp.input_state(source, spec, cache, inputs)[0] for edition, spec in builds.items()}
     # The engine reads the rebased entries: its candidate recipes and input hashes name the engine that ran.
     handoff = {"editions": [builds.get(spec["id"], spec) for spec in registry["editions"]]}
+    handed = canonical(handoff) + b"\n"
+    request = {
+        "protocolVersion": 1, "mode": "rebuild", "engine": engine, "libraryCommit": library_sha,
+        "requester": {"repo": requester_repo, "runId": run_id, "headSha": head_sha},
+        "editions": sorted(required), "inputHashes": required,
+    }
+    # source.db differs in the unsigned rows and the encoding, so its hash cannot match: the signed inputs decide.
+    early = early_request(reuse, request, hashlib.sha256(handed).hexdigest()) if reuse is not None else None
+    if early is not None:
+        if output.exists():
+            raise FileExistsError(output)
+        reuse.rename(output)
+        return early
     output.mkdir(parents=True, exist_ok=False)
     snapshot = output / "source.db"
     export_engine_source(db, handoff, snapshot)
@@ -180,14 +229,9 @@ def prepare(db, registry_path, plan_path, lock_path, output, requester_repo, run
             zstandard.ZstdCompressor(level=9).copy_stream(src, dest)
     finally:
         snapshot.unlink(missing_ok=True)
-    (output / "registry.json").write_bytes(canonical(handoff) + b"\n")
-    request = {
-        "protocolVersion": 1, "mode": "rebuild", "engine": engine, "libraryCommit": library_sha,
-        "requester": {"repo": requester_repo, "runId": run_id, "headSha": head_sha},
-        "source": {"file": "source.db.zst", "sha256": file_hash(output / "source.db.zst"),
-                   "registrySha256": file_hash(output / "registry.json")},
-        "editions": sorted(required), "inputHashes": required,
-    }
+    (output / "registry.json").write_bytes(handed)
+    request["source"] = {"file": "source.db.zst", "sha256": file_hash(output / "source.db.zst"),
+                         "registrySha256": file_hash(output / "registry.json")}
     request["requestId"] = request_id(request)
     validate_request(request)
     (output / "request.json").write_bytes(canonical(request) + b"\n")
@@ -1194,6 +1238,10 @@ def main():
     p.add_argument("--run-id", type=int, default=int(os.environ.get("GITHUB_RUN_ID", "0")))
     p.add_argument("--head-sha", required=True)
     p.add_argument("--library-sha", required=True)
+    p.add_argument("--reuse", type=Path, help="Keep the early request in this directory if it asks for the same build")
+    p = sub.add_parser("early-plan", help="Plan from a freshly generated database, read-only")
+    for name in ("db", "registry", "output"):
+        p.add_argument(f"--{name}", required=True, type=Path)
     p = sub.add_parser("publish-input", help="Hand the source snapshot over as a prerelease")
     p.add_argument("--input", type=Path, required=True)
     p.add_argument("--repo", default="Otzaria/SeforimLibrary")
@@ -1230,11 +1278,14 @@ def main():
     args = parser.parse_args()
     if args.command == "prepare":
         request = prepare(args.db, args.registry, args.plan, args.lock, args.output,
-                          args.repo, args.run_id, args.head_sha, args.library_sha)
+                          args.repo, args.run_id, args.head_sha, args.library_sha, args.reuse)
         with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as out:
             out.write(f"required={'true' if request else 'false'}\n")
             if request:
                 out.write(f"request_id={request['requestId']}\n")
+    elif args.command == "early-plan":
+        plan = early_plan(args.db, json.loads(args.registry.read_text("utf-8")))
+        args.output.write_bytes(canonical(plan or []) + b"\n")
     elif args.command == "publish-input":
         request = json.loads((args.input / "request.json").read_text("utf-8"))
         tag = publish_input(args.input, request, args.repo)
