@@ -11,6 +11,7 @@ import java.net.http.HttpResponse
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
@@ -26,13 +27,19 @@ object OptimizedHttpClient {
 
     private const val BUFFER_SIZE = 8 shl 20 // 8 MiB - larger buffer for better throughput
 
+    // Daemon threads: every send() here is synchronous, so none carries work a caller does not wait
+    // for. Pool threads idle for 60 s and, when not daemons, held a finished tool's JVM open that long.
+    internal val downloadExecutor: ExecutorService by lazy {
+        Executors.newCachedThreadPool { task -> Thread(task, "optimized-http").apply { isDaemon = true } }
+    }
+
     // HTTP/1.1 client for large downloads - avoids HTTP/2 overhead
     private val downloadClient: HttpClient by lazy {
         HttpClient.newBuilder()
             .version(HttpClient.Version.HTTP_1_1)
             .followRedirects(HttpClient.Redirect.NORMAL)
             .connectTimeout(Duration.ofSeconds(30))
-            .executor(Executors.newCachedThreadPool())
+            .executor(downloadExecutor)
             .build()
     }
 
