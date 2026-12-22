@@ -64,6 +64,9 @@ object SefariaImageEmbedder {
     internal const val REPORT_PROPERTY = "imageEmbedReport"
     internal const val REPORT_ENV = "SEFORIM_IMAGE_EMBED_REPORT"
 
+    /** The most images a build may fail to embed (gradle `-PimageEmbedMaxFailures=`); no limit when unset. */
+    internal const val MAX_FAILURES_PROPERTY = "imageEmbedMaxFailures"
+
     /**
      * Sidecar written beside every cached image: `<key>.url`, holding the URL
      * that produced `<key>` verbatim (UTF-8, no trailing newline). It is what
@@ -180,6 +183,12 @@ object SefariaImageEmbedder {
                 "failed=${report.failed}) of ${report.attempted}"
         }
         report.failures.forEach { logger.w { "Embedder: not embedded (${it.reason}): ${it.url}" } }
+        // CI refuses such a build on the report anyway, but only once the whole import is done;
+        // nothing after this point can embed another image, so stop here.
+        val limit = maxFailures()
+        check(limit == null || report.failed <= limit) {
+            "${report.failed} Sefaria images could not be embedded (limit $limit); see $reportPath"
+        }
     }
 
     /**
@@ -223,6 +232,13 @@ object SefariaImageEmbedder {
         return configured?.let { Paths.get(it) }
             ?: Paths.get("build", "sefaria", "image-embed-report.json")
     }
+
+    private fun maxFailures(): Int? =
+        System.getProperty(MAX_FAILURES_PROPERTY)?.takeIf { it.isNotBlank() }?.let { value ->
+            requireNotNull(value.toIntOrNull()?.takeIf { it >= 0 }) {
+                "$MAX_FAILURES_PROPERTY must be a nonnegative integer, not '$value'"
+            }
+        }
 
     /**
      * Written atomically (temp file + ATOMIC_MOVE) so the gate never reads a

@@ -51,6 +51,7 @@ class SefariaImageEmbedderTest {
         SefariaImageEmbedder.resetForTest()
         System.clearProperty(SefariaImageEmbedder.CACHE_DIR_PROPERTY)
         System.clearProperty(SefariaImageEmbedder.REPORT_PROPERTY)
+        System.clearProperty(SefariaImageEmbedder.MAX_FAILURES_PROPERTY)
     }
 
     private fun mergedJsonWith(vararg urls: String): Pair<Path, Path> {
@@ -134,6 +135,30 @@ class SefariaImageEmbedderTest {
         assertEquals(3, calls, "5xx is retried up to the attempt budget")
         assertFalse(Files.exists(cacheFile(dir, url)))
         assertEquals("http 503", reportIn(dir).failures.single().reason)
+    }
+
+    @Test
+    fun moreFailuresThanTheLimitStopTheImportAfterTheReport() = runBlocking {
+        val urls = arrayOf("https://textimages.sefaria.org/gone/a.png", "https://textimages.sefaria.org/gone/b.png")
+        val (dir, json) = mergedJsonWith(*urls)
+        SefariaImageEmbedder.downloader = { throw SefariaImageEmbedder.httpFailure(404, it) }
+
+        System.setProperty(SefariaImageEmbedder.MAX_FAILURES_PROPERTY, "2")
+        SefariaImageEmbedder.prefetch(listOf(json), cacheDir = dir, reportPath = reportPath(dir))
+
+        System.setProperty(SefariaImageEmbedder.MAX_FAILURES_PROPERTY, "1")
+        Files.delete(reportPath(dir))
+        val error = assertFailsWith<IllegalStateException> {
+            SefariaImageEmbedder.prefetch(listOf(json), cacheDir = dir, reportPath = reportPath(dir))
+        }
+        assertTrue("2 Sefaria images could not be embedded (limit 1)" in error.message.orEmpty(), error.message)
+        assertEquals(2, reportIn(dir).failed, "the report names what failed")
+
+        System.setProperty(SefariaImageEmbedder.MAX_FAILURES_PROPERTY, "many")
+        assertFailsWith<IllegalArgumentException> {
+            SefariaImageEmbedder.prefetch(listOf(json), cacheDir = dir, reportPath = reportPath(dir))
+        }
+        Unit
     }
 
     @Test
