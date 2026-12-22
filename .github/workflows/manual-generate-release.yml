@@ -191,6 +191,19 @@ jobs:
           install -m 0755 .github/scripts/gh_retry_shim.sh "$shim_dir/gh"
           PATH="$shim_dir:$PATH" gh --version | sed -n 1p
           echo "$shim_dir" >> "$GITHUB_PATH"
+      # ci.yml runs the very step below on every push, so its pass on this commit is the
+      # same verdict and saves its ~3.5 minutes. No answer, or no pass yet, runs it here.
+      - name: Look for these suites' pass in CI on this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          runs="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&status=success" --jq .total_count)" || runs=0
+          if [ "$runs" -gt 0 ]; then
+            echo "tests: local orchestration boundary contracts passed in CI on $GITHUB_SHA"
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+          fi
       # unittest writes its "Ran N tests" / "OK" summary to stderr and the step
       # then reports a bare green check: run 34024655297 carries no test count
       # anywhere in 28,118 lines. Each suite now ends in one explicit line, and
@@ -216,6 +229,7 @@ jobs:
       # index is built from — they are never indexed, but catalogue order is a
       # position in the whole tree and drifts silently without them.
       - name: Validate local orchestration boundary contracts
+        if: steps.ci.outputs.passed != 'true'
         run: |
           set -euo pipefail
           suites=()
