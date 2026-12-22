@@ -153,6 +153,9 @@ internal class SefariaLinksImporter(
             }
         }
 
+        // Nothing reads `link` until every row is in: one build of its indexes costs less than keeping them up.
+        val linkIndexes = repository.dropLinkIndexes()
+
         // Launch batch inserter
         val inserter = launch {
             val batch = mutableListOf<Link>()
@@ -187,6 +190,7 @@ internal class SefariaLinksImporter(
             // Wait for both inserters to finish
             inserter.join()
             suppressionInserter.join()
+            linkIndexes.forEach { repository.executeRawQuery(it) }
             if (expectedVisibility != null && observedVisibility != null) {
                 expectedVisibility.requireMatches(observedVisibility.snapshot())
             }
