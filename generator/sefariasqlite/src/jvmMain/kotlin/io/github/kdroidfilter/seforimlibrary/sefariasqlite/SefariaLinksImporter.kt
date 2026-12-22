@@ -10,6 +10,9 @@ import io.github.kdroidfilter.seforimlibrary.core.models.LinkRange
 import io.github.kdroidfilter.seforimlibrary.core.models.SuppressionReason
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.joinAll
@@ -155,6 +158,7 @@ internal class SefariaLinksImporter(
 
         // Nothing reads `link` until every row is in: one build of its indexes costs less than keeping them up.
         val linkIndexes = repository.dropLinkIndexes()
+        var indexesRestored = false
 
         // Launch batch inserter
         val inserter = launch {
@@ -191,6 +195,7 @@ internal class SefariaLinksImporter(
             inserter.join()
             suppressionInserter.join()
             linkIndexes.forEach { repository.executeRawQuery(it) }
+            indexesRestored = true
             if (expectedVisibility != null && observedVisibility != null) {
                 expectedVisibility.requireMatches(observedVisibility.snapshot())
             }
@@ -202,7 +207,18 @@ internal class SefariaLinksImporter(
         } finally {
             linkChannel.close()
             suppressionChannel.close()
-            suppressionAccumulator.close()
+            try {
+                withContext(NonCancellable) {
+                    // A failing producer/consumer cancels the scope. Wait until all writers stop
+                    // before restoring indexes on the same connection, even on cancellation.
+                    processors.forEach { it.cancelAndJoin() }
+                    inserter.cancelAndJoin()
+                    suppressionInserter.cancelAndJoin()
+                    if (!indexesRestored) linkIndexes.forEach { repository.executeRawQuery(it) }
+                }
+            } finally {
+                suppressionAccumulator.close()
+            }
         }
     }
 
