@@ -1566,6 +1566,51 @@ jobs:
           RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
         run: python3 .pipeline-control/.github/scripts/phase1_checkpoint.py save
 
+      # QA validators follow the workflow revision, so a QA fix pushed after source
+      # selection reaches this build. Copied into the payload tree to keep the
+      # resources they resolve by relative path (priority list, corrections) pinned.
+      - name: Overlay QA validators from the workflow revision
+        if: steps.resume.outputs.resume != 'true'
+        run: |
+          set -euo pipefail
+          files=(
+            scripts/qa/common.py
+            scripts/qa/run_all.py
+            scripts/qa/check1_dependence_count.py
+            scripts/qa/check2_book_base_text.py
+            scripts/qa/check3_elucidation.py
+            scripts/qa/check5_import_metrics.py
+            scripts/qa/check6_metadata_rowbyrow.py
+            scripts/qa/check7_provenance.py
+            scripts/qa/check8_integrity.py
+            scripts/qa/check9_acronyms.py
+            scripts/qa/check10_alt_toc_numbers.py
+          )
+          for file in "${files[@]}"; do
+            test -f ".pipeline-control/$file"
+            install -m 0644 ".pipeline-control/$file" "$file"
+          done
+
+      # Everything that can be judged before the linker is judged here, so a bad DB stops
+      # 40 minutes and a GPU relink earlier (runs 50094963403 and 50180204770 failed check2
+      # after 136 minutes). After the checkpoint: a fixed validator reruns from this very DB.
+      # The full QA below still runs every check on the finished DB.
+      - name: Early QA — run the checks that need no linker links
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          # The full QA step explains both thresholds.
+          QA_DRIFT_MAX_SHRINK_PCT: "2"
+          QA_DRIFT_MIN_SHRINK_ABS: "10"
+        run: |
+          set -euo pipefail
+          python3 .pipeline-control/.github/scripts/step_metrics.py run --name qa-before-linker -- \
+            python3 scripts/qa/run_all.py --before-linker \
+            --db build/seforim.db \
+            --sefaria-dir "$SEFARIA_EXTRACT_ROOT" \
+            --metrics build/seforim.db.link-import-metrics.json \
+            --acronym-db generator/otzariasqlite/build/acronymizer/acronymizer.db \
+            --require-all
+
       # A layout rebuild takes a private build and a human approval, so ask as soon as the
       # line text is final and let both overlap the relink and Phase-2. Never fails the build:
       # the full check, collection and import still run after Phase-2, and keep this request
@@ -2806,31 +2851,6 @@ jobs:
             compact
           fi
           ls -l build/seforim.db
-
-      # QA validators follow the workflow revision, so a QA fix pushed after source
-      # selection reaches this build. Copied into the payload tree to keep the
-      # resources they resolve by relative path (priority list, corrections) pinned.
-      - name: Overlay QA validators from the workflow revision
-        if: steps.resume.outputs.resume != 'true'
-        run: |
-          set -euo pipefail
-          files=(
-            scripts/qa/common.py
-            scripts/qa/run_all.py
-            scripts/qa/check1_dependence_count.py
-            scripts/qa/check2_book_base_text.py
-            scripts/qa/check3_elucidation.py
-            scripts/qa/check5_import_metrics.py
-            scripts/qa/check6_metadata_rowbyrow.py
-            scripts/qa/check7_provenance.py
-            scripts/qa/check8_integrity.py
-            scripts/qa/check9_acronyms.py
-            scripts/qa/check10_alt_toc_numbers.py
-          )
-          for file in "${files[@]}"; do
-            test -f ".pipeline-control/$file"
-            install -m 0644 ".pipeline-control/$file" "$file"
-          done
 
       # ─── QA gate on the full DB (§10) ──────────────────────────────────────
       # Runs after LINKER inject so the DB is complete. --require-all makes any

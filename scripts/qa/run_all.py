@@ -11,6 +11,7 @@ import argparse
 import os
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -26,6 +27,8 @@ SCRIPTS = [("check3_elucidation.py", False, False, False, False),
            ("check1_dependence_count.py", True, True, False, False),
            ("check2_book_base_text.py", True, True, False, False),
            ("check6_metadata_rowbyrow.py", True, True, False, False)]
+# נבדקות רק על ה-DB הגמור: 7 סופרת את כל הקישורים, ו-8 קוראת את הקובץ כולו.
+FINAL_DB_ONLY = {"check7_provenance.py", "check8_integrity.py"}
 
 
 def main():
@@ -42,6 +45,9 @@ def main():
     ap.add_argument("--sefaria-stage", action="store_true",
                     help="ה-DB הוא DB בשלב-ספריא (טרם צבירת havrouta/otzaria/linker); "
                          "מחמיר את הצלבת ה-DB בבדיקה 5 מ-≥ ל-==")
+    ap.add_argument("--before-linker", action="store_true",
+                    help="ה-DB נוצר וטרם קיבל את קישורי ה-LINKER: בלי הבדיקות שדורשות "
+                         "DB גמור. לא מחליף את ההרצה המלאה שלפני הפרסום")
     ap.add_argument("--expect-snapshot", action="store_true")
     ap.add_argument("--require-all", action="store_true",
                     help="הרצת release: כל דילוג הוא כשל (יציאה!=0), ו-"
@@ -59,7 +65,10 @@ def main():
         sys.exit(1)
 
     results = []
+    commands = []
     for name, needs_sefaria, accepts_snapshot, needs_metrics, needs_acronyms in SCRIPTS:
+        if args.before_linker and name in FINAL_DB_ONLY:
+            continue
         if needs_sefaria and not args.sefaria_dir:
             results.append((name, "SKIP", "אין --sefaria-dir", "--sefaria-dir"))
             continue
@@ -80,9 +89,19 @@ def main():
                 cmd.append("--sefaria-stage")
         if args.expect_snapshot and accepts_snapshot:
             cmd.append("--expect-snapshot")
-        print(f"\n===== {name} =====")
-        rc = subprocess.run(cmd).returncode
-        results.append((name, "PASS" if rc == 0 else "FAIL", f"rc={rc}", None))
+        commands.append((name, cmd))
+
+    # הבדיקות רק קוראות מה-DB, ולכן רצות זו לצד זו; הפלט מודפס לפי הסדר.
+    def run(command):
+        return subprocess.run(command[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    with ThreadPoolExecutor() as pool:
+        for (name, _), done in zip(commands, pool.map(run, commands)):
+            print(f"\n===== {name} =====", flush=True)
+            sys.stdout.buffer.write(done.stdout)
+            sys.stdout.buffer.flush()
+            rc = done.returncode
+            results.append((name, "PASS" if rc == 0 else "FAIL", f"rc={rc}", None))
 
     print("\n===== סיכום =====")
     passed = failed = skipped = 0
