@@ -273,9 +273,17 @@ def discard_incomplete(client, tag, info):
     for name, asset in asset_map(latest).items():
         if not incomplete(asset):
             continue
-        if (marker is None or latest.get("id") != info.get("id") or latest.get("draft") is not True
-                or marker.group() not in (latest.get("body") or "")):
+        # Every deletion is a separate mutation: a previous one may have raced a
+        # publication or a policy edit. Never act on the list read before it.
+        current = client.release(tag)
+        if (current is None or marker is None or current.get("id") != info.get("id")
+                or current.get("draft") is not True
+                or any(current.get(key) != info.get(key) for key in ("target_commitish", "prerelease"))
+                or marker.group() not in (current.get("body") or "")):
             raise ValueError(f"incomplete asset is not in an unchanged draft of this publisher: {name}")
+        remaining = asset_map(current).get(name)
+        if remaining is None or remaining.get("id") != asset.get("id") or not incomplete(remaining):
+            continue
         try:
             client.call(["api", "--method", "DELETE",
                          f"repos/{client.repo}/releases/assets/{asset['id']}"], retry=False)

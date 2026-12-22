@@ -339,7 +339,11 @@ class Transport(TransportFixture):
             info["body"] = "someone's draft"
         def another(info):
             info["id"] += 100
-        for change in (complete, published, unmarked, another):
+        def target(info):
+            info["target_commitish"] = "b" * 40
+        def policy(info):
+            info["prerelease"] = not info["prerelease"]
+        for change in (complete, published, unmarked, another, target, policy):
             for when in ("before", "between"):
                 with self.subTest(change=change.__name__, when=when):
                     self.client = FakeGitHub()
@@ -373,6 +377,24 @@ class Transport(TransportFixture):
         with self.assertRaisesRegex(ValueError, "different digest"):
             self.publish()  # without the lease nothing is removed
         self.assertEqual(self.deletions(), [])
+
+    def test_the_draft_is_checked_again_before_each_incomplete_asset_is_deleted(self):
+        self.publish(stage_only=True)
+        for path in self.paths[:2]:
+            self.client.put_incomplete("vectors-v41", path.name)
+        original = self.client.call
+
+        def publish_after_first_delete(args, **kwargs):
+            result = original(args, **kwargs)
+            if "DELETE" in args:
+                self.client.releases["vectors-v41"]["draft"] = False
+            return result
+
+        with mock.patch.object(self.client, "call", publish_after_first_delete):
+            with self.assertRaises(ValueError):
+                self.publish(recover_empty=True)
+        self.assertEqual(len(self.deletions()), 1)
+        self.assertEqual(self.client.release("vectors-v41")["assets"][-1]["state"], "starter")
 
     def test_interleaved_premature_publication_stops_all_later_appends(self):
         original = self.client.call
