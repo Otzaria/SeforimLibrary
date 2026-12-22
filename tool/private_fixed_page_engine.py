@@ -397,7 +397,7 @@ def ensure(request, input_release, destination, wait_seconds=0):
     commit = api(f"repos/{repo}/commits/{tag}")["sha"]
     if commit != pin:
         raise ValueError("Private engine tag moved from its reviewed commit")
-    deadline, dispatched = time.monotonic() + wait_seconds, False
+    deadline, dispatched, failed = time.monotonic() + wait_seconds, False, set()
     while True:
         approvals = api(f"repos/{repo}/actions/workflows/{APPROVAL_WORKFLOW}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
         for approval in approvals:
@@ -410,7 +410,11 @@ def ensure(request, input_release, destination, wait_seconds=0):
             if _approved_artifact(run, request, destination):
                 return True
         runs = api(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
-        matching = [r for r in runs if r["display_title"] == f"mikraot-gedolot {request['requestId']}" and r["head_sha"] == pin]
+        matching = [r for r in runs if r["display_title"] == f"mikraot-gedolot {request['requestId']}" and r["head_sha"] == pin
+                    and r["id"] not in failed]
+        if matching and not dispatched and matching[0]["status"] == "completed" and matching[0]["conclusion"] != "success":
+            # It failed before this call: a rerun of the release asks again, once.
+            failed, matching = {r["id"] for r in matching}, []
         if matching:
             run = matching[0]
             if run["status"] == "completed":
