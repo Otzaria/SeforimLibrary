@@ -3,7 +3,9 @@
 The caller holds the pipeline state lock and keeps the selected source files
 immutable for the snapshot. File identity is also rechecked before commit.
 Manifests list every file and every chunk directly; restore never recursively
-loads a predecessor. Only published release objects with matching SHA256 are
+loads a predecessor. New rows shift everything after them, so an unchanged chunk is rare:
+a changed one is stored as a zstd patch against the last full backup's bytes at that place,
+which its manifest entry lists as well (never a patch on a patch). Only published release objects with matching SHA256 are
 reused. Retention must preserve the manifest's exact retention_dependencies.
 The bounded ancestry counter forces periodic independent full backups.
 """
@@ -30,6 +32,8 @@ BLOCK = 1024 * 1024
 DEFAULT_CHUNK = 64 * BLOCK
 MAX_CHUNK = 512 * BLOCK
 MAX_MANIFEST = 64 * BLOCK
+MIN_PATCHED = BLOCK
+PATCH = "zstd-patch"
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
 
@@ -117,6 +121,13 @@ def validate_manifest(value):
         digest(parent["sha256"])
     elif parent is not None:
         raise ValueError("a full backup cannot depend on a predecessor")
+    base = value.get("base")
+    if base is not None:
+        if not depth or tag_name(base["tag"]) == tag:
+            raise ValueError("only an incremental backup names its full one")
+        asset_name(base["name"])
+        digest(base["sha256"])
+        integer(base["size"], 1, MAX_MANIFEST)
     directories, files = value["directories"], value["files"]
     if not isinstance(directories, list) or not isinstance(files, list):
         raise ValueError("invalid ledger inventory")
@@ -152,15 +163,29 @@ def validate_manifest(value):
             asset_name(obj["name"])
             integer(obj["size"], 1, MAX_CHUNK + BLOCK)
             digest(obj["sha256"])
-            if obj["codec"] not in ("zstd", "gzip"):
+            if obj["codec"] not in ("zstd", "gzip", PATCH):
                 raise ValueError("unsupported backup compression")
-            key = (origin, obj["name"])
-            identity = (obj, chunk["size"], chunk["sha256"])
-            if key in objects and objects[key] != identity:
-                raise ValueError("one remote object has conflicting content identities")
-            objects[key] = identity
-            if origin != tag:
-                dependencies.add(origin)
+            references = chunk.get("reference", [])
+            if (obj["codec"] == PATCH) != bool(references) or len(references) > 3:
+                raise ValueError("a patch, and only a patch, names the chunks it extends")
+            for item in [chunk, *references]:
+                stored = item["object"]
+                if item is not chunk:
+                    if stored["codec"] not in ("zstd", "gzip") or stored["tag"] == tag:
+                        raise ValueError("a patch extends whole chunks of an earlier backup")
+                    tag_name(stored["tag"])
+                    asset_name(stored["name"])
+                    integer(stored["size"], 1, MAX_CHUNK + BLOCK)
+                    digest(stored["sha256"])
+                    integer(item["size"], 1, size)
+                    digest(item["sha256"])
+                key = (stored["tag"], stored["name"])
+                identity = (stored, item["size"], item["sha256"])
+                if key in objects and objects[key] != identity:
+                    raise ValueError("one remote object has conflicting content identities")
+                objects[key] = identity
+                if stored["tag"] != tag:
+                    dependencies.add(stored["tag"])
             offset += count
         if offset != length or (length == 0 and row["sha256"] != EMPTY_SHA):
             raise ValueError("file length/digest disagrees with its chunks")
@@ -300,6 +325,74 @@ def compress_chunk(stream, offset, count, output, codec, zstd):
         os.fsync(target.fileno())
 
 
+def file_kind(path):
+    """The ledger's files carry its version: ledger-v44.keys follows ledger-v43.keys."""
+    return re.sub(r"-v\d+(?=\.)", "", path)
+
+
+class FullBackup:
+    """The last full backup's chunks, as references of patches; fetched one place at a time."""
+
+    def __init__(self, catalog, previous, previous_identity, chunk_size, work, zstd):
+        self.catalog, self.work, self.zstd = catalog, work, zstd
+        self.base = previous.get("base")
+        if self.base is None:
+            if previous["chain_depth"]:
+                raise ValueError("the predecessor names no full backup")
+            manifest = previous
+            self.base = {"tag": previous["tag"], "name": previous["asset"],
+                         "size": previous_identity[0], "sha256": previous_identity[1]}
+        else:
+            manifest, _ = load_manifest(download_object(catalog, self.base, work))
+            if manifest["chain_depth"]:
+                raise ValueError("the predecessor's full backup is an incremental one")
+        if manifest["chunk_size"] != chunk_size:
+            raise ValueError("the full backup has another chunk size")
+        kinds = [file_kind(row["path"]) for row in manifest["files"]]
+        self.files = {kind: row for kind, row in zip(kinds, manifest["files"]) if kinds.count(kind) == 1}
+
+    def around(self, path, offset, count, size):
+        """The chunks where these bytes were: proportionally placed, as rows were added throughout."""
+        row = self.files.get(file_kind(path))
+        if row is None or not row["size"]:
+            return []
+        middle = (2 * offset + count) * row["size"] // (2 * size)
+        at = next(i for i, chunk in enumerate(row["chunks"]) if middle < chunk["offset"] + chunk["size"])
+        return [{key: chunk[key] for key in ("object", "size", "sha256")}
+                for chunk in row["chunks"][max(0, at - 1):at + 2]]
+
+    def file(self, references):
+        path = self.work / "reference"
+        write_reference(self.catalog, references, self.work, path, self.zstd)
+        needed = {item["object"]["sha256"] for item in references}
+        for held in self.work.iterdir():   # the next place shares at most these chunks
+            if held.name not in needed and held != path:
+                held.unlink()
+        return path
+
+
+def write_reference(catalog, references, cache, path, zstd):
+    """The bytes a patch extends: its reference chunks, one after the other."""
+    with path.open("wb") as target:
+        for item in references:
+            restore_chunk(download_object(catalog, item["object"], cache), item, target, hashlib.sha256(), zstd)
+
+
+def patch_chunk(stream, offset, count, output, reference, zstd):
+    stream.seek(offset)
+    current = reference.with_name("current")
+    with current.open("wb") as target:
+        for block in blocks(stream, count):
+            target.write(block)
+    done = subprocess.run([zstd, "-q", "-f", "-T2", "-9", "--long=30", "--check", f"--patch-from={reference}",
+                           str(current), "-o", str(output)], capture_output=True)
+    current.unlink()
+    if done.returncode:
+        raise ValueError("zstd patch failed: " + done.stderr[-4096:].decode(errors="replace"))
+    with output.open("rb") as written:
+        os.fsync(written.fileno())
+
+
 def create(source, out, client, tag, name="ledger", previous_manifest=None,
            chunk_size=DEFAULT_CHUNK, max_chain_depth=4, codec="zstd", zstd="zstd",
            exclude_dirs=(), exclude_files=()):
@@ -340,7 +433,15 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                 obj = chunk["object"]
                 if obj["codec"] == codec:
                     reusable[(chunk["sha256"], chunk["size"])] = obj
-    local, reused, rows, source_signatures = {}, {}, [], {}
+    local, reused, patches, rows, source_signatures = {}, {}, {}, [], {}
+    scratch = tempfile.TemporaryDirectory(prefix="references-", dir=out)
+    full_backup = base = None
+    if previous is not None and codec == "zstd":
+        try:
+            full_backup = FullBackup(catalog, previous, previous_identity, chunk_size, Path(scratch.name), zstd)
+            base = full_backup.base
+        except (ValueError, OSError, RuntimeError, KeyError, TypeError) as error:
+            fallback = f"no patches: {error}"
     for relative in paths:
         path, chunks, full = source / relative, [], hashlib.sha256()
         with path.open("rb") as stream:
@@ -354,39 +455,55 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                 for block in blocks(stream, count):
                     raw.update(block)
                     full.update(block)
-                key = raw.hexdigest(), count
+                key, references = (raw.hexdigest(), count), []
                 if key in reusable:
                     obj = reusable[key]
                     reused[(obj["tag"], obj["name"])] = obj
                 elif key in local:
-                    obj = local[key]
+                    obj, references = local[key], patches.get(key, [])
                 else:
                     suffix = "zst" if codec == "zstd" else "gz"
                     destination = out / f"{name}-{key[0]}.chunk.{suffix}"
                     fd, temporary = tempfile.mkstemp(prefix="chunk-", suffix=".partial", dir=out)
                     os.close(fd)
                     try:
-                        compress_chunk(stream, offset, count, Path(temporary), codec, zstd)
-                        obj = {"tag": tag, "name": destination.name, "codec": codec,
+                        if full_backup is not None and count >= MIN_PATCHED:
+                            try:
+                                references = full_backup.around(relative, offset, count, before.st_size)
+                                if references:
+                                    patch_chunk(stream, offset, count, Path(temporary), full_backup.file(references), zstd)
+                                    if os.path.getsize(temporary) > count // 2:
+                                        references = []   # too little in common to depend on another backup
+                            except (ValueError, OSError, RuntimeError) as error:
+                                full_backup, references, fallback = None, [], f"no further patches: {error}"
+                        if references:
+                            patches[key] = references
+                            destination = out / f"{name}-{key[0]}.patch.zst"
+                        else:
+                            compress_chunk(stream, offset, count, Path(temporary), codec, zstd)
+                        obj = {"tag": tag, "name": destination.name, "codec": PATCH if references else codec,
                                "size": os.path.getsize(temporary), "sha256": sha256(Path(temporary))}
                         os.replace(temporary, destination)
                     finally:
                         if os.path.exists(temporary):
                             os.unlink(temporary)
                     local[key] = obj
-                chunks.append({"offset": offset, "size": count, "sha256": key[0], "object": obj})
+                chunks.append({"offset": offset, "size": count, "sha256": key[0], "object": obj,
+                               **({"reference": references} if references else {})})
                 offset += count
             if signature(before) != signature(os.fstat(stream.fileno())) or signature(before) != signature(path.stat()):
                 raise ValueError(f"ledger file changed while backing it up: {relative}")
         rows.append({"path": relative, "size": before.st_size, "sha256": full.hexdigest(),
                      "mode": stat.S_IMODE(before.st_mode) & 0o777, "chunks": chunks})
+    scratch.cleanup()
     if inventory(source, exclude_dirs, exclude_files) != (directories, paths):
         raise ValueError("ledger inventory changed while backing it up")
     for relative, expected in source_signatures.items():
         path = source / relative
         if path.is_symlink() or signature(path.stat()) != expected:
             raise ValueError(f"ledger file changed before snapshot commit: {relative}")
-    dependencies = sorted({obj["tag"] for obj in reused.values()})
+    dependencies = sorted({obj["tag"] for obj in reused.values()}
+                          | {item["object"]["tag"] for references in patches.values() for item in references})
     manifest = {"format": FORMAT, "repository": client.repo, "tag": tag, "name": name,
                 "asset": f"{name}.ledger-manifest.json", "chunk_size": chunk_size,
                 "chain_depth": previous["chain_depth"] + 1 if dependencies else 0,
@@ -394,6 +511,8 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                            "sha256": previous_identity[1]} if dependencies else None,
                 "retention_dependencies": dependencies, "directories": directories, "files": rows,
                 "excluded_directories": exclude_dirs, "excluded_files": exclude_files}
+    if base is not None and base["tag"] in dependencies:
+        manifest["base"] = base   # the next backup's patches extend it too
     validate_manifest(manifest)
     manifest_path = out / manifest["asset"]
     atomic_json(manifest_path, manifest)
@@ -402,6 +521,7 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
             "new_bytes": sum(obj["size"] for obj in local.values()),
             "reused_bytes": sum(obj["size"] for obj in reused.values()),
             "source_bytes": sum(row["size"] for row in rows),
+            "patched_chunks": len(patches),
             "retention_dependencies": dependencies, "chain_depth": manifest["chain_depth"],
             "full": not dependencies, "fallback_reason": fallback}
 
@@ -431,7 +551,7 @@ def download_object(catalog, obj, cache):
             os.unlink(partial)
 
 
-def restore_chunk(path, chunk, target, full, zstd):
+def restore_chunk(path, chunk, target, full, zstd, reference=None):
     """Stream at most the declared raw bytes; compressed bombs cannot grow output."""
     obj, raw, count = chunk["object"], hashlib.sha256(), 0
     process = None
@@ -442,7 +562,9 @@ def restore_chunk(path, chunk, target, full, zstd):
             stream = gzip.open(path, "rb")
         else:
             source = path.open("rb")
-            process = subprocess.Popen([zstd, "-q", "-d", "--memory=128MB", "-c"],
+            options = ["--memory=128MB"] if reference is None else [
+                "--memory=1024MB", "--long=30", f"--patch-from={reference}"]
+            process = subprocess.Popen([zstd, "-q", "-d", *options, "-c"],
                                        stdin=source, stdout=subprocess.PIPE, stderr=errors)
             stream = process.stdout
         with stream:
@@ -495,7 +617,13 @@ def restore(manifest_path, client, out, cache=None, zstd="zstd"):
             with path.open("xb") as target:
                 for chunk in row["chunks"]:
                     compressed = download_object(catalog, chunk["object"], cache)
-                    restore_chunk(compressed, chunk, target, full, zstd)
+                    reference = None
+                    if "reference" in chunk:
+                        reference = cache / "reference"
+                        write_reference(catalog, chunk["reference"], cache, reference, zstd)
+                    restore_chunk(compressed, chunk, target, full, zstd, reference)
+                    if reference is not None:
+                        reference.unlink()
                 target.flush()
                 os.fsync(target.fileno())
             if path.stat().st_size != row["size"] or full.hexdigest() != row["sha256"]:
