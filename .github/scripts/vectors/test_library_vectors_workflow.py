@@ -2441,6 +2441,45 @@ else:
                 self.assertIn("published base lacks its required manifest or gate reports", p.stdout+p.stderr)
                 self.assertFalse([c for c in calls if input_download(c)])
 
+    def test_a_handoff_an_earlier_run_left_partial_is_replaced_and_nothing_is_downloaded(self):
+        inputs = self.root / "producer"
+        (inputs / "index").mkdir(parents=True)
+        (inputs / "index" / "meta.json").write_bytes(b'{"segments": []}')
+        (inputs / "seforim.db").write_bytes(self.db_bytes)
+        handoff = [sys.executable, str(HERE / "input_handoff.py")]
+        common = ["--cache", str(self.state / "input-cache"), "--tag", TAG, "--provenance", str(self.provenance)]
+        env = dict(os.environ, VECTORS_CAPACITY_RESERVE_GIB="0")
+        subprocess.run([*handoff, "publish", *common, "--index", str(inputs / "index"), "--db", str(inputs / "seforim.db")],
+                       check=True, capture_output=True, env=env)
+        work = self.state / "work" / TAG
+
+        def killed_restore():
+            # SIGTERM while the first file is copied, as a cancelled run's descendants get it
+            stub = self.root / "killed"
+            stub.mkdir()
+            (stub / "cp").write_text('#!/usr/bin/env bash\nprintf half > "${!#}"\nkill -TERM "$PPID"\n')
+            (stub / "cp").chmod(0o755)
+            p = subprocess.run([*handoff, "restore", *common, "--out", str(work / "handoff")], capture_output=True,
+                               env=dict(env, PATH=str(stub) + os.pathsep + os.environ["PATH"]))
+            self.assertEqual(p.returncode, -signal.SIGTERM, p.stderr)
+            self.assertEqual((work / "handoff" / "index" / "index" / "meta.json").read_bytes(), b"half")
+
+        def crash_between_the_moves():
+            subprocess.run([*handoff, "restore", *common, "--out", str(work / "handoff")], check=True, env=env)
+            (work / "handoff" / "index").rename(work / "index")
+
+        for leave in (killed_restore, crash_between_the_moves):
+            with self.subTest(leave.__name__):
+                self.reset_execution()
+                leave()
+                p, calls = self.run_driver(TO_EMBED=0, args=("--family", LEGACY))
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertNotIn("handoff destination already exists", p.stderr)
+                self.assertEqual([c for c in calls if ".part-" in c or "seforim-schema6.db.zst" in c], [])
+                self.assertEqual((work / "seforim.db").read_bytes(), self.db_bytes)
+                self.assertEqual((work / "index" / "index" / "meta.json").read_bytes(), b'{"segments": []}')
+                self.assertFalse((work / "handoff").exists())
+
     def test_a_damaged_index_part_is_refused(self):
         part = self.root / "assets" / TAG / "otzaria-library-index.tar.zst.part-001"
         part.write_bytes(part.read_bytes() + b"x")
