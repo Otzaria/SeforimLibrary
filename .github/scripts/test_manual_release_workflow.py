@@ -24,6 +24,7 @@ FAILURE_RECONCILER = (
 )
 RELEASE_DRAFT = Path(__file__).parent / "release_draft.sh"
 EARLY_UPLOAD = Path(__file__).parent / "upload_early_release_assets.sh"
+SNAPSHOT_RELEASE = Path(__file__).parent / "snapshot_release.sh"
 ANCHOR_PREFETCH = Path(__file__).parent / "prefetch_patch_anchors.sh"
 ANCHOR_DERIVATION = Path(__file__).parent / "patch_fan_anchors.sh"
 # GitHub Actions refuses to LOAD a workflow with a `run:` template longer than
@@ -1720,7 +1721,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn(': "${KAGGLE_TITLE:=}"', cleanup)
 
     def test_large_snapshot_uses_content_addressed_release_not_actions_artifact(self):
-        publish = self.step("Publish immutable snapshot release for the relink run")
+        publish = SNAPSHOT_RELEASE.read_text(encoding="utf-8")
         self.assertIn('tag="lines-snapshot-sha256-$SNAPSHOT_ZST_SHA256"', publish)
         self.assertIn('gh release create "$tag"', publish)
         self.assertIn('gh release upload "$tag" "$snapshot"', publish)
@@ -1740,17 +1741,21 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
 
     def _run_release_transport(self, target="snapshot", initial="empty", creates=(),
                                uploads=(), query_errors=0, automatic_writable=False,
-                               pending_settles=True):
-        """Execute the real snapshot step or draft helper against a stateful gh stub."""
+                               pending_settles=True, after=None):
+        """Execute the real snapshot step or draft helper against a stateful gh stub.
+
+        `after`: the shell that follows a snapshot step whose Linker has a same-host copy;
+        the stub holds every upload until it removes the file `hold`.
+        """
         if target != "snapshot" and shutil.which("jq") is None:
             self.skipTest("jq unavailable")
         stub = textwrap.dedent("""\
-            import json, os, sys
+            import json, os, sys, time
             from pathlib import Path
             path = Path("server.json")
             doc = json.loads(path.read_text())
             args = sys.argv[1:]
-            action = "query" if args[0] == "api" else args[1]
+            action = "delete" if "DELETE" in args else "query" if args[0] == "api" else args[1]
             doc["calls"].append({"action": action, "token": os.environ.get("GH_TOKEN"),
                                  "args": args})
             def save():
@@ -1767,12 +1772,14 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 state = doc["state"]
                 snapshot = os.environ["TEST_TARGET"] == "snapshot"
                 tag = os.environ["RELEASE_TAG"]
-                asset = {"name": os.environ["TEST_ASSET_NAME"], "size": 8,
+                asset = {"id": 77, "name": os.environ["TEST_ASSET_NAME"], "size": 8,
                          "digest": "sha256:" + os.environ["SNAPSHOT_ZST_SHA256"]}
                 if state == "conflict":
                     asset["digest"] = "sha256:" + "f" * 64
                 elif state == "wrong-size":
                     asset["size"] = 7
+                elif state == "incomplete":
+                    asset.update(state="starter", size=3, digest=None)
                 elif state == "pending":
                     asset["digest"] = None
                     if doc["pending_settles"]:
@@ -1791,7 +1798,12 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                     print(json.dumps([] if state == "absent" else [release]))
                 else:
                     print(json.dumps(release))
+            elif action == "delete":
+                doc["state"] = "empty"
+                save()
             elif action in ("create", "upload"):
+                while action == "upload" and Path("hold").exists():
+                    time.sleep(0.05)
                 index = doc[action + "_count"]
                 doc[action + "_count"] += 1
                 plan = doc[action + "_plan"]
@@ -1822,6 +1834,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             (control / "vectors").mkdir(parents=True)
             shutil.copy(SCRIPTS_DIR / "step_metrics.py", control / "step_metrics.py")
             shutil.copy(SCRIPTS_DIR / "vectors/resource_sampler.py", control / "vectors/resource_sampler.py")
+            shutil.copy(SNAPSHOT_RELEASE, control / "snapshot_release.sh")
             shutil.copy(RELEASE_DRAFT, root / "release_draft.sh")
             (root / "server.json").write_text(json.dumps({
                 "state": initial, "create_plan": list(creates), "upload_plan": list(uploads),
@@ -1831,12 +1844,13 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             driver = textwrap.dedent("""\
                 set -euo pipefail
                 python3() { "$REAL_PYTHON" "$@"; }
-                sleep() { :; }
+                sleep() { [ -z "$HANDOFF" ] || command sleep 0.1; }
                 # The snapshot uses GNU stat on its Linux runner.
                 stat() {
                   [ "$1" != --version ] || return 1
                   python3 -c 'import os,sys; print(os.path.getsize(sys.argv[-1]))' "$@"
                 }
+                export -f python3 sleep stat
                 """)
             if target == "snapshot":
                 if yaml is None:
@@ -1844,6 +1858,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 steps = yaml.safe_load(self.workflow)["jobs"]["build-and-release"]["steps"]
                 driver += next(step["run"] for step in steps if step.get("name") ==
                                "Publish immutable snapshot release for the relink run")
+                if after is not None:
+                    (root / "handoff.zst").write_bytes(b"snapshot")
+                    (root / "hold").touch()
+                    driver += textwrap.dedent(after)
             else:
                 driver += 'source ./release_draft.sh\nuse_token "$RELEASE_TOKEN_KIND"\n'
                 if target == "draft_create":
@@ -1859,7 +1877,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                        RELEASE_TAG="lines-snapshot-sha256-" + "a" * 64 if target == "snapshot" else "v99-sandbox",
                        RELEASE_TOKEN_KIND="cross-repo", RELEASE_CROSS_REPO_WRITABLE="true",
                        RELEASE_AUTOMATIC_WRITABLE=str(automatic_writable).lower(),
-                       CROSS_REPO_TOKEN="cross-repo", AUTOMATIC_TOKEN="automatic")
+                       CROSS_REPO_TOKEN="cross-repo", AUTOMATIC_TOKEN="automatic",
+                       HANDOFF="" if after is None else str(root / "handoff.zst"))
             result = subprocess.run(["bash", "-c", driver], cwd=tmp, env=env,
                                     capture_output=True, text=True, timeout=20)
             server = json.loads((root / "server.json").read_text())
@@ -1953,6 +1972,80 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
                 self.assertEqual((server["create_count"], server["upload_count"]), (1, 0))
 
+    @unittest.skipIf(sys.platform == "win32", "setsid and ps exist on the Linux host only")
+    def test_the_snapshot_uploads_while_the_same_host_linker_works(self):
+        # Run 50638222501: the relink started 1268 s late, after an upload it never reads.
+        run, server, output = self._run_release_transport(initial="absent", after="""
+            grep -q '^SNAPSHOT_RELEASE_TAG=lines-snapshot-sha256-' "$GITHUB_ENV"
+            grep -q '"upload_count": 0' server.json  # still held: the relink starts now
+            rm hold
+            bash "$release" finish
+            bash "$release" finish                   # the failure hook may ask again
+            """)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("SNAPSHOT_RELEASE_CREATED_HERE=1\n", output)
+        (upload,) = [call["args"] for call in server["calls"] if call["action"] == "upload"]
+        # The durable copy: build/ is a tmpfs that a failed attempt unmounts first.
+        self.assertEqual(Path(upload[-1]).name, "handoff.zst")
+        self.assertEqual(server["state"], "exact")
+
+    @unittest.skipIf(sys.platform == "win32", "setsid and ps exist on the Linux host only")
+    def test_a_failed_background_snapshot_upload_is_repeated_or_fails_the_build(self):
+        broken = {"error": "HTTP 400: malformed request"}
+        for uploads, ok in (([broken], True), ([broken, broken], False)):
+            with self.subTest(ok=ok):
+                run, server, _ = self._run_release_transport(
+                    uploads=uploads, after='rm hold\nbash "$release" finish\n')
+                self.assertEqual(run.returncode == 0, ok, run.stdout + run.stderr)
+                self.assertEqual(server["upload_count"], 2)
+                self.assertIn("the background snapshot upload did not complete", run.stdout)
+
+    @unittest.skipIf(sys.platform == "win32", "setsid and ps exist on the Linux host only")
+    def test_abort_leaves_no_process_writing_the_snapshot_release(self):
+        for moment in ("", 'until kill -0 -- "-$pid" 2>/dev/null; do sleep 1; done'):
+            with self.subTest(moment=moment or "right after start"):
+                run, server, _ = self._run_release_transport(after=f"""
+                    pid=$(cat "$RUNNER_TEMP/snapshot-upload.pid")
+                    {moment}
+                    bash "$release" abort
+                    if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then exit 9; fi
+                    """)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(server["upload_count"], 0)
+
+    def test_a_cut_off_snapshot_upload_does_not_block_its_release(self):
+        # GitHub keeps the name of an asset that never completed and refuses it for good.
+        cut = {"error": "connection reset", "state": "incomplete"}
+        for initial, uploads, count in (("incomplete", [], 1), ("empty", [cut], 2)):
+            with self.subTest(initial=initial):
+                run, server, _ = self._run_release_transport(initial=initial, uploads=uploads)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                (deleted,) = [call["args"] for call in server["calls"] if call["action"] == "delete"]
+                self.assertEqual(deleted[-1], "repos/Otzaria/SeforimLibrary/releases/assets/77")
+                self.assertEqual((server["upload_count"], server["state"]), (count, "exact"))
+
+    def test_the_background_snapshot_upload_ends_before_the_steps_that_need_it(self):
+        order = [self.workflow.index(f"      - name: {name}\n") for name in (
+            "Hand the snapshot to the same-host Linker",
+            "Publish immutable snapshot release for the relink run",
+            "Run LinkerToOtzaria relink on this snapshot (and wait)",
+            "Finish the background snapshot upload",
+            "Stage release assets",
+            "Release cross-repo host lease after child cleanup",
+            "Finish the dispatched snapshot's upload after a failure",
+        )]
+        self.assertEqual(order, sorted(order))
+        # A Linker on another machine downloads the release, so there it is complete first.
+        self.assertIn(
+            "HANDOFF: ${{ inputs.runner_selection == 'local' && (vars.SERIAL_LINKER_TARGET || 'local') == 'local'"
+            " && steps.handoff.outputs.file || '' }}",
+            self.step("Publish immutable snapshot release for the relink run"),
+        )
+        cleanup = self.step("Delete this attempt's unconsumed snapshot pre-release on failure")
+        abort = cleanup.index("snapshot_release.sh abort")
+        self.assertLess(cleanup.index("RELINK_DISPATCH_STARTED"), abort)
+        self.assertLess(abort, cleanup.index("gh release delete"))
+
     def test_recovery_inputs_are_preflighted_before_any_expensive_work(self):
         # Run 34021998271 rebuilt the database (35 min), dumped the snapshot and
         # uploaded 987 MiB before Phase-2 rejected the Linker's meta.json — a
@@ -2025,6 +2118,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             ["bash", "-e", "-c", step["run"]], cwd=root, capture_output=True, text=True, timeout=60,
             env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
                  "LINKER_HANDOFF_DIR": str(root / "handoff"), "SNAPSHOT_ZST_SHA256": digest,
+                 "GITHUB_OUTPUT": str(root / "output"),
                  "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1"})
 
     @unittest.skipIf(sys.platform == "win32", "the handoff runs on the Linux host only")
@@ -3154,7 +3248,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         # ~2.1 MB/s uplink every week for nothing. The provenance names that
         # pre-release instead, so every consumer can still resolve it.
         stage = self.step("Stage release assets")
-        publish_snapshot = self.step("Publish immutable snapshot release for the relink run")
+        publish_snapshot = SNAPSHOT_RELEASE.read_text(encoding="utf-8")
         apply_links = self.step("Apply LINKER links (Phase-2)")
         validator = VALIDATOR.read_text(encoding="utf-8")
 
@@ -3234,7 +3328,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         cleanup = self.step(
             "Delete this attempt's unconsumed snapshot pre-release on failure"
         )
-        publish = self.step("Publish immutable snapshot release for the relink run")
+        publish = SNAPSHOT_RELEASE.read_text(encoding="utf-8")
         relink = self.step("Run LinkerToOtzaria relink on this snapshot (and wait)")
 
         self.assertIn("if: failure() || cancelled()", cleanup)
