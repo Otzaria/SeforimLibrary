@@ -121,7 +121,7 @@ internal object SefariaBoundedInput {
         return mib * 1024 * 1024
     }
 
-    private class Pending(val descriptor: SefariaBookDescriptor, val shares: Int, val payload: Deferred<BookPayload>)
+    private class Pending<T, R>(val item: T, val shares: Int, val result: Deferred<R>)
 
     suspend fun consumeInOrder(
         descriptors: List<SefariaBookDescriptor>,
@@ -130,31 +130,48 @@ internal object SefariaBoundedInput {
         budgetBytes: Long = inputBudgetBytes(),
         workers: Int = Runtime.getRuntime().availableProcessors().coerceAtMost(MAX_WORKERS),
         consume: suspend (SefariaBookDescriptor, BookPayload) -> Unit,
-    ): Int = coroutineScope {
+    ): Int {
+        readAhead(
+            items = descriptors,
+            bytes = { maxOf(it.estimatedDecodedBytes, Files.size(it.path)) },
+            read = { read(it, load) },
+            budgetBytes = budgetBytes,
+            workers = workers,
+            consume = consume,
+        )
+        logger.i {
+            "Sefaria bounded input: ${descriptors.size} books, $workers readers + one sequential writer; " +
+                "input budget=${budgetBytes / (1024 * 1024)} MiB"
+        }
+        return descriptors.size
+    }
+
+    /** Runs [read] over [items] on the readers, and [consume] over the results one at a time, in order. */
+    suspend fun <T, R> readAhead(
+        items: List<T>,
+        bytes: (T) -> Long,
+        read: (T) -> R,
+        budgetBytes: Long = inputBudgetBytes(),
+        workers: Int = Runtime.getRuntime().availableProcessors().coerceAtMost(MAX_WORKERS),
+        consume: suspend (T, R) -> Unit,
+    ) = coroutineScope {
         require(budgetBytes > 0) { "Input budget must be positive" }
         val budget = Semaphore(BUDGET_SHARES.toInt())
         val readers = Dispatchers.IO.limitedParallelism(workers)
-        val pending = Channel<Pending>(Channel.UNLIMITED)
+        val pending = Channel<Pending<T, R>>(Channel.UNLIMITED)
         launch(Dispatchers.IO) {
-            for (descriptor in descriptors) {
-                val bytes = maxOf(descriptor.estimatedDecodedBytes, Files.size(descriptor.path))
-                val shares = ((bytes * BUDGET_SHARES + budgetBytes - 1) / budgetBytes).coerceIn(1L, BUDGET_SHARES).toInt()
+            for (item in items) {
+                val shares = ((bytes(item) * BUDGET_SHARES + budgetBytes - 1) / budgetBytes)
+                    .coerceIn(1L, BUDGET_SHARES).toInt()
                 repeat(shares) { budget.acquire() }
-                pending.send(Pending(descriptor, shares, async(readers) { read(descriptor, load) }))
+                pending.send(Pending(item, shares, async(readers) { read(item) }))
             }
             pending.close()
         }
-        var inserted = 0
-        for (book in pending) {
-            consume(book.descriptor, book.payload.await())
-            repeat(book.shares) { budget.release() }
-            inserted++
+        for (next in pending) {
+            consume(next.item, next.result.await())
+            repeat(next.shares) { budget.release() }
         }
-        logger.i {
-            "Sefaria bounded input: $inserted books, $workers readers + one sequential writer; " +
-                "input budget=${budgetBytes / (1024 * 1024)} MiB"
-        }
-        inserted
     }
 
     private fun read(descriptor: SefariaBookDescriptor, load: (Path) -> BookPayload?): BookPayload {
