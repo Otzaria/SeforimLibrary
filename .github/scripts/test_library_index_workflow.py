@@ -228,6 +228,43 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         self.assertIn('> "$WORK/books/תלמוד בבלי/.version"', run)
         self.assertIn("talmudBavliSha256: $talmudBavliSha256", run)
 
+    @unittest.skipUnless(shutil.which("zstd") and shutil.which("jq"), "zstd and jq are required")
+    def test_the_bundled_volumes_are_downloaded_once_and_then_reused(self):
+        step = next(s for s in steps_of(self.index) if s.get("id") == "talmud")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bin").mkdir()
+            (root / "src/תלמוד בבלי").mkdir(parents=True)
+
+            def publish(volume):
+                (root / "src/תלמוד בבלי" / volume).write_bytes(b"pdf")
+                subprocess.run(["tar", "--zstd", "-cf", root / "asset", "-C", root / "src", "."], check=True)
+
+            def tool(name, text):
+                (root / "bin" / name).write_text("#!/bin/bash\n" + text)
+                (root / "bin" / name).chmod(0o755)
+
+            def lay_down():
+                shutil.rmtree(root / "work", ignore_errors=True)
+                (root / "work/books").mkdir(parents=True)
+                (root / "calls").write_text("")
+                env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}", "WORK": f"{root}/work", "ROOT": tmp,
+                       "INPUT_CACHE_DIR": f"{root}/cache", "GITHUB_OUTPUT": f"{root}/out"}
+                subprocess.run(["bash", "-c", step["run"]], cwd=SCRIPTS.parent.parent, env=env, check=True, capture_output=True)
+                self.assertFalse((root / "work/talmud_bavli_latest.tar.zst").exists())
+                return (root / "calls").read_text().count("curl"), len(list((root / "work/books/תלמוד בבלי").glob("*.pdf")))
+
+            tool("curl", 'echo curl >> "$ROOT/calls"\nwhile [ "$1" != -o ]; do shift; done\ncp "$ROOT/asset" "$2"\n')
+            tool("gh", 'while [ "$1" != --jq ]; do shift; done\nsha=$(sha256sum "$ROOT/asset" | cut -d" " -f1)\n'
+                       'echo "{\\"assets\\":[{\\"name\\":\\"talmud_bavli_latest.tar.zst\\",\\"digest\\":\\"sha256:$sha\\"}]}" | jq -r "$2"\n')
+            publish("א.pdf")
+            self.assertEqual(lay_down(), (1, 1))
+            self.assertEqual(lay_down(), (0, 1))
+            publish("ב.pdf")  # another published archive is never served from the old copy
+            self.assertEqual(lay_down(), (1, 2))
+            tool("gh", "exit 1\n")
+            self.assertEqual(lay_down(), (1, 2))
+
     def test_optional_vector_catalog_is_produced_before_provenance_and_uploaded_with_inputs(self):
         steps = steps_of(self.index)
         names = [step.get("name") for step in steps]
