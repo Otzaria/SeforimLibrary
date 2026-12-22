@@ -48,14 +48,17 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 try:
     import yaml
@@ -1459,6 +1462,55 @@ else:
         self.assertLess(first,second)
         capacity=json.loads((next_plan.parent.parent/"capacity-assemble.json").read_text())
         self.assertGreater(capacity["pending_publisher_reserve"],0)
+
+    def failing_later_family(self, **env):
+        """The first family's upload is held until the later one's validation has failed."""
+        report = self.state / "work" / TAG / WINDOWS / "release" / "validation.json"
+        return {**dict(mode="base", TO_EMBED=0, VECTORS_THREADS=8, VECTORS_OVERLAP_UPLOADS="true", VALIDATE_FAILS_FOR=WINDOWS,
+                       UPLOAD_WAIT_TAG="vectors-" + TAG, UPLOAD_WAIT_FOR=report, UPLOAD_WAIT_SECONDS=120), **env}
+
+    def test_a_later_family_that_fails_lets_the_running_upload_of_the_first_finish(self):
+        p, calls = self.run_driver(**self.failing_later_family())
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        release = self.root / "uploaded.tsv.d" / ("vectors-" + TAG) / ".release.json"
+        self.assertFalse(json.loads(release.read_text())["draft"], p.stdout + p.stderr)
+        self.assertTrue((self.state / "ledger" / self.id8(LEGACY) / "published.json").is_file())
+        self.assertTrue((self.state / "work" / TAG / LEGACY / "completed.json").is_file())
+        self.assertIn(f"the family {WINDOWS} failed; vectors-{TAG} stay published", p.stdout)
+        self.assertFalse([c for c in calls if f"release create vectors-windows-{TAG}" in c])
+
+    def test_a_later_family_that_fails_reports_a_failed_upload_too_and_keeps_its_own_exit_status(self):
+        p, _ = self.run_driver(**self.failing_later_family(FAIL_UPLOAD="validation.json"))
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn(f"::error::publisher for vectors-{TAG} stopped (exit 1)", p.stdout)
+        self.assertNotIn("stay published", p.stdout)
+        self.assertFalse((self.state / "ledger" / self.id8(LEGACY)).exists())
+
+    def test_a_cancellation_still_stops_the_upload_a_failed_later_family_waits_for(self):
+        output = self.root / "output.log"
+        started = []
+
+        def start(command, **options):
+            # The driver as the workflow runs it: a process group of its own, signalled as a whole.
+            options.pop("capture_output")
+            with output.open("w") as stream:
+                child = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True, **options)
+            started.append(child)
+            deadline = time.monotonic() + 120
+            while child.poll() is None and "waiting for the publication of" not in output.read_text() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            waited = child.poll() is None
+            if waited:
+                os.killpg(child.pid, signal.SIGTERM)
+            code = child.wait(timeout=60)
+            return subprocess.CompletedProcess(command, code, output.read_text(), "" if waited else "never waited")
+
+        never = self.root / "never"
+        with mock.patch.object(subprocess, "run", start):
+            env = self.failing_later_family(UPLOAD_WAIT_FOR=never)
+            p, calls = self.run_driver(**env)
+        self.assertEqual((p.returncode, p.stderr), (130, ""), p.stdout)
+        self.assertFalse([c for c in calls if c.startswith("gh release edit ")])
 
     def test_a_failed_later_family_cannot_be_collected_using_an_earlier_completion_marker(self):
         p,_=self.run_driver(mode="base",TO_EMBED=0,args=("--family",LEGACY))
