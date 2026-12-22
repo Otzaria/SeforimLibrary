@@ -495,6 +495,9 @@ select_model_profile ""
 "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$WORK/input-identity.json" \
   --value "tag=$TAG" --value "index=$archive_sha" --value "database=$db_sha" --value "created=$CREATED" --file "$provenance"
 INDEX=$WORK/index/index; DB=$WORK/seforim.db
+# What a restore killed midway, or a crash between the moves below, left behind. Nothing reads it
+# back, no other run holds STATE/.lock, and restore refuses every later run while it is there.
+discard_input "$WORK/handoff"
 if stage_hit inputs --input "$WORK/input-identity.json"; then
   echo "input: retained index and database content verified"
 elif "$CONTROL_PYTHON" "$HERE/input_handoff.py" restore --cache "$STATE/input-cache" --tag "$TAG" \
