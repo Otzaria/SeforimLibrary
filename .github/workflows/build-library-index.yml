@@ -1014,11 +1014,53 @@ jobs:
       - name: Attach the index to the library release
         run: |
           set -euo pipefail
-          # --clobber so a rerun (a failed upload, a rebuild against a newer
-          # search engine) replaces the assets instead of failing on the name.
-          timeout --kill-after=60 120m \
-            gh release upload "$RELEASE_TAG" "$WORK/parts"/* \
-              --repo "$GITHUB_REPOSITORY" --clobber
+          # Retried, because the finished index exists nowhere else: the local
+          # handoff runs only after this step, and the cleanup removes the work
+          # directory whatever happened. PENDING is what the release does not
+          # hold yet, by GitHub's own size and SHA-256. An asset that a cut-off
+          # upload left incomplete keeps its name, and GitHub refuses every later
+          # upload of it; it is deleted by its ID. Runs of this workflow never
+          # overlap (concurrency), so no other upload is still writing it.
+          pending() {
+            local release file name digest id
+            release=$(timeout --kill-after=30 5m gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" --jq .id) || return 1
+            timeout --kill-after=30 5m gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/releases/$release/assets?per_page=100" > "$WORK/stored.pages" || return 1
+            jq -s 'add // []' "$WORK/stored.pages" > "$WORK/stored.json" || return 1
+            PENDING=()
+            for file in "$WORK/parts"/*; do
+              name=${file##*/}
+              digest=$(jq -r --arg name "$name" --argjson size "$(stat -c %s "$file")" \
+                '.[] | select(.name == $name and .state == "uploaded" and .size == $size) | .digest // empty' "$WORK/stored.json") || return 1
+              if [ -n "$digest" ] && [ "$digest" = "sha256:$(sha256sum "$file" | cut -d' ' -f1)" ]; then continue; fi
+              for id in $(jq -r --arg name "$name" '.[] | select(.name == $name and .state == "starter") | .id' "$WORK/stored.json"); do
+                echo "removing the incomplete upload of $name (asset $id)"
+                timeout --kill-after=30 5m gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$id" || return 1
+              done
+              PENDING+=("$file")
+            done
+          }
+          # One budget for all the attempts, the one a single upload had.
+          DEADLINE=$((SECONDS + 7200))
+          for attempt in 1 2 3 4 last; do
+            if pending; then
+              [ "${#PENDING[@]}" -gt 0 ] || break
+              # --clobber so a rerun (a failed upload, a rebuild against a newer
+              # search engine) replaces the assets instead of failing on the name.
+              if [ "$attempt" != last ] && [ "$SECONDS" -lt "$DEADLINE" ] \
+                && timeout --kill-after=60 "$((DEADLINE - SECONDS))" \
+                  gh release upload "$RELEASE_TAG" "${PENDING[@]}" \
+                    --repo "$GITHUB_REPOSITORY" --clobber; then
+                break
+              fi
+            fi
+            if [ "$attempt" = last ] || [ "$SECONDS" -ge "$DEADLINE" ]; then
+              echo "::error::the index could not be attached to $RELEASE_TAG"
+              exit 1
+            fi
+            echo "::warning::upload attempt $attempt of 4 did not complete; checking what the release holds"
+            sleep $((15 * attempt))
+          done
           # A rerun may switch between whole and parts; the other shape's assets are stale.
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets \
             --jq '.assets[].name | select(startswith(env.INDEX_ARCHIVE))' |
