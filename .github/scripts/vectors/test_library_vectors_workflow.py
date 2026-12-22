@@ -1998,7 +1998,7 @@ else:
         self.calls.unlink()
         p, calls = self.run_driver(TO_EMBED=0, args=args, VECTORS_CONTROL_PYTHON=control, **tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse([c for c in calls if "cli assemble" in c or "cli release-files" in c], calls)
+        self.assertFalse([c for c in calls if "cli assemble" in c or "artifact_io.py pack" in c and "/release/segment.oxv" in c], calls)
         self.assertTrue([c for c in calls if "build_ivf.py" in c], calls)
 
     def test_the_keyed_gate_admits_only_a_keyed_layout_that_step_6_builds(self):
