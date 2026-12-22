@@ -2437,6 +2437,19 @@ class SeforimRepository(databasePath: String, private val driver: SqlDriver) : L
         }
     }
 
+    /** Drops the secondary indexes of `link` before a bulk load; running the returned statements builds them again. */
+    suspend fun dropLinkIndexes(): List<String> = withContext(Dispatchers.IO) {
+        val indexes = driver.executeQuery(
+            identifier = null,
+            sql = "SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'link' ORDER BY rowid",
+            mapper = { c: SqlCursor ->
+                QueryResult.Value(buildList { while (c.next().value) add(c.getString(0)!! to c.getString(1)!!) })
+            },
+            parameters = 0,
+        ).value
+        indexes.map { (name, sql) -> driver.execute(null, "DROP INDEX $name", 0); sql }
+    }
+
     /**
      * Inserts multiple links in a single transaction.
      * Optimized for bulk import; assumes no duplicate (sourceBookId, targetBookId, sourceLineId, targetLineId) rows.
