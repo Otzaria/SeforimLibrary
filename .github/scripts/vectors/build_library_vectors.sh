@@ -395,7 +395,7 @@ if [ "$MODE" != dry-run ]; then
     for entry in ${G6_FLOORS:-}; do
       [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; inspect_floors=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
     done
-    "$CONTROL_PYTHON" "$HERE/release_transport.py" inspect --repo "$REPO" --gh "$GH" \
+    "$CONTROL_PYTHON" "$HERE/release_transport.py" inspect --discard-incomplete --repo "$REPO" --gh "$GH" \
       --tag "$prefix-$TAG" --target "$TARGET" --identity-file "$identity_file" \
       --library-version "$VERSION" --library-release-tag "$TAG" --passage-package "$PASSAGE_PACKAGE_CHECKSUM" \
       --result "$WORK/published-$name.json" "${inspect_floors[@]}" > /dev/null

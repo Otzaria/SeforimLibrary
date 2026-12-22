@@ -570,6 +570,18 @@ class Inspection(TransportFixture):
         self.assertEqual(self.inspect()["status"], "missing")
         self.assertEqual(self.client.downloads, [])
 
+    def test_the_preflight_removes_a_cut_off_upload_before_anything_is_computed(self):
+        self.fixture()
+        marker = "<!-- otzaria-vector-intent:" + "f" * 64 + " -->"
+        for body, discard, kept in ((marker, True, ["gates.json"]), (marker, False, ["base.oxv.zst", "gates.json"]),
+                                    ("someone's draft", True, ["base.oxv.zst", "gates.json"])):
+            with self.subTest(body=body, discard=discard):
+                self.client.seed("vectors-v41", {"gates.json": b"{}"}, draft=True)
+                self.client.releases["vectors-v41"]["body"] = body
+                self.client.put_incomplete("vectors-v41", "base.oxv.zst")
+                self.assertEqual(self.inspect(discard=discard)["status"], "draft")
+                self.assertEqual(sorted(a["name"] for a in self.client.releases["vectors-v41"]["assets"]), kept)
+
     def test_identity_versions_target_failed_skipped_missing_and_extra_evidence_fail_closed(self):
         edits = [
             lambda: self.manifest["identity"]["model"].update(max_tokens=64),
