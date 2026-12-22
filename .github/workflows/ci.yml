@@ -68,6 +68,7 @@ jobs:
             test_library_index_workflow \
             test_prefetch_patch_anchors \
             test_split_full_db \
+            test_full_db_cloud \
             test_merge_private_books \
             test_align_generation_ids \
             test_validate_linker_corrections_report \

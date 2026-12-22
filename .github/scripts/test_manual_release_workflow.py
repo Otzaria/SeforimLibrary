@@ -1458,6 +1458,9 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 "          # Reap the early buildstate upload before anything here touches the\n"
                 "          # draft, so no upload is in flight once this step talks to the release.\n"
                 '          if [ "$EARLY_UPLOAD_STEP" = success ]; then\n'
+                "            # First: its verdict hands the full DB to the uploader, which is still taking markers.\n"
+                "            python3 .pipeline-control/.github/scripts/step_metrics.py run --name full-db-cloud-wait --kind wait -- \\\n"
+                "              bash .pipeline-control/.github/scripts/full_db_early.sh settle 1800\n"
                 "            python3 .pipeline-control/.github/scripts/step_metrics.py run --name early-upload-wait --kind wait -- \\\n"
                 "              bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \\\n"
                 "              wait buildstate 3600\n"
@@ -2689,6 +2692,15 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn('ln full-db/staged/* "$STAGE/"', stage)
         self.assertNotIn('stage_full_db "build/$FULL_DB_ASSET"', stage)
         self.assertLess(cleanup.index("full_db_early.sh abort"), cleanup.index("rm -rf full-db"))
+
+    def test_the_full_db_is_offered_to_the_cloud_and_settled_before_the_publication(self):
+        start = self.step("Start full-DB compression during the patch fan (background)")
+        publish = self.step("Create draft, verify every uploaded asset, then publish")
+        self.assertIn("\npermissions:\n  contents: write\n  actions: write", self.workflow)
+        self.assertIn("FULL_DB_DISPATCH_TOKEN: ${{ github.token }}", start)
+        self.assertLess(start.index("export FULL_DB_PREVIOUS_TAG"), start.index("full_db_early.sh start"))
+        self.assertLess(publish.index("full_db_early.sh settle"), publish.index("wait buildstate 3600"))
+        self.assertLess(publish.index("wait buildstate 3600"), publish.index('upload_asset "$asset_path"'))
 
     def test_the_early_uploader_takes_this_builds_full_db_marker(self):
         if shutil.which("bash") is None or shutil.which("jq") is None:  # pragma: no cover
@@ -4479,6 +4491,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_library_index_workflow",
             "test_prefetch_patch_anchors",
             "test_split_full_db",
+            "test_full_db_cloud",
             "test_merge_private_books",
             "test_align_generation_ids",
             "test_validate_linker_corrections_report",

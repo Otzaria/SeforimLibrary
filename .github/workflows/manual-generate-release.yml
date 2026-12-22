@@ -146,6 +146,7 @@ on:
 
 permissions:
   contents: write
+  actions: write   # full_db_cloud.py starts assemble-full-db.yml
 
 # Only one release build at a time. A RAM-backed build dir (see the tmpfs step)
 # makes two concurrent runs on the same self-hosted host a memory hazard, and a
@@ -230,6 +231,7 @@ jobs:
             test_library_index_workflow \
             test_prefetch_patch_anchors \
             test_split_full_db \
+            test_full_db_cloud \
             test_merge_private_books \
             test_align_generation_ids \
             test_validate_linker_corrections_report \
@@ -2905,6 +2907,12 @@ jobs:
         env:
           PATCH_FAN_PARALLELISM: ${{ vars.PATCH_FAN_PARALLELISM || '2' }}
           HAS_PREV: ${{ steps.discover.outputs.has_prev }}
+          FULL_DB_CLOUD_ASSEMBLY: ${{ vars.FULL_DB_CLOUD_ASSEMBLY || 'true' }}
+          FULL_DB_DISPATCH_TOKEN: ${{ github.token }}
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          RELEASE_TAG: ${{ steps.release_meta.outputs.release_tag }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
           set -euo pipefail
           python3 .pipeline-control/.github/scripts/host_lease.py held --state "$HOST_LEASE_STATE"
@@ -2918,6 +2926,17 @@ jobs:
             case "$PATCH_FAN_PARALLELISM" in ''|*[!0-9]*|0) PATCH_FAN_PARALLELISM=1 ;; esac
             WORKERS=$(( WORKERS - 2 * PATCH_FAN_PARALLELISM ))
             [ "$WORKERS" -ge 1 ] || WORKERS=1
+          fi
+          # A hosted runner assembles the same bytes from a delta (full_db_cloud.py) when the
+          # previous release's DB is here; without it, or when it fails, they are uploaded whole.
+          ANCHORS="$RUNNER_TEMP/patch-fan-anchors.tsv"
+          PREVIOUS=$( [ -f "$ANCHORS" ] && awk -F'\t' '$1 == "ANCHOR" { print $4; exit }' "$ANCHORS" || true)
+          if [ "$FULL_DB_CLOUD_ASSEMBLY" = true ] && [ "$HAS_PREV" = true ] && [ -n "$PREVIOUS" ] \
+            && [ "$(head -n1 "prefetch/$PREVIOUS/.done" 2>/dev/null)" = ok ] && [ -s "prefetch/$PREVIOUS/seforim.db.zst" ]; then
+            . .pipeline-control/.github/scripts/release_draft.sh
+            if use_token "$RELEASE_TOKEN_KIND"; then
+              export FULL_DB_PREVIOUS_TAG="$PREVIOUS" FULL_DB_PREVIOUS_ARCHIVE="prefetch/$PREVIOUS/seforim.db.zst"
+            fi
           fi
           bash .pipeline-control/.github/scripts/full_db_early.sh start "$FULL_DB_ASSET" "$WORKERS"
           echo "FULL_DB_ASSET=$FULL_DB_ASSET" >> "$GITHUB_ENV"
@@ -3388,6 +3407,9 @@ jobs:
           # Reap the early buildstate upload before anything here touches the
           # draft, so no upload is in flight once this step talks to the release.
           if [ "$EARLY_UPLOAD_STEP" = success ]; then
+            # First: its verdict hands the full DB to the uploader, which is still taking markers.
+            python3 .pipeline-control/.github/scripts/step_metrics.py run --name full-db-cloud-wait --kind wait -- \
+              bash .pipeline-control/.github/scripts/full_db_early.sh settle 1800
             python3 .pipeline-control/.github/scripts/step_metrics.py run --name early-upload-wait --kind wait -- \
               bash .pipeline-control/.github/scripts/upload_early_release_assets.sh \
               wait buildstate 3600

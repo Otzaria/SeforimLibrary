@@ -184,18 +184,18 @@ def previous_base(client, state, work, tag):
     return {"tag": previous, "files": files, "size": segment["size"], "sha256": segment["sha256"]}
 
 
-def discard_transfer(client, tag):
+def discard_transfer(client, tag, marker=MARKER):
     info = client.release(tag)
     if info is None:
         return
-    if info.get("draft") is not True or MARKER not in (info.get("body") or ""):
+    if info.get("draft") is not True or marker not in (info.get("body") or ""):
         raise ValueError(f"{tag} is not a transfer draft of this publisher")
     client.call(["api", "--method", "DELETE", f"repos/{client.repo}/releases/{info['id']}"])
 
 
-def dispatcher(client):
+def dispatcher(client, variable="VECTORS_DISPATCH_TOKEN"):
     """The client that starts and stops the run: the job's own token, which may in this repository."""
-    token = os.environ.get("VECTORS_DISPATCH_TOKEN")
+    token = os.environ.get(variable)
     if not token:
         return client
     result = copy.copy(client)
@@ -203,19 +203,19 @@ def dispatcher(client):
     return result
 
 
-def find_run(client, nonce):
-    runs = json.loads(client.call(["run", "list", "--repo", client.repo, "--workflow", WORKFLOW,
+def find_run(client, nonce, workflow=WORKFLOW):
+    runs = json.loads(client.call(["run", "list", "--repo", client.repo, "--workflow", workflow,
                                    "--event", "workflow_dispatch", "--limit", "20",
                                    "--json", "databaseId,displayTitle,status,conclusion"]))
     return next((run for run in runs if nonce in run["displayTitle"]), None)
 
 
-def wait_for_run(client, nonce, *, wait_s=WAIT_S, clock=time.monotonic, sleep=time.sleep):
+def wait_for_run(client, nonce, *, workflow=WORKFLOW, wait_s=WAIT_S, clock=time.monotonic, sleep=time.sleep):
     """Whether the assembly succeeded. When it did not, it no longer runs, as far as GitHub tells."""
     deadline, run = clock() + wait_s, None
     try:
         while clock() < deadline:
-            run = find_run(client, nonce) or run
+            run = find_run(client, nonce, workflow) or run
             if run is not None and run["status"] == "completed":
                 print(f"cloud assembly: run {run['databaseId']} ended: {run['conclusion']}", file=sys.stderr)
                 return run["conclusion"] == "success"
@@ -227,7 +227,7 @@ def wait_for_run(client, nonce, *, wait_s=WAIT_S, clock=time.monotonic, sleep=ti
             with contextlib.suppress(RuntimeError):
                 client.call(["run", "cancel", str(run["databaseId"]), "--repo", client.repo], retry=False)
             deadline = clock() + CANCEL_S
-            while clock() < deadline and (find_run(client, nonce) or run)["status"] != "completed":
+            while clock() < deadline and (find_run(client, nonce, workflow) or run)["status"] != "completed":
                 sleep(5)
     return False
 
@@ -302,7 +302,7 @@ def capacity_reserve():
     return int(float(os.environ.get("VECTORS_CAPACITY_RESERVE_GIB") or 2) * 1024 ** 3)
 
 
-def read_header(path):
+def read_header(path, expected_format=FORMAT):
     size = path.stat().st_size
     with path.open("rb") as stream:
         stream.seek(size - 8)
@@ -311,7 +311,7 @@ def read_header(path):
             raise ValueError("the transfer has no header")
         stream.seek(size - 8 - length)
         header = json.loads(stream.read(length))
-    if header.get("format") != FORMAT or sum(header["deltas"]) + length + 8 != size:
+    if header.get("format") != expected_format or sum(header["deltas"]) + length + 8 != size:
         raise ValueError("the transfer is incomplete or of another format")
     return header
 

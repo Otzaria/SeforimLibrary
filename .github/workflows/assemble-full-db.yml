@@ -1,0 +1,45 @@
+name: Assemble the full DB from its delta (part of the weekly release)
+run-name: Assemble ${{ inputs.transfer }} (${{ inputs.nonce }})
+
+# Dispatched by .github/scripts/full_db_cloud.py on the build machine, whose uplink is slow. It
+# rebuilds the DB from the previous published one and a delta, compresses it to the bytes the
+# machine staged and uploads those to the build's draft. When it fails, the machine uploads them.
+on:
+  workflow_dispatch:
+    inputs:
+      transfer:
+        description: 'Tag of the draft that holds the delta (full-db-transfer-…)'
+        required: true
+        type: string
+      nonce:
+        description: 'Identifies this run to the build machine'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assemble-${{ inputs.transfer }}
+  cancel-in-progress: true
+
+jobs:
+  assemble:
+    name: Rebuild, verify and upload the full DB
+    # Its packaged zstd (1.5.5) is the build machine's; see assemble-vector-base.yml.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - name: Assemble
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRANSFER: ${{ inputs.transfer }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zstd" && cd "$RUNNER_TEMP/zstd"
+          apt-get download zstd 2>/dev/null || { sudo apt-get update -qq; apt-get download zstd; }
+          dpkg-deb -x zstd_*.deb .
+          cd "$GITHUB_WORKSPACE"
+          python3 .github/scripts/full_db_cloud.py --repo "$GITHUB_REPOSITORY" assemble \
+            --transfer "$TRANSFER" --work "$RUNNER_TEMP/assembly" --zstd "$RUNNER_TEMP/zstd/usr/bin/zstd"
