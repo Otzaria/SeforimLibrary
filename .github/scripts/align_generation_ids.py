@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -18,6 +19,7 @@ from pathlib import Path
 HISTORY_KEY = "otzaria.generation_ids.v1"
 MAX_ID = 2**63 - 1
 ASSET_HELPER = Path(__file__).with_name("db_asset_names.sh")
+HISTORY_CACHE_ENTRIES = 32
 
 
 def table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -187,6 +189,53 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def history_cache_entry(digest: str) -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "seforimlibrary" / "generation-history" / f"{digest.removeprefix('sha256:')}.json"
+
+
+def history_cache_key(digest: str, version: int) -> dict[str, object]:
+    # The reader is this very file: any change to what is extracted or checked re-reads the DB.
+    return {"archive": digest, "db_version": version, "reader": sha256(Path(__file__))}
+
+
+def cached_history(digest: str, version: int) -> dict[str, int] | None:
+    """The history read_history() returned for this exact published archive, or None."""
+    entry = history_cache_entry(digest)
+    try:
+        checksum, body = entry.read_text(encoding="utf-8").split("\n", 1)
+        if checksum != hashlib.sha256(body.encode()).hexdigest():
+            raise ValueError("checksum mismatch")
+        record = json.loads(body, object_pairs_hook=unique_object)
+        ids = record.pop("ids")
+        if record != history_cache_key(digest, version):
+            return None
+        validate_ids(ids)
+        os.utime(entry)  # least-recently-used order
+        return ids
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError) as exc:
+        print(f"::warning::generation history cache entry {entry.name} is unusable ({exc}) — reading the release DB")
+        return None
+
+
+def store_history(digest: str, version: int, ids: dict[str, int]) -> None:
+    entry = history_cache_entry(digest)
+    body = json.dumps({**history_cache_key(digest, version), "ids": ids}, ensure_ascii=False)
+    try:
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".tmp-", dir=entry.parent) as temp:
+            staged = Path(temp) / entry.name
+            staged.write_text(hashlib.sha256(body.encode()).hexdigest() + "\n" + body, encoding="utf-8")
+            os.replace(staged, entry)
+        entries = sorted(entry.parent.glob("*.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+        for stale in entries[HISTORY_CACHE_ENTRIES:]:
+            stale.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"::warning::could not cache the generation history of {digest}: {exc}")
+
+
 def release_history(tag: str, repo: str, prefetch_dir: Path, work: Path, canonical: bool) -> dict[str, int]:
     match = re.fullmatch(r"v([1-9][0-9]*)(?:-[A-Za-z0-9._-]+)?", tag)
     if not match:
@@ -222,6 +271,11 @@ def release_history(tag: str, repo: str, prefetch_dir: Path, work: Path, canonic
         size = int(size_text)
     if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise RuntimeError(f"anchor {tag}: full DB must have a published size and SHA-256")
+    # A published asset never changes, so its verified history is a function of its digest.
+    history = cached_history(digest, int(match[1]))
+    if history is not None:
+        print(f"generation anchor {tag}: history cached for {digest}")
+        return history
     cached = prefetch_dir / tag / "seforim.db.zst"
     marker = cached.with_name(".done")
     if marker.is_file() and marker.read_text().splitlines()[0:1] == ["ok"] and cached.is_file() and cached.stat().st_size == size and "sha256:" + sha256(cached) == digest:
@@ -238,7 +292,9 @@ def release_history(tag: str, repo: str, prefetch_dir: Path, work: Path, canonic
         result = subprocess.run(["unzstd", "-q", "-c", str(archive)], stdout=stream, stderr=subprocess.PIPE, timeout=600)
     if result.returncode:
         raise RuntimeError(f"anchor {tag}: decompression failed: {result.stderr.decode(errors='replace')}")
-    return read_history(db, tag, expected_version=int(match[1]))
+    history = read_history(db, tag, expected_version=int(match[1]))
+    store_history(digest, int(match[1]), history)
+    return history
 
 
 def align_release(db_path: str, seed_tag: str, repo: str, anchors_path: Path, prefetch_dir: Path, work_dir: Path) -> int:
