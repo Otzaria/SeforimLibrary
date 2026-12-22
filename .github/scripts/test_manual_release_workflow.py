@@ -2007,6 +2007,79 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("verify_relink_recovery_snapshot.py", phase2)
         self.assertNotIn("--preflight", phase2)
 
+    def _hand_over_snapshot(self, root, digest, cp=None):
+        """Run the same-host handoff step body; `cp` replaces the real one."""
+        if yaml is None:  # pragma: no cover - only without PyYAML
+            self.skipTest("PyYAML unavailable")
+        (step,) = [step for step in yaml.safe_load(self.workflow)["jobs"]["build-and-release"]["steps"]
+                   if step.get("name") == "Hand the snapshot to the same-host Linker"]
+        # An optimisation: whatever it returns, the Linker downloads the release instead.
+        self.assertIs(step["continue-on-error"], True)
+        bin_dir = root / "bin"
+        shutil.rmtree(bin_dir, ignore_errors=True)
+        bin_dir.mkdir()
+        if cp is not None:
+            (bin_dir / "cp").write_text("#!/bin/bash\n" + cp, encoding="utf-8")
+            (bin_dir / "cp").chmod(0o755)
+        return subprocess.run(
+            ["bash", "-e", "-c", step["run"]], cwd=root, capture_output=True, text=True, timeout=60,
+            env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                 "LINKER_HANDOFF_DIR": str(root / "handoff"), "SNAPSHOT_ZST_SHA256": digest,
+                 "GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1"})
+
+    @unittest.skipIf(sys.platform == "win32", "the handoff runs on the Linux host only")
+    def test_a_failed_snapshot_handoff_leaves_nothing_behind_and_never_evicts_a_good_one(self):
+        import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
+        data = b"snapshot bytes" * 1000
+        digest = hashlib.sha256(data).hexdigest()
+
+        def handoffs(root):
+            base = root / "handoff" / "snapshots"
+            return {str(path.relative_to(base)) for path in base.rglob("*")}
+
+        def kept(*names):
+            return {entry for name in names for entry in (name, name + "/lines_snapshot.db.zst")}
+
+        def seed(root):
+            (root / "build").mkdir()
+            (root / "build" / "lines_snapshot.db.zst").write_bytes(data)
+            for age, name in ((300, "a" * 64), (200, "b" * 64)):
+                old = root / "handoff" / "snapshots" / name
+                old.mkdir(parents=True)
+                (old / "lines_snapshot.db.zst").write_bytes(b"old")
+                for path in (old / "lines_snapshot.db.zst", old):
+                    os.utime(path, (time.time() - age,) * 2)
+
+        full_disk = 'head -c 700 "$1" > "$2"\necho "cp: error writing: No space left on device" >&2\nexit 1\n'
+        for case, cp, name in (("disk full", full_disk, digest),
+                               ("bytes changed on the way", 'printf other > "$2"\n', digest)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                seed(root)
+                self.assertNotEqual(self._hand_over_snapshot(root, name, cp).returncode, 0)
+                self.assertEqual(handoffs(root), kept("a" * 64, "b" * 64))
+                # The next handoff keeps itself and the newest previous one.
+                done = self._hand_over_snapshot(root, name)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(handoffs(root), kept("b" * 64, digest))
+                # A failed repeat of the same snapshot leaves the good copy in place.
+                self.assertNotEqual(self._hand_over_snapshot(root, name, cp).returncode, 0)
+                self.assertEqual(handoffs(root), kept("b" * 64, digest))
+
+        # An attempt killed outright cannot clean up; the next one does, before it copies.
+        with self.subTest(case="killed attempt"), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            seed(root)
+            killed = root / "handoff" / "snapshots" / ("c" * 64)
+            killed.mkdir()
+            (killed / "lines_snapshot.db.zst.tmp-8-1").write_bytes(b"partial")
+            (root / "handoff" / "snapshots" / ("b" * 64) / "lines_snapshot.db.zst.tmp-7-2").write_bytes(b"partial")
+            swept_first = '[ -z "$(find handoff -name "*.tmp-*")" ] || exit 7\nexec /bin/cp "$@"\n'
+            done = self._hand_over_snapshot(root, digest, swept_first)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertEqual(handoffs(root), kept("b" * 64, digest))
+            self.assertEqual((root / "handoff" / "snapshots" / digest / "lines_snapshot.db.zst").read_bytes(), data)
+
     def test_recovery_verifies_semantic_snapshot_before_phase2(self):
         relink = self.step("Run LinkerToOtzaria relink on this snapshot (and wait)")
         apply_links = self.step("Apply LINKER links (Phase-2)")
