@@ -194,6 +194,9 @@ jobs:
     name: Embed, assemble, verify, validate and publish the vectors
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
+    permissions:
+      contents: write
+      actions: write   # starts and stops assemble-vector-base.yml
     # Cheap classification runs before this queue. Only a real state-mutating
     # vector job consumes its slot; active work is never cancelled by a trigger.
     concurrency:
@@ -223,6 +226,7 @@ jobs:
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
       # A base's assets are assembled by assemble-vector-base.yml from a small delta; "false" uploads them whole.
       VECTORS_CLOUD_ASSEMBLY: ${{ vars.VECTORS_CLOUD_ASSEMBLY || 'true' }}
+      VECTORS_DISPATCH_TOKEN: ${{ github.token }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).

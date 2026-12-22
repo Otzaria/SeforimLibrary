@@ -54,7 +54,7 @@ MIN_TRANSFER_BYTES_PER_S = 256 * 1024
 
 class GitHub:
     def __init__(self, repo, executable="gh", attempts=4, timeout=1800):
-        self.repo, self.executable = repo, executable
+        self.repo, self.executable, self.env = repo, executable, None
         self.attempts, self.timeout = attempts, timeout
         # Process-local only. Asset IDs identify immutable bytes; name/size alone
         # do not. Missing legacy metadata disables reuse of a downloaded digest.
@@ -69,7 +69,7 @@ class GitHub:
         for attempt in range(attempts):
             try:
                 done = subprocess.run([self.executable, *args], capture_output=True,
-                                      text=True, timeout=timeout or self.timeout)
+                                      text=True, timeout=timeout or self.timeout, env=self.env)
                 if done.returncode == 0:
                     return done.stdout
                 message = done.stderr.strip()

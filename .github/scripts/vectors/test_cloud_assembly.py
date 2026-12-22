@@ -136,6 +136,16 @@ class CloudAssembly(TransportFixture):
         sent = int(self.err.getvalue().split("a delta of ")[1].split()[0])
         self.assertLess(sent, len(self.new) // 10)
 
+    def test_the_jobs_token_starts_the_run_and_nothing_else(self):
+        used, call = {}, self.client.__class__.call
+        def recorded(client, args, retry=True, timeout=None):
+            used.setdefault((client.env or {}).get("GH_TOKEN"), set()).add(args[0])
+            return call(client, args, retry, timeout)
+        with mock.patch.dict(os.environ, VECTORS_DISPATCH_TOKEN="job"), \
+                mock.patch.object(self.client.__class__, "call", recorded):
+            self.publish_base()
+        self.assertEqual(used, {None: {"release", "api"}, "job": {"workflow", "run"}})
+
     def test_a_split_base_and_a_kept_previous_segment(self):
         kept = self.root / "kept.oxv"
         kept.write_bytes(self.old)

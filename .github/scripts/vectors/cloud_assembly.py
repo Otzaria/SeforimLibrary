@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import hashlib
 import json
 import os
@@ -192,6 +193,16 @@ def discard_transfer(client, tag):
     client.call(["api", "--method", "DELETE", f"repos/{client.repo}/releases/{info['id']}"])
 
 
+def dispatcher(client):
+    """The client that starts and stops the run: the job's own token, which may in this repository."""
+    token = os.environ.get("VECTORS_DISPATCH_TOKEN")
+    if not token:
+        return client
+    result = copy.copy(client)
+    result.env = {**os.environ, "GH_TOKEN": token}
+    return result
+
+
 def find_run(client, nonce):
     runs = json.loads(client.call(["run", "list", "--repo", client.repo, "--workflow", WORKFLOW,
                                    "--event", "workflow_dispatch", "--limit", "20",
@@ -268,10 +279,11 @@ def offload(client, tag, info, marker, target, expected, *, state, segment, loca
             client.call(["release", "upload", transfer, str(delta), "--repo", client.repo, "--clobber"],
                         timeout=client.transfer_timeout(size))
         sent, nonce = time.monotonic(), os.urandom(8).hex()
-        client.call(["workflow", "run", WORKFLOW, "--repo", client.repo,
+        actions = dispatcher(client)
+        actions.call(["workflow", "run", WORKFLOW, "--repo", client.repo,
                      "--ref", os.environ.get("GITHUB_REF_NAME") or "otzaria",
                      "-f", f"transfer={transfer}", "-f", f"nonce={nonce}"], retry=False)
-        assembled = wait_for_run(client, nonce)
+        assembled = wait_for_run(actions, nonce)
     finally:
         discard_transfer(client, transfer)
     if metrics:

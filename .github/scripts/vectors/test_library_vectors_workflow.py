@@ -146,6 +146,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual(inputs["retrieval_pilot"]["default"], "auto")
         # A run after the index workflow has no inputs: the pilot stays automatic.
         self.assertEqual(self.job["env"]["VECTORS_RETRIEVAL_PILOT"], "${{ inputs.retrieval_pilot || 'auto' }}")
+        self.assertEqual(self.job["env"]["VECTORS_DISPATCH_TOKEN"], "${{ github.token }}")
+        self.assertEqual(self.job["permissions"], {"contents": "write", "actions": "write"})
         self.assertTrue(inputs["release_tag"]["required"])
         self.assertEqual(inputs["mode"]["options"], ["dry-run", "auto", "base"])
         self.assertEqual(inputs["mode"]["default"], "dry-run")
