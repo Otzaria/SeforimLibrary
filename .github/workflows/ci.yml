@@ -56,7 +56,7 @@ jobs:
       - name: Validate local orchestration boundary contracts
         run: |
           set -euo pipefail
-          total=0
+          suites=()
           for suite in \
             test_build_provenance \
             test_otzaria_provenance \
@@ -78,23 +78,34 @@ jobs:
             test_phase1_recovery \
             test_phase1_checkpoint \
             test_gh_retry_shim; do
+            suites+=("$suite")
+            rm -f "$RUNNER_TEMP/$suite.ok"
+          done
+          # Side by side: the suites share no port, file or directory. Only exit 0 leaves an .ok.
+          printf '%s\n' "${suites[@]}" | xargs -P "$(nproc)" -I{} bash -c \
+            'if python3 ".github/scripts/{}.py" > "$RUNNER_TEMP/{}.log" 2>&1; then touch "$RUNNER_TEMP/{}.ok"; fi'
+          total=0 failed=0
+          for suite in "${suites[@]}"; do
             log="$RUNNER_TEMP/$suite.log"
-            if ! python3 ".github/scripts/$suite.py" > "$log" 2>&1; then
+            if [ ! -e "$RUNNER_TEMP/$suite.ok" ]; then
               cat "$log"
               echo "::error::$suite failed — see its output above"
-              exit 1
+              failed=1
+              continue
             fi
             ran=$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$log" | tail -n1)
             skipped=$(sed -n 's/^OK (skipped=\([0-9][0-9]*\)).*/\1/p' "$log" | tail -n1)
             if [ -z "$ran" ] || [ "$ran" -eq 0 ]; then
               cat "$log"
               echo "::error::$suite reported no tests — it collected nothing"
-              exit 1
+              failed=1
+              continue
             fi
             passed=$((ran - ${skipped:-0}))
             echo "tests: $suite $passed passed${skipped:+ ($skipped skipped)}"
             total=$((total + passed))
           done
+          [ "$failed" -eq 0 ] || exit 1
           echo "tests: local orchestration boundary contracts $total passed"
 
       - name: Validate synthetic library QA fixtures
