@@ -1,11 +1,13 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -97,14 +99,18 @@ internal fun scanSefariaBooks(
 }
 
 /**
- * Exactly one I/O producer, one sequential SQLite consumer, and at most one
- * producer-held lookahead. Rendezvous handoff never buffers another payload while
- * is being inserted. This bounds retained BookPayload instances, NOT total
- * heap/RSS: reference indexes, source hashes, allocator state, images and a
- * single exceptionally large book still depend on corpus size.
+ * Books are read and precomputed on several workers and handed to the one sequential
+ * SQLite consumer in descriptor order. A book starts only when its estimated text fits in
+ * what is left of the budget, and gives its share back when the consumer is done with it;
+ * a book over the whole budget waits until it is the only one. This bounds retained
+ * BookPayload text, NOT total heap/RSS: reference indexes, source hashes, allocator state,
+ * images and a single exceptionally large book still depend on corpus size.
  */
 internal object SefariaBoundedInput {
-    private const val DEFAULT_INPUT_MIB = 16L
+    private const val DEFAULT_INPUT_MIB = 64L
+    private const val BUDGET_SHARES = 64L
+    private const val MAX_WORKERS = 6
+
     internal fun inputBudgetBytes(): Long {
         val raw = System.getProperty("seforim.sefaria.inputBufferMiB")
             ?: System.getenv("SEFORIM_SEFARIA_INPUT_BUFFER_MIB")
@@ -115,97 +121,51 @@ internal object SefariaBoundedInput {
         return mib * 1024 * 1024
     }
 
-    private sealed interface Work {
-        val descriptor: SefariaBookDescriptor
-
-        data class Ready(
-            override val descriptor: SefariaBookDescriptor,
-            val payload: BookPayload,
-        ) : Work
-
-        data class ReadOnConsumer(override val descriptor: SefariaBookDescriptor) : Work
-    }
-
-    internal data class Stats(
-        val booksWritten: Int,
-        val readOnConsumer: Int,
-        val inputBudgetMiB: Long,
-    )
+    private class Pending(val descriptor: SefariaBookDescriptor, val shares: Int, val payload: Deferred<BookPayload>)
 
     suspend fun consumeInOrder(
         descriptors: List<SefariaBookDescriptor>,
         load: (Path) -> BookPayload?,
         logger: Logger,
         budgetBytes: Long = inputBudgetBytes(),
+        workers: Int = Runtime.getRuntime().availableProcessors().coerceAtMost(MAX_WORKERS),
         consume: suspend (SefariaBookDescriptor, BookPayload) -> Unit,
-    ): Stats = coroutineScope {
+    ): Int = coroutineScope {
         require(budgetBytes > 0) { "Input budget must be positive" }
-        // Rendezvous allows one producer-held lookahead, but no second retained
-        // payload in a buffered channel. Large books stay on the consumer.
-        val work = Channel<Work>(Channel.RENDEZVOUS)
-        var deferred = 0
-        val producer = launch(Dispatchers.IO) {
-            try {
-                for (descriptor in descriptors) {
-                    val item = if (descriptor.estimatedDecodedBytes > budgetBytes ||
-                        Files.size(descriptor.path) > budgetBytes
-                    ) {
-                        deferred++
-                        Work.ReadOnConsumer(descriptor)
-                    } else {
-                        val payload = load(descriptor.path)
-                            ?: error("Sefaria book failed to parse after its header passed discovery: ${descriptor.path}")
-                        descriptor.verify(payload)
-                        // UTF-16 content and reference records can be far larger
-                        // than the source JSON. Do not queue such a book.
-                        if (estimateDecodedBytes(payload) > budgetBytes) {
-                            deferred++
-                            Work.ReadOnConsumer(descriptor)
-                        } else {
-                            Work.Ready(descriptor, payload.precomputeLineData())
-                        }
-                    }
-                    work.send(item)
-                }
-                work.close()
-            } catch (failure: Throwable) {
-                work.close(failure)
-                throw failure
+        val budget = Semaphore(BUDGET_SHARES.toInt())
+        val readers = Dispatchers.IO.limitedParallelism(workers)
+        val pending = Channel<Pending>(Channel.UNLIMITED)
+        launch(Dispatchers.IO) {
+            for (descriptor in descriptors) {
+                val bytes = maxOf(descriptor.estimatedDecodedBytes, Files.size(descriptor.path))
+                val shares = ((bytes * BUDGET_SHARES + budgetBytes - 1) / budgetBytes).coerceIn(1L, BUDGET_SHARES).toInt()
+                repeat(shares) { budget.acquire() }
+                pending.send(Pending(descriptor, shares, async(readers) { read(descriptor, load) }))
             }
+            pending.close()
         }
         var inserted = 0
-        try {
-            for (item in work) {
-                val payload = when (item) {
-                    is Work.Ready -> item.payload
-                    is Work.ReadOnConsumer -> {
-                        val parsed = load(item.descriptor.path)
-                            ?: error("Sefaria book failed to parse after its header passed discovery: ${item.descriptor.path}")
-                        item.descriptor.verify(parsed)
-                        parsed.precomputeLineData()
-                    }
-                }
-                consume(item.descriptor, payload)
-                inserted++
-            }
-            producer.join()
-        } finally {
-            producer.cancelAndJoin()
-            work.cancel()
+        for (book in pending) {
+            consume(book.descriptor, book.payload.await())
+            repeat(book.shares) { budget.release() }
+            inserted++
         }
         logger.i {
-            "Sefaria bounded input: $inserted books, $deferred consumer-side reads, " +
-                "one producer + one sequential writer + rendezvous lookahead; " +
-                "source-file admission budget=${budgetBytes / (1024 * 1024)} MiB"
+            "Sefaria bounded input: $inserted books, $workers readers + one sequential writer; " +
+                "input budget=${budgetBytes / (1024 * 1024)} MiB"
         }
-        Stats(inserted, deferred, budgetBytes / (1024 * 1024))
+        inserted
+    }
+
+    private fun read(descriptor: SefariaBookDescriptor, load: (Path) -> BookPayload?): BookPayload {
+        val payload = load(descriptor.path)
+            ?: error("Sefaria book failed to parse after its header passed discovery: ${descriptor.path}")
+        descriptor.verify(payload)
+        return payload.precomputeLineData()
     }
 }
 
-private fun estimateDecodedBytes(payload: BookPayload): Long =
-    payload.lines.sumOf { it.length.toLong() * 2L } + payload.refEntries.size.toLong() * 160L
-
-/** The same estimate before the walk: every text string as one line with one ref. */
+/** What a book holds once walked: every text string as one UTF-16 line with one ref. */
 internal fun estimateDecodedBytes(text: JsonElement): Long = when (text) {
     is JsonPrimitive -> if (text.isString) text.content.length.toLong() * 2L + 160L else 0L
     is JsonArray -> text.sumOf { estimateDecodedBytes(it) }

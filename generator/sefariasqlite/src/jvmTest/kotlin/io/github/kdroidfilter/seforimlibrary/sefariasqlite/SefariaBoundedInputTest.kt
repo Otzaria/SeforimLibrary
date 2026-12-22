@@ -48,8 +48,8 @@ class SefariaBoundedInputTest {
     }
 
     @Test
-    fun preservesOrderAndProducerDoesNotRetainEntireCorpus() = runBlocking {
-        val (dir, descriptors) = fixture(12)
+    fun preservesOrderAndDoesNotRetainEntireCorpus() = runBlocking {
+        val (dir, descriptors) = fixture(12, bytesPerFile = 256)
         try {
             val release = CompletableDeferred<Unit>()
             val loadCount = AtomicInteger()
@@ -73,8 +73,8 @@ class SefariaBoundedInputTest {
                 while (seen.isEmpty()) delay(10)
                 delay(100)
             }
-            // One consumed and at most one producer-held pending send; no buffered third book.
-            assertTrue(loadCount.get() <= 2, "read-ahead was not bounded: ${loadCount.get()}")
+            // The consumed book holds its share of the budget too.
+            assertEquals(4, loadCount.get(), "books within the budget")
             release.complete(Unit)
             withTimeout(5_000) { writer.join() }
             assertEquals((0 until 12).map { "ספר $it" }, seen)
@@ -128,76 +128,6 @@ class SefariaBoundedInputTest {
                 if (book.heTitle == "ספר 2") assertEquals(1, held.get())
                 held.decrementAndGet()
             }
-        } finally {
-            dir.toFile().deleteRecursively()
-        }
-    }
-
-    @Test
-    fun oversizedSourceIsLoadedOnlyByConsumer() = runBlocking {
-        val (dir, descriptors) = fixture(3, bytesPerFile = 128)
-        try {
-            val loads = AtomicInteger()
-            val stats = SefariaBoundedInput.consumeInOrder(
-                descriptors,
-                load = { path ->
-                    loads.incrementAndGet()
-                    payload(path.fileName.toString().substringBefore('-').toInt())
-                },
-                logger = Logger.withTag("SefariaBoundedInputTest"),
-                budgetBytes = 16L,
-            ) { descriptor, book -> descriptor.verify(book) }
-            assertEquals(3, loads.get())
-            assertEquals(3, stats.readOnConsumer)
-            assertEquals(3, stats.booksWritten)
-        } finally {
-            dir.toFile().deleteRecursively()
-        }
-    }
-
-    @Test
-    fun decodedBookExceedingBudgetIsReparsedOnTheConsumer() = runBlocking {
-        val (dir, descriptors) = fixture(1)
-        try {
-            val calls = AtomicInteger()
-            val text = "אבג".repeat(1000)
-            val stats = SefariaBoundedInput.consumeInOrder(
-                descriptors = descriptors,
-                load = {
-                    calls.incrementAndGet()
-                    payload(0).copy(lines = listOf(text))
-                },
-                logger = Logger.withTag("SefariaBoundedInputTest"),
-                budgetBytes = 1024L,
-            ) { descriptor, book ->
-                descriptor.verify(book)
-                assertEquals(listOf(text), book.lines)
-            }
-            assertEquals(2, calls.get(), "large decoded content must not be retained in a queued item")
-            assertEquals(1, stats.readOnConsumer)
-            assertEquals(1, stats.booksWritten)
-        } finally {
-            dir.toFile().deleteRecursively()
-        }
-    }
-
-    @Test
-    fun discoveryEstimateSendsExpandedBookDirectlyToConsumer() = runBlocking {
-        val (dir, descriptors) = fixture(1)
-        try {
-            val calls = AtomicInteger()
-            val text = "אבג".repeat(1000)
-            val stats = SefariaBoundedInput.consumeInOrder(
-                descriptors = descriptors.map { it.copy(estimatedDecodedBytes = text.length * 2L) },
-                load = {
-                    calls.incrementAndGet()
-                    payload(0).copy(lines = listOf(text))
-                },
-                logger = Logger.withTag("SefariaBoundedInputTest"),
-                budgetBytes = 1024L,
-            ) { _, book -> assertEquals(listOf(text), book.lines) }
-            assertEquals(1, calls.get())
-            assertEquals(1, stats.readOnConsumer)
         } finally {
             dir.toFile().deleteRecursively()
         }
