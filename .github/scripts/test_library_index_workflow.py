@@ -178,10 +178,25 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
 
     # ─── where it runs ─────────────────────────────────────────────────────
 
-    def test_it_offers_the_same_three_servers_as_the_database_build(self):
+    def test_a_published_release_is_indexed_on_a_hosted_runner(self):
+        """The build machine takes 25 minutes to upload the index it built."""
+        classify = next(s for s in steps_of(self.gate) if s.get("id") == "classify")
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output"
+            for event, selection, labels in (("release", "", '["ubuntu-latest"]'),
+                                             ("workflow_dispatch", "github", '["ubuntu-latest"]'),
+                                             ("workflow_dispatch", "local", '["otzaria-db"]')):
+                with self.subTest(event=event, selection=selection):
+                    output.write_text("")
+                    subprocess.run(["bash", "-c", classify["run"]], check=True, capture_output=True,
+                                   env={**os.environ, "RELEASE_TAG": "v44-20261218123905", "INPUT_TAG": "",
+                                        "EVENT": event, "RUNNER_SELECTION": selection, "GITHUB_OUTPUT": str(output)})
+                    self.assertIn("runner_labels=" + labels, output.read_text().splitlines())
+
+    def test_it_offers_a_hosted_runner_and_the_three_servers_of_the_database_build(self):
         choice = self.doc[True]["workflow_dispatch"]["inputs"]["runner_selection"]
-        self.assertEqual(choice["default"], "local")
-        self.assertEqual(choice["options"], ["local", "ARM64", "server-2"])
+        self.assertEqual(choice["default"], "github")
+        self.assertEqual(choice["options"], ["github", "local", "ARM64", "server-2"])
         # Same label sets, so "the machine the database was built on" means the
         # same machine in both workflows.
         release_runs_on = self.release["jobs"]["build-and-release"]["runs-on"]
@@ -291,6 +306,8 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         self.assertLess(uploaded, retained)
         self.assertLess(retained, cleaned)
         self.assertEqual(steps[retained]["run"], 'bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"')
+        # A hosted runner is discarded with whatever it would retain.
+        self.assertEqual(steps[retained]["if"], "env.CHANNEL == 'released' && runner.environment == 'self-hosted'")
         self.assertEqual(steps[cleaned]["if"], "always()")
         # The producer may be absent; the helper owns optional local acceleration.
         # An index runner does not bootstrap a separate Rust/GPU environment.
@@ -1298,7 +1315,7 @@ exit 0
         for name in ("Prepare an authenticated vector source catalog when available",
                      "Retain verified local inputs for the vector build"):
             step = next(s for s in steps_of(self.index) if s.get("name") == name)
-            self.assertEqual(step["if"], "env.CHANNEL == 'released'", name)
+            self.assertTrue(step["if"].startswith("env.CHANNEL == 'released'"), name)
 
     def test_the_gate_records_what_the_run_is_for(self):
         record = next(s for s in steps_of(self.gate) if s.get("name") == "Upload the record of this run")
