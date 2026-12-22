@@ -181,6 +181,23 @@ class PrivateEngineTest(unittest.TestCase):
         self.assertNotIn("input_artifact_id", payload["inputs"])
         self.assertEqual(payload["inputs"]["request_id"], self.request["requestId"])
 
+    def test_a_build_that_failed_before_a_rerun_is_requested_again_once(self):
+        failed = self.build_run | {"conclusion": "failure"}
+        with patch.object(bridge, "api", side_effect=[{"sha": "a" * 40}, {"workflow_runs": []},
+                          {"workflow_runs": [failed]}, None]) as api:
+            self.assertFalse(bridge.ensure(self.request, self.tag, self.output))
+        self.assertTrue(api.call_args_list[-1].args[0].endswith("/dispatches"))
+
+    def test_a_failure_of_the_build_this_call_requested_still_stops_the_release(self):
+        old, new = self.build_run | {"conclusion": "failure"}, self.build_run | {"id": 3, "conclusion": "failure"}
+        replies = [{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": [old]}, None,
+                   {"workflow_runs": []}, {"workflow_runs": [old]},
+                   {"workflow_runs": []}, {"workflow_runs": [new, old]}]
+        with patch.object(bridge, "api", side_effect=replies) as api, patch.object(bridge.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "Private build failed"):
+                bridge.ensure(self.request, self.tag, self.output, 60)
+        self.assertEqual(sum(c.args[0].endswith("/dispatches") for c in api.call_args_list), 1)
+
     def test_ensure_reads_only_this_requests_input_release(self):
         with patch.object(bridge, "api") as api, self.assertRaisesRegex(ValueError, "own input release"):
             bridge.ensure(self.request, "fixed-page-input-" + "0" * 64, self.output)
