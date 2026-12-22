@@ -3228,6 +3228,87 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("-name 'manual-links-inputs-*-*'", cleanup)
         self.assertIn("du -sh", cleanup)
 
+    def run_compact_and_launcher(self, *, task=True, has_prev="true", gradle=""):
+        """Both steps' bodies over a stub Gradle: (compact rc, launcher rc or None, output, calls, spec)."""
+        env = {"compact": textwrap.dedent(self.step("Compact Seforim Database (VACUUM INTO)").split("run: |\n", 1)[1]),
+               "launcher": textwrap.dedent(self.step("Materialise the patch-pipeline launcher")
+                                           .split("run: |\n", 1)[1].split("\n\n      # ", 1)[0])}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "build").mkdir()
+            (root / "build/seforim.db").write_text("db")
+            module = root / "generator/common"
+            (module / "build").mkdir(parents=True)
+            spec = module / "build/patch-pipeline-launcher.properties"
+            spec.write_text("mainClass=stale\n")
+            (module / "build.gradle.kts").write_text(
+                'tasks.register("patchPipelineLauncher") {\n' if task else "// an older payload\n")
+            (root / ".pipeline-control").symlink_to(SCRIPTS_DIR.parents[1], target_is_directory=True)
+            stub = root / "gradle"
+            stub.write_text(
+                "#!/bin/bash\necho \"$*\" >> calls\n"
+                "spec() { printf 'mainClass=fresh\\nclasspath=x\\n' > " + spec.relative_to(root).as_posix() + "; }\n"
+                "compact() { rm build/seforim.db; echo small > build/seforim.db; }\n" + gradle +
+                '\ncase "$*" in *patchPipelineLauncher*) spec ;; esac\n'
+                'case "$*" in *compactSeforimDb*) compact ;; esac\n')
+            stub.chmod(0o755)
+            output = root / "output"
+            output.touch()
+            common = {**os.environ, "GRADLE": str(stub), "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output),
+                      "STEP_METRICS_DIR": str(root / "metrics"), "HAS_PREV": has_prev}
+            compact = subprocess.run(["bash", "-c", env["compact"]], cwd=root, env=common,
+                                     capture_output=True, text=True, timeout=60)
+            text, launcher_rc = compact.stdout + compact.stderr, None
+            if compact.returncode == 0 and has_prev == "true":
+                ready = dict(line.split("=", 1) for line in output.read_text().splitlines()).get("launcher", "")
+                launcher = subprocess.run(["bash", "-c", env["launcher"]], cwd=root, text=True, capture_output=True,
+                                          env={**common, "LAUNCHER_READY": ready}, timeout=60)
+                text, launcher_rc = text + launcher.stdout + launcher.stderr, launcher.returncode
+            calls = [re.findall(r":generator-common:(\w+)", line) for line in (root / "calls").read_text().splitlines()]
+            return compact.returncode, launcher_rc, text, calls, spec.read_text() if spec.exists() else None
+
+    def test_the_launcher_spec_comes_from_the_compaction_gradle_run(self):
+        launcher, compact = "patchPipelineLauncher", "compactSeforimDb"
+        fresh = "mainClass=fresh\nclasspath=x\n"
+        self.assertIn("LAUNCHER_READY: ${{ steps.compact.outputs.launcher }}",
+                      self.step("Materialise the patch-pipeline launcher"))
+
+        rc, launcher_rc, text, calls, spec = self.run_compact_and_launcher()
+        self.assertEqual((rc, launcher_rc, spec), (0, 0, fresh), text)
+        self.assertEqual(calls, [[launcher, compact]])
+
+        # A payload without the task keeps two invocations and the fan's fallback warning.
+        rc, launcher_rc, text, calls, spec = self.run_compact_and_launcher(
+            task=False, gradle='case "$*" in *patchPipelineLauncher*) exit 1 ;; esac')
+        self.assertEqual((rc, launcher_rc, spec), (0, 0, None), text)
+        self.assertEqual(calls, [[compact], [launcher]])
+        self.assertIn("::warning::no :generator-common:patchPipelineLauncher", text)
+
+        # A first release has no fan, so nothing asks for the launcher.
+        self.assertEqual(self.run_compact_and_launcher(has_prev="false")[3], [[compact]])
+
+    def test_a_failing_launcher_never_fails_the_compaction(self):
+        rc, launcher_rc, text, calls, spec = self.run_compact_and_launcher(
+            gradle='case "$*" in *patchPipelineLauncher*) exit 1 ;; esac')
+        self.assertEqual((rc, launcher_rc, spec), (0, 0, None), text)
+        self.assertEqual([call[-1] for call in calls],
+                         ["compactSeforimDb", "compactSeforimDb", "patchPipelineLauncher"])
+        self.assertIn("::warning::no :generator-common:patchPipelineLauncher", text)
+
+    def test_a_failing_compaction_still_fails_the_build(self):
+        both = 'case "$*" in *compactSeforimDb*) '
+        for name, gradle, runs in (
+            ("after the launcher", both + "spec; exit 1 ;; esac", 1),
+            ("the database was already touched", both + "compact; exit 1 ;; esac", 1),
+            ("the database is gone", both + "rm build/seforim.db; exit 1 ;; esac", 1),
+            ("a journal is left behind", both + "touch build/seforim.db-journal; exit 1 ;; esac", 1),
+            ("on its own as well", both + "exit 1 ;; esac", 2),
+        ):
+            with self.subTest(name):
+                rc, _, text, calls, _ = self.run_compact_and_launcher(gradle=gradle)
+                self.assertNotEqual(rc, 0, text)
+                self.assertEqual(len(calls), runs, text)
+
     def test_orphan_cleanup_reports_the_branch_it_actually_took(self):
         cleanup = self.step(
             "Cancel any in-flight relink for this build (no orphaned linker run)"
