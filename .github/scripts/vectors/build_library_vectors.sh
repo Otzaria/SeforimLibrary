@@ -1111,7 +1111,12 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   else
     echo "::warning::build-plan, key-delta, the IVF tools or the bundled family list is missing — run bootstrap_runner.sh; no keyed layout for $RELEASE_TAG"
   fi
-  [ -z "$KEYED_BUILD" ] || capacity keyed
+  # A resume that kept its verified release has paid for it: what it still builds is admitted where
+  # it is built (package, step 6), not charged again here
+  BASE_HELD=""; DELTA_HELD=""
+  if stage_hit assemble-base --input "$PLAN/plan-manifest.json"; then BASE_HELD=1; fi
+  if [ -n "$PREV" ] && stage_hit assemble-delta --input "$PLAN/plan-manifest.json"; then DELTA_HELD=1; fi
+  [ -z "$KEYED_BUILD" ] || [ -n "$BASE_HELD" ] || capacity keyed
   endgroup
 
   # ─── 3 embed + 4 warehouse ───────────────────────────────────────────────
@@ -1237,7 +1242,7 @@ PY
 
   # ─── 5 assemble + gates ──────────────────────────────────────────────────
   group "5 assemble ($name), then the gates"
-  capacity assemble
+  if [ -z "$BASE_HELD" ] || { [ -n "$PREV" ] && [ -z "$DELTA_HELD" ]; }; then capacity assemble; fi
   BUILT_BY=$(jq -cn --arg repo "$REPO" --arg run "${GITHUB_RUN_ID:-manual}" --arg sha "${GITHUB_SHA:-$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)}" \
     --arg sidecar "$SIDECAR_REV" --arg plugin "$PLUGIN_REV" --arg worker "$EMBEDDED_BY" \
     '{repository: $repo, workflow: "build-library-vectors", runId: $run, commit: $sha, sidecar: $sidecar, plugin: $plugin, worker: $worker}')
@@ -1247,7 +1252,7 @@ PY
     # Every check of the chain passed, so an assembly that fails says the ledger itself is not
     # this chain's: nothing is published until someone looks at it.
     VERIFIED=0
-    if ! stage_hit assemble-delta --input "$PLAN/plan-manifest.json"; then
+    if [ -z "$DELTA_HELD" ]; then
       preserve_output "$FW/delta"
       measure assemble-delta "$CLI" assemble --kind delta --verify --plan "$PLAN" --warehouse "$WAREHOUSE" "${PREVIOUS[@]}" --out "$FW/delta" \
         --created-at "$CREATED" --built-by "$BUILT_BY" || VERIFIED=$?
@@ -1272,7 +1277,7 @@ PY
   fi
   # A delta takes its chain's threshold; a base is given it (previous_chain held it to the chain's).
   [ -z "$threshold" ] || BASE_EPOCH+=(--alias-threshold "$threshold")
-  if ! stage_hit assemble-base --input "$PLAN/plan-manifest.json"; then
+  if [ -z "$BASE_HELD" ]; then
     preserve_output "$FW/release"
     measure assemble-base "$CLI" assemble --kind base --verify --plan "$PLAN" --warehouse "$WAREHOUSE" ${BASE_EPOCH[@]+"${BASE_EPOCH[@]}"} --out "$FW/release" \
       --created-at "$CREATED" --built-by "$BUILT_BY" \
