@@ -1635,205 +1635,13 @@ jobs:
           # 75: requested and pending, as expected. The release step collects it.
           [ "$status" = 75 ] || exit "$status"
 
-      # Publish the ~1 GB snapshot outside Actions artifact storage.  Its tag is
-      # content-addressed, so a repeated build either reuses byte-identical content or
-      # fails closed; the Linker never resolves a moving "Latest" pointer.  This early
-      # pre-release exists before the final DB release and remains available for an
-      # exactly correlated recovery after a parent failure.
-      #
-      # SKIPPED in recovery mode: that path never dispatches a relink, so nothing
-      # will ever download these bytes — it re-reads the ORIGINAL attempt's
-      # snapshot release instead (see "Run LinkerToOtzaria relink…"). Runs
-      # 34021998271 and 34024655297 each spent 464 s uploading a 987 MiB
-      # pre-release that was orphaned the moment the next step chose the reuse
-      # branch. The dump above still runs: the semantic compare in "Apply LINKER
-      # links (Phase-2)" needs build/lines_snapshot.db.zst and its digest.
-      - name: Publish immutable snapshot release for the relink run
-        if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
-        env:
-          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
-          SOURCE_COMMIT: ${{ inputs.source_commit }}
-        run: |
-          set -euo pipefail
-          snapshot=build/lines_snapshot.db.zst
-          tag="lines-snapshot-sha256-$SNAPSHOT_ZST_SHA256"
-          # Ownership, for the failure hook below: 1 only when THIS attempt's own
-          # `gh release create` succeeded. The tag is content-addressed, so a
-          # later attempt that rebuilds byte-identical bytes resolves to an
-          # existing release and must never claim (or delete) it.
-          created_here=0
-          max_write_attempts=3
-          snapshot_token_switched=false
-          expected_size=$(stat --format='%s' "$snapshot")
-          [ "$expected_size" -le 2147483647 ] || {
-            echo "::error::snapshot exceeds GitHub's 2 GiB release-asset limit"
-            exit 1
-          }
-          use_token() {
-            case "$1" in
-              automatic)
-                [ "$RELEASE_AUTOMATIC_WRITABLE" = true ] || return 1
-                export GH_TOKEN="$AUTOMATIC_TOKEN"
-                ;;
-              cross-repo)
-                [ "$RELEASE_CROSS_REPO_WRITABLE" = true ] || return 1
-                export GH_TOKEN="$CROSS_REPO_TOKEN"
-                ;;
-              *) return 1 ;;
-            esac
-            token_kind="$1"
-          }
-          switch_token() {
-            case "$token_kind" in
-              automatic) use_token cross-repo ;;
-              cross-repo) use_token automatic ;;
-              *) return 1 ;;
-            esac
-          }
-          use_token "$RELEASE_TOKEN_KIND" || {
-            echo "::error::release credential preflight result is missing or invalid"
-            exit 1
-          }
-          release_state() {
-            local out="$RUNNER_TEMP/snapshot-release.json" err="$RUNNER_TEMP/snapshot-release.err"
-            if ! gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$out" 2> "$err"; then
-              if grep -q 'HTTP 404' "$err"; then echo absent; return 0; fi
-              cat "$err" >&2
-              return 1
-            fi
-            python3 - "$out" "$tag" "$SNAPSHOT_ZST_SHA256" "$expected_size" <<'PY'
-          import json,sys
-          value=json.load(open(sys.argv[1],encoding="utf-8"))
-          all_assets=value.get("assets",[])
-          matches=[a for a in all_assets if a.get("name")=="lines_snapshot.db.zst"]
-          identity=(value.get("tag_name")==sys.argv[2] and value.get("draft") is False and
-                    value.get("prerelease") is True)
-          if not identity or len(matches)>1 or len(all_assets)!=len(matches):
-              print("conflict")
-          elif not matches:
-              print("empty")
-          else:
-              asset=matches[0]
-              digest=asset.get("digest")
-              if asset.get("size") != int(sys.argv[4]): print("conflict")
-              elif digest in (None, ""): print("pending")
-              else: print("exact" if digest=="sha256:"+sys.argv[3] else "conflict")
-          PY
-          }
-          checked_release_state() {
-            # A failed GET is not evidence that a write is safe to repeat.
-            local state query_attempt
-            for query_attempt in 1 2 3; do
-              if state=$(release_state); then
-                printf '%s\n' "$state"
-                return 0
-              fi
-              [ "$query_attempt" -lt 3 ] || {
-                echo "::error::cannot establish the immutable snapshot release state" >&2
-                return 1
-              }
-              sleep $((5 * query_attempt))
-            done
-          }
-          retry_snapshot_write() {
-            local attempt="$1" err="$2"
-            [ "$attempt" -lt "$max_write_attempts" ] || {
-              echo "::error::snapshot publication exhausted $max_write_attempts write attempts" >&2
-              return 1
-            }
-            # Transport errors do not invalidate the preflighted credential.
-            # In particular, the automatic token may be known to be read-only.
-            if grep -qE 'HTTP (408|429|5[0-9][0-9])|TLS handshake timeout|i/o timeout|Client\.Timeout|context deadline exceeded|timed out|connection reset|connection refused|broken pipe|unexpected EOF|no such host|temporary failure in name resolution|server misbehaving|stream error|http2: |API rate limit exceeded|secondary rate limit' "$err"; then
-              :
-            elif grep -qE 'HTTP (401|403)|Bad credentials|Resource not accessible by integration' "$err" \
-                && [ "$snapshot_token_switched" = false ] && switch_token; then
-              snapshot_token_switched=true
-            else
-              echo "::error::snapshot write failed without a safe retry or writable credential fallback" >&2
-              return 1
-            fi
-            echo "::warning::snapshot write attempt $attempt/$max_write_attempts failed; rechecking before retry with $token_kind credential" >&2
-            sleep $((15 * attempt))
-          }
-          ensure_release() {
-            local state attempt err="$RUNNER_TEMP/snapshot-write.err"
-            for ((attempt = 1; attempt <= max_write_attempts; attempt++)); do
-              state=$(checked_release_state) || return 1
-              case "$state" in
-                exact|empty|pending) return 0 ;;
-                conflict) echo "::error::conflicting immutable snapshot release $tag"; return 1 ;;
-                absent) ;;
-                *) echo "::error::unknown snapshot release state: $state"; return 1 ;;
-              esac
-              if gh release create "$tag" --target "$SOURCE_COMMIT" \
-                  --title "Immutable Linker snapshot $SNAPSHOT_ZST_SHA256" \
-                  --notes "Content-addressed lines snapshot for exact weekly Linker handoff." \
-                  --prerelease 2> "$err"; then
-                created_here=1
-                return 0
-              fi
-              cat "$err" >&2
-              # A timed-out create may already have succeeded. Adopt it without
-              # claiming ownership; only an acknowledged create sets created_here.
-              state=$(checked_release_state) || return 1
-              case "$state" in
-                exact|empty|pending) return 0 ;;
-                absent) ;;
-                *) echo "::error::snapshot release changed after create: $state"; return 1 ;;
-              esac
-              retry_snapshot_write "$attempt" "$err" || return 1
-            done
-          }
-          upload_snapshot() {
-            local state attempt err="$RUNNER_TEMP/snapshot-write.err"
-            for ((attempt = 1; attempt <= max_write_attempts; attempt++)); do
-              state=$(checked_release_state) || return 1
-              case "$state" in
-                exact|pending) return 0 ;;
-                empty) ;;
-                *) echo "::error::snapshot release is not safe to upload: $state"; return 1 ;;
-              esac
-              if python3 .pipeline-control/.github/scripts/step_metrics.py run --name upload-lines-snapshot --kind network -- gh release upload "$tag" "$snapshot" 2> "$err"; then
-                cat "$err" >&2
-                return 0
-              fi
-              cat "$err" >&2
-              # Never clobber: reconcile first even when the final attempt fails.
-              state=$(checked_release_state) || return 1
-              case "$state" in
-                exact|pending) return 0 ;;
-                empty) ;;
-                *) echo "::error::snapshot release changed after upload: $state"; return 1 ;;
-              esac
-              retry_snapshot_write "$attempt" "$err" || return 1
-            done
-          }
-          ensure_release
-          upload_snapshot
-          verified=false
-          for _ in $(seq 1 24); do
-            state=$(release_state) || state=query-error
-            case "$state" in
-              exact) verified=true; break ;;
-              conflict|absent|empty) break ;;
-            esac
-            sleep 5
-          done
-          [ "$verified" = true ] || {
-            echo "::error::snapshot release asset did not settle to the exact size and digest"
-            exit 1
-          }
-          echo "SNAPSHOT_RELEASE_TAG=$tag" >> "$GITHUB_ENV"
-          echo "SNAPSHOT_RELEASE_CREATED_HERE=$created_here" >> "$GITHUB_ENV"
-          echo "Published immutable snapshot release $tag (created_here=$created_here)"
-
       # SAME-HOST HANDOFF. The Linker's relink job runs on this very machine, so it can
       # read the snapshot from a content-addressed local path instead of downloading the
       # ~1 GB pre-release back over the slow link (9 of the 16.5 relink minutes on run
       # 50684677833). Strictly an optimisation: the Linker re-verifies the sha256 and
       # falls back to the release, so a failure here costs time, never correctness.
       - name: Hand the snapshot to the same-host Linker
+        id: handoff
         if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
         continue-on-error: true
         env:
@@ -1854,9 +1662,43 @@ jobs:
           cp build/lines_snapshot.db.zst "$tmp"
           [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$SNAPSHOT_ZST_SHA256" ]
           mv -f "$tmp" "$dest/lines_snapshot.db.zst"
+          echo "file=$dest/lines_snapshot.db.zst" >> "$GITHUB_OUTPUT"
           # Keep this one plus the previous; older handoffs only occupy disk.
           ls -1t "$snapshots"/*/lines_snapshot.db.zst | tail -n +3 | xargs -r dirname | xargs -r rm -rf
           echo "snapshot handed to the same-host Linker: $dest"
+
+      # Publish the ~1 GB snapshot outside Actions artifact storage.  Its tag is
+      # content-addressed, so a repeated build either reuses byte-identical content or
+      # fails closed; the Linker never resolves a moving "Latest" pointer.  This early
+      # pre-release exists before the final DB release and remains available for an
+      # exactly correlated recovery after a parent failure.
+      #
+      # SKIPPED in recovery mode: that path never dispatches a relink, so nothing
+      # will ever download these bytes — it re-reads the ORIGINAL attempt's
+      # snapshot release instead (see "Run LinkerToOtzaria relink…"). Runs
+      # 34021998271 and 34024655297 each spent 464 s uploading a 987 MiB
+      # pre-release that was orphaned the moment the next step chose the reuse
+      # branch. The dump above still runs: the semantic compare in "Apply LINKER
+      # links (Phase-2)" needs build/lines_snapshot.db.zst and its digest.
+      - name: Publish immutable snapshot release for the relink run
+        if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
+        env:
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+          # Set only when the Linker runs on this host and has its verified local copy: then
+          # nobody waits for the upload, and it overlaps the relink (21 of the 47 minutes
+          # before the relink on run 50638222501).
+          HANDOFF: ${{ inputs.runner_selection == 'local' && (vars.SERIAL_LINKER_TARGET || 'local') == 'local' && steps.handoff.outputs.file || '' }}
+        run: |
+          set -euo pipefail
+          release=.pipeline-control/.github/scripts/snapshot_release.sh
+          bash "$release" create build/lines_snapshot.db.zst
+          if [ -n "$HANDOFF" ]; then
+            bash "$release" start "$HANDOFF"
+          else
+            bash "$release" upload build/lines_snapshot.db.zst
+          fi
 
       # Trigger the incremental relink on LinkerToOtzaria against THIS snapshot and wait.
       # Serial by design: the DB release depends on the relink succeeding — a linker
@@ -2086,8 +1928,8 @@ jobs:
           # A2 used this idle window (20 min of discovery plus the relink itself,
           # 1119 s on run 33865604251) to push lines_snapshot.db.zst to the draft
           # release. E2 stopped publishing that asset on the DB release entirely
-          # — the identical bytes are already on the content-addressed
-          # `lines-snapshot-sha256-<sha>` pre-release this job published before
+          # — the identical bytes go to the content-addressed
+          # `lines-snapshot-sha256-<sha>` pre-release this job created before
           # the dispatch, and build_provenance.json now names that release — so
           # there is nothing left here to upload. The next byte-final asset is
           # seforim.db.buildstate.zst, and only after "Apply LINKER links
@@ -3193,6 +3035,15 @@ jobs:
           echo "library_stats.json: $(cat "$OUT")"
 
       # ─── Stage release assets ──────────────────────────────────────────────
+      # The provenance staged below names this release, and a resumed run publishes the DB from
+      # that checkpoint alone, so the background upload must be exact before it is sealed.
+      - name: Finish the background snapshot upload
+        if: inputs.relink_recovery_run_id == '' && steps.resume.outputs.resume != 'true'
+        env:
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: bash .pipeline-control/.github/scripts/snapshot_release.sh finish
+
       - name: Stage release assets
         if: steps.resume.outputs.resume != 'true'
         env:
@@ -3770,6 +3621,7 @@ jobs:
             echo "::warning::refusing to delete unexpected snapshot tag '$TAG'"
             exit 0
           fi
+          bash .pipeline-control/.github/scripts/snapshot_release.sh abort
           source .pipeline-control/.github/scripts/release_draft.sh
           use_token "${RELEASE_TOKEN_KIND:-}" || {
             echo "::warning::no preflighted release credential — leaving $TAG for the operator"
@@ -3929,6 +3781,19 @@ jobs:
           else
             echo "No local host lease state."
           fi
+
+      # A recovery of the relink this attempt dispatched downloads the snapshot by name. The
+      # lease is free by now, so finishing its upload here delays nobody else's heavy work.
+      - name: Finish the dispatched snapshot's upload after a failure
+        if: failure()
+        continue-on-error: true
+        timeout-minutes: 60
+        env:
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+        run: |
+          [ "${RELINK_DISPATCH_STARTED:-}" = 1 ] || { echo "no relink was dispatched on this snapshot"; exit 0; }
+          bash .pipeline-control/.github/scripts/snapshot_release.sh finish 3000
 
   reuse-result:
     name: Return the already-published exact build
