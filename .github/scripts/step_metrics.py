@@ -190,58 +190,101 @@ def wait_reaping(child) -> int:
             return child.returncode
 
 
-def reap_exited() -> None:
+def reap_exited() -> bool:
+    """Reap without blocking; report whether accounting changed."""
+    reaped = False
     while True:
         try:
             pid, _, _ = os.wait4(-1, os.WNOHANG)
         except ChildProcessError:
-            return
+            return reaped
         if pid == 0:
-            return
+            return reaped
+        reaped = True
 
 
 def running_descendants(root_pid: int, proc_root=Path("/proc")) -> dict:
-    """Usage so far of the descendants still running (or exited, unreaped) when the
-    command exited. They are not waited for: a detached daemon may live on for hours.
-    Each adds its own CPU and that of the children it reaped, its peak RSS and its
-    block I/O (proc(5): the same accounting getrusage reads)."""
+    """Best-effort live-tree snapshot, disjoint from RUSAGE_CHILDREN.
+
+    Reap again after reading /proc: a daemon can exit during the scan, when its
+    VmHWM has already disappeared. Retry in that case so wait4 supplies its full
+    peak RSS and its CPU/I/O is not also included in the live snapshot. Retries
+    are bounded; unstable trees become measurement warnings, never build failures.
+    """
+    for _ in range(3):
+        reap_exited()
+        try:
+            usage = _running_snapshot(root_pid, proc_root)
+        except ProcessLookupError:
+            continue
+        if not reap_exited():
+            return usage
+    raise RuntimeError("process tree changed during all snapshot attempts")
+
+
+def _proc_usage(path):
+    with path.open(encoding="utf-8", errors="replace") as stream:
+        # comm may hold spaces and ')': fields follow its last ')'.
+        fields = stream.read().rsplit(")", 1)[1].split()
+    # ppid, starttime, state, utime, stime, cutime, cstime.
+    return (int(fields[1]), int(fields[19]), fields[0], *map(int, fields[11:15]))
+
+
+def _running_snapshot(root_pid, proc_root):
     table = {}
     with os.scandir(proc_root) as entries:
         for entry in entries:
             if not entry.name.isdecimal():
                 continue
             try:
-                with open(Path(entry.path) / "stat", encoding="utf-8", errors="replace") as stream:
-                    # comm may hold spaces and ')': fields follow its last ')'.
-                    fields = stream.read().rsplit(")", 1)[1].split()
-                # ppid, utime, stime, cutime, cstime (fields 4 and 14-17 of proc(5)).
-                table[int(entry.name)] = (int(fields[1]), *map(int, fields[11:15]))
+                table[int(entry.name)] = _proc_usage(Path(entry.path) / "stat")
             except (OSError, ValueError, IndexError):
                 continue  # exited meanwhile
     children = defaultdict(list)
     for pid, (parent, *_) in table.items():
         children[parent].append(pid)
-    found, queue = [], list(children[root_pid])
+    found, queue = set(), list(children[root_pid])
     while queue:
         pid = queue.pop()
-        found.append(pid)
+        if pid in found:
+            continue
+        found.add(pid)
         queue.extend(children[pid])
     tick = os.sysconf("SC_CLK_TCK")
     usage = {"processes": len(found), "user_s": 0.0, "system_s": 0.0, "max_rss_bytes": 0,
-             "read_bytes": 0, "write_bytes": 0, "unreadable": 0}
+             "read_bytes": 0, "write_bytes": 0, "unreadable": 0, "inherited_rss_unknown": 0}
     for pid in found:
-        _, utime, stime, cutime, cstime = table[pid]
+        _, _, _, utime, stime, cutime, cstime = table[pid]
+        if cutime or cstime:
+            # VmHWM covers this process only, unlike wait4's inherited maxrss.
+            usage["inherited_rss_unknown"] += 1
         usage["user_s"] += (utime + cutime) / tick
         usage["system_s"] += (stime + cstime) / tick
+        unreadable = False
         try:
             status = (proc_root / str(pid) / "status").read_text(encoding="utf-8", errors="replace")
             hwm = re.search(r"^VmHWM:\s+(\d+) kB", status, re.M)  # absent once a zombie
+            if hwm is None:
+                unreadable = True
             usage["max_rss_bytes"] = max(usage["max_rss_bytes"], int(hwm.group(1)) << 10 if hwm else 0)
             io = dict(line.split(":", 1) for line in (proc_root / str(pid) / "io").read_text().splitlines())
             usage["read_bytes"] += int(io["read_bytes"])
             usage["write_bytes"] += int(io["write_bytes"])
         except (OSError, ValueError, KeyError):
-            usage["unreadable"] += 1  # e.g. a setuid descendant's io; its CPU above still counts
+            unreadable = True  # e.g. a setuid descendant's io; its CPU above still counts
+        usage["unreadable"] += int(unreadable)
+    # A parent may have waited for a child between our reads. Its cumulative
+    # CPU/I/O then includes that child: discard the snapshot rather than count
+    # it twice. Also reject reparenting, PID reuse, exit, or vanished processes.
+    for pid in found:
+        try:
+            current = _proc_usage(proc_root / str(pid) / "stat")
+        except (OSError, ValueError, IndexError) as error:
+            raise ProcessLookupError() from error
+        previous = table[pid]
+        if (current[:2] != previous[:2] or (current[2] == "Z") != (previous[2] == "Z")
+                or current[5:] != previous[5:]):
+            raise ProcessLookupError()
     return usage
 
 
@@ -326,15 +369,17 @@ def run(name: str, kind: str, jvm: bool, command: list) -> int:
 
 def measure_record(name, kind, command, code, wall, started_unix, before, net_before,
                    sampler, watcher, gc_dir, errors, received):
-    after = resource.getrusage(resource.RUSAGE_CHILDREN)
     errors, running = list(errors), None
     if sys.platform.startswith("linux"):
         try:
             running = running_descendants(os.getpid())
+            if running["inherited_rss_unknown"]:
+                errors.append("peak RSS is a lower bound: live descendants have reaped children")
             if running["unreadable"]:
                 errors.append(f"{running['unreadable']} running descendant(s): peak RSS/disk I/O unreadable")
         except Exception as error:
             errors.append(f"running descendants: {type(error).__name__}")
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
     extra = running or {"user_s": 0, "system_s": 0, "max_rss_bytes": 0, "read_bytes": 0, "write_bytes": 0}
     net_after = network_bytes()
     # ru_maxrss is KiB on Linux, bytes on macOS.
@@ -460,7 +505,8 @@ def render(records: list, unreadable: int, open_spans=()) -> tuple[str, list]:
         for problem in record.get("measurement_errors", []) + sampler_warnings(record.get("sampled")):
             warnings.append(f"{record['name']}: {problem}")
     lines += ["", "Measured wall by kind: " + ", ".join(f"{kind} {totals[kind]:,.0f}s" for kind in totals), ""]
-    lines.append("Max RSS is the largest single process of the waited tree; tree RSS sums sampled "
+    lines.append("Max RSS is the largest observed single-process peak (a lower bound for live descendants); "
+                 "tree RSS sums sampled "
                  "resident pages (shared pages may count twice); network is host-wide.")
     if warnings:
         lines += ["", "**Measurement warnings (the build outcome is unaffected):**", ""]
