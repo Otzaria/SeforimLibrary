@@ -228,8 +228,9 @@ class ReleaseCheckpointTest(unittest.TestCase):
                 self.assert_full_path("checkpoint metadata is unreadable or partial")
 
     def test_a_resumed_publish_never_adopts_a_foreign_or_full_draft(self):
-        # The resumed publish step still goes through release_draft.sh: only this
-        # build's exact draft carrying nothing but early assets is adopted.
+        # The resumed publish step still goes through release_draft.sh. Without the
+        # sealed checkpoint's descriptors to prove the bytes, only this build's
+        # exact draft carrying nothing but early assets is adopted.
         draft = {"id": 9, "tag_name": TAG, "name": TAG, "target_commitish": "a" * 40, "draft": True}
         for assets, target, state in (([], "a" * 40, "exact-draft"),
                                       (["seforim.db.buildstate.zst"], "a" * 40, "exact-draft"),
@@ -307,6 +308,24 @@ class ReleaseCheckpointTest(unittest.TestCase):
         self.assertEqual(server["uploads"], ["patch-v41-v42.db.zst"])
         self.assertFalse(server["releases"][0]["draft"])
         self.assertEqual(sorted(a["name"] for a in server["releases"][0]["assets"]), sorted(expected))
+
+    @unittest.skipIf(shutil.which("jq") is None, "jq unavailable")
+    def test_unreadable_checkpoint_descriptors_never_adopt_a_draft(self):
+        draft = {"id": 9, "tag_name": TAG, "name": TAG, "target_commitish": "a" * 40, "draft": True, "assets": []}
+        self.releases.write_text(json.dumps([draft]))
+        broken = self.tmp / "broken.json"
+        for content in (None, "", "{", '{"format": "other", "assets": []}'):
+            with self.subTest(content=content):
+                broken.unlink(missing_ok=True)
+                if content is not None:
+                    broken.write_text(content)
+                for call in ("release_state", "resolve_release_id"):
+                    done = subprocess.run(["bash", "-c", f'source "{HERE / "release_draft.sh"}"\n{call}\n'], cwd=self.work,
+                                          capture_output=True, text=True,
+                                          env={**self.env, "RELEASE_TAG": TAG, "RUNNER_TEMP": str(self.tmp),
+                                               "RESUMED_RELEASE_DESCRIPTORS": str(broken)})
+                    self.assertNotEqual(done.returncode, 0, call)
+                    self.assertEqual(done.stdout, "", call)
 
     def test_sealing_refuses_a_stage_changed_after_the_freeze(self):
         stage = self.work / "release-staging"

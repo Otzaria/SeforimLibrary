@@ -3254,6 +3254,7 @@ jobs:
           SOURCE_COMMIT: ${{ inputs.source_commit }}
           # 'success' exactly when the step that starts the early upload ran.
           EARLY_UPLOAD_STEP: ${{ steps.early_buildstate.outcome }}
+          RESUMED: ${{ steps.resume.outputs.resume }}
         run: |
           set -euo pipefail
           # Reap the early buildstate upload before anything here touches the
@@ -3273,6 +3274,12 @@ jobs:
             echo "::error::release credential preflight result is missing or invalid"
             exit 1
           }
+          DESCRIPTORS=release-staging.descriptors.json
+          if [ "$RESUMED" = true ]; then
+            # The failed attempt may have left this tag's draft partly uploaded.
+            python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging "$DESCRIPTORS"
+            RESUMED_RELEASE_DESCRIPTORS="$DESCRIPTORS"
+          fi
           ensure_draft
           # Reached only when a draft for this tag exists; record it so a later
           # failure deletes it instead of leaving it behind.
@@ -3285,7 +3292,6 @@ jobs:
           # size, digest prefix, elapsed, MB/s) and release_upload_summary closes
           # the ~27-minute step with the totals, so a stall, a retry and a fast
           # upload are no longer the same silence.
-          DESCRIPTORS=release-staging.descriptors.json
           python3 .pipeline-control/.github/scripts/release_descriptors.py check release-staging "$DESCRIPTORS"
           python3 .pipeline-control/.github/scripts/step_metrics.py begin --name publish-upload
           for asset_path in release-staging/*; do
