@@ -23,7 +23,7 @@ class FakeGitHub(rt.GitHub):
     def __init__(self):
         super().__init__("Otzaria/SeforimLibrary", attempts=3, timeout=1)
         self.releases, self.data, self.actions, self.failures = {}, {}, [], {}
-        self.downloads = []
+        self.downloads, self.asset_ids = [], 0
 
     def release(self, tag):
         return copy.deepcopy(self.releases.get(tag))
@@ -32,9 +32,15 @@ class FakeGitHub(rt.GitHub):
         self.data[tag, name] = data
         info = self.releases[tag]
         info["assets"] = [asset for asset in info["assets"] if asset["name"] != name]
-        info["assets"].append({"id": len(self.data), "name": name, "size": len(data),
+        self.asset_ids += 1
+        info["assets"].append({"id": self.asset_ids, "name": name, "size": len(data),
                                "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
                                "state": "uploaded"})
+
+    def put_incomplete(self, tag, name):
+        """What GitHub keeps of an upload that was cut off: the name, held by no bytes."""
+        self.put(tag, name, b"")
+        self.releases[tag]["assets"][-1].update(state="starter", digest=None)
 
     def seed(self, tag, files=None, draft=False, target="a" * 40):
         self.releases[tag] = {"id": len(self.releases) + 1, "draft": draft,
@@ -45,6 +51,13 @@ class FakeGitHub(rt.GitHub):
 
     def call(self, args, retry=True, timeout=None):
         self.actions.append(list(args))
+        if args[:3] == ["api", "--method", "DELETE"]:
+            number = int(args[3].removeprefix(f"repos/{self.repo}/releases/assets/"))
+            tag, asset = next((tag, asset) for tag, info in self.releases.items()
+                              for asset in info["assets"] if asset["id"] == number)
+            self.releases[tag]["assets"].remove(asset)
+            del self.data[tag, asset["name"]]
+            return ""
         action, tag = args[1:3]
         name = Path(args[3]).name if action == "upload" else action
         failures = self.failures.get((action, name), [])
@@ -60,6 +73,10 @@ class FakeGitHub(rt.GitHub):
         elif action == "upload":
             if (tag, name) in self.data:
                 raise RuntimeError("asset already exists")
+            if failure in ("cut_off", "cut_off_forbidden"):
+                self.put_incomplete(tag, name)
+                raise RuntimeError("HTTP 403 forbidden" if failure == "cut_off_forbidden"
+                                   else "read: connection reset by peer")
             data = Path(args[3]).read_bytes()
             self.put(tag, name, b"corrupt" if failure == "mismatch_after" else data)
         elif action == "edit":
@@ -88,7 +105,7 @@ class ApiGitHub(FakeGitHub):
     draft = rt.GitHub.draft
 
     def call(self, args, retry=True, timeout=None):
-        if args[0] != "api":
+        if args[0] != "api" or "--method" in args:
             return super().call(args, retry, timeout)
         self.actions.append(list(args))
         path = args[1].split("?")[0]
@@ -135,6 +152,9 @@ class TransportFixture(unittest.TestCase):
 
     def mutations(self):
         return [args for args in self.client.actions if args[1] in ("create", "upload", "edit")]
+
+    def deletions(self):
+        return [args[-1] for args in self.client.actions if "DELETE" in args]
 
 
 class Transport(TransportFixture):
@@ -279,6 +299,80 @@ class Transport(TransportFixture):
         self.assertTrue(self.client.releases["vectors-v41"]["draft"])
         self.assertFalse(any(args[1] == "edit" for args in self.mutations()))
         self.assertEqual(self.client.data["vectors-v41", self.paths[0].name], b"corrupt")
+
+    def test_a_cut_off_upload_is_removed_and_sent_again(self):
+        # v42 to v44: a 1.9 GB upload that was cut off left its name in the draft, and every
+        # later run stopped at it until someone deleted it by hand.
+        for client in (FakeGitHub(), ApiGitHub()):
+            with self.subTest(client=type(client).__name__):
+                self.client = client
+                client.extra = []
+                client.failures[("upload", self.paths[0].name)] = ["cut_off"]
+                self.assertTrue(self.publish(recover_empty=True)["published"])
+                self.assertEqual(self.deletions(), [f"repos/{client.repo}/releases/assets/1"])
+                self.assertEqual(client.data["vectors-v41", self.paths[0].name], self.paths[0].read_bytes())
+                self.assertEqual(sum(args[1] == "upload" for args in self.mutations()), 4)
+
+    def test_what_an_earlier_run_left_does_not_block_the_next(self):
+        self.publish(stage_only=True)
+        self.client.put_incomplete("vectors-v41", self.paths[0].name)
+        left = self.client.release("vectors-v41")["assets"][-1]["id"]
+        self.client.actions.clear()
+        self.assertTrue(self.publish(recover_empty=True)["published"])
+        self.assertEqual(self.deletions(), [f"repos/{self.client.repo}/releases/assets/{left}"])
+        self.assertEqual([args[1] for args in self.mutations()], ["upload", "edit"])
+
+    def test_a_cut_off_upload_that_cannot_be_retried_reports_its_own_error(self):
+        self.client.failures[("upload", self.paths[0].name)] = ["cut_off_forbidden"]
+        with self.assertRaisesRegex(RuntimeError, "403"):
+            self.publish(recover_empty=True)
+        self.assertEqual(self.client.releases["vectors-v41"]["assets"], [])
+        self.assertTrue(self.client.releases["vectors-v41"]["draft"])
+
+    def test_only_an_incomplete_asset_of_our_own_unpublished_draft_is_removed(self):
+        name = self.paths[0].name
+        def complete(info):
+            self.client.put("vectors-v41", name, b"corrupt")
+        def published(info):
+            info["draft"] = False
+        def unmarked(info):
+            info["body"] = "someone's draft"
+        def another(info):
+            info["id"] += 100
+        for change in (complete, published, unmarked, another):
+            for when in ("before", "between"):
+                with self.subTest(change=change.__name__, when=when):
+                    self.client = FakeGitHub()
+                    self.publish(stage_only=True)
+                    self.client.put_incomplete("vectors-v41", name)
+                    self.client.actions.clear()
+                    info = self.client.releases["vectors-v41"]
+                    if when == "before":
+                        if change is another:
+                            continue
+                        change(info)
+                        with self.assertRaises(ValueError):
+                            self.publish(recover_empty=True)
+                    else:
+                        # The draft changes after it was read, before anything is deleted.
+                        read, release = [], self.client.release
+                        def changing(tag):
+                            result = release(tag)
+                            if not read:
+                                change(info)
+                            read.append(tag)
+                            return result
+                        with mock.patch.object(self.client, "release", changing):
+                            with self.assertRaises(ValueError):
+                                self.publish(recover_empty=True)
+                    self.assertEqual(self.deletions(), [])
+                    self.assertEqual(self.mutations(), [])
+        self.client = FakeGitHub()
+        self.publish(stage_only=True)
+        self.client.put_incomplete("vectors-v41", name)
+        with self.assertRaisesRegex(ValueError, "different digest"):
+            self.publish()  # without the lease nothing is removed
+        self.assertEqual(self.deletions(), [])
 
     def test_interleaved_premature_publication_stops_all_later_appends(self):
         original = self.client.call
