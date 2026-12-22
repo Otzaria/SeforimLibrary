@@ -378,6 +378,45 @@ class LedgerBackups(unittest.TestCase):
         self.restored(third)
         self.assertEqual([path for path in (self.root / "backup-v45").iterdir() if path.is_dir()], [])
 
+    def test_a_lagged_stream_is_undone_whatever_its_block_sizes(self):
+        rng = random.Random(3)
+        for stride in (1, 20, 44):
+            for size in (0, 1, stride - 1, stride, 5000):
+                data, written = rng.randbytes(size), io.BytesIO()
+                def cut(value):
+                    while value:
+                        n = rng.randint(1, 700)
+                        yield value[:n]
+                        value = value[n:]
+                encoder, decoder = lb.Lagged(stride, written), lb.Lagged(stride)
+                for block in cut(data):
+                    encoder.write(block)
+                self.assertEqual(b"".join(decoder.undo(block) for block in cut(written.getvalue())), data)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_a_new_book_that_renumbers_every_record_uploads_little(self):
+        rng = random.Random(8)
+        books = [[rng.randbytes(16) for _ in range(300)] for _ in range(40)]
+        (self.source / "records.bin").unlink()
+        def write(version):
+            rows = b"".join(number.to_bytes(4, "little") + key for number, book in enumerate(books) for key in book)
+            count = sum(map(len, books)).to_bytes(8, "little")
+            (self.source / f"pairs-v{version}.bin").write_bytes(b"OXVPAIR1" + count + rows)
+        def backup(version, previous=None):
+            with mock.patch.object(lb, "MIN_PATCHED", 1024):
+                result = lb.create(self.source, self.root / f"backup-v{version}", self.client, f"v{version}",
+                                   name="QA491-12345678", previous_manifest=previous, chunk_size=65536)
+            self.client.publish(result)
+            return result
+        write(43)
+        first = backup(43)
+        (self.source / "pairs-v43.bin").unlink()
+        books.insert(1, [rng.randbytes(16) for _ in range(30)])
+        write(44)
+        second = backup(44, Path(first["manifest"]))
+        self.assertLess(second["new_bytes"], first["new_bytes"] // 40)
+        self.restored(second)
+
     @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
     def test_the_chain_ends_in_a_full_backup(self):
         results = self.ledgers((43, 44, 45), max_chain_depth=1)
@@ -423,6 +462,8 @@ class LedgerBackups(unittest.TestCase):
             lambda value: patched(value)["reference"][0]["object"].update(codec=lb.PATCH),
             lambda value: patched(value)["reference"][0]["object"].update(tag="v44"),
             lambda value: patched(value)["object"].update(codec="zstd"),
+            lambda value: patched(value).pop("stride"),
+            lambda value: patched(value).update(stride=-1),
             lambda value: value.update(retention_dependencies=[]),
             lambda value: value["base"].update(tag="v44"),
         ]

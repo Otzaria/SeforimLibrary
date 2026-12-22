@@ -33,6 +33,7 @@ DEFAULT_CHUNK = 64 * BLOCK
 MAX_CHUNK = 512 * BLOCK
 MAX_MANIFEST = 64 * BLOCK
 MIN_PATCHED = BLOCK
+MAX_STRIDE = 4096
 PATCH = "zstd-patch"
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 
@@ -168,6 +169,8 @@ def validate_manifest(value):
             references = chunk.get("reference", [])
             if (obj["codec"] == PATCH) != bool(references) or len(references) > 3:
                 raise ValueError("a patch, and only a patch, names the chunks it extends")
+            if references:
+                integer(chunk["stride"], 0, MAX_STRIDE)
             for item in [chunk, *references]:
                 stored = item["object"]
                 if item is not chunk:
@@ -325,6 +328,44 @@ def compress_chunk(stream, offset, count, output, codec, zstd):
         os.fsync(target.fileno())
 
 
+def record_stride(path):
+    """The record size of a ledger file whose records hold their book's number, or 0.
+
+    A new book renumbers every record after it, so a patch would touch them all. XORed with
+    the record before it (Lagged), a record keeps its bytes. The bare 16-byte keys need none."""
+    size = path.stat().st_size
+    with path.open("rb") as stream:
+        head = stream.read(16)
+    count = int.from_bytes(head[8:16], "little")
+    if head[:3] != b"OXV" or not count or (size - 16) % count:
+        return 0
+    stride = (size - 16) // count
+    return stride if 16 < stride <= MAX_STRIDE else 0
+
+
+class Lagged:
+    """Bytes XORed with those one record earlier; `undo` restores them. Blocks may have any size."""
+
+    def __init__(self, stride, target=None):
+        self.stride, self.target, self.carry = stride, target, bytes(stride)
+
+    def write(self, block):
+        before = self.carry + block
+        self.carry = before[-self.stride:]
+        self.target.write((int.from_bytes(block, "little") ^ int.from_bytes(before[:len(block)], "little"))
+                          .to_bytes(len(block), "little"))
+
+    def undo(self, block):
+        value = int.from_bytes(block, "little") ^ int.from_bytes(self.carry[:len(block)], "little")
+        shift, bits = 8 * self.stride, 8 * len(block)
+        while shift < bits:   # a running XOR over the records, doubling its reach
+            value = (value ^ (value << shift)) & ((1 << bits) - 1)
+            shift *= 2
+        block = value.to_bytes(len(block), "little")
+        self.carry = (self.carry + block)[-self.stride:]
+        return block
+
+
 def file_kind(path):
     """The ledger's files carry its version: ledger-v44.keys follows ledger-v43.keys."""
     return re.sub(r"-v\d+(?=\.)", "", path)
@@ -361,9 +402,9 @@ class FullBackup:
         return [{key: chunk[key] for key in ("object", "size", "sha256")}
                 for chunk in row["chunks"][max(0, at - 1):at + 2]]
 
-    def file(self, references):
+    def file(self, references, stride):
         path = self.work / "reference"
-        write_reference(self.catalog, references, self.work, path, self.zstd)
+        write_reference(self.catalog, references, stride, self.work, path, self.zstd)
         needed = {item["object"]["sha256"] for item in references}
         for held in self.work.iterdir():   # the next place shares at most these chunks
             if held.name not in needed and held != path:
@@ -371,17 +412,19 @@ class FullBackup:
         return path
 
 
-def write_reference(catalog, references, cache, path, zstd):
+def write_reference(catalog, references, stride, cache, path, zstd):
     """The bytes a patch extends: its reference chunks, one after the other."""
-    with path.open("wb") as target:
+    with path.open("wb") as stream:
+        target = Lagged(stride, stream) if stride else stream
         for item in references:
             restore_chunk(download_object(catalog, item["object"], cache), item, target, hashlib.sha256(), zstd)
 
 
-def patch_chunk(stream, offset, count, output, reference, zstd):
+def patch_chunk(stream, offset, count, stride, output, reference, zstd):
     stream.seek(offset)
     current = reference.with_name("current")
-    with current.open("wb") as target:
+    with current.open("wb") as plain:
+        target = Lagged(stride, plain) if stride else plain
         for block in blocks(stream, count):
             target.write(block)
     done = subprocess.run([zstd, "-q", "-f", "-T2", "-9", "--long=30", "--check", f"--patch-from={reference}",
@@ -444,6 +487,7 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
             fallback = f"no patches: {error}"
     for relative in paths:
         path, chunks, full = source / relative, [], hashlib.sha256()
+        stride = record_stride(path)
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             source_signatures[relative] = signature(before)
@@ -471,7 +515,8 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                             try:
                                 references = full_backup.around(relative, offset, count, before.st_size)
                                 if references:
-                                    patch_chunk(stream, offset, count, Path(temporary), full_backup.file(references), zstd)
+                                    patch_chunk(stream, offset, count, stride, Path(temporary),
+                                                full_backup.file(references, stride), zstd)
                                     if os.path.getsize(temporary) > count // 2:
                                         references = []   # too little in common to depend on another backup
                             except (ValueError, OSError, RuntimeError) as error:
@@ -489,7 +534,7 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                             os.unlink(temporary)
                     local[key] = obj
                 chunks.append({"offset": offset, "size": count, "sha256": key[0], "object": obj,
-                               **({"reference": references} if references else {})})
+                               **({"reference": references, "stride": stride} if references else {})})
                 offset += count
             if signature(before) != signature(os.fstat(stream.fileno())) or signature(before) != signature(path.stat()):
                 raise ValueError(f"ledger file changed while backing it up: {relative}")
@@ -555,6 +600,7 @@ def restore_chunk(path, chunk, target, full, zstd, reference=None):
     """Stream at most the declared raw bytes; compressed bombs cannot grow output."""
     obj, raw, count = chunk["object"], hashlib.sha256(), 0
     process = None
+    lagged = Lagged(chunk["stride"]) if reference is not None and chunk["stride"] else None
     errors = tempfile.TemporaryFile()
     source = None
     try:
@@ -575,6 +621,8 @@ def restore_chunk(path, chunk, target, full, zstd, reference=None):
                 count += len(block)
                 if count > chunk["size"]:
                     raise ValueError("decompressed backup chunk exceeds its declared size")
+                if lagged is not None:
+                    block = lagged.undo(block)
                 raw.update(block)
                 full.update(block)
                 target.write(block)
@@ -620,7 +668,7 @@ def restore(manifest_path, client, out, cache=None, zstd="zstd"):
                     reference = None
                     if "reference" in chunk:
                         reference = cache / "reference"
-                        write_reference(catalog, chunk["reference"], cache, reference, zstd)
+                        write_reference(catalog, chunk["reference"], chunk["stride"], cache, reference, zstd)
                     restore_chunk(compressed, chunk, target, full, zstd, reference)
                     if reference is not None:
                         reference.unlink()
