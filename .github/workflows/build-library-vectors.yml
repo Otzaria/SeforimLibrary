@@ -333,10 +333,10 @@ jobs:
           if [ "$VECTORS" != success ]; then
             run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             printf 'בניית הווקטורים של %s נכשלה ([הריצה האחרונה](%s)):\n\n' "${TAG:-הגרסה האחרונה}" "$run" > "$body"
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
-              --jq '.jobs[] | select(.conclusion == "failure") | .id' |
-              while read -r job; do
-                gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '.[]
+            gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+              --jq '.jobs[] | select(.conclusion == "failure") | .check_run_url' |
+              while read -r check; do
+                gh api --paginate "$check/annotations?per_page=100" --jq '.[]
                   | select(.annotation_level == "failure" and (.message | startswith("Process completed") | not))
                   | "- " + (.message | split("\n")[0])' >> "$body"
               done
