@@ -536,7 +536,8 @@ class Phase1CheckpointWorkflowTest(unittest.TestCase):
     def test_save_follows_the_dump_and_can_never_fail_the_build(self):
         position = self.names.index("Save the automatic Phase1 checkpoint (durable)")
         self.assertEqual(self.names[position - 1], "Dump lines snapshot for the linker")
-        self.assertEqual(self.names[position + 1], "Publish immutable snapshot release for the relink run")
+        self.assertEqual(self.names[position + 1], "Prepare an early private layout request")
+        self.assertLess(position, self.names.index("Publish immutable snapshot release for the relink run"))
         step = self.list[position]
         self.assertIs(step["continue-on-error"], True)
         self.assertEqual(step["run"], "python3 .pipeline-control/.github/scripts/phase1_checkpoint.py save")
