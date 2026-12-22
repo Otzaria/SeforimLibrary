@@ -4351,6 +4351,32 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             self.workflow.index("      - name: QA — run §10 checks on the full DB (required)\n"),
         )
 
+    def test_a_bad_db_fails_qa_before_the_relink_and_the_full_qa_still_runs(self):
+        # Runs 50094963403 and 50180204770 failed check2 after 136 minutes; nothing after
+        # Generate changes what it reads.
+        names = re.findall(r"\n      - name: (.+)\n", self.workflow)
+        order = [names.index(name) for name in (
+            "Generate Seforim Database",
+            "Save the automatic Phase1 checkpoint (durable)",
+            "Overlay QA validators from the workflow revision",
+            "Early QA — run the checks that need no linker links",
+            "Prepare an early private layout request",
+            "Hand the snapshot to the same-host Linker",
+            "Run LinkerToOtzaria relink on this snapshot (and wait)",
+            "QA — run §10 checks on the full DB (required)",
+        )]
+        self.assertEqual(order, sorted(order))
+        early = self.step("Early QA — run the checks that need no linker links")
+        full = self.step("QA — run §10 checks on the full DB (required)")
+        # Also on a Phase1 restored from a checkpoint: the validator may have changed since.
+        self.assertIn("        if: steps.resume.outputs.resume != 'true'\n", early)
+        self.assertIn("run_all.py --before-linker \\\n", early)
+        self.assertNotIn("--before-linker", full)
+        for step in (early, full):
+            for line in ('QA_DRIFT_MAX_SHRINK_PCT: "2"', 'QA_DRIFT_MIN_SHRINK_ABS: "10"', "--require-all",
+                         '--sefaria-dir "$SEFARIA_EXTRACT_ROOT"', "--db build/seforim.db"):
+                self.assertIn(line, step)
+
     def test_qa_step_gates_reference_snapshot_drift(self):
         qa = self.step("QA — run §10 checks on the full DB (required)")
         common = (QA_DIR / "common.py").read_text(encoding="utf-8")

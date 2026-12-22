@@ -561,6 +561,33 @@ def test_run_all_require_all():
                "QA_DRIFT_MAX_SHRINK_PCT" in out, out.strip().splitlines()[-2:])
 
 
+def test_run_all_before_linker():
+    print("run_all: --before-linker מריץ רק את מה שאינו דורש DB גמור")
+    with tempfile.TemporaryDirectory() as tmp:
+        def make(name, elucidation):
+            db = os.path.join(tmp, name + ".db")
+            _make_db(db, books=[(1, "S", None, None, None, 0, 1, SRC_SEFARIA)], bbt=[],
+                     links=[(1, 1, 1, 1, 2, 0)] if elucidation else [],
+                     conn_types=[(1, "COMMENTARY"), (2, "ELUCIDATION")], lines=[(1, 1)])
+            _add_chapter_numbers(db)
+            return db
+
+        good = make("good", False)
+        rc, out = _run("run_all.py", "--db", good)
+        _check("ההרצה המלאה דורשת את הקישורים (בדיקה 7)", rc != 0 and "FAIL  check7_provenance.py" in out, out)
+        rc, out = _run("run_all.py", "--db", good, "--before-linker")
+        _check("לפני ה-LINKER אותו DB עובר, בלי 7 ו-8",
+               rc == 0 and "PASS  check3_elucidation.py" in out and "check7" not in out and "check8" not in out, out)
+        rc, out = _run("run_all.py", "--db", good, "--before-linker", "--require-all",
+                       env_extra={"QA_DRIFT_MAX_SHRINK_PCT": "100"})
+        _check("--require-all עדיין מפיל על ארגומנט חסר, אבל לא על 7 ו-8",
+               rc != 0 and "check5_import_metrics.py — הפעל עם --metrics" in out and "check7" not in out, out)
+        rc, out = _run("run_all.py", "--db", make("bad", True), "--before-linker")
+        _check("DB פגום נכשל כבר לפני ה-LINKER", rc != 0 and "FAIL  check3_elucidation.py" in out, out)
+        _check("הפלט של כל בדיקה מודפס תחת הכותרת שלה",
+               out.index("===== check3") < out.index("צפי 0 קישורי ELUCIDATION") < out.index("===== check10"), out)
+
+
 # --- שער הסחיפה מול ה-reference snapshot -----------------------------------------
 def test_snapshot_drift_gate():
     print("gate_snapshot_drift: כבוי כברירת מחדל, ‎::warning:: בתוך הסף, ‎::error:: מעבר לו")
@@ -998,7 +1025,7 @@ def main():
               test_source_filter_regression, test_check5,
               test_snapshot_drift_gate, test_unreadable_schema_policy,
               test_unusable_schema_shape_policy,
-              test_run_all_require_all):
+              test_run_all_require_all, test_run_all_before_linker):
         t()
     print()
     if _FAILURES:
