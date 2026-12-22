@@ -1765,7 +1765,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
 
     def _run_release_transport(self, target="snapshot", initial="empty", creates=(),
                                uploads=(), query_errors=0, automatic_writable=False,
-                               pending_settles=True, after=None):
+                               pending_settles=True, after=None, ignore_upload_term=False):
         """Execute the real snapshot step or draft helper against a stateful gh stub.
 
         `after`: the shell that follows a snapshot step whose Linker has a same-host copy;
@@ -1826,6 +1826,11 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 doc["state"] = "empty"
                 save()
             elif action in ("create", "upload"):
+                if action == "upload":
+                    if os.environ.get("TEST_UPLOAD_IGNORE_TERM") == "true":
+                        import signal
+                        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    Path("upload-started").touch()
                 while action == "upload" and Path("hold").exists():
                     time.sleep(0.05)
                 index = doc[action + "_count"]
@@ -1902,7 +1907,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                        RELEASE_TOKEN_KIND="cross-repo", RELEASE_CROSS_REPO_WRITABLE="true",
                        RELEASE_AUTOMATIC_WRITABLE=str(automatic_writable).lower(),
                        CROSS_REPO_TOKEN="cross-repo", AUTOMATIC_TOKEN="automatic",
-                       HANDOFF="" if after is None else str(root / "handoff.zst"))
+                       HANDOFF="" if after is None else str(root / "handoff.zst"),
+                       TEST_UPLOAD_IGNORE_TERM=str(ignore_upload_term).lower())
             result = subprocess.run(["bash", "-c", driver], cwd=tmp, env=env,
                                     capture_output=True, text=True, timeout=20)
             server = json.loads((root / "server.json").read_text())
@@ -2036,6 +2042,17 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                     """)
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertEqual(server["upload_count"], 0)
+
+    @unittest.skipIf(sys.platform == "win32", "requires process groups")
+    def test_abort_kills_an_upload_that_ignores_term_before_permitting_a_retry(self):
+        run, server, _ = self._run_release_transport(ignore_upload_term=True, after="""
+            while [ ! -f upload-started ]; do sleep 1; done
+            pid=$(cat "$RUNNER_TEMP/snapshot-upload.pid")
+            bash "$release" abort
+            if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then exit 9; fi
+            """)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(server["upload_count"], 0)
 
     def test_a_cut_off_snapshot_upload_does_not_block_its_release(self):
         # GitHub keeps the name of an asset that never completed and refuses it for good.
