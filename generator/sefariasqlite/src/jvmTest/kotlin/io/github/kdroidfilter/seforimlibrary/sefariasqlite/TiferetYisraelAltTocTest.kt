@@ -552,6 +552,18 @@ class TiferetYisraelAltTocIntegrationTest {
     }
 
     @Test
+    fun `a book's links are read through its own index even without planner statistics`() {
+        SeforimDb.Schema.create(driver)
+        val plan = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            conn.prepareStatement("EXPLAIN QUERY PLAN $COMMENTARY_LINK_REFS_SQL").use { st ->
+                for (parameter in 1..2) st.setLong(parameter, 1)
+                st.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getString(4)) } }
+            }
+        }.joinToString("\n")
+        assertTrue("idx_link_target_book" in plan, plan)
+    }
+
+    @Test
     fun `both keys are reserved, so no ForDB marker rule can claim them`() {
         assertTrue(SEIFIM_STRUCTURE_KEY in RESERVED_STRUCTURE_KEYS)
         assertTrue(TOPIC_STRUCTURE_KEY in RESERVED_STRUCTURE_KEYS)

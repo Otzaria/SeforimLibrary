@@ -122,6 +122,16 @@ class HavroutaSandwichRunsTest {
         assertTrue(conn.autoCommit)
     }
 
+    @Test
+    fun mappedLinesAreReadThroughTheBooksOwnLinksWithoutPlannerStatistics() = fixture(emptyList(), emptyList()) { conn ->
+        val plan = conn.prepareStatement("EXPLAIN QUERY PLAN $HAVROUTA_BASE_MAPPED_LINES_SQL").use { st ->
+            for (parameter in 1..4) st.setLong(parameter, 2)
+            st.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getString(4)) } }
+        }.joinToString("\n")
+        assertTrue("idx_link_target_book" in plan && "idx_link_source_book" in plan, plan)
+        assertTrue("idx_link_type_" !in plan, plan)
+    }
+
     private fun assertNothingExtended(conn: Connection, message: String? = null) {
         assertEquals(0, extendHavroutaSandwichRuns(conn, logger), message)
         assertEquals(0L, count(conn, "link_range"), message)

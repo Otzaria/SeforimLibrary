@@ -41,6 +41,28 @@ internal fun extendHavroutaSandwichRuns(conn: Connection, logger: Logger): Int {
     }
 }
 
+/** Lines of a Havrouta book already mapped to its base books. Every parameter is the Havrouta book id. */
+internal val HAVROUTA_BASE_MAPPED_LINES_SQL =
+    """
+    WITH bases AS (
+        SELECT DISTINCT sourceBookId FROM link l
+        JOIN connection_type ct ON ct.id = l.connectionTypeId
+        WHERE l.targetBookId = ? AND ct.name = 'COMMENTARY'
+    ), base_links AS (
+        SELECT l.id, l.targetLineId AS lineId FROM link l
+        JOIN connection_type ct ON ct.id = l.connectionTypeId
+        WHERE l.targetBookId = ? AND l.sourceBookId IN bases AND ct.name != 'LINKER'
+        UNION ALL
+        SELECT l.id, l.sourceLineId AS lineId FROM link l
+        JOIN connection_type ct ON ct.id = l.connectionTypeId
+        WHERE l.sourceBookId = ? AND l.targetBookId IN bases AND ct.name != 'LINKER'
+    )
+    SELECT lineId FROM base_links
+    UNION
+    SELECT c.lineId FROM link_coverage c JOIN base_links l ON l.id = c.linkId
+    JOIN line ln ON ln.id = c.lineId WHERE ln.bookId = ?
+    """.trimIndent()
+
 private fun extendBook(conn: Connection, bookId: Long): Int {
     val lines = conn.prepareStatement("SELECT id, lineIndex, content FROM line WHERE bookId = ? ORDER BY lineIndex").use { st ->
         st.setLong(1, bookId)
@@ -66,27 +88,7 @@ private fun extendBook(conn: Connection, bookId: Long): Int {
     }
     // Preserve mappings to the base books in either direction and of every non-LINKER
     // type. Footnotes from Havrouta to its Hearot are independent of its Talmud mapping.
-    val mapped = conn.prepareStatement(
-        """
-        WITH bases AS (
-            SELECT DISTINCT sourceBookId FROM link l
-            JOIN connection_type ct ON ct.id = l.connectionTypeId
-            WHERE l.targetBookId = ? AND ct.name = 'COMMENTARY'
-        ), base_links AS (
-            SELECT l.id, l.targetLineId AS lineId FROM link l
-            JOIN connection_type ct ON ct.id = l.connectionTypeId
-            WHERE l.targetBookId = ? AND l.sourceBookId IN bases AND ct.name != 'LINKER'
-            UNION ALL
-            SELECT l.id, l.sourceLineId AS lineId FROM link l
-            JOIN connection_type ct ON ct.id = l.connectionTypeId
-            WHERE l.sourceBookId = ? AND l.targetBookId IN bases AND ct.name != 'LINKER'
-        )
-        SELECT lineId FROM base_links
-        UNION
-        SELECT c.lineId FROM link_coverage c JOIN base_links l ON l.id = c.linkId
-        JOIN line ln ON ln.id = c.lineId WHERE ln.bookId = ?
-        """.trimIndent(),
-    ).use { st ->
+    val mapped = conn.prepareStatement(HAVROUTA_BASE_MAPPED_LINES_SQL).use { st ->
         for (parameter in 1..4) st.setLong(parameter, bookId)
         st.executeQuery().use { rs -> buildSet { while (rs.next()) add(rs.getLong(1)) } }
     }

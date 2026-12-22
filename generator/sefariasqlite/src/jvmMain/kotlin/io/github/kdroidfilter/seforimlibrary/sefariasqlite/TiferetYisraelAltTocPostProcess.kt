@@ -416,18 +416,19 @@ private fun readTyLines(conn: Connection, bookId: Long): List<TyLine> =
         }
     }
 
+internal val COMMENTARY_LINK_REFS_SQL =
+    """
+    SELECT k.targetLineId, sl.heRef
+    FROM link k
+    JOIN connection_type c ON c.id = k.connectionTypeId
+    JOIN line sl ON sl.id = k.sourceLineId
+    WHERE k.sourceBookId = ? AND k.targetBookId = ? AND c.name = 'COMMENTARY' AND sl.heRef IS NOT NULL
+    ORDER BY k.targetLineId, sl.lineIndex, k.id
+    """.trimIndent()
+
 /** Source-line heRefs of the COMMENTARY links from [sourceBookId] to [targetBookId], by target line, in source order. */
 private fun readCommentaryLinkRefs(conn: Connection, sourceBookId: Long, targetBookId: Long): Map<Long, List<String>> =
-    conn.prepareStatement(
-        """
-        SELECT k.targetLineId, sl.heRef
-        FROM link k
-        JOIN connection_type c ON c.id = k.connectionTypeId
-        JOIN line sl ON sl.id = k.sourceLineId
-        WHERE k.sourceBookId = ? AND k.targetBookId = ? AND c.name = 'COMMENTARY' AND sl.heRef IS NOT NULL
-        ORDER BY k.targetLineId, sl.lineIndex, k.id
-        """.trimIndent(),
-    ).use { st ->
+    conn.prepareStatement(COMMENTARY_LINK_REFS_SQL).use { st ->
         st.setLong(1, sourceBookId)
         st.setLong(2, targetBookId)
         st.executeQuery().use { rs ->
