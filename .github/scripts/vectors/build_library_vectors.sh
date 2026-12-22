@@ -1598,7 +1598,10 @@ finish_publisher() {
   local result=0
   wait "$PUBLISH_PID" || result=$?
   PUBLISH_PID=""
-  [ "$result" -eq 0 ] || die "publisher for $PUBLISH_NAME stopped (exit $result); all prepared work and drafts are retained"
+  if [ "$result" -ne 0 ]; then
+    echo "::error::publisher for $PUBLISH_NAME stopped (exit $result); all prepared work and drafts are retained"
+    return 1
+  fi
   PUBLISHED+=("$PUBLISH_NAME")
   BACKGROUND_STATUS=""; PENDING_UPLOAD_BYTES=0
 }
@@ -1609,8 +1612,8 @@ stop_pipeline() {
   exit 130
 }
 trap stop_pipeline INT TERM
-# On an ordinary compute failure, finish/stop outstanding work before releasing
-# the inherited global lock; no publisher survives the job that owns it.
+# A failed family's publisher is waited for below. Any other exit stops outstanding work before
+# releasing the inherited global lock; no publisher survives the job that owns it.
 trap 'status=$?; if [ -n "${PUBLISH_PID:-}" ]; then "$CONTROL_PYTHON" "$HERE/process_control.py" --root "$$" || true; fi; exit "$status"' EXIT
 for i in "${!NAMES[@]}"; do
   if [[ "$SKIP_FAMILIES" == *" ${NAMES[$i]} "* ]]; then
@@ -1622,6 +1625,12 @@ for i in "${!NAMES[@]}"; do
   rc=$?
   set -e
   if [ "$rc" -ne 0 ]; then
+    # The preceding family's upload is sound: killing it leaves a cut-off draft that blocks its
+    # release (run 50507120965). release_transport.py bounds each transfer; INT/TERM still stop it.
+    if [ -n "$PUBLISH_PID" ]; then
+      echo "the family ${NAMES[$i]} failed (exit $rc); waiting for the publication of $PUBLISH_NAME, already running"
+      finish_publisher || true   # it reports its own failure; the family's status stays the run's
+    fi
     [ "${#PUBLISHED[@]}" -eq 0 ] || echo "::error::the family ${NAMES[$i]} failed; ${PUBLISHED[*]} stay published — retry it alone with --family ${NAMES[$i]}"
     exit "$rc"
   fi
