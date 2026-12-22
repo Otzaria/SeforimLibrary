@@ -136,7 +136,7 @@ def main(args):
     if command == "upload":
         path = Path(args[3])
         if os.environ.get("UPLOAD_WAIT_FOR") and tag == os.environ.get("UPLOAD_WAIT_TAG"):
-            deadline=time.monotonic()+10
+            deadline=time.monotonic()+float(os.environ.get("UPLOAD_WAIT_SECONDS","10"))
             while not Path(os.environ["UPLOAD_WAIT_FOR"]).is_file():
                 if time.monotonic()>=deadline:
                     print("fixture upload barrier timed out",file=sys.stderr)
