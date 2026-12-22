@@ -12,7 +12,6 @@ import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.common.ids.LegacyLineKey
 import io.github.kdroidfilter.seforimlibrary.common.ids.LineOccurrenceCounter
-import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import io.github.kdroidfilter.seforimlibrary.core.models.Author
 import io.github.kdroidfilter.seforimlibrary.core.models.Book
@@ -24,7 +23,6 @@ import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
-import java.util.BitSet
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.exists
 import kotlin.io.path.isDirectory
@@ -284,7 +282,7 @@ class SefariaDirectImporter(
             load = { path -> bookPayloadReader.parseBookFile(path, schemaDir, schemaLookup) },
             logger = logger,
         ) { _, payload ->
-            // SQLite writes remain on this single consumer, with at most one producer lookahead.
+            // SQLite writes remain on this single consumer.
             val precomputed = payload.precomputed
                 ?: error("Payload '${payload.heTitle}' reached the insert loop without precomputed line data")
             check(precomputed.lineCount == payload.lines.size) {
@@ -298,6 +296,8 @@ class SefariaDirectImporter(
             val lineCharCounts = precomputed.lineCharCounts
                 ?: error("Payload '${payload.heTitle}' precompute was already released")
             val lineIsHeading = precomputed.lineIsHeading
+                ?: error("Payload '${payload.heTitle}' precompute was already released")
+            val storedLines = precomputed.storedLines
                 ?: error("Payload '${payload.heTitle}' precompute was already released")
             val catId = ensureCategoryPath(payload.categoriesHe)
             val bookId = allocator.bookId(sourceName, canonicalHeTitle(payload))
@@ -407,11 +407,8 @@ class SefariaDirectImporter(
                 )
             }
             if (payload.enTitle in sparseBaseTitles) sparseBaseLines[bookPath] = payload.lines
-            val boldedLineIndexes = BitSet()
-            var anchorCleanShifts = payload.cleanShiftByLineIndex
-            val refLinkStrippedLines = mutableListOf<Int>()
 
-            payload.lines.forEachIndexed { idx, content ->
+            for (idx in payload.lines.indices) {
                 precomputed.reserveOmittedLineOccurrences(bookId, idx, lineOccurrences, legacyLineOccurrences)
                 val refEntry = refsByLineIndex[idx]
                 // Keyed on the raw segment only — neither heRef nor the generated
@@ -421,36 +418,17 @@ class SefariaDirectImporter(
                 val legacyHash = legacyLineKeyHashes[idx]
                 val legacy = LegacyLineKey(legacyHash, legacyLineOccurrences.next(bookId, legacyHash))
                 val lineId = allocator.lineId(bookId, contentHash, occurrence, legacy)
-                val lineCharCount = lineCharCounts[idx]
-                // A reviewed content correction is stored only after both stable
-                // key schemes have allocated the original source line's ID.
-                val corrected = SefariaMekhiltaTextCorrection.apply(
-                    content, payload.enTitle, payload.sourceVersionTitle, refEntry?.ref,
-                    payload.cleanShiftByLineIndex[idx], payload.generatedInsertionByLineIndex[idx],
-                )
-                // Editorial "<…>" is stored as text; the precomputed charCount already counts it.
-                val visible = encodeBareAngleBrackets(corrected)
-                if (visible !== content) {
-                    anchorCleanShifts = anchorCleanShifts + (
-                        idx to cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[idx] ?: 0))
-                    )
-                }
-                val boldedContent = if (payload.boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
-                if (boldedContent !== visible) boldedLineIndexes.set(idx)
                 // Sefaria ref links are stored as their text; the resolvable ones become links below.
-                val refLinks = stripSefariaRefLinks(boldedContent)
-                val storedContent = refLinks.content
-                if (storedContent !== boldedContent) refLinkStrippedLines += idx
-                if (refLinks.anchors.isNotEmpty()) {
-                    refLinkLines += SefariaRefLinkLine(bookPath, idx, refEntry?.ref, refLinks.anchors)
+                storedLines.refLinkAnchors[idx]?.let {
+                    refLinkLines += SefariaRefLinkLine(bookPath, idx, refEntry?.ref, it)
                 }
                 lineBatch += Line(
                     id = lineId,
                     bookId = bookId,
                     lineIndex = idx,
-                    content = storedContent,
+                    content = storedLines.contents[idx],
                     heRef = refEntry?.heRef,
-                    charCount = lineCharCount,
+                    charCount = lineCharCounts[idx],
                 )
                 lineKeyToId[bookPath to idx] = lineId
                 lineIdToBookId[lineId] = bookId
@@ -459,7 +437,7 @@ class SefariaDirectImporter(
                 // text to link to (see [SefariaRangeMarkerLines]).
                 if (lineIsHeading[idx]) {
                     headingLineIds.add(lineId)
-                } else if (SefariaRangeMarkerLines.isRangeMarker(content)) {
+                } else if (storedLines.rangeMarkerLineIndexes[idx]) {
                     headingLineIds.add(lineId)
                     rangeMarkerLines++
                 }
@@ -471,15 +449,9 @@ class SefariaDirectImporter(
                 }
             }
 
-            // Source-text offsets (char-level data) no longer fit a line that lost its ref links.
-            if (refLinkStrippedLines.isNotEmpty()) {
-                anchorCleanShifts = anchorCleanShifts + refLinkStrippedLines.associateWith {
-                    cleanedLineShift(generatedPrefixLength(payload.cleanShiftByLineIndex[it] ?: 0))
-                }
-            }
             anchorBookRefs += SefariaInlineAnchors.BookRef(
-                bookId, payload.enTitle, bookPath, payload.singleVersionTitle, anchorCleanShifts,
-                SefariaInlineAnchors.collectInlineLines(payload.lines, refsByLineIndex), boldedLineIndexes,
+                bookId, payload.enTitle, bookPath, payload.singleVersionTitle, storedLines.anchorCleanShifts,
+                storedLines.inlineLines, storedLines.boldedLineIndexes,
                 payload.paragraphLineIndexes,
                 payload.turCmSeifLineIndexes,
                 generatedInsertionByLineIndex = payload.generatedInsertionByLineIndex,

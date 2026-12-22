@@ -1,11 +1,13 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.LegacyLineKey
 import io.github.kdroidfilter.seforimlibrary.common.ids.LineOccurrenceCounter
 import io.github.kdroidfilter.seforimlibrary.core.models.PubDate
 import kotlinx.serialization.Serializable
+import java.util.BitSet
 
 internal object SefariaImportTuning {
     const val LINE_BATCH_SIZE = 5_000
@@ -219,6 +221,7 @@ internal class LinePrecompute(
     legacyLineKeyHashes: Array<ByteArray>,
     lineCharCounts: IntArray,
     lineIsHeading: BooleanArray,
+    storedLines: StoredLines,
     omittedLineKeysBefore: Map<Int, List<OmittedLineKeys>> = emptyMap(),
 ) {
     private var omittedLineKeysBefore: Map<Int, List<OmittedLineKeys>> = omittedLineKeysBefore
@@ -253,6 +256,10 @@ internal class LinePrecompute(
     var lineIsHeading: BooleanArray? = lineIsHeading
         private set
 
+    /// The text the insert loop stores, and what the link passes need to know about it.
+    var storedLines: StoredLines? = storedLines
+        private set
+
     /// Line count the arrays were built for. Survives [release] so the insert
     /// loop can still assert it against `payload.lines.size`.
     val lineCount: Int = lineKeyHashes.size
@@ -262,15 +269,71 @@ internal class LinePrecompute(
         legacyLineKeyHashes = null
         lineCharCounts = null
         lineIsHeading = null
+        storedLines = null
         omittedLineKeysBefore = emptyMap()
     }
+}
+
+/**
+ * A book's lines as stored. The line keys and char counts come from the source lines, before
+ * any change made here.
+ */
+internal class StoredLines(
+    val contents: Array<String>,
+    /// Lines whose dash dibbur was bolded.
+    val boldedLineIndexes: BitSet,
+    /// Lines that are nothing but a range, see [SefariaRangeMarkerLines].
+    val rangeMarkerLineIndexes: BitSet,
+    /// Anchors of the Sefaria ref links taken out of the text; the resolvable ones become links.
+    val refLinkAnchors: Map<Int, List<SefariaRefAnchor>>,
+    /// [BookPayload.cleanShiftByLineIndex], plus the lines whose source offsets no longer fit.
+    val anchorCleanShifts: Map<Int, Int>,
+    val inlineLines: List<SefariaInlineAnchors.InlineLine>,
+)
+
+private fun BookPayload.storedLines(refsByLineIndex: Map<Int, RefEntry>): StoredLines {
+    val boldedLineIndexes = BitSet()
+    val rangeMarkerLineIndexes = BitSet()
+    val refLinkAnchors = LinkedHashMap<Int, List<SefariaRefAnchor>>()
+    val shiftedLines = ArrayList<Int>()
+    val contents = Array(lines.size) { idx ->
+        val content = lines[idx]
+        if (SefariaRangeMarkerLines.isRangeMarker(content)) rangeMarkerLineIndexes.set(idx)
+        // A reviewed content correction never reaches the line's keys.
+        val corrected = SefariaMekhiltaTextCorrection.apply(
+            content, enTitle, sourceVersionTitle, refsByLineIndex[idx]?.ref,
+            cleanShiftByLineIndex[idx], generatedInsertionByLineIndex[idx],
+        )
+        // Editorial "<…>" is stored as text; the char count already counts it.
+        val visible = encodeBareAngleBrackets(corrected)
+        val bolded = if (boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
+        if (bolded !== visible) boldedLineIndexes.set(idx)
+        val refLinks = stripSefariaRefLinks(bolded)
+        if (refLinks.anchors.isNotEmpty()) refLinkAnchors[idx] = refLinks.anchors
+        // Source-text offsets (char-level data) no longer fit a line that was corrected, encoded
+        // or lost its ref links.
+        if (visible !== content || refLinks.content !== bolded) shiftedLines += idx
+        refLinks.content
+    }
+    return StoredLines(
+        contents = contents,
+        boldedLineIndexes = boldedLineIndexes,
+        rangeMarkerLineIndexes = rangeMarkerLineIndexes,
+        refLinkAnchors = refLinkAnchors,
+        anchorCleanShifts = if (shiftedLines.isEmpty()) cleanShiftByLineIndex else {
+            cleanShiftByLineIndex + shiftedLines.associateWith {
+                cleanedLineShift(generatedPrefixLength(cleanShiftByLineIndex[it] ?: 0))
+            }
+        },
+        inlineLines = SefariaInlineAnchors.collectInlineLines(lines, refsByLineIndex),
+    )
 }
 
 /**
  * Computes, on the parallel parse worker that already holds this book's text,
  * every per-line value the serial insert loop used to derive inline: the natural
  * key hash, the visible char count, the heading flag, the lineIndex → RefEntry
- * lookup, and the book-level teamim/nekudot flags.
+ * lookup, the text to store ([StoredLines]), and the book-level teamim/nekudot flags.
  *
  * Omitted empty-node lines get hashes too: the insert loop reserves their
  * occurrence slots before the next retained line. This keeps each surviving
@@ -303,6 +366,7 @@ internal fun BookPayload.precomputeLineData(): BookPayload {
         legacyLineKeyHashes = legacyHashes as Array<ByteArray>,
         lineCharCounts = charCounts,
         lineIsHeading = isHeading,
+        storedLines = storedLines(refsByLineIndex),
         omittedLineKeysBefore = omittedLinesBefore.mapValues { (_, lines) ->
             lines.map { omitted ->
                 OmittedLineKeys(
