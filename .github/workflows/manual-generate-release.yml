@@ -1761,15 +1761,22 @@ jobs:
           LINKER_HANDOFF_DIR: /opt/otzaria-cache/linker-handoff
         run: |
           set -euo pipefail
-          dest="$LINKER_HANDOFF_DIR/snapshots/$SNAPSHOT_ZST_SHA256"
-          mkdir -p "$dest"
-          chmod 0777 "$LINKER_HANDOFF_DIR" "$LINKER_HANDOFF_DIR/snapshots" "$dest" 2>/dev/null || true
+          snapshots="$LINKER_HANDOFF_DIR/snapshots"
+          dest="$snapshots/$SNAPSHOT_ZST_SHA256"
           tmp="$dest/lines_snapshot.db.zst.tmp-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # A copy that fails (a full disk above all) must not keep its ~1.5 GB. This job
+          # holds the host lease, so any partial copy found here is from a killed attempt.
+          trap 'rm -f "$tmp"; rmdir "$dest" 2>/dev/null || true' EXIT
+          mkdir -p "$snapshots"
+          find "$snapshots" -mindepth 2 -maxdepth 2 -type f -name 'lines_snapshot.db.zst.tmp-*' -delete || true
+          find "$snapshots" -mindepth 1 -maxdepth 1 -type d -empty -delete || true
+          mkdir -p "$dest"
+          chmod 0777 "$LINKER_HANDOFF_DIR" "$snapshots" "$dest" 2>/dev/null || true
           cp build/lines_snapshot.db.zst "$tmp"
           [ "$(sha256sum "$tmp" | cut -d' ' -f1)" = "$SNAPSHOT_ZST_SHA256" ]
           mv -f "$tmp" "$dest/lines_snapshot.db.zst"
           # Keep this one plus the previous; older handoffs only occupy disk.
-          ls -1dt "$LINKER_HANDOFF_DIR"/snapshots/*/ | tail -n +3 | xargs -r rm -rf
+          ls -1t "$snapshots"/*/lines_snapshot.db.zst | tail -n +3 | xargs -r dirname | xargs -r rm -rf
           echo "snapshot handed to the same-host Linker: $dest"
 
       # Trigger the incremental relink on LinkerToOtzaria against THIS snapshot and wait.
