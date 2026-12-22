@@ -133,6 +133,40 @@ class BookBaseTextsTest {
         assertEquals(setOf(saId, otherBase), repo.getBaseBooks(cdId).map { it.id }.toSet())
     }
 
+    /**
+     * The app links a se'if label only through a declared base (`baseProvenance = 2`), as for
+     * Sefaria commentaries (Otzaria/otzaria#7850); a base declared in ForDB is declared too.
+     */
+    @Test
+    fun `links from a ForDB-declared base get the declared provenance, other links keep theirs`() = runBlocking {
+        val (saId, cdId, _) = seed()
+        val cd = repo.getBook(cdId)!!
+        val other = repo.insertBook(Book(categoryId = cd.categoryId, sourceId = cd.sourceId, title = "בית יוסף"))
+        val otherLine = repo.insertLine(Line(bookId = other, lineIndex = 0, content = "ב\"י"))
+        repo.insertLink(
+            Link(
+                sourceBookId = other, targetBookId = cdId, sourceLineId = otherLine,
+                targetLineId = repo.getLineByIndex(cdId, 2)!!.id, targetLineIndex = 2,
+                connectionType = ConnectionType.COMMENTARY,
+            ),
+        )
+        fun provenance(): Map<Long, List<Int>> = DriverManager.getConnection("jdbc:sqlite:$dbFile").use { conn ->
+            conn.createStatement().executeQuery(
+                "SELECT sourceBookId, baseProvenance FROM link WHERE targetBookId = $cdId ORDER BY id",
+            ).use { rs ->
+                buildList { while (rs.next()) add(rs.getLong(1) to rs.getInt(2)) }
+            }.groupBy({ it.first }, { it.second })
+        }
+        assertEquals(mapOf(saId to listOf(0, 0, 0), other to listOf(0)), provenance())
+
+        val rows = listOf(BookBaseTextRow("חוות דעת חדושים", "שולחן ערוך, יורה דעה"))
+        applyBookBaseTexts(repo, rows, emptyList(), logger)
+        assertEquals(mapOf(saId to listOf(2, 2, 2), other to listOf(0)), provenance())
+        // Idempotent: a rerun (the pair is already declared) leaves the same values.
+        applyBookBaseTexts(repo, rows, emptyList(), logger)
+        assertEquals(mapOf(saId to listOf(2, 2, 2), other to listOf(0)), provenance())
+    }
+
     @Test
     fun `ambiguous base title is skipped without declaring an arbitrary book`() = runBlocking {
         val (saId, cdId, _) = seed()
