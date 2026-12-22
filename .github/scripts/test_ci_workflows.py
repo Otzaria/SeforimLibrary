@@ -71,7 +71,7 @@ SELF_HOSTED_JOBS = {
 
 # Concrete GitHub-hosted images still run every action-major check below.
 # A new runner label/expression must be reviewed rather than silently exempted.
-HOSTED_RUNNERS = ("ubuntu-latest", "windows-latest")
+HOSTED_RUNNERS = ("ubuntu-latest", "ubuntu-24.04", "windows-latest")
 
 
 def parsed_workflows():
