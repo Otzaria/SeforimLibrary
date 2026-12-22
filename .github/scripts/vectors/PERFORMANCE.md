@@ -153,12 +153,14 @@ Values in a sourced pin/profile file are configuration, not generic environment 
 | `VECTORS_MAX_BASE_BYTES` | 4,000,000,000 | Plan-only feasibility budget. Lowering adds a stricter early guard; raising it does not override downstream format/G7 constraints. |
 | `VECTORS_CAPACITY_RESERVE_GIB` | 2 | Margin over each computed allocation (inputs, previous base, each shard and every stage). There is no absolute free-space floor; the retired `VECTORS_MIN_FREE_GB` is refused. |
 | `VECTORS_HOST_FREE_PATH` | automatic `/mnt/c` on WSL | Physical VHDX-host free space. WORK/STATE/INPUT-specific host-path variables override the common mapping for the corresponding new checks. |
-| `VECTORS_COMPRESS_LEVEL` / `VECTORS_COMPRESS_THREADS` | 10 / 2 | Published vector compression. Whole backup chunks use zstd level 1, one thread; patches against the last full backup use level 9, two threads. Change only after total-cost measurement. |
+| `VECTORS_COMPRESS_LEVEL` / `VECTORS_COMPRESS_THREADS` | 10 / 2 | Published vector compression. Backup chunks use zstd level 1, one thread. Change only after total-cost measurement. |
 | `VECTORS_BUILD_JOBS` / `VECTORS_COMPILER_CACHE_GIB` | 2 / 8 | Cargo build parallelism and retained target budget; an oversized target is removed after installation. |
 | `OTZARIA_VECTOR_PLAN_BATCH_BYTES` | 256 MiB working-set target | Minimum accepted configured value is 1 MiB; one oversized book is processed alone. This is not an absolute RSS ceiling. |
 | `OTZARIA_VECTOR_CACHE_NAMESPACE_BYTES` | 8 GiB each namespace | Optional Rust cache admission; 0 prevents new entries but does not invalidate verified existing hits. A full namespace admits nothing and the plugin never evicts, so retention trims each namespace to three quarters of this bound (none when 0). |
 | `VECTORS_CACHE_GIB` / `VECTORS_RETAIN_WORK_GIB` | 24 / 40 | Combined source/expected/plan retention (after the per-namespace trim above) and completed-run retention; current and failed work remain protected. |
 | `VECTORS_INPUT_CACHE_GIB` / `VECTORS_INPUT_CACHE_KEEP` | 20 / 2 | Producer local snapshot cache: byte budget and most recent snapshots kept, including the one published. Restore reads one exact tag; a miss downloads the verified release inputs. Its own lock protects publication, restore and GC. |
+
+The level-1 setting above is for whole ledger backup chunks; patches against the last full backup use zstd level 9, two threads.
 
 `LIBRARY_VECTORS_PUBLISH=true` is the repository-variable opt-in for automatic publication. Manual dispatch selects its mode explicitly. `LIBRARY_VECTORS_PRERELEASE` defaults to `true`; Pardes requires a prerelease. The workflow timeout remains 12 hours normally and 72 hours for explicitly selected Pardes; this is a failure bound, not an expected runtime.
 
