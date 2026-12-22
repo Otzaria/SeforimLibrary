@@ -289,7 +289,8 @@ class Workflow(unittest.TestCase):
                       "contains(fromJSON('[\"success\",\"failure\"]'), needs.vectors.result)",
                       "needs.gate.result == 'failure' && github.event_name == 'workflow_run'"):
             self.assertIn(guard, alert["if"])
-        jobs = {"jobs": [{"id": 7, "conclusion": "failure"}, {"id": 8, "conclusion": "success"}]}
+        jobs = {"jobs": [{"id": 70, "check_run_url": "https://api.github.com/repos/o/r/check-runs/7", "conclusion": "failure"},
+                         {"id": 80, "check_run_url": "https://api.github.com/repos/o/r/check-runs/8", "conclusion": "success"}]}
         notes = [{"annotation_level": "failure", "message": "Process completed with exit code 1."},
                  {"annotation_level": "failure", "message": "only 23 GiB free on Windows host /mnt/c\nmore"},
                  {"annotation_level": "warning", "message": "Node.js 20 is deprecated"}]
