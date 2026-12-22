@@ -11,11 +11,17 @@ import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 /** The link table is filled without its secondary indexes, which come back exactly as the schema has them. */
 class SefariaLinkIndexesTest {
     @Test
-    fun linkIndexesAreBuiltAfterTheRowsAsTheSchemaDefinesThem() = runBlocking {
+    fun linkIndexesAreBuiltAfterTheRowsAsTheSchemaDefinesThem() = fixture(fail = false)
+
+    @Test
+    fun aFailedConsumerRestoresEveryIndexBeforeReturning() = fixture(fail = true)
+
+    private fun fixture(fail: Boolean) = runBlocking {
         val linksDir = Files.createTempDirectory("seforim-link-indexes")
         Files.writeString(
             linksDir.resolve("links0.csv"),
@@ -31,6 +37,7 @@ class SefariaLinkIndexesTest {
             null, "SELECT sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'link' ORDER BY rowid",
             { c -> QueryResult.Value(buildList { while (c.next().value) add(c.getString(0)!!) }) }, 0,
         ).value
+        driver.execute(null, "CREATE INDEX \"a quoted index\" ON link(targetLineId)", 0)
         val schemaIndexes = linkIndexes()
         val refs = listOf(
             RefEntry("Genesis 1:1", "בראשית א, א", "Genesis", 1),
@@ -38,7 +45,7 @@ class SefariaLinkIndexesTest {
         )
         val duringLoad = mutableListOf<String>()
         try {
-            SefariaLinksImporter(
+            suspend fun import() = SefariaLinksImporter(
                 repo, IdAllocatorBindings(InMemoryIdAllocator.load(path = null), repo), Logger.withTag("SefariaLinkIndexesTest"),
             ).processLinksInParallel(
                 linksDir = linksDir,
@@ -47,13 +54,18 @@ class SefariaLinkIndexesTest {
                 lineKeyToId = mapOf("Genesis" to 0 to 1L, "Rashi on Genesis" to 0 to 10L),
                 lineIdToBookId = mapOf(1L to 1L, 10L to 2L),
                 bookMetaById = emptyMap(),
-                onLinkStored = { duringLoad += linkIndexes() },
+                onLinkStored = {
+                    duringLoad += linkIndexes()
+                    if (fail) error("injected consumer failure")
+                },
             )
-            assertEquals(1L, repo.countLinks())
+            if (fail) assertFailsWith<IllegalStateException> { import() } else import()
+            assertEquals(if (fail) 0L else 1L, repo.countLinks())
             assertEquals(emptyList(), duringLoad)
             assertEquals(schemaIndexes, linkIndexes())
         } finally {
             repo.close()
+            linksDir.toFile().deleteRecursively()
         }
     }
 }
