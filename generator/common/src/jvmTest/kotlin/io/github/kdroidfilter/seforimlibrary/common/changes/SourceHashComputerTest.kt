@@ -271,6 +271,26 @@ class SourceHashComputerTest {
     }
 
     @Test
+    fun `sefaria hashes every book, and the later file of a repeated title wins`() {
+        val root = tmp.newFolder().toPath()
+        repeat(200) { i ->
+            sefariaBook(root, "a/%03d".format(i), """{"heTitle":"ספר ${i % 150}","text":["${"א".repeat(i * 50)}"]}""".toByteArray())
+        }
+        val expected = HashMap<BookKey, List<Byte>>()
+        for ((i, file) in SefariaJsonInventory.scan(root.resolve("json")).mergedFiles.withIndex()) {
+            check(i < 200)
+            val bytes = Files.readAllBytes(file)
+            val title = Regex(""""heTitle":"([^"]+)"""").find(bytes.decodeToString())!!.groupValues[1]
+            expected[BookKey("Sefaria", title)] = sha256(bytes)
+        }
+
+        val out = SefariaSourceHashComputer().compute(root, 1)
+
+        assertEquals(150, out.size)
+        assertEquals<Map<BookKey, List<Byte>>>(expected, out.mapValues { it.value.hash.toList() })
+    }
+
+    @Test
     fun `sefaria skips a merged_json that is not one JSON object with a string heTitle`() {
         val root = tmp.newFolder().toPath()
         sefariaBook(root, "a/Truncated", """{"heTitle":"א","text":[""".toByteArray())
