@@ -3406,6 +3406,70 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn('CANCELLED+="$1:$rid "', cleanup)
         self.assertIn("cancelled ${CANCELLED:-nothing", cleanup)
 
+    def run_orphan_cleanup(self, answers="completed", **overrides):
+        """The cleanup body over a stub gh; returns its output and the gh calls it made."""
+        body = textwrap.dedent(self.step("Cancel any in-flight relink for this build (no orphaned linker run)")
+                               .split("run: |\n", 1)[1])
+        request, title = "a" * 64, "relink request=" + "a" * 64 + " parent=7:1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "gh").write_text(
+                "#!/bin/bash\necho \"$*\" >> calls\n"
+                'case "$*" in\n'
+                f'  "api repos/Otzaria/LinkerToOtzaria/actions/runs/4242 "*) {answers} ;;\nesac\n')
+            (root / "gh").chmod(0o755)
+            (root / "sleep").write_text("#!/bin/sh\n")
+            (root / "sleep").chmod(0o755)
+            (root / "calls").touch()
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "RECOVERY_RUN_ID": "",
+                   "RELINK_DISPATCH_STARTED": "1", "RELINK_REQUEST_ID": request, "RELINK_TITLE": title,
+                   "KAGGLE_TITLE": "kaggle-" + title, "RELINK_OUTCOME": "success", "RELINK_TARGET": "local",
+                   "RELINK_RUN_ID": "4242", "RELINK_RUN_REQUEST_ID": request, "LINKER_RELINK_RUN_ID": "4242",
+                   **overrides}
+            result = subprocess.run(["bash", "-c", body], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout, (root / "calls").read_text().splitlines()
+
+    def test_orphan_cleanup_of_a_consumed_terminal_relink_is_one_query(self):
+        cleanup = self.step("Cancel any in-flight relink for this build (no orphaned linker run)")
+        relink = self.step("Run LinkerToOtzaria relink on this snapshot (and wait)")
+        self.assertIn("RELINK_OUTCOME: ${{ steps.relink.outcome }}", cleanup)
+        self.assertIn("RELINK_RUN_ID: ${{ steps.relink.outputs.run_id }}", cleanup)
+        self.assertIn("RELINK_RUN_REQUEST_ID: ${{ steps.relink.outputs.request_id }}", cleanup)
+        target = "${{ vars.SERIAL_LINKER_TARGET || 'local' }}"
+        self.assertIn(f"RELINK_TARGET: {target}", cleanup)
+        self.assertIn(f"SERIAL_LINKER_TARGET: {target}", relink)
+
+        title = "relink request=" + "a" * 64 + " parent=7:1"
+        done = f"printf 'completed\\t{title}\\n'"
+        for target in ("local", "server"):
+            out, calls = self.run_orphan_cleanup(done, RELINK_TARGET=target)
+            self.assertEqual(len(calls), 1, out)
+            self.assertIn("nothing to cancel", out)
+
+        for name, answers, overrides in (
+            ("kaggle keeps a dispatcher of its own", done, {"RELINK_TARGET": "kaggle"}),
+            ("unknown target", done, {"RELINK_TARGET": ""}),
+            ("the relink step failed", done, {"RELINK_OUTCOME": "failure"}),
+            ("the relink step was cancelled", done, {"RELINK_OUTCOME": "cancelled"}),
+            ("no run was identified", done, {"RELINK_RUN_ID": "", "LINKER_RELINK_RUN_ID": ""}),
+            ("Phase-2 verified no manifest", done, {"LINKER_RELINK_RUN_ID": ""}),
+            ("Phase-2 verified another run", done, {"LINKER_RELINK_RUN_ID": "4243"}),
+            ("another request", done, {"RELINK_RUN_REQUEST_ID": "b" * 64}),
+            ("rerun in progress", done.replace("completed", "in_progress"), {}),
+            ("another title", done.replace("7:1", "7:2"), {}),
+            ("empty answer", "true", {}),
+            ("failed query", "exit 1", {}),
+            ("answer from a failed query", done + "; exit 1", {}),
+        ):
+            with self.subTest(name):
+                out, calls = self.run_orphan_cleanup(answers, **overrides)
+                for workflow in ("relink.yml", "kaggle-relink.yml"):
+                    for status in ("requested", "waiting", "pending", "queued", "in_progress"):
+                        self.assertTrue(any(f"workflows/{workflow}/runs -f status={status} " in call
+                                            for call in calls), (workflow, status, calls))
+                self.assertIn("relink orphan-cleanup done", out)
+
     # ─── generator diagnostics reports ─────────────────────────────────────
     # The generator collapses its long findings (dead priority entries, metadata
     # records that matched no book, books with no source hash, ambiguous
