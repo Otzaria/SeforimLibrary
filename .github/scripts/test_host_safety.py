@@ -1,7 +1,11 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -111,6 +115,92 @@ class HostSafetyTest(unittest.TestCase):
             host_lease, "proc_cmdline", side_effect=lambda pid: commands[pid]
         ), mock.patch.object(host_lease, "start_ticks", return_value=55):
             self.assertEqual((100, 55), host_lease.find_runner_owner(300))
+
+
+LINUX = sys.platform.startswith("linux") and all(map(shutil.which, ("bash", "flock", "jq")))
+
+
+def executable(path, body):
+    path.write_text("#!/usr/bin/env bash\n" + body, encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+
+
+@unittest.skipUnless(LINUX, "needs bash, flock and jq")
+class RoomOnTheBuildMachineTest(unittest.TestCase):
+    """C: ran low hours before v44's vectors met it, and they then failed 48 times unseen."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state, self.host = self.root / "otzaria-vectors", self.root / "c"
+        self.copies = [self.state / f"work/v44-20261218123905/retained.{n}" for n in (1, 2)]
+        for age, copy in enumerate(self.copies):
+            copy.mkdir(parents=True)
+            (copy / "shard").write_bytes(b"x" * 10)
+            os.utime(copy, (1000 + age, 1000 + age))
+        self.host.mkdir()
+
+    def check(self, free_gib, **environment):
+        (self.root / "bin").mkdir(exist_ok=True)
+        executable(self.root / "bin/df", f"printf 'Filesystem\\n/dev/x 9 9 {free_gib * 1048576} 9%% /\\n'\n")
+        body = self.root / "body.md"
+        environment = {**os.environ, "HOME": str(self.root), "HOST_SPACE_PATH": str(self.host),
+                       "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", **environment}
+        environment.pop("XDG_CACHE_HOME", None)
+        run = subprocess.run(["bash", str(HERE / "host_space.sh"), str(body)], env=environment,
+                             text=True, capture_output=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        return body.read_text(encoding="utf-8"), run.stdout + run.stderr
+
+    def test_a_low_windows_disk_is_reported_before_the_build(self):
+        body, _ = self.check(44)
+        self.assertIn("44GB", body)
+        self.assertIn("otzaria-vectors/work", body)
+        self.assertIn("compact vdisk", body)
+
+    def test_enough_room_reports_nothing(self):
+        self.assertEqual(self.check(77)[0], "")
+
+    def test_a_runner_without_a_windows_host_reports_nothing(self):
+        self.host.rmdir()
+        self.assertEqual(self.check(1)[0], "")
+
+    def test_leftovers_go_before_the_build_and_the_newest_copy_stays(self):
+        self.check(77)
+        self.assertEqual([copy.exists() for copy in self.copies], [False, True])
+
+    def test_a_running_vectors_build_is_left_alone(self):
+        with (self.state / ".lock").open("w") as lock:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            body, output = self.check(44)
+        self.assertTrue(all(copy.exists() for copy in self.copies))
+        self.assertIn("::warning::", output)
+        self.assertIn("44GB", body, "the report does not depend on the cleanup")
+
+
+@unittest.skipUnless(LINUX, "needs bash, flock and jq")
+class PipelineIssueTest(unittest.TestCase):
+    def writes(self, issues, body):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            executable(root / "gh", 'echo "$*" >> "$CALLS"\n[ "$2" != list ] || cat "$ISSUES"\n')
+            (root / "issues").write_text(json.dumps(issues), encoding="utf-8")
+            (root / "body").write_text(body, encoding="utf-8")
+            subprocess.run(["bash", str(HERE / "pipeline_issue.sh"), "אין מקום", str(root / "body")],
+                           check=True, capture_output=True, timeout=60, env={
+                               **os.environ, "PATH": f"{root}:{os.environ['PATH']}", "CALLS": str(root / "calls"),
+                               "ISSUES": str(root / "issues"), "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "9"})
+            calls = (root / "calls").read_text(encoding="utf-8").splitlines()
+            return [" ".join(call.split()[1:3]) for call in calls if call.split()[1] != "list"]
+
+    def test_a_problem_opens_one_issue_and_repeating_it_notifies_nobody(self):
+        other, mine = {"number": 4, "title": "אחר"}, {"number": 5, "title": "אין מקום"}
+        self.assertEqual(self.writes([other], "x"), ["create -R"])
+        self.assertEqual(self.writes([other, mine], "x"), ["edit 5"], "an edit sends no mail; a comment would")
+        self.assertEqual(self.writes([other, mine], ""), ["close 5"])
+        self.assertEqual(self.writes([other], ""), [])
 
 
 if __name__ == "__main__":

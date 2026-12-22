@@ -285,6 +285,18 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("df -h /mnt/c", disk)
         self.assertNotIn("run: df -h\n", disk)
 
+    def test_room_on_the_build_machine_is_checked_first_and_never_fails_the_build(self):
+        room = self.step("Make and check room on the build machine")
+        self.assertLess(self.workflow.index("- name: Make and check room on the build machine"),
+                        self.workflow.index("- name: Mount RAM-backed build dir (tmpfs)"))
+        self.assertIn("continue-on-error: true", room)
+        # Another runner has no C: to measure, and an empty report closes the issue.
+        self.assertIn("if: inputs.runner_selection == 'local'", room)
+        self.assertIn("host_space.sh", room)
+        self.assertIn("pipeline_issue.sh", room)
+        job = self.workflow.split("\n  build-and-release:\n", 1)[1].split("\n    steps:\n", 1)[0]
+        self.assertIn("    permissions:\n      contents: write\n      issues: write\n", job)
+
     def test_durable_host_uses_preinstalled_java_25_without_network_setup(self):
         java = self.step("Verify durable Java 25 toolchain")
 

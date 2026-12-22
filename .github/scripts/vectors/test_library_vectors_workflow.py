@@ -279,6 +279,54 @@ class Workflow(unittest.TestCase):
                 self.assertIn("mode=auto",output)
                 self.assertNotIn("delete any draft",log)
 
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("jq"), "needs a Linux bash and jq")
+    def test_a_release_left_without_vectors_opens_one_issue_naming_the_cause(self):
+        alert = self.doc["jobs"]["alert"]
+        self.assertEqual(alert["needs"], ["gate", "vectors"])
+        self.assertEqual(alert["permissions"], {"actions": "read", "checks": "read", "contents": "read", "issues": "write"})
+        # A dry run, one family alone, a cancelled run or a mistyped tag says nothing about the release.
+        for guard in ("always()", "needs.gate.outputs.mode != 'dry-run'", "contains(fromJSON('[\"\",\"all\"]'), inputs.family || '')",
+                      "contains(fromJSON('[\"success\",\"failure\"]'), needs.vectors.result)",
+                      "needs.gate.result == 'failure' && github.event_name == 'workflow_run'"):
+            self.assertIn(guard, alert["if"])
+        jobs = {"jobs": [{"id": 7, "conclusion": "failure"}, {"id": 8, "conclusion": "success"}]}
+        notes = [{"annotation_level": "failure", "message": "Process completed with exit code 1."},
+                 {"annotation_level": "failure", "message": "only 23 GiB free on Windows host /mnt/c\nmore"},
+                 {"annotation_level": "warning", "message": "Node.js 20 is deprecated"}]
+
+        def body(result, tag=TAG):
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                (root / "jobs").write_text(json.dumps(jobs)); (root / "notes").write_text(json.dumps(notes))
+                (root / "gh").write_text(textwrap.dedent("""\
+                    #!/usr/bin/env bash
+                    case "$*" in
+                      *attempts/2/jobs*) jq -r "${@: -1}" "$ROOT/jobs" ;;
+                      *check-runs/7/annotations*) jq -r "${@: -1}" "$ROOT/notes" ;;
+                      "issue list"*) echo '[{"number":5,"title":"לספרייה שפורסמה חסרים וקטורים"}]' ;;
+                      "issue edit"*) cat "${@: -1}" ;;
+                      "issue close"*) echo closed ;;
+                      *) echo "unexpected: $*" >&2; exit 1 ;;
+                    esac
+                    """), encoding="utf-8")
+                (root / "gh").chmod(0o755)
+                env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "ROOT": str(root), "RUNNER_TEMP": str(root),
+                       "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "9",
+                       "GITHUB_RUN_ATTEMPT": "2", "VECTORS": result, "TAG": tag}
+                p = subprocess.run(["bash", "-c", run_text(alert)], env=env, capture_output=True, text=True,
+                                   cwd=Path(__file__).parents[3])
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return p.stdout
+
+        failed = body("failure")
+        self.assertIn(TAG, failed)
+        self.assertIn("https://github.com/o/r/actions/runs/9", failed)
+        self.assertIn("- only 23 GiB free on Windows host /mnt/c\n", failed)
+        self.assertNotIn("Process completed", failed)
+        self.assertNotIn("Node.js", failed)
+        self.assertIn("- only 23 GiB", body("skipped", ""), "a failed gate names no tag")
+        self.assertEqual(body("success"), "closed\n")
+
     def test_only_manual_recovery_can_run_the_gate_on_the_local_runner(self):
         self.assertEqual(self.gate["runs-on"],
                          "${{ github.event_name == 'workflow_dispatch' && inputs.resume && "
