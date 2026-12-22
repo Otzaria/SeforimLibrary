@@ -328,6 +328,12 @@ jobs:
           VECTORS: ${{ needs.vectors.result }}
         run: |
           set -euo pipefail
+          # One issue describes the library currently offered to users. A manual build
+          # of an older release must neither overwrite its cause nor close it on success.
+          if [ -n "$TAG" ]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            [ "$TAG" = "$latest" ] || { echo "Ignoring vectors alert for older release $TAG (latest: $latest)"; exit 0; }
+          fi
           body="$RUNNER_TEMP/alert.md"
           : > "$body"
           if [ "$VECTORS" != success ]; then
