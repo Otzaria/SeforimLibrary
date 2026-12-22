@@ -31,11 +31,33 @@ BOOKS = ("Genesis", "Exodus", "Leviticus", "Numbers", "Deuteronomy")
 WHOLE_TORAH_BOOKS = (3234, 3435, 3698)
 TORAH_EDITIONS = {f"mikra-{key.lower()}-complete": section for key, section in zip(BOOKS, fp.TORAH_SECTIONS)}
 
+# {edition: {book: chapters}}: the chapters of the Prophets that the haftarot of each book of the Torah read.
+# They follow the engine's own table of readings, which the recipe signs through the engine's commit.
+HAFTARAH_CHAPTERS = {
+    "mikra-genesis-complete": {
+        10: [1, 2, 3, 4], 11: [4], 12: [40, 41, 42, 43, 54, 55], 14: [37], 15: [11, 12, 13, 14], 17: [2, 3],
+        18: [1], 26: [1, 2]},
+    "mikra-exodus-complete": {
+        7: [4, 5], 10: [5, 6, 7, 8, 18], 12: [6, 7, 9, 27, 28, 29], 13: [1, 2, 33, 34, 46], 14: [28, 29, 43]},
+    "mikra-leviticus-complete": {
+        9: [6, 7], 11: [4, 5, 7], 12: [43, 44], 13: [7, 8, 9, 16, 17, 32], 14: [20, 22, 44], 17: [9]},
+    "mikra-numbers-complete": {
+        6: [2], 7: [11, 13], 8: [11, 12], 10: [18, 19], 13: [1, 2, 3, 4], 15: [2], 20: [5, 6], 25: [2, 3, 4]},
+    "mikra-deuteronomy-complete": {
+        6: [1], 9: [22], 12: [1, 40, 49, 50, 51, 52, 54, 55, 60, 61, 62, 63], 15: [14], 16: [2], 20: [7]},
+}
+
 
 def torah_sections(spec):
     """The contract 4 torahSections of an edition: each whole-Torah book it declares, signed for its own book."""
     section = TORAH_EDITIONS.get(spec["id"])
     return {} if section is None else {str(book): section for book in spec["books"] if book in WHOLE_TORAH_BOOKS}
+
+
+def haftarah_chapters(spec):
+    """The contract 4 chapters of an edition: each book of the Prophets it declares, signed for its haftarot."""
+    readings = HAFTARAH_CHAPTERS.get(spec["id"], {})
+    return {str(book): list(readings[book]) for book in spec["books"] if book in readings}
 
 
 def file_sha256(path):
@@ -363,15 +385,15 @@ def format_2_coverage(payload, coverage, tally):
     return sorted(ranges.values(), key=lambda source: (source["bookId"], source["firstLine"], source["lastLine"]))
 
 
-def check_torah_sections(db, spec, coverage):
-    """Every line the engine took into its input lies in the Torah section that the edition signs."""
-    for book, section in fp.recipe_torah_sections(spec).items():
-        allowed = fp.torah_section_lines(db, book, section)
+def check_signed_lines(db, spec, coverage):
+    """Every line the engine took into its input lies in the part of its book that the edition signs."""
+    for book, scope in fp.recipe_scopes(spec).items():
+        allowed = fp.scope_lines(db, book, scope)
         used = {line for source in coverage.values() if source["bookId"] == book
                 for line in range(source["firstLine"], source["lastLine"] + 1)}
         if used - allowed:
-            raise ValueError(f"{spec['id']}: the engine used lines of book {book} outside its signed Torah "
-                             f"section: {sorted(used - allowed)[:10]}")
+            raise ValueError(f"{spec['id']}: the engine used lines of book {book} outside its signed "
+                             f"part ({scope}): {sorted(used - allowed)[:10]}")
 
 
 def _write_artifact(db, directory, destination, spec, state, expected_sequence):
@@ -380,7 +402,7 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
         raise ValueError(f"Artifact conversion requires zstandard=={fp.PAYLOAD_ZSTANDARD_VERSION}")
     input_book = json.loads((directory / "source-input.json").read_text(encoding="utf-8"))
     coverage = _coverage(input_book)
-    check_torah_sections(db, spec, coverage)
+    check_signed_lines(db, spec, coverage)
     # The token-rich private input can be much larger in memory than this index.
     del input_book
     source_ids, verified = set(spec["books"]), set()

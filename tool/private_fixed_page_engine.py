@@ -119,13 +119,15 @@ def build_spec(spec, engine_sha):
     """A registry entry as the engine engine_sha rebuilds it.
 
     A contract 3 Torah edition moves to contract 4 when it is rebuilt: each whole-Torah book it
-    declares is then signed only for its own book of the Torah (mikraot_gedolot.torah_sections).
+    declares is then signed only for its own book of the Torah (mikraot_gedolot.torah_sections), and
+    each book of the Prophets only for the chapters its haftarot read (mikraot_gedolot.haftarah_chapters).
     """
-    from mikraot_gedolot import torah_sections
+    from mikraot_gedolot import haftarah_chapters, torah_sections
     recipe = build_recipe(spec["recipe"], engine_sha)
-    sections = torah_sections(spec)
-    if sections and recipe.get("contract") in (3, 4):
-        recipe["contract"], recipe["torahSections"] = 4, sections
+    scopes = {"torahSections": torah_sections(spec), "chapters": haftarah_chapters(spec)}
+    if any(scopes.values()) and recipe.get("contract") in (3, 4):
+        recipe["contract"] = 4
+        recipe.update({name: value for name, value in scopes.items() if value})
     return {**spec, "recipe": recipe}
 
 
