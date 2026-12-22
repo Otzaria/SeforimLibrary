@@ -15,6 +15,8 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -76,6 +78,56 @@ class SefariaBoundedInputTest {
             release.complete(Unit)
             withTimeout(5_000) { writer.join() }
             assertEquals((0 until 12).map { "ספר $it" }, seen)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun booksAreReadSideBySideAndConsumedInOrder() = runBlocking {
+        val (dir, descriptors) = fixture(8)
+        try {
+            val together = CountDownLatch(2)
+            val seen = mutableListOf<String>()
+            SefariaBoundedInput.consumeInOrder(
+                descriptors = descriptors,
+                load = { path ->
+                    val n = path.fileName.toString().substringBefore('-').toInt()
+                    together.countDown()
+                    check(together.await(5, TimeUnit.SECONDS)) { "book $n was read alone" }
+                    // The later a book, the sooner it is ready.
+                    Thread.sleep((8 - n) * 5L)
+                    payload(n)
+                },
+                logger = Logger.withTag("SefariaBoundedInputTest"),
+                budgetBytes = 1024L,
+            ) { _, book -> seen += book.heTitle }
+            assertEquals((0 until 8).map { "ספר $it" }, seen)
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aBookOverTheWholeBudgetIsHeldAlone() = runBlocking<Unit> {
+        val (dir, descriptors) = fixture(5)
+        try {
+            val held = AtomicInteger()
+            val sizes = descriptors.mapIndexed { n, it -> it.copy(estimatedDecodedBytes = if (n == 2) 5000 else 100) }
+            SefariaBoundedInput.consumeInOrder(
+                descriptors = sizes,
+                load = { path ->
+                    val n = path.fileName.toString().substringBefore('-').toInt()
+                    val others = held.getAndIncrement()
+                    if (n == 2) check(others == 0) { "$others books were held beside the large one" }
+                    payload(n)
+                },
+                logger = Logger.withTag("SefariaBoundedInputTest"),
+                budgetBytes = 1024L,
+            ) { _, book ->
+                if (book.heTitle == "ספר 2") assertEquals(1, held.get())
+                held.decrementAndGet()
+            }
         } finally {
             dir.toFile().deleteRecursively()
         }
