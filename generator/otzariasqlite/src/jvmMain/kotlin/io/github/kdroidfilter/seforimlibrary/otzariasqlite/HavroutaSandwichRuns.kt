@@ -41,11 +41,15 @@ internal fun extendHavroutaSandwichRuns(conn: Connection, logger: Logger): Int {
     }
 }
 
-/** Lines of a Havrouta book already mapped to its base books. Every parameter is the Havrouta book id. */
+/**
+ * Lines of a Havrouta book already mapped to its base books. Every parameter is the Havrouta book id.
+ * INDEXED BY: without ANALYZE stats the planner picks a connection-type index and scans every
+ * COMMENTARY link per book.
+ */
 internal val HAVROUTA_BASE_MAPPED_LINES_SQL =
     """
     WITH bases AS (
-        SELECT DISTINCT sourceBookId FROM link l
+        SELECT DISTINCT sourceBookId FROM link l INDEXED BY idx_link_target_book
         JOIN connection_type ct ON ct.id = l.connectionTypeId
         WHERE l.targetBookId = ? AND ct.name = 'COMMENTARY'
     ), base_links AS (
