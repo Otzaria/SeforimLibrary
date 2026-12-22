@@ -39,7 +39,8 @@ internal fun parseBookBaseTexts(lines: List<String>): List<BookBaseTextRow> {
  * Writes the declared relations by exact title. A book that already has a declared
  * base (from Sefaria) keeps it and is skipped; a title that matches no book or more
  * than one is skipped with a warning, as the ForDB files cover the whole library.
- * Idempotent: a pair already present is left as it is, so a rerun changes nothing.
+ * The links from each declared base get provenance 2 ([markDeclaredBaseLinks]).
+ * Idempotent: a pair already present is not inserted again, so a rerun changes nothing.
  */
 internal suspend fun applyBookBaseTexts(
     repository: SeforimRepository,
