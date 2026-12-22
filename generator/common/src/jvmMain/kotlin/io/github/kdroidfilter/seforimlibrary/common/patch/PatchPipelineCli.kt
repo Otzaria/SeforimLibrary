@@ -8,6 +8,8 @@ import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.sql.DriverManager
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 import kotlin.system.exitProcess
 
 /**
@@ -37,6 +39,11 @@ import kotlin.system.exitProcess
  *     Gradle task rethrows it and the release fails.
  */
 fun main(args: Array<String>) {
+    // Closing the pool waits for all readers/compression, including when verification throws.
+    Executors.newFixedThreadPool(4).use { workers -> runPipeline(args, workers) }
+}
+
+private fun runPipeline(args: Array<String>, workers: Executor) {
     Logger.setMinSeverity(Severity.Info)
     val logger = Logger.withTag("PatchPipelineCli")
 
@@ -51,6 +58,12 @@ fun main(args: Array<String>) {
     val outPath = Paths.get(out)
     require(Files.exists(prevPath)) { "prev not found at $prev" }
     require(Files.exists(newPath)) { "new not found at $new" }
+    val consumePrev = System.getProperty("consumePrev").toBoolean()
+    require(!consumePrev || !Files.isSameFile(prevPath, newPath)) {
+        "consumePrev requires a disposable previous database distinct from the target"
+    }
+    // A failed retry must not leave a successful earlier attempt's publication descriptor.
+    Files.deleteIfExists(outPath.resolveSibling("${outPath.fileName}.zst.manifest.json"))
 
     // Schema versions signed into the manifest must reflect the real DBs, not
     // a hard-coded "1". Precedence: explicit -P override, else schema_meta of
@@ -68,13 +81,13 @@ fun main(args: Array<String>) {
     )
     runCatching { Files.deleteIfExists(unpatchableMarker) }
     // The producer only reads the two databases, so everything else that reads them runs beside it.
-    val prevHashing = CompletableFuture.supplyAsync { logicalReport(prevPath, fromSchemaVersion) }
-    val prevFkCounting = CompletableFuture.supplyAsync {
+    val prevHashing = CompletableFuture.supplyAsync({ logicalReport(prevPath, fromSchemaVersion) }, workers)
+    val prevFkCounting = CompletableFuture.supplyAsync({
         DriverManager.getConnection("jdbc:sqlite:${prevPath.toAbsolutePath()}").use(PatchApplier(logger)::countFkViolations)
-    }
-    val newHashing = CompletableFuture.supplyAsync {
+    }, workers)
+    val newHashing = CompletableFuture.supplyAsync({
         targetReport?.reportFor(newPath, toSchemaVersion) ?: logicalReport(newPath, toSchemaVersion)
-    }
+    }, workers)
     val output = try {
         PatchDbProducer(logger).produce(
             prevDb = prevPath,
@@ -182,12 +195,12 @@ fun main(args: Array<String>) {
     // Slower than 19 but consistent end-to-end and squeezes a few extra %
     // off each patch. Override via -PzstdLevel for ad-hoc faster CI runs.
     val zstdLevel = (System.getProperty("zstdLevel") ?: System.getenv("ZSTD_LEVEL") ?: "22").toInt()
-    val compressing = CompletableFuture.supplyAsync { PatchCompressor.compress(outPath, level = zstdLevel) }
+    val compressing = CompletableFuture.supplyAsync({ PatchCompressor.compress(outPath, level = zstdLevel) }, workers)
 
     // Verify apply: take prev, apply patch, hash, compare with hash(new).
     val prevReport = prevHashing.join()
     val prevFkViolations = prevFkCounting.join()
-    val target = if (System.getProperty("consumePrev").toBoolean()) {
+    val target = if (consumePrev) {
         prevPath
     } else {
         Files.copy(prevPath, outPath.resolveSibling("verify-${outPath.fileName}"), StandardCopyOption.REPLACE_EXISTING)

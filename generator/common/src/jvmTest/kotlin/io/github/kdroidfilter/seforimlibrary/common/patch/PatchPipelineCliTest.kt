@@ -47,11 +47,23 @@ class PatchPipelineCliTest {
 
     @Test
     fun `a patch that fails verification gets no manifest`() {
+        run() // a previous successful attempt at the same output path
         val real = TargetHashReport.compute(next, 7)
         val tampered = LinkedHashMap(real.report.tableHashes).apply { put("line", "0".repeat(64)) }
         real.copy(report = LogicalContentHasher.Report(real.report.wholeHash, tampered)).write(path("report.json"))
         assertFails { run("targetReport" to path("report.json").toString()) }
         assertFalse(Files.exists(path("patch.db.zst.manifest.json")))
+    }
+
+    @Test
+    fun `consuming a previous database that aliases the new database is refused before writes`() {
+        val before = Files.readAllBytes(next)
+        Files.delete(prev)
+        Files.createLink(prev, next)
+        assertFails { run("consumePrev" to "true") }
+        assertContentEquals(before, Files.readAllBytes(next))
+        assertContentEquals(before, Files.readAllBytes(prev))
+        assertFalse(Files.exists(patch))
     }
 
     private fun assertManifest(from: LogicalContentHasher.Report) {
