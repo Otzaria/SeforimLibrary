@@ -1969,6 +1969,38 @@ else:
         p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS), **env)
         self.assert_refused_before_work_for_the_keyed_layout(p, calls)
 
+    def test_a_resume_is_not_charged_again_for_the_release_and_package_it_keeps(self):
+        # Step 6 failed after the release and its package were built. The next run reuses both, so a
+        # host with room for the keyed layout alone is enough: neither gate charges what is on disk.
+        tools, args = self.keyed_tools(), ("--family", WINDOWS, "--resume")
+        p, calls = self.run_driver(TO_EMBED=0, args=args, FAIL_KEYS=1, **tools)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue([c for c in calls if "cli assemble --kind base" in c])
+        fw = self.state / "work" / TAG / WINDOWS
+        self.assertTrue(list((fw / "files").glob("*.manifest.json")))
+        estimate = json.loads((fw / "estimate.json").read_text())
+        free = 2 * estimate["base_upper_bytes"]
+        self.assertLess(free, estimate["assembly_additional_upper_bytes"])
+        control = self.root / "bin/control-python"
+        control.write_text("#!" + sys.executable + "\n" + f'''
+import os,runpy,shutil,sys
+from pathlib import Path
+args=sys.argv[1:]
+if args and Path(args[0]).name=='capacity.py' and '--estimate' in args:
+    original=shutil.disk_usage
+    shutil.disk_usage=lambda path: original(path)._replace(free={free})
+    sys.argv=args; sys.path.insert(0,str(Path(args[0]).parent))
+    runpy.run_path(args[0],run_name='__main__')
+else:
+    os.execv(sys.executable,[sys.executable,*args])
+''')
+        control.chmod(0o755)
+        self.calls.unlink()
+        p, calls = self.run_driver(TO_EMBED=0, args=args, VECTORS_CONTROL_PYTHON=control, **tools)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if "cli assemble" in c or "cli release-files" in c], calls)
+        self.assertTrue([c for c in calls if "build_ivf.py" in c], calls)
+
     def test_the_keyed_gate_admits_only_a_keyed_layout_that_step_6_builds(self):
         # the bundled (legacy) family on the same host: no keyed layout, so no keyed gate refuses it
         env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
