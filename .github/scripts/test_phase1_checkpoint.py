@@ -393,6 +393,9 @@ class Phase1CheckpointTest(unittest.TestCase):
                 self.assertFalse(self.current().exists())
 
 
+METRICS = ".github/scripts/step_metrics.py"
+
+
 class RecipeTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -446,6 +449,31 @@ class RecipeTest(unittest.TestCase):
         unused = Path(".github/scripts/release_checkpoint.py")
         text = (self.control / unused).read_text(encoding="utf-8")
         self.assertEqual(self.edited(text, text + "\n# changed\n", unused), self.base)
+
+    def test_the_measurement_wrapper_does_not_change_it_and_every_other_phase1_script_does(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        begin = text.index(f"      - name: {checkpoint.RECIPE_FIRST}\n")
+        end = text.index("      - name: Save the automatic Phase1 checkpoint (durable)\n", begin)
+        self.assertIn(METRICS + " run --name generate-db", text[begin:end])
+
+        def appended(script):
+            before = (self.control / script).read_text(encoding="utf-8")
+            return self.edited(before, before + "\n# changed\n", script)
+
+        self.assertEqual(appended(METRICS), self.base,
+                         "an edit to the measurement wrapper costs a whole Phase1 rebuild")
+        # The commands it wraps, and that it wraps them, stay part of the recipe.
+        self.assertNotEqual(self.edited("step_metrics.py run --name generate-db --jvm", "step_metrics.py run --name generate-db"),
+                            self.base)
+        # input_cache.py hands out archives this job does not hash again on a hit, so it counts.
+        for script in ("input_cache.py", "validate-sefaria-release-metadata.py", "validate_otzaria_provenance.py",
+                       "merge_private_books.py", "zstd_workers.sh", "select_gradle_toolchain.sh",
+                       "install-db-workflow-deps.sh"):
+            with self.subTest(changed=script):
+                self.assertNotEqual(appended(".github/scripts/" + script), self.base)
+        (self.control / METRICS).unlink()
+        with self.assertRaisesRegex(recovery.Refused, "recipe file is missing: " + re.escape(METRICS)):
+            checkpoint.recipe(self.control)
 
     def test_excluded_steps_exist_inside_the_range_and_a_lost_boundary_refuses(self):
         names = re.findall(r"^      - name: (.+)$", WORKFLOW.read_text(encoding="utf-8"), re.M)
