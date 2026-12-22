@@ -33,8 +33,12 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
         }
         Class.forName("org.sqlite.JDBC")
         DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
-            conn.autoCommit = true
-            return readFrom(conn, path)
+            conn.autoCommit = false
+            try {
+                return readFrom(conn)
+            } finally {
+                conn.rollback()
+            }
         }
     }
 
@@ -60,13 +64,18 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
                 if (unfit != null) {
                     logger.i { "build_state at $path cannot take a delta ($unfit); it will be rewritten whole" }
                     if (!loadComposite) return Loaded(BuildStateSnapshot.empty(), null)
-                    return Loaded(readFrom(conn, path), null)
+                    return Loaded(readFrom(conn), null)
                 }
                 val size = Files.size(path)
                 val sha256 = CompletableFuture.supplyAsync { BuildStateBase.sha256Of(path) }
-                val snapshot = readFrom(conn, path, loadComposite)
-                val unloadedMaxIds = if (loadComposite) null else COMPOSITE_STORAGE.mapValues { maxId(conn, it.value) }
-                return Loaded(snapshot, BuildStateBase(path.toAbsolutePath(), size, sha256.join(), unloadedMaxIds))
+                try {
+                    val snapshot = readFrom(conn, path, loadComposite)
+                    val unloadedMaxIds = if (loadComposite) null else COMPOSITE_STORAGE.mapValues { maxId(conn, it.value) }
+                    return Loaded(snapshot, BuildStateBase(path.toAbsolutePath(), size, sha256.join(), unloadedMaxIds))
+                } finally {
+                    // Keep the read lock until hashing has stopped, including on a failed table read.
+                    sha256.handle { _, _ -> Unit }.join()
+                }
             } finally {
                 conn.rollback()
             }
@@ -114,8 +123,10 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
             schemaOf(conn)
         }
 
-    /** The million-row families are read side by side, each through a connection of its own to [path]. */
-    private fun readFrom(conn: Connection, path: Path, loadComposite: Boolean = true): BuildStateSnapshot {
+    /** Parallel reads are only safe for a verified rollback-journal base held by [conn]'s read lock.
+     * Other inputs, including WAL databases, must be read on the original transaction's snapshot.
+     */
+    private fun readFrom(conn: Connection, path: Path? = null, loadComposite: Boolean = true): BuildStateSnapshot {
         val rawMeta = readMeta(conn)
         val schemaVersion = rawMeta["schema_version"]?.toIntOrNull() ?: BuildStateSchema.CURRENT_VERSION
         val meta = rawMeta - "schema_version"
@@ -125,6 +136,7 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
 
         fun <K> composite(read: (Connection) -> Map<K, Long>): CompletableFuture<Map<K, Long>> =
             if (!loadComposite) CompletableFuture.completedFuture(emptyMap())
+            else if (path == null) CompletableFuture.completedFuture(read(conn))
             else CompletableFuture.supplyAsync {
                 DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use(read)
             }
@@ -133,41 +145,47 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
         val altStructuresRead = composite(::readAltTocStructures)
         val altEntriesRead = composite(::readAltTocEntries)
         val linksRead = composite(::readLinks)
-        val counters = readCounters(conn)
-        val lookups = readLookups(conn)
-        val books = readBooks(conn)
-        val lines = linesRead.join()
-        val tocEntries = tocEntriesRead.join()
-        val altStructures = altStructuresRead.join()
-        val altEntries = altEntriesRead.join()
-        val links = linksRead.join()
-        val aliases = readBookAliases(conn)
-        val sourceHashes = readSourceHashes(conn)
+        try {
+            val counters = readCounters(conn)
+            val lookups = readLookups(conn)
+            val books = readBooks(conn)
+            val lines = linesRead.join()
+            val tocEntries = tocEntriesRead.join()
+            val altStructures = altStructuresRead.join()
+            val altEntries = altEntriesRead.join()
+            val links = linksRead.join()
+            val aliases = readBookAliases(conn)
+            val sourceHashes = readSourceHashes(conn)
 
-        logger.i {
-            if (loadComposite) {
-                "Loaded build_state: ${books.size} books, ${lines.size} lines, " +
-                    "${tocEntries.size} tocEntries, ${links.size} links, ${aliases.size} aliases, " +
-                    "${sourceHashes.size} sourceHashes"
-            } else {
-                "Loaded build_state without line/toc/alt-toc/link keys: ${books.size} books, " +
-                    "${aliases.size} aliases, ${sourceHashes.size} sourceHashes"
+            logger.i {
+                if (loadComposite) {
+                    "Loaded build_state: ${books.size} books, ${lines.size} lines, " +
+                        "${tocEntries.size} tocEntries, ${links.size} links, ${aliases.size} aliases, " +
+                        "${sourceHashes.size} sourceHashes"
+                } else {
+                    "Loaded build_state without line/toc/alt-toc/link keys: ${books.size} books, " +
+                        "${aliases.size} aliases, ${sourceHashes.size} sourceHashes"
+                }
             }
+            return BuildStateSnapshot(
+                schemaVersion = schemaVersion,
+                meta = meta,
+                counters = counters,
+                lookups = lookups,
+                books = books,
+                lines = lines,
+                tocEntries = tocEntries,
+                altTocStructures = altStructures,
+                altTocEntries = altEntries,
+                links = links,
+                bookAliases = aliases,
+                sourceHashes = sourceHashes,
+            )
+        } finally {
+            // allOf waits for every reader even if one failed; do not release the main lock early.
+            CompletableFuture.allOf(linesRead, tocEntriesRead, altStructuresRead, altEntriesRead, linksRead)
+                .handle { _, _ -> Unit }.join()
         }
-        return BuildStateSnapshot(
-            schemaVersion = schemaVersion,
-            meta = meta,
-            counters = counters,
-            lookups = lookups,
-            books = books,
-            lines = lines,
-            tocEntries = tocEntries,
-            altTocStructures = altStructures,
-            altTocEntries = altEntries,
-            links = links,
-            bookAliases = aliases,
-            sourceHashes = sourceHashes,
-        )
     }
 
     private fun readSourceHashes(conn: Connection): Map<BookKey, BookSourceHash> {

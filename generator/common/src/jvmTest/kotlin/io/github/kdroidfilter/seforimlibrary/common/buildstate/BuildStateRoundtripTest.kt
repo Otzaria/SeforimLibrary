@@ -1,5 +1,10 @@
 package io.github.kdroidfilter.seforimlibrary.common.buildstate
 
+import co.touchlab.kermit.LogWriter
+import co.touchlab.kermit.Logger
+import co.touchlab.kermit.Severity
+import co.touchlab.kermit.StaticConfig
+import java.sql.DriverManager
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import kotlin.test.assertEquals
@@ -96,6 +101,31 @@ class BuildStateRoundtripTest {
         assertEquals(original.sourceHashes.size, reloaded.sourceHashes.size)
         for ((k, v) in original.sourceHashes) {
             assertEquals(v, reloaded.sourceHashes[k], "source hash mismatch for $k")
+        }
+    }
+
+    @Test
+    fun `a WAL fallback keeps the original transaction snapshot while another writer commits`() {
+        val target = tmp.newFolder().toPath().resolve("wal.db")
+        val key = LineKey(1L, ByteArray(20) { 1 }, 0)
+        BuildStateWriter().write(BuildStateSnapshot.empty().copy(lines = mapOf(key to 5000L)), target)
+        DriverManager.getConnection("jdbc:sqlite:$target").use { writer ->
+            writer.createStatement().use { it.execute("PRAGMA journal_mode = WAL") }
+            var changed = false
+            val log = object : LogWriter() {
+                override fun log(severity: Severity, message: String, tag: String, throwable: Throwable?) {
+                    if ("cannot take a delta" in message && !changed) {
+                        writer.createStatement().use { it.execute("UPDATE id_line SET id = 5001") }
+                        changed = true
+                    }
+                }
+            }
+            val reader = BuildStateReader(Logger(StaticConfig(logWriterList = listOf(log)), "test"))
+            val loaded = reader.readForDelta(target)
+            assertTrue(changed, "the writer must commit while the reader is loading")
+            assertEquals(null, loaded.base)
+            assertEquals(5000L, loaded.snapshot.lines[key], "all tables must belong to the original WAL snapshot")
+            assertEquals(5001L, BuildStateReader().read(target).lines[key])
         }
     }
 
