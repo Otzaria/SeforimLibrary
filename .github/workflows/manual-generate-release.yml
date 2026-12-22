@@ -1588,7 +1588,7 @@ jobs:
           fi
 
       - name: Authorize Otzaria Bot for the early layout request
-        if: steps.early_layout_request.outputs.required == 'true'
+        if: steps.early_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         id: early_layout_bot
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
@@ -1603,7 +1603,7 @@ jobs:
           permission-contents: read
 
       - name: Request private layouts early
-        if: steps.early_layout_bot.outputs.token != ''
+        if: steps.early_layout_bot.outputs.token != '' && steps.resume.outputs.resume != 'true'
         continue-on-error: true
         timeout-minutes: 15
         env:
