@@ -487,7 +487,7 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
             fallback = f"no patches: {error}"
     for relative in paths:
         path, chunks, full = source / relative, [], hashlib.sha256()
-        stride = record_stride(path)
+        file_stride = record_stride(path)
         with path.open("rb") as stream:
             before = os.fstat(stream.fileno())
             source_signatures[relative] = signature(before)
@@ -499,12 +499,13 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                 for block in blocks(stream, count):
                     raw.update(block)
                     full.update(block)
-                key, references = (raw.hexdigest(), count), []
+                key, references, stride = (raw.hexdigest(), count), [], file_stride
                 if key in reusable:
                     obj = reusable[key]
                     reused[(obj["tag"], obj["name"])] = obj
                 elif key in local:
-                    obj, references = local[key], patches.get(key, [])
+                    obj = local[key]
+                    references, stride = patches.get(key, ([], 0))
                 else:
                     suffix = "zst" if codec == "zstd" else "gz"
                     destination = out / f"{name}-{key[0]}.chunk.{suffix}"
@@ -522,7 +523,7 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
                             except (ValueError, OSError, RuntimeError) as error:
                                 full_backup, references, fallback = None, [], f"no further patches: {error}"
                         if references:
-                            patches[key] = references
+                            patches[key] = references, stride
                             destination = out / f"{name}-{key[0]}.patch.zst"
                         else:
                             compress_chunk(stream, offset, count, Path(temporary), codec, zstd)
@@ -548,7 +549,7 @@ def create(source, out, client, tag, name="ledger", previous_manifest=None,
         if path.is_symlink() or signature(path.stat()) != expected:
             raise ValueError(f"ledger file changed before snapshot commit: {relative}")
     dependencies = sorted({obj["tag"] for obj in reused.values()}
-                          | {item["object"]["tag"] for references in patches.values() for item in references})
+                          | {item["object"]["tag"] for references, _ in patches.values() for item in references})
     manifest = {"format": FORMAT, "repository": client.repo, "tag": tag, "name": name,
                 "asset": f"{name}.ledger-manifest.json", "chunk_size": chunk_size,
                 "chain_depth": previous["chain_depth"] + 1 if dependencies else 0,
