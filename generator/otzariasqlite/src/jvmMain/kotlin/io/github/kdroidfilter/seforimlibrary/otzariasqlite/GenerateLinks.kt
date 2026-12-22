@@ -1,6 +1,5 @@
 package io.github.kdroidfilter.seforimlibrary.otzariasqlite
 
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import app.cash.sqldelight.db.SqlCursor
 import app.cash.sqldelight.db.QueryResult
 import co.touchlab.kermit.Logger
@@ -9,6 +8,7 @@ import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifie
 import io.github.kdroidfilter.seforimlibrary.common.db.SEFORIM_DB_PAGE_SIZE_PRAGMA
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
+import io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver
 import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
@@ -67,7 +67,7 @@ fun main(args: Array<String>) = runBlocking {
     }
 
     val jdbcUrl = if (useMemoryDb) "jdbc:sqlite::memory:" else "jdbc:sqlite:$workingDbPath"
-    val driver = JdbcSqliteDriver(url = jdbcUrl)
+    val driver = SingleConnectionSqliteDriver(jdbcUrl)
     // This phase does the final VACUUM INTO of the Otzaria chain, so the in-memory DB
     // must use 16 KiB pages before its schema is created (in SeforimRepository.init),
     // otherwise the persisted file would revert to SQLite's 4 KiB default.

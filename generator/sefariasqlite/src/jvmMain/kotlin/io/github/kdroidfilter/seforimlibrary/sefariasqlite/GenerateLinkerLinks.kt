@@ -1,7 +1,6 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import app.cash.sqldelight.db.QueryResult
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
@@ -12,6 +11,7 @@ import io.github.kdroidfilter.seforimlibrary.core.models.Link
 import io.github.kdroidfilter.seforimlibrary.core.models.LinkAnchor
 import io.github.kdroidfilter.seforimlibrary.core.models.LinkRange
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
+import io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -116,7 +116,7 @@ fun main(args: Array<String>) = runBlocking {
         linkerHasPositionedNotes(connection) to loadVerifiedPeriMegadimSplit(connection)
     }
 
-    val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
+    val driver = SingleConnectionSqliteDriver("jdbc:sqlite:$dbPath")
     val repository = SeforimRepository(dbPath, driver)
     // The repository init downgrades the GLOBAL kermit severity to Assert;
     // restore Info so this CLI's logs stay visible.

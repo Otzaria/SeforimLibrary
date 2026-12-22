@@ -1,6 +1,5 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
@@ -10,6 +9,7 @@ import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import io.github.kdroidfilter.seforimlibrary.core.text.normalizeCategoryPath
 import io.github.kdroidfilter.seforimlibrary.dao.repository.CategoryDescriptionUpdate
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
+import io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -96,7 +96,7 @@ fun main(args: Array<String>) = runBlocking {
     if (categoryOrder == null) {
         logger.w { "$CATEGORY_ORDER_FILE is not in this ForDB archive; no category order to apply" }
     }
-    val driver = JdbcSqliteDriver(url = "jdbc:sqlite:$dbPath")
+    val driver = SingleConnectionSqliteDriver("jdbc:sqlite:$dbPath")
     val repository = SeforimRepository(dbPath.toString(), driver)
     // The repository init downgrades the GLOBAL kermit severity to Assert;
     // restore Info so this CLI's logs stay visible.
