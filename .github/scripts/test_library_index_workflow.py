@@ -1712,6 +1712,138 @@ class OnnxRuntimeFromNugetTest(unittest.TestCase):
         self.assertIn("released_app_bundle.py extract", run)
 
 
+@unittest.skipIf(yaml is None or os.name == "nt", "needs PyYAML and the Linux/POSIX tools")
+class IndexUploadTest(unittest.TestCase):
+    """Execute the workflow's real upload step against a release that loses the connection."""
+
+    PARTS = {"otzaria-library-index.provenance.json": b"provenance",
+             "otzaria-library-index.source-catalog.json": b"catalog",
+             "otzaria-library-index.tar.zst": b"the finished index"}
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        for directory in ("bin", "work/parts", "remote"):
+            (self.tmp / directory).mkdir(parents=True)
+        for name, content in self.PARTS.items():
+            (self.tmp / "work/parts" / name).write_bytes(content)
+        # As GitHub: an upload that was cut off keeps its name in state "starter" and refuses
+        # the next upload of it, --clobber or not. CUTS holds one word per upload call: "cut"
+        # breaks it at its second file, "lost" loses the answer to a complete one.
+        gh = self.tmp / "bin/gh"
+        gh.write_text(f"#!{sys.executable}\n" + r"""
+import hashlib, json, os, sys
+from pathlib import Path
+root, args = Path(os.environ["FIXTURE_ROOT"]), sys.argv[1:]
+with (root / "calls.log").open("a") as stream:
+    stream.write(" ".join(args) + "\n")
+state = root / "remote.json"
+assets = json.loads(state.read_text()) if state.exists() else []
+def save():
+    state.write_text(json.dumps(assets))
+def put(path, uploaded=True):
+    data = path.read_bytes()
+    assets.append({"id": 1 + max([a["id"] for a in assets], default=0), "name": path.name,
+                   "state": "uploaded" if uploaded else "starter", "size": len(data) if uploaded else 0,
+                   "digest": "sha256:" + hashlib.sha256(data).hexdigest() if uploaded else None})
+if args[0] == "api":
+    endpoint = next(a for a in args if a.startswith("repos/"))
+    if "DELETE" in args:
+        assets = [a for a in assets if a["id"] != int(endpoint.rsplit("/", 1)[1])]
+        save()
+    elif endpoint.endswith("/releases/tags/" + os.environ["RELEASE_TAG"]):
+        print(7)
+    elif "/releases/7/assets" in endpoint:
+        print(json.dumps(assets[:2]) + json.dumps(assets[2:]))
+    else:
+        raise SystemExit("unexpected api call " + endpoint)
+elif args[:2] == ["release", "upload"]:
+    calls = (root / "calls.log").read_text().splitlines()
+    cuts = os.environ.get("CUTS", "").split()
+    number = sum(c.startswith("release upload") for c in calls)
+    outcome = cuts[number - 1] if number <= len(cuts) else ""
+    for position, path in enumerate(Path(a) for a in args[3:args.index("--repo")]):
+        old = next((a for a in assets if a["name"] == path.name), None)
+        if old and (old["state"] != "uploaded" or "--clobber" not in args):
+            raise SystemExit("HTTP 422: Validation Failed: already_exists")
+        assets = [a for a in assets if a is not old]
+        if outcome == "cut" and position == 1:
+            put(path, uploaded=False); save()
+            raise SystemExit("Post https://uploads.github.com: unexpected EOF")
+        put(path); save()
+    if outcome == "lost":
+        raise SystemExit("read: connection reset by peer")
+elif args[:2] == ["release", "delete-asset"]:
+    assets = [a for a in assets if a["name"] != args[3]]
+    save()
+elif args[:2] == ["release", "view"]:
+    names = [a["name"] for a in assets]
+    print("\n".join(n for n in names if "INDEX_ARCHIVE" not in args[-1] or n.startswith(os.environ["INDEX_ARCHIVE"])))
+else:
+    raise SystemExit("unexpected gh invocation")
+""")
+        (self.tmp / "bin/sleep").write_text("#!/bin/sh\n")
+        for command in ("gh", "sleep"):
+            (self.tmp / "bin" / command).chmod(0o755)
+        self.step = next(s for s in yaml.safe_load(INDEX.read_text())["jobs"]["index"]["steps"]
+                         if s.get("name") == "Attach the index to the library release")["run"]
+
+    def attach(self, cuts="", remote=()):
+        (self.tmp / "remote.json").write_text(json.dumps(list(remote)))
+        done = subprocess.run(["bash", "-c", self.step], cwd=self.tmp, capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, FIXTURE_ROOT=str(self.tmp), WORK=str(self.tmp / "work"), CUTS=cuts,
+                                       INDEX_ARCHIVE="otzaria-library-index.tar.zst", RELEASE_TAG="v43-20261212161059",
+                                       GITHUB_REPOSITORY="Otzaria/SeforimLibrary",
+                                       PATH=str(self.tmp / "bin") + os.pathsep + os.environ["PATH"]))
+        calls = (self.tmp / "calls.log").read_text().splitlines()
+        uploads = [[Path(a).name for a in c.split()[3:c.split().index("--repo")]] for c in calls if c.startswith("release upload")]
+        return done, uploads, json.loads((self.tmp / "remote.json").read_text())
+
+    def assert_stored(self, remote):
+        stored = {a["name"]: (a["state"], a["digest"]) for a in remote if a["name"] in self.PARTS}
+        self.assertEqual(stored, {name: ("uploaded", "sha256:" + hashlib.sha256(content).hexdigest())
+                                  for name, content in self.PARTS.items()})
+
+    def test_an_undisturbed_upload_is_one_call_that_replaces_what_an_earlier_build_stored(self):
+        earlier = [{"id": 1, "name": "otzaria-library-index.tar.zst", "state": "uploaded", "size": 18, "digest": "sha256:" + "0" * 64},
+                   {"id": 2, "name": "otzaria-library-index.tar.zst.part-000", "state": "uploaded", "size": 1, "digest": None}]
+        done, uploads, remote = self.attach(remote=earlier)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(uploads, [sorted(self.PARTS)])
+        self.assert_stored(remote)
+        self.assertNotIn("otzaria-library-index.tar.zst.part-000", [a["name"] for a in remote])
+
+    def test_a_cut_upload_is_retried_and_sends_only_what_the_release_lacks(self):
+        done, uploads, remote = self.attach(cuts="cut cut")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        names = sorted(self.PARTS)
+        self.assertEqual(uploads, [names, names[1:], names[2:]])
+        self.assert_stored(remote)
+
+    def test_an_upload_whose_answer_was_lost_is_not_sent_again(self):
+        done, uploads, remote = self.attach(cuts="lost")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(uploads), 1)
+        self.assert_stored(remote)
+
+    def test_an_asset_an_earlier_run_left_incomplete_is_replaced_and_any_other_is_left_alone(self):
+        starter = {"state": "starter", "size": 0, "digest": None}
+        done, uploads, remote = self.attach(remote=[{"id": 1, "name": "otzaria-library-index.tar.zst", **starter},
+                                                    {"id": 2, "name": "patch-v42-v43.db.zst", **starter}])
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(uploads), 1)
+        self.assert_stored(remote)
+        self.assertIn("patch-v42-v43.db.zst", [a["name"] for a in remote])
+
+    def test_the_retries_are_bounded_and_the_step_fails(self):
+        gh = self.tmp / "bin/gh"   # nothing ever arrives
+        gh.write_text(gh.read_text().replace('position == 1', 'position == 0'))
+        done, uploads, _ = self.attach(cuts="cut " * 9)
+        self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(len(uploads), 4)
+        self.assertIn("::error::", done.stdout)
+
+
 @unittest.skipIf(yaml is None or os.name == "nt", "needs PyYAML and the Linux/POSIX cache tools")
 class IndexArchiveCacheTest(unittest.TestCase):
     """Execute the workflow's real archive preparation with tiny offline release assets."""
