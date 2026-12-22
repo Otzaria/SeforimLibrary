@@ -3711,6 +3711,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           RECOVERY_RUN_ID: ${{ inputs.relink_recovery_run_id }}
+          RELINK_OUTCOME: ${{ steps.relink.outcome }}
+          RELINK_RUN_ID: ${{ steps.relink.outputs.run_id }}
+          RELINK_RUN_REQUEST_ID: ${{ steps.relink.outputs.request_id }}
+          RELINK_TARGET: ${{ vars.SERIAL_LINKER_TARGET || 'local' }}
         run: |
           set -uo pipefail
           # The identity vars exist only if the dispatch step ran (GITHUB_ENV) — before
@@ -3730,6 +3734,18 @@ jobs:
           : "${RELINK_TITLE:=}"
           : "${KAGGLE_TITLE:=}"
           export RELINK_TITLE KAGGLE_TITLE
+          # The one child was awaited, Phase-2 verified its manifest (LINKER_RELINK_RUN_ID)
+          # and it is still terminal: nothing to scan for. target=kaggle always scans,
+          # since its dispatcher is a second run whose id this job never learns.
+          case "$RELINK_TARGET" in local|server) DIRECT=1 ;; *) DIRECT=0 ;; esac
+          if [ "$DIRECT" = 1 ] && [ "$RELINK_OUTCOME" = success ] && [ -n "$RELINK_RUN_ID" ] \
+            && [ "$RELINK_RUN_REQUEST_ID" = "$RELINK_REQUEST_ID" ] && [ "${LINKER_RELINK_RUN_ID:-}" = "$RELINK_RUN_ID" ] \
+            && CHILD=$(gh api "repos/Otzaria/LinkerToOtzaria/actions/runs/$RELINK_RUN_ID" \
+              --jq '[.status, .display_title] | @tsv' 2>/dev/null) \
+            && [ "$CHILD" = "completed"$'\t'"$RELINK_TITLE" ]; then
+            echo "relink run $RELINK_RUN_ID for request=$RELINK_REQUEST_ID is completed and its output was consumed — nothing to cancel."
+            exit 0
+          fi
           # Fully paginated REST per pre-terminal status — an old orphan can never be
           # pushed out of a "last N runs" window by fresh completed runs. QUERY_OK
           # tracks every listing: a failed scan must end in ORPHAN_INTENT for the
