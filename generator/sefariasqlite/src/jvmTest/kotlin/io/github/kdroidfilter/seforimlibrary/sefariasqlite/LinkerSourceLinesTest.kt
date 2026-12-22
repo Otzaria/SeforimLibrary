@@ -5,6 +5,8 @@ import java.sql.Connection
 import java.sql.DriverManager
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
@@ -80,6 +82,35 @@ class LinkerSourceLinesTest {
             assertEquals(2007L, lines.line(2, 7)?.id)
             assertNull(lines.line(2, LINES))
         }
+    }
+
+    @Test
+    fun aFailedReaderDoesNotLeaveItsPeersRunningOnClosedConnections() = fixture { db, connection ->
+        val opened = mutableListOf<LinkerSourceLineReader>()
+        assertFailsWith<java.util.concurrent.CompletionException> {
+            LinkerSourceLines(4) {
+                LinkerSourceLineReader(db, lineSql, hasLineNotes = false, turBookId = null).also { opened += it }
+            }.use { lines ->
+                connection.createStatement().use { it.execute("DROP TABLE line") }
+                val records = (0 until LINES).asSequence().map { record(book, it, null) to null }
+                lines.readAhead(records, bookIds::get).toList()
+            }
+        }
+        assertEquals(4, opened.size)
+        assertTrue(opened.all { it.connection.isClosed })
+    }
+
+    @Test
+    fun aFailedOpenClosesTheReadersAlreadyOpened() = fixture { db, _ ->
+        val opened = mutableListOf<LinkerSourceLineReader>()
+        assertFailsWith<IllegalStateException> {
+            LinkerSourceLines(4) {
+                if (opened.size == 2) error("injected open failure")
+                LinkerSourceLineReader(db, lineSql, hasLineNotes = false, turBookId = null).also { opened += it }
+            }
+        }
+        assertEquals(2, opened.size)
+        assertTrue(opened.all { it.connection.isClosed })
     }
 
     private companion object {
