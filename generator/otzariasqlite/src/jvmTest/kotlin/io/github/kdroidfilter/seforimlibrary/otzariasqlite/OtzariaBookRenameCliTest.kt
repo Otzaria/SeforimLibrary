@@ -16,8 +16,12 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.sql.Connection
+import java.sql.Driver
 import java.sql.DriverManager
+import java.util.Properties
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
@@ -84,6 +88,21 @@ class OtzariaBookRenameCliTest {
         assertEquals(snapshot(outputs[0], includeTitles = true), snapshot(outputs[1], includeTitles = true))
         assertContentEquals(originalDb, Files.readAllBytes(base), "A separate append destination must preserve the base DB")
         assertContentEquals(originalState, Files.readAllBytes(statePath(base)), "Its allocator must also remain untouched")
+    }
+
+    @Test
+    fun diskStagesKeepOneConnectionForTheirWrites() = fixture { root, source ->
+        val db = root.resolve("connections.db")
+        emptyDatabase(db)
+        seedState(db, source)
+        val noRenames = archive(root, "connections", emptyList())
+        for (stage in listOf("GenerateLinesKt", "GenerateLinksKt", "GenerateHavroutaLinksKt")) {
+            val result = cli(root, db, source, noRenames, stage, inMemory = false, countConnections = true)
+            succeeds(result)
+            val opened = result.second.substringAfterLast("connections=").trim().toInt()
+            // A handful copy, check and publish the file; one per statement would drop every PRAGMA and the cache.
+            assertTrue(opened in 1..20, "$stage opened its database $opened times")
+        }
     }
 
     @Test
@@ -422,6 +441,7 @@ class OtzariaBookRenameCliTest {
         facade: String,
         inMemory: Boolean,
         baseDb: Path = db,
+        countConnections: Boolean = false,
     ): Pair<Int, String> {
         val urls = generateSequence(javaClass.classLoader) { it.parent }
             .filterIsInstance<URLClassLoader>().flatMap { it.urLs.asSequence() }
@@ -435,8 +455,10 @@ class OtzariaBookRenameCliTest {
             "-DforDbArchive=$archive", "-DforDbSha256=${sha(Files.readAllBytes(archive))}",
             "-DappendExistingDb=true", "-DbaseDb=$baseDb", "-DpersistDb=$db",
             "-DbuildStatePath=${statePath(db)}", "-DbuildVersion=${nextBuildVersion++}",
-            "-DgeneratorReportDir=${root.resolve("reports")}",
-            "-cp", classpath, "io.github.kdroidfilter.seforimlibrary.otzariasqlite.$facade",
+            "-DgeneratorReportDir=${root.resolve("reports")}", "-DsourceDir=$source",
+            "-cp", classpath,
+        ) + (if (countConnections) listOf(CountedStage::class.java.name) else emptyList()) + listOf(
+            "io.github.kdroidfilter.seforimlibrary.otzariasqlite.$facade",
             if (inMemory) ":memory:" else db.toString(), source.toString(),
         ) + if (facade == "GenerateLinesKt") listOf(root.resolve("acronymizer.db").toString()) else emptyList()
         val process = ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start()
@@ -445,5 +467,24 @@ class OtzariaBookRenameCliTest {
             error("$facade timed out: ${Files.readString(log)}")
         }
         return process.exitValue() to Files.readString(log)
+    }
+}
+
+/** Runs the stage named by the first argument and prints how often it opened its database or the candidate of it. */
+internal object CountedStage {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val (stage, db) = args
+        val opened = AtomicInteger()
+        val sqlite = DriverManager.getDriver("jdbc:sqlite:")
+        DriverManager.deregisterDriver(sqlite)
+        DriverManager.registerDriver(object : Driver by sqlite {
+            override fun connect(url: String, info: Properties?): Connection? {
+                if (url.removePrefix("jdbc:sqlite:") in setOf(db, "$db.candidate")) opened.incrementAndGet()
+                return sqlite.connect(url, info)
+            }
+        })
+        Class.forName(stage).getMethod("main", Array<String>::class.java).invoke(null, args.copyOfRange(1, args.size))
+        println("connections=${opened.get()}")
     }
 }
