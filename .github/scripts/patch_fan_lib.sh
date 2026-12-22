@@ -325,11 +325,12 @@ produce_anchor() {  # <offset> <target-version> <tag>
     # reaches the CLI through the step env either way. Keeping Gradle
     # out of the loop is what lets two of these run at once.
     # TARGET_REPORT: the fan's one hash of build/seforim.db (compute_target_report).
+    # consumePrev: this anchor was extracted for this patch only, so it needs no verify copy.
     java $PATCH_JVM_ARGS -cp "$PATCH_CLASSPATH" \
       -DprevDb=$PWD/$PREV_DB \
       -DnewDb=$PWD/build/seforim.db \
       -Dout=$PATCH_OUT \
-      -DfromVersion=$TARGET_VER -DtoVersion=$THIS_VER \
+      -DfromVersion=$TARGET_VER -DtoVersion=$THIS_VER -DconsumePrev=true \
       ${TARGET_REPORT:+"-DtargetReport=$TARGET_REPORT"} \
       "$PATCH_MAIN_CLASS" || PRODUCE_RC=$?
   else
@@ -337,7 +338,7 @@ produce_anchor() {  # <offset> <target-version> <tag>
       -PprevDb=$PWD/$PREV_DB \
       -PnewDb=$PWD/build/seforim.db \
       -Pout=$PATCH_OUT \
-      -PfromVersion=$TARGET_VER -PtoVersion=$THIS_VER \
+      -PfromVersion=$TARGET_VER -PtoVersion=$THIS_VER -PconsumePrev=true \
       ${TARGET_REPORT:+"-PtargetReport=$TARGET_REPORT"} \
       --no-daemon --stacktrace || PRODUCE_RC=$?
   fi
@@ -347,7 +348,7 @@ produce_anchor() {  # <offset> <target-version> <tag>
   # fails this anchor — which fails the whole step, as before.
   if [ "$PRODUCE_RC" -ne 0 ] && [ "$PRODUCE_RC" -ne 3 ]; then
     echo "::error::anchor v${TARGET_VER} ($TAG): producePatchAndVerify failed with exit code $PRODUCE_RC"
-    rm -rf "$ANCHOR_DIR"
+    rm -rf "$ANCHOR_DIR" "$PATCH_OUT.zst"
     return "$PRODUCE_RC"
   fi
   if [ "$PRODUCE_RC" -eq 3 ] || [ -f "$PATCH_OUT.unpatchable" ]; then
