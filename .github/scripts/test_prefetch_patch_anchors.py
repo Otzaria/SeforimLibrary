@@ -1526,6 +1526,8 @@ class PatchFanDriverSandboxTest(unittest.TestCase):
         self.assertEqual(len(anchors), 2, result.java)
         for line in anchors:
             self.assertIn(f"-DtargetReport={out} ", line)
+            # The extracted anchor is this patch's alone: no second copy of it to verify on.
+            self.assertIn(" -DconsumePrev=true ", line)
         # Hashed before any anchor runs, and gone with the attempt.
         self.assertLess(result.java.index(reports[0]), result.java.index(anchors[0]))
         self.assertNotIn(Path(out).name, result.runner_temp)
