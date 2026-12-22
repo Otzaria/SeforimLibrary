@@ -273,18 +273,13 @@ object SefariaImageEmbedder {
     }
 
     private fun collectUrls(mergedJsonPaths: Collection<Path>): Set<String> {
-        val out = HashSet<String>()
         val bytePattern = URL_MARKER.toByteArray(Charsets.UTF_8)
         val textRegex = Regex("$URL_START$URL_BODY")
-        for (p in mergedJsonPaths) {
-            val bytes = runCatching { Files.readAllBytes(p) }.getOrNull() ?: continue
-            if (indexOfSubSequence(bytes, bytePattern) < 0) continue
-            val text = bytes.toString(Charsets.UTF_8)
-            for (m in textRegex.findAll(text)) {
-                out += stripTrailingJsonArtifacts(m.value)
-            }
-        }
-        return out
+        return mergedJsonPaths.parallelStream().map { p ->
+            val bytes = runCatching { Files.readAllBytes(p) }.getOrNull()
+            if (bytes == null || indexOfSubSequence(bytes, bytePattern) < 0) return@map emptyList<String>()
+            textRegex.findAll(bytes.toString(Charsets.UTF_8)).map { stripTrailingJsonArtifacts(it.value) }.toList()
+        }.toList().flatMapTo(HashSet()) { it }
     }
 
     private fun stripTrailingJsonArtifacts(url: String): String {

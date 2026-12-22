@@ -53,19 +53,18 @@ class SefariaSourceHashComputer(
         return compute(SefariaJsonInventory.scan(jsonDir).mergedFiles, root.resolve("schemas"), version)
     }
 
-    /** Hashes an already listed inventory; each file is read once through a fixed buffer. */
+    /** Hashes an already listed inventory, files side by side; each is read once through a fixed buffer. */
     fun compute(mergedFiles: List<Path>, schemaDir: Path, version: Int): Map<BookKey, BookSourceHash> {
-        val out = HashMap<BookKey, BookSourceHash>()
-        val chars = CharArray(BUFFER_SIZE)
-        val bytes = ByteArray(BUFFER_SIZE)
-        for (mergedPath in mergedFiles) {
+        val hashed = mergedFiles.parallelStream().map { mergedPath ->
             val md = MessageDigest.getInstance("SHA-256")
-            val heTitle = digestMergedJson(mergedPath, md, chars) ?: continue
-            val schemaPath = schemaDir.resolve(sanitizeSchemaFilename(heTitle) + ".json")
-            if (Files.exists(schemaPath)) digestFile(schemaPath, md, bytes)
-            out[BookKey(sourceName, heTitle)] = BookSourceHash(md.digest(), version)
-        }
-        return out
+            digestMergedJson(mergedPath, md)?.let { heTitle ->
+                val schemaPath = schemaDir.resolve(sanitizeSchemaFilename(heTitle) + ".json")
+                if (Files.exists(schemaPath)) digestFile(schemaPath, md)
+                listOf(BookKey(sourceName, heTitle) to BookSourceHash(md.digest(), version))
+            }.orEmpty()
+        }.toList()
+        // In inventory order: the last file of a repeated title wins.
+        return hashed.flatten().toMap(HashMap())
     }
 
     companion object {
@@ -79,7 +78,7 @@ class SefariaSourceHashComputer(
          * `heTitle`, or null unless the file is exactly one JSON object holding one.
          * Decoding is strict UTF-8, so invalid bytes fail as Files.readString did.
          */
-        fun digestMergedJson(mergedJson: Path, md: MessageDigest, chars: CharArray = CharArray(BUFFER_SIZE)): String? =
+        fun digestMergedJson(mergedJson: Path, md: MessageDigest): String? =
             DigestInputStream(Files.newInputStream(mergedJson), md).use { input ->
                 val reader = InputStreamReader(input, Charsets.UTF_8.newDecoder())
                 val heTitle = try {
@@ -87,7 +86,8 @@ class SefariaSourceHashComputer(
                 } catch (_: JsonProcessingException) {
                     null
                 }
-                while (reader.read(chars) >= 0) Unit
+                val rest = CharArray(BUFFER_SIZE)
+                while (reader.read(rest) >= 0) Unit
                 heTitle
             }
 
@@ -106,7 +106,8 @@ class SefariaSourceHashComputer(
             return if (parser.nextToken() == null) heTitle else null
         }
 
-        private fun digestFile(path: Path, md: MessageDigest, buffer: ByteArray) {
+        private fun digestFile(path: Path, md: MessageDigest) {
+            val buffer = ByteArray(BUFFER_SIZE)
             Files.newInputStream(path).use { input ->
                 while (true) {
                     val read = input.read(buffer)

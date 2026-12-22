@@ -5,6 +5,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.sql.Connection
 import java.sql.DriverManager
+import java.util.concurrent.CompletableFuture
 
 /**
  * Reads a `build_state.db` artifact from disk into a [BuildStateSnapshot] held in RAM.
@@ -33,7 +34,7 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
         Class.forName("org.sqlite.JDBC")
         DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use { conn ->
             conn.autoCommit = true
-            return readFrom(conn)
+            return readFrom(conn, path)
         }
     }
 
@@ -59,13 +60,13 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
                 if (unfit != null) {
                     logger.i { "build_state at $path cannot take a delta ($unfit); it will be rewritten whole" }
                     if (!loadComposite) return Loaded(BuildStateSnapshot.empty(), null)
-                    return Loaded(readFrom(conn), null)
+                    return Loaded(readFrom(conn, path), null)
                 }
                 val size = Files.size(path)
-                val sha256 = BuildStateBase.sha256Of(path)
-                val snapshot = readFrom(conn, loadComposite)
+                val sha256 = CompletableFuture.supplyAsync { BuildStateBase.sha256Of(path) }
+                val snapshot = readFrom(conn, path, loadComposite)
                 val unloadedMaxIds = if (loadComposite) null else COMPOSITE_STORAGE.mapValues { maxId(conn, it.value) }
-                return Loaded(snapshot, BuildStateBase(path.toAbsolutePath(), size, sha256, unloadedMaxIds))
+                return Loaded(snapshot, BuildStateBase(path.toAbsolutePath(), size, sha256.join(), unloadedMaxIds))
             } finally {
                 conn.rollback()
             }
@@ -113,7 +114,8 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
             schemaOf(conn)
         }
 
-    internal fun readFrom(conn: Connection, loadComposite: Boolean = true): BuildStateSnapshot {
+    /** The million-row families are read side by side, each through a connection of its own to [path]. */
+    private fun readFrom(conn: Connection, path: Path, loadComposite: Boolean = true): BuildStateSnapshot {
         val rawMeta = readMeta(conn)
         val schemaVersion = rawMeta["schema_version"]?.toIntOrNull() ?: BuildStateSchema.CURRENT_VERSION
         val meta = rawMeta - "schema_version"
@@ -121,14 +123,24 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
             "build_state.db schema_version=$schemaVersion is newer than supported ${BuildStateSchema.CURRENT_VERSION}"
         }
 
+        fun <K> composite(read: (Connection) -> Map<K, Long>): CompletableFuture<Map<K, Long>> =
+            if (!loadComposite) CompletableFuture.completedFuture(emptyMap())
+            else CompletableFuture.supplyAsync {
+                DriverManager.getConnection("jdbc:sqlite:${path.toAbsolutePath()}").use(read)
+            }
+        val linesRead = composite(::readLines)
+        val tocEntriesRead = composite(::readTocEntries)
+        val altStructuresRead = composite(::readAltTocStructures)
+        val altEntriesRead = composite(::readAltTocEntries)
+        val linksRead = composite(::readLinks)
         val counters = readCounters(conn)
         val lookups = readLookups(conn)
         val books = readBooks(conn)
-        val lines = if (loadComposite) readLines(conn) else emptyMap()
-        val tocEntries = if (loadComposite) readTocEntries(conn) else emptyMap()
-        val altStructures = if (loadComposite) readAltTocStructures(conn) else emptyMap()
-        val altEntries = if (loadComposite) readAltTocEntries(conn) else emptyMap()
-        val links = if (loadComposite) readLinks(conn) else emptyMap()
+        val lines = linesRead.join()
+        val tocEntries = tocEntriesRead.join()
+        val altStructures = altStructuresRead.join()
+        val altEntries = altEntriesRead.join()
+        val links = linksRead.join()
         val aliases = readBookAliases(conn)
         val sourceHashes = readSourceHashes(conn)
 
