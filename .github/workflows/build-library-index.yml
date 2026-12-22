@@ -998,6 +998,9 @@ jobs:
       - name: Attach the index to the library release
         run: |
           set -euo pipefail
+          # The deadline covers reconciliation, backoff and stale-asset cleanup too.
+          timeout --kill-after=60 120m bash <<'UPLOAD'
+          set -euo pipefail
           # Retried, because the finished index exists nowhere else: the local
           # handoff runs only after this step, and the cleanup removes the work
           # directory whatever happened. PENDING is what the release does not
@@ -1054,6 +1057,7 @@ jobs:
             done
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json assets --jq '.assets[] | select(.name | startswith("otzaria-library-index")) | "\(.name)\t\(.size)"'
+          UPLOAD
 
       - name: Retain verified local inputs for the vector build
         if: env.CHANNEL == 'released'

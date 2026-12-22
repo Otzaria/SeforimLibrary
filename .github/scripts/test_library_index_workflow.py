@@ -1806,6 +1806,17 @@ else:
         self.assertEqual(len(uploads), 4)
         self.assertIn("::error::", done.stdout)
 
+    def test_the_total_upload_budget_also_bounds_release_api_calls(self):
+        gh = self.tmp / "bin/gh"
+        gh.write_text(gh.read_text().replace(
+            'if args[0] == "api":',
+            'if args[0] == "api":\n    import time; time.sleep(0.5)'))
+        # Exercise the enclosing deadline in milliseconds rather than 120 minutes.
+        self.step = self.step.replace("120m bash", "0.2s bash")
+        done, uploads, _ = self.attach()
+        self.assertEqual(done.returncode, 124, done.stdout + done.stderr)
+        self.assertEqual(uploads, [])
+
 
 @unittest.skipIf(yaml is None or os.name == "nt", "needs PyYAML and the Linux/POSIX cache tools")
 class IndexArchiveCacheTest(unittest.TestCase):
