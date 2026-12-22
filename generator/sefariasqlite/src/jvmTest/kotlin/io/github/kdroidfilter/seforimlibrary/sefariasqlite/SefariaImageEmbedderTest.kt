@@ -106,6 +106,20 @@ class SefariaImageEmbedderTest {
     }
 
     @Test
+    fun everyFilesUrlsAreCollectedOnce() = runBlocking {
+        val dir = Files.createTempDirectory("image-cache-test")
+        val urls = (0 until 40).map { "https://textimages.sefaria.org/many/$it.png" }
+        val files = (0 until 100).map { mergedJsonIn(dir, "merged-$it.json", urls[it % 40], urls[(it * 7) % 40]) } +
+            dir.resolve("missing.json") + mergedJsonIn(dir, "no-images.json")
+        SefariaImageEmbedder.downloader = { bluePng }
+
+        SefariaImageEmbedder.prefetch(files, cacheDir = dir, reportPath = reportPath(dir))
+
+        assertEquals(40, reportIn(dir).attempted)
+        urls.forEach { assertTrue(cleanSefariaLine("""<img src="$it">""").contains(dataUri(bluePng)), it) }
+    }
+
+    @Test
     fun finalHttpStatusIsNotRetried() = runBlocking {
         val url = "https://textimages.sefaria.org/blocked/b.png"
         val (dir, json) = mergedJsonWith(url)
