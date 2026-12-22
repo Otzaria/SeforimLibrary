@@ -708,12 +708,24 @@ jobs:
         run: |
           set -euo pipefail
           ARCHIVE="$WORK/talmud_bavli_latest.tar.zst"
-          # --speed-limit/--speed-time, not just --max-time: --retry does not
-          # fire for a connection that stays open and stops transferring.
-          curl -fsSL --retry 3 --retry-delay 5 \
-            --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-            -o "$ARCHIVE" \
-            https://github.com/Otzaria/otzaria-library/releases/latest/download/talmud_bavli_latest.tar.zst
+          # The volumes rarely change: take the copy a previous build kept, when it is
+          # the one GitHub publishes now. The cache hashes it again before handing it out.
+          EXPECTED=$(timeout --kill-after=30 5m gh api repos/Otzaria/otzaria-library/releases/latest \
+            --jq '.assets[] | select(.name == "talmud_bavli_latest.tar.zst") | .digest' \
+            | sed -nE 's/^sha256:([0-9a-f]{64})$/\1/p') || EXPECTED=""
+          CACHE_HIT=false
+          if [ -n "$EXPECTED" ] && timeout --kill-after=5 180 python3 .github/scripts/input_cache.py lookup \
+              --sha256 "$EXPECTED" --dest "$ARCHIVE"; then
+            CACHE_HIT=true
+          else
+            rm -f "$ARCHIVE"
+            # --speed-limit/--speed-time, not just --max-time: --retry does not
+            # fire for a connection that stays open and stops transferring.
+            curl -fsSL --retry 3 --retry-delay 5 \
+              --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
+              -o "$ARCHIVE" \
+              https://github.com/Otzaria/otzaria-library/releases/latest/download/talmud_bavli_latest.tar.zst
+          fi
           SHA=$(sha256sum "$ARCHIVE" | awk '{print $1}')
           zstd -d -c "$ARCHIVE" | tar -xf - -C "$WORK/books"
 
@@ -757,6 +769,10 @@ jobs:
             exit 1
           }
           VOLUMES_DIGEST=$(sha256sum "$WORK/volumes.txt" | awk '{print $1}')
+          if [ "$CACHE_HIT" != true ]; then
+            timeout --kill-after=5 180 python3 .github/scripts/input_cache.py store \
+              --sha256 "$SHA" --src "$ARCHIVE" || echo "::warning::Talmud Bavli archive cache store unavailable"
+          fi
           rm -f "$ARCHIVE"
           {
             echo "talmud_bavli_sha256=$SHA"
