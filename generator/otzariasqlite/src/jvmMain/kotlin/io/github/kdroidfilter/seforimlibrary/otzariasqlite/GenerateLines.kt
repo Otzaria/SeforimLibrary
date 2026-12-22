@@ -2,7 +2,6 @@ package io.github.kdroidfilter.seforimlibrary.otzariasqlite
 
 import app.cash.sqldelight.db.QueryResult
 import app.cash.sqldelight.db.SqlCursor
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.db.SEFORIM_DB_PAGE_SIZE_PRAGMA
@@ -16,6 +15,7 @@ import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifie
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.IdTable
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
+import io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver
 import io.github.kdroidfilter.seforimlibrary.db.SeforimDb
 import kotlinx.coroutines.runBlocking
 import java.io.File
@@ -113,7 +113,7 @@ fun main(args: Array<String>) = runBlocking {
         candidate.toString()
     }
     val jdbcUrl = if (useMemoryDb) "jdbc:sqlite::memory:" else "jdbc:sqlite:$workingDbPath"
-    val driver = JdbcSqliteDriver(url = jdbcUrl)
+    val driver = SingleConnectionSqliteDriver(jdbcUrl)
     // Set 16 KiB pages before any table is created (no-op on an already-populated
     // DB, e.g. the appendExistingDb path). VACUUM INTO carries it to the on-disk file.
     driver.execute(null, SEFORIM_DB_PAGE_SIZE_PRAGMA, 0)

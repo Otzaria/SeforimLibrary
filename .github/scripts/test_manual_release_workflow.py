@@ -388,6 +388,10 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         overlay = self.step("Overlay pinned recovery Phase-2 implementation")
         apply_links = self.step("Apply LINKER links (Phase-2)")
 
+        driver = (
+            "dao/src/jvmMain/kotlin/io/github/kdroidfilter/"
+            "seforimlibrary/dao/repository/SingleConnectionSqliteDriver.kt"
+        )
         disk_allocator = (
             "generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/"
             "seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt"
@@ -422,7 +426,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "scripts/qa/check2_book_base_text.py",
             "scripts/qa/check6_metadata_rowbyrow.py",
         )
-        for source in (disk_allocator, input_view, importer, range_refs, target_refs, tur_seif_links,
+        for source in (driver, disk_allocator, input_view, importer, range_refs, target_refs, tur_seif_links,
                        peri_megadim_split, *split_aware_qa):
             self.assertIn(source, checkout)
             self.assertIn(f"            {source}\n", overlay)
@@ -492,6 +496,13 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "io.github.kdroidfilter.seforimlibrary.common.countVisibleChars",
             "io.github.kdroidfilter.seforimlibrary.common.ids.DiskBackedLinkIdAllocator",
             "io.github.kdroidfilter.seforimlibrary.common.linker.LinkerInputView",
+        })
+        dao_imports = set(re.findall(
+            r"^import (io\.github\.kdroidfilter\.seforimlibrary\.dao\.[\w.]+)$", importer, re.M,
+        ))
+        self.assertEqual(dao_imports, {
+            "io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository",
+            "io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver",
         })
         own = set(declaration.findall(importer))  # its own "main" and helpers
         used = {}

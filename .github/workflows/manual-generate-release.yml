@@ -727,6 +727,7 @@ jobs:
             .github/host
             .github/contracts
             .github/workflows/manual-generate-release.yml
+            dao/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/dao/repository/SingleConnectionSqliteDriver.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt
@@ -2185,6 +2186,7 @@ jobs:
         run: |
           set -euo pipefail
           files=(
+            dao/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/dao/repository/SingleConnectionSqliteDriver.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/ids/DiskBackedLinkIdAllocator.kt
             generator/common/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/common/linker/LinkerInputView.kt
             generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite/GenerateLinkerLinks.kt

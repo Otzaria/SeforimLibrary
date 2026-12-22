@@ -1,7 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.otzariasqlite
 
 import app.cash.sqldelight.db.QueryResult
-import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
+import app.cash.sqldelight.db.SqlDriver
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
@@ -12,6 +12,7 @@ import io.github.kdroidfilter.seforimlibrary.core.models.DefaultCommentatorPosit
 import io.github.kdroidfilter.seforimlibrary.core.models.Line
 import io.github.kdroidfilter.seforimlibrary.core.models.Link
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
+import io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -40,7 +41,7 @@ fun main(args: Array<String>) = runBlocking {
         ?: Paths.get("build", "seforim.db").toString()
 
     val jdbcUrl = "jdbc:sqlite:$dbPath"
-    val driver = JdbcSqliteDriver(url = jdbcUrl)
+    val driver = SingleConnectionSqliteDriver(jdbcUrl)
     val repository = SeforimRepository(dbPath, driver)
     // The repository init downgrades the GLOBAL kermit severity to Assert;
     // restore Info so this CLI's logs stay visible.
@@ -1415,7 +1416,7 @@ private suspend fun generateHavroutaHearotLinks(
  */
 private suspend fun setHearotAsDefaultCommentators(
     repository: SeforimRepository,
-    driver: JdbcSqliteDriver,
+    driver: SqlDriver,
     logger: Logger
 ) {
     val pairs = driver.executeQuery(
