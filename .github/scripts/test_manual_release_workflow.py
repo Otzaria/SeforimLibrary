@@ -940,7 +940,8 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         gradle_args = re.findall(r"-P(\w+)=", produce)
         self.assertEqual(java_args, gradle_args)
         self.assertEqual(
-            java_args, ["prevDb", "newDb", "out", "fromVersion", "toVersion", "targetReport"]
+            java_args,
+            ["prevDb", "newDb", "out", "fromVersion", "toVersion", "consumePrev", "targetReport"],
         )
         # The schema barrier runs the same way: launcher class when published,
         # else the Gradle task, with the same properties on both paths.
