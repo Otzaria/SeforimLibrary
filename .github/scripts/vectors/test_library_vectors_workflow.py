@@ -3037,6 +3037,25 @@ else:
         published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
         self.assertEqual((published["kind"], published["published"], published["to"]), ("base", f"vectors-windows-{TAG}", 30))
 
+    def test_only_a_base_with_a_published_predecessor_is_offered_to_the_cloud(self):
+        ledger = self.write_chain()
+        control, log = self.root / "bin" / "control", self.root / "control.jsonl"
+        control.write_text(f"#!{sys.executable}\nimport json, os, sys\n"
+                           f"open({str(log)!r}, 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                           "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n")
+        control.chmod(0o755)
+        p, _ = self.run_auto(VECTORS_CLOUD_ASSEMBLY="true", VECTORS_CONTROL_PYTHON=control)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        offered = {}
+        for args in map(json.loads, log.read_text().splitlines()):
+            at = next((i for i, value in enumerate(args) if value.endswith("release_transport.py")), None)
+            if at is not None and args[at + 1] == "publish":
+                options = args[at + 2:]
+                offered[options[options.index("--tag") + 1]] = (
+                    options[options.index("--cloud-previous") + 1] if "--cloud-previous" in options else None)
+        self.assertEqual(offered, {f"vectors-{TAG}": None, f"vectors-windows-{TAG}": str(ledger / "published.json"),
+                                   f"vectors-windows-delta-{TAG}": None})
+
     def test_auto_publishes_the_windows_familys_base_and_a_delta_from_its_last_release(self):
         ledger = self.write_chain()
         p, calls = self.run_auto()

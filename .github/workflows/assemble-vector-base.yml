@@ -1,0 +1,46 @@
+name: Assemble a vector base from its delta (part of the vectors build)
+run-name: Assemble ${{ inputs.transfer }} (${{ inputs.nonce }})
+
+# Dispatched by .github/scripts/vectors/cloud_assembly.py on the build machine, whose uplink is
+# slow. It rebuilds the base from the previous published one and a delta, proves every byte by
+# SHA-256 and uploads it to the draft. When it fails, the machine uploads the base itself.
+on:
+  workflow_dispatch:
+    inputs:
+      transfer:
+        description: 'Tag of the draft that holds the delta (vectors-transfer-…)'
+        required: true
+        type: string
+      nonce:
+        description: 'Identifies this run to the build machine'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: assemble-${{ inputs.transfer }}
+  cancel-in-progress: true
+
+jobs:
+  assemble:
+    name: Rebuild, verify and upload the base
+    # Its packaged zstd (1.5.5) is the build machine's; the image's own is newer and compresses
+    # to other bytes. cloud_assembly.py compares the versions and then the SHA-256.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: Assemble
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRANSFER: ${{ inputs.transfer }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zstd" && cd "$RUNNER_TEMP/zstd"
+          apt-get download zstd 2>/dev/null || { sudo apt-get update -qq; apt-get download zstd; }
+          dpkg-deb -x zstd_*.deb .
+          cd "$GITHUB_WORKSPACE"
+          python3 .github/scripts/vectors/cloud_assembly.py --repo "$GITHUB_REPOSITORY" \
+            --transfer "$TRANSFER" --work "$RUNNER_TEMP/assembly" --zstd "$RUNNER_TEMP/zstd/usr/bin/zstd"

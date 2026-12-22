@@ -838,7 +838,7 @@ publish() {  # <release tag> <title> <notes file> <prerelease> <file>...: a draf
   for f in "$@"; do files+=(--file "$f"); done
   measure publish "$CONTROL_PYTHON" "$HERE/release_transport.py" publish --recover-empty-draft --repo "$REPO" --gh "$GH" \
     --tag "$tag" --title "$title" --target "$TARGET" --prerelease "$prerelease" --notes "$notes" \
-    --receipt "$FW/publication-$tag.json" --metrics "$METRICS" "${files[@]}"
+    --receipt "$FW/publication-$tag.json" --metrics "$METRICS" "${CLOUD[@]+"${CLOUD[@]}"}" "${files[@]}"
 }
 publish_failed() { echo "::${PUBLISH_LEVEL:-error}::$*"; exit 1; }
 
@@ -1350,7 +1350,7 @@ PY
 
 publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.lock
   local capsule=$1 name prefix codec threshold FAMILY FW RELEASE_TAG anchor STEM MANIFEST_SHA ID8 DELTA DELTA_STEM DELTA_SHA PLAN_IDENTITY PV PREV PREV_TAG PREV_RELEASE CHAIN_FROM ROTATION_FITTED ROTATION ROTATION_KEPT ROTATION_KEY PASSAGE_PACKAGE_CHECKSUM CONTEXT LEDGER_BYTES key value
-  local -a DATA=() DELTA_DATA=() CHAIN=()
+  local -a DATA=() DELTA_DATA=() CHAIN=() CLOUD=()
   "$CONTROL_PYTHON" "$HERE/publication_context.py" check --file "$capsule" --work "$WORK" --state "$STATE" --source-root "$HERE"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done < <(
     "$CONTROL_PYTHON" "$HERE/publication_context.py" values --file "$capsule" --work "$WORK" --state "$STATE" --source-root "$HERE")
@@ -1420,8 +1420,15 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     keyed_upload base "$STEM" "$FW/release"
     publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${KEYED_UPLOAD[@]}"
   else
+    # The ledger still names the base before this one: with it, only the difference leaves the machine
+    if [ "${VECTORS_CLOUD_ASSEMBLY:-false}" = true ] && [ -f "$LEDGERS/$ID8/published.json" ]; then
+      CLOUD=(--cloud-previous "$LEDGERS/$ID8/published.json" --cloud-segment "$FW/release/segment.oxv" --zstd "$ZSTD"
+        --cloud-previous-segment "$LEDGERS/$ID8/release/segment.oxv"
+        --threads "${VECTORS_COMPRESS_THREADS:-2}" --level "${VECTORS_COMPRESS_LEVEL:-10}")
+    fi
     publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
       "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
+    CLOUD=()
   fi
   endgroup
 

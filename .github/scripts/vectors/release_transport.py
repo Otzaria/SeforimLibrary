@@ -390,7 +390,7 @@ def recover_empty_draft(client, tag, info, marker, target, prerelease, notes):
 
 
 def publish(client: GitHub, tag, title, target, notes: Path, prerelease: bool,
-            files, receipt: Path, metrics: Path | None = None, stage_only=False, recover_empty=False):
+            files, receipt: Path, metrics: Path | None = None, stage_only=False, recover_empty=False, cloud=None):
     paths, expected = local_files(files)
     intent = {"format": "otzaria-vector-publication-v1", "repository": client.repo,
               "tag": tag, "target": target, "prerelease": prerelease, "assets": expected}
@@ -407,6 +407,15 @@ def publish(client: GitHub, tag, title, target, notes: Path, prerelease: bool,
         raise ValueError("existing release targets a different commit or prerelease policy")
     if set(asset_map(info)) - set(expected):
         raise ValueError("release contains unexpected assets; refusing to delete them")
+    if cloud is not None and info.get("draft"):
+        # The data assets, assembled in the cloud from a small delta. What it leaves undone,
+        # upload_files does, under the same digests.
+        from cloud_assembly import offload
+        try:
+            offload(client, tag, info, marker, target, expected, metrics=metrics, **cloud)
+        except Exception as error:   # an optimization never fails the publication
+            print(f"::warning::no cloud assembly of {tag}, uploading it in full: {error}", file=sys.stderr)
+        info = client.release(tag)
     upload_files(client, tag, info, paths, expected, allow_append=False, metrics=metrics, recover=recover_empty)
     current = client.release(tag)
     if current is None or current.get("target_commitish") != target or current.get("prerelease") is not prerelease:
@@ -657,6 +666,13 @@ def main(argv=None):
                         "caller must hold the pipeline state lease")
     p.add_argument("--discard-incomplete", action="store_true",
                    help="inspect: remove what a cut-off upload left in our draft; caller must hold the pipeline state lease")
+    p.add_argument("--cloud-previous", type=Path,
+                   help="publish: assemble the data assets in the cloud from the base this published.json names")
+    p.add_argument("--cloud-segment", type=Path, help="the uncompressed segment of the data assets")
+    p.add_argument("--cloud-previous-segment", type=Path, help="that base's segment, when it is kept here")
+    p.add_argument("--zstd", default="zstd")
+    p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--level", type=int, default=10)
     p.add_argument("--result", type=Path)
     p.add_argument("--identity-file", type=Path)
     p.add_argument("--library-version", type=int)
@@ -694,8 +710,12 @@ def main(argv=None):
                 p.error("backup uses a shared published prerelease shell, never stage-only")
             result = backup(client, a.tag, a.title, a.target, a.notes, a.file, a.receipt, a.metrics)
         else:
+            cloud = None
+            if a.cloud_previous and a.cloud_segment:
+                cloud = {"state": a.cloud_previous, "segment": a.cloud_segment, "local": a.cloud_previous_segment,
+                         "zstd": a.zstd, "threads": a.threads, "level": a.level}
             result = publish(client, a.tag, a.title, a.target, a.notes, a.prerelease == "true",
-                             a.file, a.receipt, a.metrics, a.stage_only, a.recover_empty_draft)
+                             a.file, a.receipt, a.metrics, a.stage_only, a.recover_empty_draft, cloud)
         if a.result:
             atomic_json(a.result, result)
         print(json.dumps(result, sort_keys=True))

@@ -153,6 +153,7 @@ Values in a sourced pin/profile file are configuration, not generic environment 
 | `VECTORS_MAX_BASE_BYTES` | 4,000,000,000 | Plan-only feasibility budget. Lowering adds a stricter early guard; raising it does not override downstream format/G7 constraints. |
 | `VECTORS_CAPACITY_RESERVE_GIB` | 2 | Margin over each computed allocation (inputs, previous base, each shard and every stage). There is no absolute free-space floor; the retired `VECTORS_MIN_FREE_GB` is refused. |
 | `VECTORS_HOST_FREE_PATH` | automatic `/mnt/c` on WSL | Physical VHDX-host free space. WORK/STATE/INPUT-specific host-path variables override the common mapping for the corresponding new checks. |
+| `VECTORS_CLOUD_ASSEMBLY` | `true` in the workflow | A base with a published predecessor uploads a delta, and `assemble-vector-base.yml` rebuilds the same bytes into its draft (v44: 29 and 109 MB in place of 1.9 GB each). Any failure uploads the base whole. The repository variable `false` turns it off. |
 | `VECTORS_COMPRESS_LEVEL` / `VECTORS_COMPRESS_THREADS` | 10 / 2 | Published vector compression. Backup chunks use zstd level 1, one thread. Change only after total-cost measurement. |
 | `VECTORS_BUILD_JOBS` / `VECTORS_COMPILER_CACHE_GIB` | 2 / 8 | Cargo build parallelism and retained target budget; an oversized target is removed after installation. |
 | `OTZARIA_VECTOR_PLAN_BATCH_BYTES` | 256 MiB working-set target | Minimum accepted configured value is 1 MiB; one oversized book is processed alone. This is not an absolute RSS ceiling. |

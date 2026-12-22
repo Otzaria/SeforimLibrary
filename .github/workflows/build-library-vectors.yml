@@ -221,6 +221,8 @@ jobs:
       # Off unless "true": keyed families publish the keyed layout (build_library_vectors.sh, LIBRARY_VECTORS_KEYED)
       LIBRARY_VECTORS_KEYED: ${{ vars.LIBRARY_VECTORS_KEYED || 'false' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
+      # A base's assets are assembled by assemble-vector-base.yml from a small delta; "false" uploads them whole.
+      VECTORS_CLOUD_ASSEMBLY: ${{ vars.VECTORS_CLOUD_ASSEMBLY || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).
