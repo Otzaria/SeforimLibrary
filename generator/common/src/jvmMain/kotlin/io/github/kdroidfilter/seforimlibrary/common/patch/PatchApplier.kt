@@ -44,6 +44,8 @@ class PatchApplier(
         expectedToContentHash: String? = null,
         expectedToSchemaVersion: Int? = null,
         expectedToTableContentHashes: Map<String, String>? = null,
+        /** [countFkViolations] of this DB before the patch, from a caller that already counted them. */
+        knownFkViolations: Long? = null,
     ): Result {
         require(expectedToTableContentHashes == null || expectedToContentHash != null) {
             "expectedToTableContentHashes requires expectedToContentHash"
@@ -51,7 +53,7 @@ class PatchApplier(
         val wasAutoCommit = conn.autoCommit
         conn.autoCommit = false
         try {
-            val preFkCount = countFkViolations(conn)
+            val preFkCount = knownFkViolations ?: countFkViolations(conn)
             attach(conn, patchDb)
             assertPatchSchemaCompatible(conn)
             conn.createStatement().use { it.execute("PRAGMA defer_foreign_keys = ON") }
@@ -197,7 +199,7 @@ class PatchApplier(
         return counts
     }
 
-    private fun countFkViolations(conn: Connection): Long {
+    internal fun countFkViolations(conn: Connection): Long {
         var n = 0L
         conn.createStatement().use { st ->
             st.executeQuery("SELECT COUNT(*) FROM pragma_foreign_key_check").use { rs ->

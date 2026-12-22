@@ -7,6 +7,7 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
 import java.sql.DriverManager
+import java.util.concurrent.CompletableFuture
 import kotlin.system.exitProcess
 
 /**
@@ -20,6 +21,9 @@ import kotlin.system.exitProcess
  *       -PprevDb=build/seforim.db.runA  \
  *       -PnewDb=build/seforim.db.runB   \
  *       -Pout=build/patch.db
+ *
+ * `-DconsumePrev=true` verifies on prev itself instead of on a copy, and deletes it:
+ * for a caller that extracted prev only for this patch.
  *
  * Exit codes:
  *   - `0` patch produced and verified.
@@ -63,6 +67,14 @@ fun main(args: Array<String>) {
         "${outPath.fileName}${UnpatchableAnchorException.MARKER_SUFFIX}",
     )
     runCatching { Files.deleteIfExists(unpatchableMarker) }
+    // The producer only reads the two databases, so everything else that reads them runs beside it.
+    val prevHashing = CompletableFuture.supplyAsync { logicalReport(prevPath, fromSchemaVersion) }
+    val prevFkCounting = CompletableFuture.supplyAsync {
+        DriverManager.getConnection("jdbc:sqlite:${prevPath.toAbsolutePath()}").use(PatchApplier(logger)::countFkViolations)
+    }
+    val newHashing = CompletableFuture.supplyAsync {
+        targetReport?.reportFor(newPath, toSchemaVersion) ?: logicalReport(newPath, toSchemaVersion)
+    }
     val output = try {
         PatchDbProducer(logger).produce(
             prevDb = prevPath,
@@ -121,45 +133,6 @@ fun main(args: Array<String>) {
     }
     logger.i { "Patch size within budget: ${sizeDecision.describe()}" }
 
-    // Verify apply: copy prev, apply patch, hash, compare with hash(new).
-    val target = outPath.resolveSibling("verify-${outPath.fileName}")
-    Files.copy(prevPath, target, StandardCopyOption.REPLACE_EXISTING)
-    val newReport = if (targetReport != null) {
-        targetReport.reportFor(newPath, toSchemaVersion).also {
-            logger.i { "Target hash from the shared report (DB sha256 ${targetReport.fileSha256} confirmed)" }
-        }
-    } else {
-        DriverManager.getConnection("jdbc:sqlite:${newPath.toAbsolutePath()}").use {
-            LogicalContentHasher.forSchemaVersion(toSchemaVersion).computeReport(it)
-        }
-    }
-    val newHash = newReport.wholeHash
-    DriverManager.getConnection("jdbc:sqlite:${target.toAbsolutePath()}").use { conn ->
-        conn.createStatement().use { it.execute("PRAGMA foreign_keys = ON") }
-        // The producer ships upserts/deletes for every table in
-        // PATCH_TABLES_IN_FK_ORDER (including the book_* junctions,
-        // book_generation and link_range) — all confirmed to round-trip
-        // exactly across the v13→v14/v14→v15 verifications. HARD gate: a
-        // patch that does not reproduce the target byte-for-logical-byte is
-        // a broken distribution artifact and must never ship with a warning.
-        // The per-table hashes ship in the manifest and drive the client's
-        // partial verification, so apply gates them before commit too.
-        val applied = PatchApplier(logger).apply(
-            conn = conn,
-            patchDb = outPath,
-            expectedToContentHash = newHash,
-            expectedToSchemaVersion = toSchemaVersion,
-            expectedToTableContentHashes = newReport.tableHashes,
-        )
-        val appliedReport = checkNotNull(applied.verifiedReport) { "apply returned no verified report" }
-        check(appliedReport == newReport) {
-            "Patch verification FAILED: applied=${appliedReport.wholeHash} expected=$newHash — " +
-                "inspect with diagnoseHashMismatch; refusing to publish this patch."
-        }
-        logger.i { "✅ Patch apply verified: target hash matches new ($newHash)" }
-    }
-    runCatching { Files.deleteIfExists(target) }
-
     // Stuff the new catalog.pb into patch.blobs so CatalogUpdater can pull
     // it out client-side. Without this the manifest claims a catalogBlobName
     // but the patch.db ships with an empty blobs table — caught by the real
@@ -201,21 +174,66 @@ fun main(args: Array<String>) {
         }
     }
 
-    // Compress the patch with zstd. The .db file remains around so
+    // Compress the patch with zstd, beside the verification below: both only read it.
+    // The .db file remains around so
     // producePatchAndVerify's strict invariant can re-hash it locally if
     // needed; releases ship only the .zst (~6× smaller).
     // Default matches PackageArtifacts (full bundle): level 22 (ultra).
     // Slower than 19 but consistent end-to-end and squeezes a few extra %
     // off each patch. Override via -PzstdLevel for ad-hoc faster CI runs.
     val zstdLevel = (System.getProperty("zstdLevel") ?: System.getenv("ZSTD_LEVEL") ?: "22").toInt()
-    val compressed = PatchCompressor.compress(outPath, level = zstdLevel)
+    val compressing = CompletableFuture.supplyAsync { PatchCompressor.compress(outPath, level = zstdLevel) }
+
+    // Verify apply: take prev, apply patch, hash, compare with hash(new).
+    val prevReport = prevHashing.join()
+    val prevFkViolations = prevFkCounting.join()
+    val target = if (System.getProperty("consumePrev").toBoolean()) {
+        prevPath
+    } else {
+        Files.copy(prevPath, outPath.resolveSibling("verify-${outPath.fileName}"), StandardCopyOption.REPLACE_EXISTING)
+    }
+    val newReport = newHashing.join()
+    if (targetReport != null) {
+        logger.i { "Target hash from the shared report (DB sha256 ${targetReport.fileSha256} confirmed)" }
+    }
+    val newHash = newReport.wholeHash
+    DriverManager.getConnection("jdbc:sqlite:${target.toAbsolutePath()}").use { conn ->
+        conn.createStatement().use {
+            it.execute("PRAGMA foreign_keys = ON")
+            // The target is thrown away whatever happens, so nothing is spent on recovering it.
+            it.execute("PRAGMA journal_mode = OFF")
+            it.execute("PRAGMA synchronous = OFF")
+            it.execute("PRAGMA cache_size = -524288")
+        }
+        // The producer ships upserts/deletes for every table in
+        // PATCH_TABLES_IN_FK_ORDER (including the book_* junctions,
+        // book_generation and link_range) — all confirmed to round-trip
+        // exactly across the v13→v14/v14→v15 verifications. HARD gate: a
+        // patch that does not reproduce the target byte-for-logical-byte is
+        // a broken distribution artifact and must never ship with a warning.
+        // The per-table hashes ship in the manifest and drive the client's
+        // partial verification, so apply gates them before commit too.
+        val applied = PatchApplier(logger).apply(
+            conn = conn,
+            patchDb = outPath,
+            expectedToContentHash = newHash,
+            expectedToSchemaVersion = toSchemaVersion,
+            expectedToTableContentHashes = newReport.tableHashes,
+            knownFkViolations = prevFkViolations,
+        )
+        val appliedReport = checkNotNull(applied.verifiedReport) { "apply returned no verified report" }
+        check(appliedReport == newReport) {
+            "Patch verification FAILED: applied=${appliedReport.wholeHash} expected=$newHash — " +
+                "inspect with diagnoseHashMismatch; refusing to publish this patch."
+        }
+        logger.i { "✅ Patch apply verified: target hash matches new ($newHash)" }
+    }
+    runCatching { Files.deleteIfExists(target) }
+
+    val compressed = compressing.join()
     logger.i {
         "Compressed patch.db (zstd L$zstdLevel): ${Files.size(outPath)} → ${compressed.compressedSize} bytes " +
             "(${"%.1f".format(compressed.compressedSize * 100.0 / Files.size(outPath))}%)"
-    }
-
-    val prevReport = DriverManager.getConnection("jdbc:sqlite:${prevPath.toAbsolutePath()}").use {
-        LogicalContentHasher.forSchemaVersion(fromSchemaVersion).computeReport(it)
     }
 
     // Emit a per-delta manifest.json next to the .zst.
@@ -261,6 +279,11 @@ fun main(args: Array<String>) {
         )
     }
 }
+
+private fun logicalReport(db: Path, schemaVersion: Int): LogicalContentHasher.Report =
+    DriverManager.getConnection("jdbc:sqlite:${db.toAbsolutePath()}").use {
+        LogicalContentHasher.forSchemaVersion(schemaVersion).computeReport(it)
+    }
 
 /**
  * Resolves a DB's schema version for the manifest. Explicit `-P<propKey>`

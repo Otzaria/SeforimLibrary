@@ -128,7 +128,7 @@ tasks.register<JavaExec>("producePatchAndVerify") {
     listOf(
         "releaseMeta", "fullBundleUrl", "fullBundleSha", "fullBundleSize",
         "manifestBaseUrl", "fromSchemaVersion", "toSchemaVersion",
-        "catalogPb", "zstdLevel", "maxDeltaUncompressedRatio", "targetReport",
+        "catalogPb", "zstdLevel", "maxDeltaUncompressedRatio", "targetReport", "consumePrev",
     ).forEach { key ->
         project.findProperty(key)?.let { systemProperty(key, it as String) }
     }

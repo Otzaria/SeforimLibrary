@@ -3034,9 +3034,8 @@ jobs:
           #     build/ pins (seforim.db 7.15 GiB + buildstate + snapshot) and
           #     the background buildstate upload, inside the ≥30 GiB this job
           #     demanded before it mounted that tmpfs.
-          #   Disk — each concurrent anchor owns its extracted 7.15 GiB prev DB
-          #     plus the verify copy the CLI makes from it, so ~31 GiB for two
-          #     against ~880 GB free on the workspace disk.
+          #   Disk — each concurrent anchor owns its extracted prev DB, on which
+          #     the CLI also verifies the patch.
           # PATCH_FAN_PARALLELISM=1 restores the strictly serial fan.
           FAN_PARALLELISM="${PATCH_FAN_PARALLELISM:-2}"
           case "$FAN_PARALLELISM" in
