@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
+import io.github.kdroidfilter.seforimlibrary.common.encodeBareAngleBrackets
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.LegacyLineKey
 import kotlinx.coroutines.Dispatchers
@@ -97,6 +98,49 @@ class LinePrecomputeTest {
     }
 
     @Test
+    fun storedLinesMatchTheInlineExpressions() {
+        val refLink = """<a class="refLink" data-ref="Genesis 1:1" href="/Genesis.1.1">שם</a>"""
+        val p = payload(
+            lines = listOf(
+                "<h1>ברכות</h1>",
+                "מאימתי קורין - פירוש הדיבור",
+                "(א-ג)",
+                "כתב <חסר> כאן",
+                "ראה $refLink בפנים",
+                "הערה<i data-commentator=\"Notes\" data-order=\"1\"></i>",
+                "",
+            ),
+        ).copy(boldDashDibburim = true, cleanShiftByLineIndex = mapOf(1 to 3, 3 to 7))
+        val stored = requireNotNull(p.precomputeLineData().precomputed?.storedLines)
+
+        p.lines.forEachIndexed { idx, content ->
+            val visible = encodeBareAngleBrackets(content)
+            val bolded = SefariaTalmudDibburBold.bold(visible)
+            val refLinks = stripSefariaRefLinks(bolded)
+            assertEquals(refLinks.content, stored.contents[idx], "content mismatch at line $idx")
+            assertEquals(bolded != visible, stored.boldedLineIndexes[idx], "bold flag mismatch at line $idx")
+            assertEquals(
+                refLinks.anchors.ifEmpty { null }, stored.refLinkAnchors[idx], "ref link mismatch at line $idx",
+            )
+            assertEquals(
+                SefariaRangeMarkerLines.isRangeMarker(content),
+                stored.rangeMarkerLineIndexes[idx],
+                "range marker mismatch at line $idx",
+            )
+        }
+        assertEquals(SefariaInlineAnchors.collectInlineLines(p.lines, p.precomputed!!.refsByLineIndex), stored.inlineLines)
+        // Encoding and a removed ref link void the source offsets and keep the prefix length; bolding does not.
+        assertEquals(
+            mapOf(1 to 3, 3 to cleanedLineShift(7), 4 to cleanedLineShift(0)), stored.anchorCleanShifts,
+        )
+        // Sanity: the fixture actually exercises every branch.
+        assertTrue(stored.boldedLineIndexes[1] && stored.rangeMarkerLineIndexes[2])
+        assertEquals(setOf(4), stored.refLinkAnchors.keys)
+        assertEquals(listOf(5), stored.inlineLines.map { it.index })
+        assertSame(p.lines[2], stored.contents[2], "an unchanged line must not be copied")
+    }
+
+    @Test
     fun heRefNeverEntersTheNaturalKey() {
         val p = payload().precomputeLineData()
         val pre = requireNotNull(p.precomputed)
@@ -135,6 +179,7 @@ class LinePrecomputeTest {
         assertNull(pre.legacyLineKeyHashes)
         assertNull(pre.lineCharCounts)
         assertNull(pre.lineIsHeading)
+        assertNull(pre.storedLines)
         // The inline-anchor pass holds refsByLineIndex for the whole build, and
         // the insert loop asserts lineCount against payload.lines.size.
         assertSame(refs, pre.refsByLineIndex)
