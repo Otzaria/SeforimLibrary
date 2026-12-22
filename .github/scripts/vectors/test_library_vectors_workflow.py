@@ -302,6 +302,7 @@ class Workflow(unittest.TestCase):
                 (root / "gh").write_text(textwrap.dedent("""\
                     #!/usr/bin/env bash
                     case "$*" in
+                      *releases/latest*) echo "$LATEST" ;;
                       *attempts/2/jobs*) jq -r "${@: -1}" "$ROOT/jobs" ;;
                       *check-runs/7/annotations*) jq -r "${@: -1}" "$ROOT/notes" ;;
                       "issue list"*) echo '[{"number":5,"title":"לספרייה שפורסמה חסרים וקטורים"}]' ;;
@@ -313,7 +314,7 @@ class Workflow(unittest.TestCase):
                 (root / "gh").chmod(0o755)
                 env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "ROOT": str(root), "RUNNER_TEMP": str(root),
                        "GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "9",
-                       "GITHUB_RUN_ATTEMPT": "2", "VECTORS": result, "TAG": tag}
+                       "GITHUB_RUN_ATTEMPT": "2", "VECTORS": result, "TAG": tag, "LATEST": TAG}
                 p = subprocess.run(["bash", "-c", run_text(alert)], env=env, capture_output=True, text=True,
                                    cwd=Path(__file__).parents[3])
                 self.assertEqual(p.returncode, 0, p.stderr)
@@ -327,6 +328,9 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("Node.js", failed)
         self.assertIn("- only 23 GiB", body("skipped", ""), "a failed gate names no tag")
         self.assertEqual(body("success"), "closed\n")
+        self.assertIn("Ignoring vectors alert", body("success", "v1-20260101000000"))
+        self.assertNotIn("closed", body("success", "v1-20260101000000"))
+        self.assertIn("Ignoring vectors alert", body("failure", "v1-20260101000000"))
 
     def test_only_manual_recovery_can_run_the_gate_on_the_local_runner(self):
         self.assertEqual(self.gate["runs-on"],
