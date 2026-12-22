@@ -193,6 +193,25 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
                                         "EVENT": event, "RUNNER_SELECTION": selection, "GITHUB_OUTPUT": str(output)})
                     self.assertIn("runner_labels=" + labels, output.read_text().splitlines())
 
+    def test_hosted_storage_is_prepared_before_the_existing_capacity_gate(self):
+        steps = steps_of(self.index)
+        names = [step.get("name") for step in steps]
+        name = "Free unused SDKs on the hosted index runner"
+        cleanup = steps[names.index(name)]
+        self.assertEqual(cleanup["if"], "runner.environment == 'github-hosted'")
+        self.assertLess(names.index(name), names.index("Preflight the runner"))
+        self.assertIn("60*1024*1024", steps[names.index("Preflight the runner")]["run"])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "sudo").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$CALLS"\n')
+            (root / "sudo").chmod(0o755)
+            subprocess.run(["bash", "-c", cleanup["run"]], check=True, capture_output=True,
+                           env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                "CALLS": str(root / "calls"), "GITHUB_WORKSPACE": str(root)})
+            self.assertEqual((root / "calls").read_text().splitlines(), [
+                "rm", "-rf", "/usr/local/lib/android", "/usr/share/dotnet", "/opt/ghc", "/usr/local/.ghcup",
+                "/opt/hostedtoolcache", "/usr/local/share/powershell"])
+
     def test_it_offers_a_hosted_runner_and_the_three_servers_of_the_database_build(self):
         choice = self.doc[True]["workflow_dispatch"]["inputs"]["runner_selection"]
         self.assertEqual(choice["default"], "github")

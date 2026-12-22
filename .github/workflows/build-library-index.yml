@@ -351,6 +351,16 @@ jobs:
       - name: Install workflow dependencies
         run: bash .github/scripts/install-db-workflow-deps.sh
 
+      # The hosted image devotes most of its disk to SDKs this binary-only job never uses.
+      # Reclaim them only on the disposable VM, then retain the measured 60 GiB capacity gate.
+      - name: Free unused SDKs on the hosted index runner
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/local/share/powershell
+          df -h "$GITHUB_WORKSPACE"
+
       - name: Preflight the runner
         run: |
           set -euo pipefail
