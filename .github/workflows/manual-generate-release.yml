@@ -2770,16 +2770,41 @@ jobs:
       # $RUNNER_TEMP on the workspace disk (~850 GB free), then the original is
       # deleted before the copy moves back, so the tmpfs never holds two
       # DBs. A no-op when the freelist is empty.
+      # The same Gradle run publishes the patch fan's launcher spec when the payload
+      # has that task. If the spec fails, compaction runs again alone, but only
+      # over a database the failed run did not touch.
       - name: Compact Seforim Database (VACUUM INTO)
+        id: compact
         if: steps.resume.outputs.resume != 'true'
+        env:
+          HAS_PREV: ${{ steps.discover.outputs.has_prev }}
         run: |
           set -euo pipefail
           ls -l build/seforim.db
-          python3 .pipeline-control/.github/scripts/step_metrics.py run --name compact-db --jvm -- \
-            "$GRADLE" :generator-common:compactSeforimDb \
-            -PdbPath=$PWD/build/seforim.db \
-            -PscratchDir="$RUNNER_TEMP" \
-            --no-daemon --stacktrace
+          LAUNCHER=generator/common/build/patch-pipeline-launcher.properties
+          rm -f "$LAUNCHER"
+          compact() {  # [extra task]
+            python3 .pipeline-control/.github/scripts/step_metrics.py run --name compact-db --jvm -- \
+              "$GRADLE" "$@" :generator-common:compactSeforimDb \
+              -PdbPath=$PWD/build/seforim.db \
+              -PscratchDir="$RUNNER_TEMP" \
+              --no-daemon --stacktrace
+          }
+          db_state() { stat -c '%n %i %s %y' build/seforim.db*; }
+          if [ "$HAS_PREV" = true ] && grep -q 'register("patchPipelineLauncher")' generator/common/build.gradle.kts; then
+            BEFORE=$(db_state)
+            if compact :generator-common:patchPipelineLauncher; then
+              echo "launcher=ready" >> "$GITHUB_OUTPUT"
+            elif [ ! -e "$LAUNCHER" ] && [ "$(db_state)" = "$BEFORE" ]; then
+              echo "::warning::the shared Gradle run failed before the launcher spec and left the database untouched — compacting on its own"
+              compact
+            else
+              echo "::error::compacting the database failed"
+              exit 1
+            fi
+          else
+            compact
+          fi
           ls -l build/seforim.db
 
       # QA validators follow the workflow revision, so a QA fix pushed after source
@@ -2912,9 +2937,16 @@ jobs:
       # to the unchanged serial Gradle invocation, one anchor at a time.
       - name: Materialise the patch-pipeline launcher
         if: steps.discover.outputs.has_prev == 'true' && steps.resume.outputs.resume != 'true'
+        env:
+          LAUNCHER_READY: ${{ steps.compact.outputs.launcher }}
         run: |
           set -euo pipefail
           LAUNCHER=generator/common/build/patch-pipeline-launcher.properties
+          if [ "$LAUNCHER_READY" = ready ] && [ -s "$LAUNCHER" ]; then
+            echo "launcher spec from the compaction run (classpath elided):"
+            grep -v '^classpath=' "$LAUNCHER"
+            exit 0
+          fi
           rm -f "$LAUNCHER"
           if "$GRADLE" :generator-common:patchPipelineLauncher --no-daemon --stacktrace \
              && [ -s "$LAUNCHER" ]; then
