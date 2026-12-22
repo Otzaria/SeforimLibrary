@@ -327,6 +327,66 @@ class CiWorkflowTest(unittest.TestCase):
         # green check, so the job says which interpreter it proved.
         self.assertIn("import sys, yaml;", "\n".join(self.run_bodies(self.ci)))
 
+    def run_contract_step(self, suites):
+        """The CI step's own body over stub suites; those not named in [suites] pass at once."""
+        release = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))
+        step_name = "Validate local orchestration boundary contracts"
+        body = named_step(self.ci, step_name)["run"]
+        self.assertEqual(body, named_step(release, step_name)["run"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github/scripts").mkdir(parents=True)
+            (root / "ran").mkdir()
+            for name in contract_suites(body):
+                (root / f".github/scripts/{name}.py").write_text(
+                    f"import pathlib, sys, time\npathlib.Path('ran/{name}').touch()\n"
+                    + suites.get(name, "print('Ran 1 test in 0s\\n\\nOK')"), encoding="utf-8")
+            (root / "nproc").write_text("#!/bin/sh\necho 2\n")
+            (root / "nproc").chmod(0o755)
+            result = subprocess.run(
+                ["bash", "-c", body], cwd=root, capture_output=True, text=True, timeout=60,
+                env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "RUNNER_TEMP": str(root)})
+            self.assertEqual({path.name for path in (root / "ran").iterdir()}, set(contract_suites(body)),
+                             "a suite did not run")
+        return result
+
+    def test_the_contract_suites_run_side_by_side(self):
+        # Each of the two waits for the other to start, so a serial loop fails the first.
+        meet = ("deadline = time.monotonic() + 15\n"
+                "while not pathlib.Path('ran/{}').exists():\n"
+                "    assert time.monotonic() < deadline, 'ran alone'\n"
+                "    time.sleep(0.05)\n"
+                "print('Ran 3 tests in 0s\\n\\nOK (skipped=1)')\n")
+        result = self.run_contract_step({
+            "test_build_provenance": meet.format("test_otzaria_provenance"),
+            "test_otzaria_provenance": meet.format("test_build_provenance"),
+        })
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        suites = contract_suites(named_step(self.ci, "Validate local orchestration boundary contracts")["run"])
+        self.assertEqual(lines[0], "tests: test_build_provenance 2 passed (1 skipped)")
+        self.assertEqual([line.split()[1] for line in lines[:-1]], suites)
+        self.assertEqual(
+            lines[-1], f"tests: local orchestration boundary contracts {len(suites) + 2} passed")
+
+    def test_every_failing_contract_suite_fails_the_step_with_its_whole_log(self):
+        noisy = ("for i in range(200):\n    print('{0}', i, flush=True)\n"
+                 "print('Ran 1 test in 0s\\n\\nFAILED')\nsys.exit(1)\n")
+        result = self.run_contract_step({
+            "test_build_provenance": noisy.format("first"),
+            "test_otzaria_provenance": noisy.format("second"),
+            "test_host_safety": "import os, signal\nprint('Ran 1 test in 0s\\n\\nOK', flush=True)\n"
+                                "os.kill(os.getpid(), signal.SIGKILL)\n",
+            "test_gh_retry_shim": "",
+        })
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        for word, suite in (("first", "test_build_provenance"), ("second", "test_otzaria_provenance")):
+            log = "".join(f"{word} {i}\n" for i in range(200))
+            self.assertIn(f"{log}Ran 1 test in 0s\n\nFAILED\n::error::{suite} failed", result.stdout)
+        self.assertIn("::error::test_host_safety failed", result.stdout)
+        self.assertIn("::error::test_gh_retry_shim reported no tests", result.stdout)
+        self.assertNotIn("boundary contracts", result.stdout)
+
     def test_pull_requests_run_the_synthetic_library_qa_fixtures(self):
         step = next(
             step for step in self.ci["jobs"]["contracts"]["steps"]
