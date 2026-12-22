@@ -146,6 +146,10 @@ tasks.register<JavaExec>("generateSefariaSqlite") {
     if (project.hasProperty("imageEmbedReport")) {
         systemProperty("imageEmbedReport", project.property("imageEmbedReport") as String)
     }
+    // Stops the import as soon as more images than this failed, instead of at the workflow's gate.
+    if (project.hasProperty("imageEmbedMaxFailures")) {
+        systemProperty("imageEmbedMaxFailures", project.property("imageEmbedMaxFailures") as String)
+    }
     // The Otzaria library appendOtzaria reads; ForDB is checked against it before any write.
     if (project.hasProperty("sourceDir")) {
         systemProperty("sourceDir", project.property("sourceDir") as String)

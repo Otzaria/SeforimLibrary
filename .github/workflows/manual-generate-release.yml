@@ -1443,6 +1443,7 @@ jobs:
             -PforDbSha256="$FORDB_ARCHIVE_SHA" \
             -PimageCacheDir="$IMAGE_CACHE_DIR" \
             -PimageEmbedReport=$PWD/build/image-embed-report.json \
+            -PimageEmbedMaxFailures="$IMAGE_EMBED_MAX_FAILURES" \
             -PacronymizerTag="$ACRONYMIZER_TAG" \
             -PacronymizerAsset="$ACRONYMIZER_ASSET" \
             -PacronymizerSha256="$ACRONYMIZER_SHA256" \
