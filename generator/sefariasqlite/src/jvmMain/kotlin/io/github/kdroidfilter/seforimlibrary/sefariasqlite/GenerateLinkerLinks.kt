@@ -24,6 +24,7 @@ import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.ResultSet
 import java.util.HexFormat
+import java.util.concurrent.CompletableFuture
 
 /** Indexed, occurrence-aware evidence lookup; shared with the no-statistics query-plan test. */
 internal val LINKED_VERSE_EVIDENCE_SQL =
@@ -148,7 +149,7 @@ fun main(args: Array<String>) = runBlocking {
         expectedConnectionTypeId = linkerTypeId,
         minimumNextId = maxLinkId + 1L,
     )
-    var sourceLineConnection: Connection? = null
+    var openSourceLines: LinkerSourceLines? = null
 
     try {
         repository.executeRawQuery("PRAGMA foreign_keys = OFF")
@@ -190,10 +191,10 @@ fun main(args: Array<String>) = runBlocking {
         for (entry in lineIdsByPath.entries) entry.setValue(entry.value.copyOf(entry.value.indexOfLast { it != 0L } + 1))
         fun lineIdOf(path: String, lineIndex: Int): Long? =
             lineIdsByPath[path]?.getOrNull(lineIndex)?.takeIf { it != 0L }
+        // A whole daf, chapter or amud of a commentary is not a segment ref (otzaria#2490).
+        val sectionIndex = CompletableFuture.supplyAsync { SectionRefIndex.build(allRefs) }
         val refsByCanonical = HashMap<String, MutableList<RefEntry>>()
         for (entry in allRefs) refsByCanonical.getOrPut(canonicalCitation(entry.ref)) { ArrayList(1) }.add(entry)
-        // A whole daf, chapter or amud of a commentary is not a segment ref (otzaria#2490).
-        val sections = SectionRefIndex.build(allRefs)
         logger.i { "Sidecar: ${allRefs.size} refs, ${refsByCanonical.size} canonical keys" }
 
         // ── DB identity maps: BookKey→bookId and (bookId,lineIndex)→lineId ──
@@ -212,7 +213,7 @@ fun main(args: Array<String>) = runBlocking {
             }, 0)
         // Target identity metadata stays resident because arbitrary target refs are resolved
         // throughout the artifact stream. Source lines, however, are ordered by book/line in the
-        // artifacts and are fetched through the one-entry cache below; a second 5.9M-entry
+        // artifacts and are read a window ahead below; a second 5.9M-entry
         // (bookId,lineIndex)→lineId HashMap duplicated the database index and consumed >1 GiB.
         // Only sidecar lines can be targets here (local headings carry their own), so only they are kept.
         val lineMeta = SidecarLineMeta.load(allRefs, ::lineIdOf) { row ->
@@ -222,12 +223,10 @@ fun main(args: Array<String>) = runBlocking {
                     QueryResult.Value(Unit)
                 }, 0)
         }
+        val sections = sectionIndex.join()
         logger.i { "DB maps: ${bookIdByKey.size} books, ${lineMeta.size} sidecar target lines" }
         val turBookId = bookIdByKey["Sefaria" to "טור"]
 
-        // Resolve and cache exactly ONE source line. Artifact records are written per book in line
-        // order, so consecutive citations hit this cache. This replaces both the corpus-sized
-        // source map and the old second lookup by line id while preserving exact row identity.
         // Inline, not LineContentShape: the recovery path overlays this one file onto an
         // older payload whose generator-common may predate that helper.
         var lineContentSplit = false
@@ -256,64 +255,11 @@ fun main(args: Array<String>) = runBlocking {
             WHERE l.bookId = ? AND l.lineIndex = ?
             """.trimIndent()
         }
-        // [content] is what the linker read.
-        data class SourceLine(
-            val id: Long,
-            val content: String,
-            val contextRef: String,
-            val semanticRef: String?,
-            val structuralMarkers: List<LinkerInputView.TurSeifMarker> = emptyList(),
-        )
-        // One persistent read-only connection: outside a transaction the driver opens a new
-        // connection per statement, re-loading the schema and sqlite_stat1/stat4 every lookup.
-        val sourceLineDb = DriverManager.getConnection("jdbc:sqlite:$dbPath").also { sourceLineConnection = it }
-        sourceLineDb.createStatement().use { it.execute("PRAGMA query_only = ON") }
-        val sourceLineStatement = sourceLineDb.prepareStatement(sourceLineSql)
-        val noteStatement = if (hasLineNotes) {
-            sourceLineDb.prepareStatement("SELECT charPos, body, hasMarker FROM line_note WHERE lineId = ? ORDER BY noteIndex")
-        } else null
-        var cachedSourceBookId = Long.MIN_VALUE
-        var cachedSourceLineIndex = Int.MIN_VALUE
-        var cachedSourceLine: SourceLine? = null
-        fun readSourceLine(rs: ResultSet, bookId: Long): SourceLine {
-            var line = SourceLine(rs.getLong(1), rs.getString(2).orEmpty(), rs.getString(3).orEmpty(),
-                rs.getString(4)?.takeIf { it.isNotBlank() })
-            if (noteStatement != null) {
-                noteStatement.setLong(1, line.id)
-                val anchoredNotes = HashSet<Int>()
-                val notes = noteStatement.executeQuery().use { notes -> buildList {
-                    while (notes.next()) {
-                        if (linkerNoteHasMarker(notes.getObject(3))) anchoredNotes += size
-                        add(notes.getInt(1) to notes.getString(2).orEmpty())
-                    }
-                } }
-                if (notes.isNotEmpty()) line = line.copy(content = rehydrateLinkerLine(line.content, notes, anchoredNotes))
-            }
-            val markers = LinkerInputView.turSeifMarkers(line.content, includeLegacy = bookId == turBookId)
-            return if (markers.isEmpty()) line else line.copy(structuralMarkers = markers)
-        }
-        fun sourceLineFor(bookId: Long, lineIndex: Int): SourceLine? {
-            if (bookId != cachedSourceBookId || lineIndex != cachedSourceLineIndex) {
-                sourceLineStatement.setLong(1, bookId)
-                sourceLineStatement.setLong(2, lineIndex.toLong())
-                cachedSourceLine = sourceLineStatement.executeQuery().use { rs ->
-                    if (rs.next()) readSourceLine(rs, bookId) else null
-                }
-                cachedSourceBookId = bookId
-                cachedSourceLineIndex = lineIndex
-            }
-            return cachedSourceLine
-        }
-        // Citations on one line mostly share a source hash: hash its views once per (line, hash).
-        var shiftLine: SourceLine? = null
-        val shiftByHash = HashMap<Triple<String, String, String?>, Int?>()
-        fun sourceOffsetShift(line: SourceLine, sourceName: String, bookTitle: String, sourceHash: String?): Int? {
-            if (line !== shiftLine) { shiftByHash.clear(); shiftLine = line }
-            val key = Triple(sourceName, bookTitle, sourceHash)
-            if (shiftByHash.containsKey(key)) return shiftByHash[key]
-            return linkerOffsetShift(sourceName, line.content, sourceHash, bookTitle, line.contextRef)
-                .also { shiftByHash[key] = it }
-        }
+        val sourceLines = LinkerSourceLines(minOf(8, Runtime.getRuntime().availableProcessors())) {
+            LinkerSourceLineReader(dbPath, sourceLineSql, hasLineNotes, turBookId)
+        }.also { openSourceLines = it }
+        val sourceLineDb = sourceLines.reader.connection
+        fun sourceLineFor(bookId: Long, lineIndex: Int): LinkerSourceLine? = sourceLines.line(bookId, lineIndex)
 
         // Only books actually cited through the local namespace need a heading
         // lookup. Stream one indexed book query and retain its headings only; do
@@ -522,8 +468,7 @@ fun main(args: Array<String>) = runBlocking {
             val line = sourceLineFor(bookId, rec.line_index) ?: return false
             if (isHeadingContent(line.content) ||
                 (rec.context_ref != null && rec.context_ref != line.contextRef)) return false
-            val shift = sourceOffsetShift(line, key.first, key.second, rec.source_hash)
-                ?: return false
+            val shift = line.offsetShift(rec) ?: return false
             val start = rec.start.toLong() + shift
             val end = rec.end.toLong() + shift
             if (end > line.content.length || start < 0 ||
@@ -615,8 +560,7 @@ fun main(args: Array<String>) = runBlocking {
             val bibleKey = stableBookKeyByPath[first.path] ?: return null
             if (bibleKey.first != "Sefaria" || bibleKey in ambiguousBookKeys) return null
             val bibleBookId = bookIdByKey[bibleKey] ?: return null
-            val shift = linkerOffsetShift(rec.book_key.source_name, source.content, rec.source_hash,
-                rec.book_key.canonical_he_title, source.contextRef) ?: return null
+            val shift = source.offsetShift(rec) ?: return null
             val charStart = countVisibleChars(source.content, rec.start + shift)
             val charEnd = countVisibleChars(source.content, rec.end + shift)
             val evidence = linkedLines(source.id, bibleBookId, charStart, charEnd)
@@ -702,7 +646,7 @@ fun main(args: Array<String>) = runBlocking {
                 statement.executeQuery().use { result ->
                     matchCorrectionSourceLines(selectors, sequence {
                         while (result.next()) {
-                            val line = readSourceLine(result, bookId)
+                            val line = sourceLines.reader.read(result, bookId)
                             yield(CorrectionSourceLine(
                                 CorrectionSourceLocation(selector.book_key, result.getInt(5), line.id),
                                 line.semanticRef, line.contextRef,
@@ -778,7 +722,7 @@ fun main(args: Array<String>) = runBlocking {
                 if (!correctionSourceEligible(rec, requireSourceHash = false)) null else {
                     val sourceKey = rec.book_key.source_name to rec.book_key.canonical_he_title
                     val line = sourceLineFor(bookIdByKey.getValue(sourceKey), rec.line_index)!!
-                    val shift = sourceOffsetShift(line, sourceKey.first, sourceKey.second, rec.source_hash)!!
+                    val shift = line.offsetShift(rec)!!
                     countVisibleChars(line.content, rec.start + shift)
                 }
             },
@@ -819,7 +763,10 @@ fun main(args: Array<String>) = runBlocking {
         logger.i { "Processing ${artifactFiles.size} artifact files…" }
         for (file in artifactFiles) {
             file.bufferedReader(Charsets.UTF_8).useLines { lines ->
-                for ((originalRecord, nextCitationStart) in boundedArtifactRecords(lines, json)) {
+                val records = sourceLines.readAhead(boundedArtifactRecords(lines, json)) {
+                    bookIdByKey[it.source_name to it.canonical_he_title]
+                }
+                for ((originalRecord, nextCitationStart) in records) {
                     val rec = corrections.replace(originalRecord)
                     recordsParsed++
                     check((rec.context_ref == null) == (rec.relative_direction == null)) {
@@ -864,9 +811,7 @@ fun main(args: Array<String>) = runBlocking {
                     if (isHeadingContent(content)) { headingSource++; continue }
                     // The offsets index the text the linker was handed (LinkerInputView), not
                     // necessarily the stored line; the hash says which of the two it was.
-                    val shift = sourceOffsetShift(
-                        srcLine, rec.book_key.source_name, rec.book_key.canonical_he_title, rec.source_hash,
-                    )
+                    val shift = srcLine.offsetShift(rec)
                     if (shift == null) { staleSource++; continue }
                     if (rec.context_ref != null && srcLine.contextRef != rec.context_ref) { staleContext++; continue }
                     val start = rec.start + shift
@@ -1046,7 +991,7 @@ fun main(args: Array<String>) = runBlocking {
                 statement.executeQuery().use { rows -> rows.next() && rows.getInt(1) == 1 }
             }
         }
-        sourceLineDb.close()
+        sourceLines.close()
         logger.i { "Tur se'if links: $turAnchors deterministic anchors, $turUnresolved unproven source/target identities" }
 
         // LINKER was type-replaced above, so refresh these materialized flags exactly.
@@ -1072,7 +1017,7 @@ fun main(args: Array<String>) = runBlocking {
         logger.e(e) { "Error generating LINKER links" }
         throw e
     } finally {
-        sourceLineConnection?.let { runCatching { it.close() } }
+        openSourceLines?.let { runCatching { it.close() } }
         var cleanupError: Exception? = null
         for (close in listOf<() -> Unit>({ allocator.close() }, { repository.close() })) {
             try { close() } catch (error: Exception) {
@@ -1094,6 +1039,116 @@ fun main(args: Array<String>) = runBlocking {
             else throw reportError
         }
         if (cleanupError != null) throw cleanupError
+    }
+}
+
+/** A cited line, with [content] as the linker read it. */
+internal class LinkerSourceLine(
+    val id: Long,
+    val content: String,
+    val contextRef: String,
+    val semanticRef: String?,
+    val structuralMarkers: List<LinkerInputView.TurSeifMarker>,
+) {
+    // Citations on one line mostly share a source hash: hash its views once per hash.
+    private val shifts = HashMap<Pair<ArtifactBookKey, String?>, Int?>(2)
+
+    fun offsetShift(rec: ArtifactRecord): Int? {
+        val key = rec.book_key to rec.source_hash
+        if (shifts.containsKey(key)) return shifts[key]
+        return linkerOffsetShift(
+            rec.book_key.source_name, content, rec.source_hash, rec.book_key.canonical_he_title, contextRef,
+        ).also { shifts[key] = it }
+    }
+}
+
+/** Reads source lines on a connection of its own. */
+internal class LinkerSourceLineReader(
+    dbPath: String,
+    lineSql: String,
+    hasLineNotes: Boolean,
+    private val turBookId: Long?,
+) : AutoCloseable {
+    val connection: Connection = DriverManager.getConnection("jdbc:sqlite:$dbPath")
+    private val lineStatement = connection.prepareStatement(lineSql)
+    private val noteStatement = if (hasLineNotes) {
+        connection.prepareStatement("SELECT charPos, body, hasMarker FROM line_note WHERE lineId = ? ORDER BY noteIndex")
+    } else null
+
+    init { connection.createStatement().use { it.execute("PRAGMA query_only = ON") } }
+
+    fun read(bookId: Long, lineIndex: Int): LinkerSourceLine? {
+        lineStatement.setLong(1, bookId)
+        lineStatement.setLong(2, lineIndex.toLong())
+        return lineStatement.executeQuery().use { rs -> if (rs.next()) read(rs, bookId) else null }
+    }
+
+    fun read(rs: ResultSet, bookId: Long): LinkerSourceLine {
+        val id = rs.getLong(1)
+        var content = rs.getString(2).orEmpty()
+        if (noteStatement != null) {
+            noteStatement.setLong(1, id)
+            val anchoredNotes = HashSet<Int>()
+            val notes = noteStatement.executeQuery().use { notes -> buildList {
+                while (notes.next()) {
+                    if (linkerNoteHasMarker(notes.getObject(3))) anchoredNotes += size
+                    add(notes.getInt(1) to notes.getString(2).orEmpty())
+                }
+            } }
+            if (notes.isNotEmpty()) content = rehydrateLinkerLine(content, notes, anchoredNotes)
+        }
+        return LinkerSourceLine(
+            id, content, rs.getString(3).orEmpty(), rs.getString(4)?.takeIf { it.isNotBlank() },
+            LinkerInputView.turSeifMarkers(content, includeLegacy = bookId == turBookId),
+        )
+    }
+
+    override fun close() = connection.close()
+}
+
+/**
+ * The cited lines. [readAhead] has every reader read those of the coming records while the
+ * importer waits for them: it writes nothing meanwhile, so no read meets a write lock.
+ */
+internal class LinkerSourceLines(readers: Int, open: () -> LinkerSourceLineReader) : AutoCloseable {
+    private val readers = List(readers) { open() }
+    private var ahead: Map<Pair<Long, Int>, LinkerSourceLine?> = emptyMap()
+    private var last: Pair<Pair<Long, Int>, LinkerSourceLine?>? = null
+    val reader: LinkerSourceLineReader get() = readers.first()
+
+    /** A line outside the records read ahead is read here; only the latest of those is kept. */
+    fun line(bookId: Long, lineIndex: Int): LinkerSourceLine? {
+        val at = bookId to lineIndex
+        if (at in ahead) return ahead[at]
+        last?.let { (lastAt, line) -> if (lastAt == at) return line }
+        return reader.read(bookId, lineIndex).also { last = at to it }
+    }
+
+    fun readAhead(
+        records: Sequence<Pair<ArtifactRecord, Int?>>,
+        bookIdOf: (ArtifactBookKey) -> Long?,
+    ): Sequence<Pair<ArtifactRecord, Int?>> = records.chunked(RECORDS_AHEAD).flatMap { window ->
+        val cited = LinkedHashMap<Pair<Long, Int>, MutableList<ArtifactRecord>>()
+        for ((rec, _) in window) {
+            val bookId = bookIdOf(rec.book_key) ?: continue
+            cited.getOrPut(bookId to rec.line_index) { ArrayList(1) }.add(rec)
+        }
+        val share = maxOf(MIN_SHARE, (cited.size + readers.size - 1) / readers.size)
+        ahead = cited.entries.chunked(share).mapIndexed { i, lines ->
+            CompletableFuture.supplyAsync {
+                lines.map { (at, recs) ->
+                    at to readers[i].read(at.first, at.second)?.also { line -> recs.forEach(line::offsetShift) }
+                }
+            }
+        }.flatMap { it.join() }.toMap()
+        window
+    }
+
+    override fun close() = readers.forEach { it.close() }
+
+    private companion object {
+        const val RECORDS_AHEAD = 20_000
+        const val MIN_SHARE = 32
     }
 }
 
