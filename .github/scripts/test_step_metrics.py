@@ -49,6 +49,24 @@ class StepMetricsTest(unittest.TestCase):
         self.assertGreaterEqual(record["max_rss_bytes"], 64 << 20)
         self.assertIsNone(record["jvms"])
 
+    def test_the_command_sees_the_same_arguments_directory_stdin_and_environment(self):
+        # phase1_checkpoint.py leaves this wrapper out of the Phase1 recipe because of this contract.
+        child = ("import json, os, sys; "
+                 "print(json.dumps([sys.argv[1:], os.getcwd(), sys.stdin.read(), dict(os.environ)]))")
+        command = [sys.executable, "-c", child, "a b", "", "--jvm", "$X"]
+        env = {**self.env, "JAVA_TOOL_OPTIONS": "-Da=b"}
+        seen = []
+        for wrapper in ([], [sys.executable, str(SCRIPT), "run", "--name", "same", "--jvm", "--"]):
+            result = subprocess.run([*wrapper, *command], env=env, cwd=self.tmp, input="stdin bytes",
+                                    capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            seen.append(json.loads(result.stdout.splitlines()[0]))
+        direct, wrapped = seen
+        options = wrapped[3].pop("JAVA_TOOL_OPTIONS")
+        self.assertRegex(options, r"^-Da=b -Xlog:gc:file=\S+/gc-%p\.log$")
+        self.assertEqual(direct[3].pop("JAVA_TOOL_OPTIONS"), "-Da=b")
+        self.assertEqual(wrapped, direct)
+
     # Like Gradle's client and its single-use daemon: the daemon does the work,
     # the client takes the result and exits without reaping the daemon, which
     # may still be stopping (argv[1]: seconds it lingers) or already gone but

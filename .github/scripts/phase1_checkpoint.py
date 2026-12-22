@@ -24,10 +24,10 @@ The key is everything Phase1's bytes follow from, never the run or the workflow 
 source_commit; every pinned input (Sefaria, Otzaria, ForDB, private books, fixed-page editions,
 the runner); the acronymizer; db_version and the allocator seed tag, whose asset digest is checked
 against the releases exactly as the manual recovery does; the text of every step from heap
-bridling to the Dump (comment lines aside), with every .pipeline-control file those steps run; the
-JDK, zstd and ~/.gradle/gradle.properties. -PreleaseName only names build/release_info.txt today,
-which nothing downstream reads; the build's tag is adopted all the same, so restored bytes never
-ship under a tag they were not generated for.
+bridling to the Dump (comment lines aside), with every .pipeline-control file those steps run except
+the measurement wrapper (NOT_RECIPE_SCRIPTS); the JDK, zstd and ~/.gradle/gradle.properties.
+-PreleaseName only names build/release_info.txt today, which nothing downstream reads; the build's
+tag is adopted all the same, so restored bytes never ship under a tag they were not generated for.
 """
 from __future__ import annotations
 
@@ -68,6 +68,11 @@ NOT_RECIPE = {
     "Restore exact acronymizer for Phase1 QA",
     "Prefetch patch-fan anchor DBs (background)",  # feeds the patch fan only
 }
+# Scripts those steps run that cannot change Phase1's bytes. step_metrics.py runs the command it
+# is given unchanged and returns its exit status; it adds only a -Xlog:gc file under $RUNNER_TEMP
+# (test_step_metrics.py pins that), and the step text still binds the command and the wrapping.
+# input_cache.py is not here: on a hit it alone verifies the archive it hands out.
+NOT_RECIPE_SCRIPTS = {".github/scripts/step_metrics.py"}
 # Every dispatch input Generate or Dump can read. Left out on purpose: the saga ids and the
 # correlation id (callback only), prerelease and the fixed-page regression allowance (publish
 # only), relink_recovery_run_id (Phase-2 only) and phase1_recovery (its own mode).
@@ -137,6 +142,8 @@ def recipe(base=None):
         file = base / path
         need(".." not in Path(path).parts and file.is_file() and not file.is_symlink(),
              "Phase1 recipe file is missing: " + path)
+        if path in NOT_RECIPE_SCRIPTS:
+            continue
         digest.update(path.encode("utf-8") + b"\0" + hashlib.sha256(file.read_bytes()).digest())
     return digest.hexdigest()
 
