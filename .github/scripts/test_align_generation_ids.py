@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from contextlib import redirect_stdout
 from functools import cache
 from pathlib import Path
@@ -360,6 +361,7 @@ class ReleaseAlignmentTest(unittest.TestCase):
             'RUNNER_TEMP': str(self.runner), 'GH_FIXTURE_ROOT': str(self.assets),
             'GH_CALL_LOG': str(self.root / 'gh.log'), 'GITHUB_REPOSITORY': 'test/repo',
             'ALLOCATOR_SEED_TAG': 'v41', 'HAS_PREV': 'true',
+            'XDG_CACHE_HOME': str(self.root / 'cache'),
         }
 
     def tearDown(self) -> None:
@@ -504,6 +506,102 @@ class ReleaseAlignmentTest(unittest.TestCase):
         result = self.run_step()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(rows(self.db)[0], {'a': 1, 'b': 2, 'c': 3})
+
+    def reset_db(self):
+        self.db.unlink()
+        make_db(self.db, ['c', 'b', 'a'], [(1, 'b'), (2, 'c')], version=42)
+        (self.root / 'gh.log').unlink(missing_ok=True)
+
+    def cache_entries(self):
+        return sorted((self.root / 'cache/seforimlibrary/generation-history').glob('*'))
+
+    def warm_cache(self):
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        aligned = self.db.read_bytes()
+        self.reset_db()
+        return aligned
+
+    def assert_full_path(self, aligned):
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.db.read_bytes(), aligned)
+        downloaded = {call[2] for call in self.calls() if call[:2] == ['release', 'download']}
+        self.assertEqual(downloaded, {'v41', 'v40'}, result.stdout)
+        self.reset_db()
+
+    def test_a_published_db_is_expanded_once_and_its_history_reused(self):
+        aligned = self.warm_cache()
+        result = self.run_step(FAIL_DOWNLOAD='v41')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(all(call[0] == 'api' for call in self.calls()), self.calls())
+        self.assertEqual(self.db.read_bytes(), aligned)
+        self.assertEqual(len(self.cache_entries()), 2)
+
+    def test_the_cached_history_is_the_one_the_db_yields(self):
+        source = self.assets / 'v41/source.db'
+        with sqlite3.connect(source) as conn:
+            conn.execute('INSERT INTO schema_meta VALUES (?,?)', (
+                align.HISTORY_KEY, json.dumps({'version': 1, 'ids': {'retired "ת': 9, 'b': 2, 'a': 1}})))
+        expected = align.read_history(source, 'v41', expected_version=41)
+        digest = 'sha256:' + '0' * 64
+        with unittest.mock.patch.dict(os.environ, {'XDG_CACHE_HOME': str(self.root / 'cache')}):
+            align.store_history(digest, 41, expected)
+            self.assertEqual(list(align.cached_history(digest, 41).items()), list(expected.items()))
+            self.assertIsNone(align.cached_history(digest, 42))
+            self.assertIsNone(align.cached_history('sha256:' + '1' * 64, 41))
+
+    def test_an_unusable_cache_entry_reads_the_release_again(self):
+        aligned = self.warm_cache()
+        good = {path: path.read_text(encoding='utf-8') for path in self.cache_entries()}
+        self.assertEqual(len(good), 2)
+
+        def resealed(text, **changes):
+            body = json.dumps({**json.loads(text.split('\n', 1)[1]), **changes})
+            return hashlib.sha256(body.encode()).hexdigest() + '\n' + body
+
+        damage = {
+            'empty': lambda text: '',
+            'truncated': lambda text: text[:-3],
+            'altered id': lambda text: text.replace('"b": 2', '"b": 7'),
+            'other reader': lambda text: resealed(text, reader='old'),
+            'other version': lambda text: resealed(text, db_version=1),
+            'other archive': lambda text: resealed(text, archive='sha256:' + '0' * 64),
+            'invalid ids': lambda text: resealed(text, ids={'a': 1, 'b': 1}),
+            'not an object': lambda text: hashlib.sha256(b'[]').hexdigest() + '\n[]',
+        }
+        for name, change in damage.items():
+            with self.subTest(damage=name):
+                for path, text in good.items():
+                    self.assertNotEqual(change(text), text)
+                    path.write_text(change(text), encoding='utf-8')
+                self.assert_full_path(aligned)
+                self.assertEqual({path: path.read_text(encoding='utf-8') for path in self.cache_entries()}, good)
+
+    def test_an_unwritable_cache_does_not_fail_the_step(self):
+        (self.root / 'cache').write_text('not a directory')
+        result = self.run_step()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('could not cache', result.stdout)
+        self.assertEqual(history(self.db), {'a': 1, 'b': 2, 'c': 3})
+
+    def test_a_rejected_db_is_not_cached(self):
+        self.add_release('v41', ['a', 'b'], version=39)
+        self.assert_failed_unchanged()
+        self.assertEqual(self.cache_entries(), [])
+
+    def test_the_cache_keeps_the_most_recent_entries(self):
+        with unittest.mock.patch.dict(os.environ, {'XDG_CACHE_HOME': str(self.root / 'cache')}), \
+                unittest.mock.patch.object(align, 'HISTORY_CACHE_ENTRIES', 2):
+            digests = [f'sha256:{index:064x}' for index in range(3)]
+            for age, digest in zip((300, 200), digests):
+                align.store_history(digest, 41, {'a': 1})
+                stamp = align.history_cache_entry(digest).stat().st_mtime - age
+                os.utime(align.history_cache_entry(digest), (stamp, stamp))
+            self.assertEqual(align.cached_history(digests[0], 41), {'a': 1})  # a hit refreshes it
+            align.store_history(digests[2], 41, {'a': 1})
+            self.assertIsNone(align.cached_history(digests[1], 41))
+            self.assertEqual(len(self.cache_entries()), 2)
 
     def test_plan_order_does_not_choose_the_canonical_anchor(self):
         self.plan.write_text('ANCHOR\t2\t40\tv40\nANCHOR\t1\t41\tv41\n')
