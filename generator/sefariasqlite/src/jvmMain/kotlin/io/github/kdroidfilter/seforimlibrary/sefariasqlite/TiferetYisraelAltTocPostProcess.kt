@@ -312,7 +312,7 @@ private fun readYachinBoazLinks(conn: Connection, yachinBookId: Long, boazBookId
     conn.prepareStatement(
         """
         SELECT k.id, k.sourceLineId, sl.heRef, k.targetLineId
-        FROM link k
+        FROM link k INDEXED BY idx_link_target_book
         JOIN connection_type c ON c.id = k.connectionTypeId
         JOIN line sl ON sl.id = k.sourceLineId
         WHERE k.sourceBookId = ? AND k.targetBookId = ? AND c.name = 'COMMENTARY' AND sl.heRef IS NOT NULL
@@ -416,10 +416,12 @@ private fun readTyLines(conn: Connection, bookId: Long): List<TyLine> =
         }
     }
 
+// INDEXED BY as in InheritChaptersAltTocPostProcess: without ANALYZE stats the planner
+// picks a connection-type index and scans every COMMENTARY link per book.
 internal val COMMENTARY_LINK_REFS_SQL =
     """
     SELECT k.targetLineId, sl.heRef
-    FROM link k
+    FROM link k INDEXED BY idx_link_target_book
     JOIN connection_type c ON c.id = k.connectionTypeId
     JOIN line sl ON sl.id = k.sourceLineId
     WHERE k.sourceBookId = ? AND k.targetBookId = ? AND c.name = 'COMMENTARY' AND sl.heRef IS NOT NULL
