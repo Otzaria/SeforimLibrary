@@ -40,10 +40,38 @@ measure() {  # <phase> <program> [arguments...]
 
 stage_context() {  # Build receipts survive validation-only policy changes.
   case "$1" in
-    inputs|source-catalog|previous|plan|rotation|assemble-base|assemble-delta)
+    inputs) printf '%s\n' "${INPUTS_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
+    source-catalog) printf '%s\n' "${CATALOG_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
+    previous|plan|rotation|assemble-base|assemble-delta)
       printf '%s\n' "${BUILD_CONTEXT:-$CONTEXT}" ;;
     *) printf '%s\n' "$CONTEXT" ;;
   esac
+}
+
+input_stage_contexts() {  # INPUTS_CONTEXT and CATALOG_CONTEXT: what decides these two stages' output, no other code.
+  # BUILD_CONTEXT hashes every script, so any commit unpacked ~7 GB again and read it all for the
+  # catalog. The index and the database are the archives input-identity.json (each stage's --input)
+  # pins by SHA-256, as the driver's input section and these modules unpack or copy them. The
+  # catalog is a function of those bytes and the exporter alone: its cache is only written. Reuse
+  # still rehashes every output. What cannot be named here keeps BUILD_CONTEXT.
+  local section suffix producer=()
+  INPUTS_CONTEXT=""; CATALOG_CONTEXT=""
+  section=$(sed -n '/^# ─── 1 index /,/^source_catalog$/p' "$HERE/build_library_vectors.sh") || return 0
+  [ "${section##*$'\n'}" = source_catalog ] || return 0
+  if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$JOURNAL/inputs-context.json" \
+    --value "driver-section=$(printf '%s' "$section" | sha256sum | cut -d' ' -f1)" \
+    --file "$HERE/artifact_io.py" --file "$HERE/input_handoff.py" --file "$HERE/capacity.py" --file "$HERE/pipeline_state.py"; then
+    INPUTS_CONTEXT=$JOURNAL/inputs-context.json
+  else
+    return 0
+  fi
+  [ -z "${COMPLETE_NOTES:-}" ] || return 0   # its catalog is of an index this run rebuilt, not the released one
+  for suffix in rev build patches; do [ ! -f "$EXPORT.$suffix" ] || producer+=(--file "$EXPORT.$suffix"); done
+  if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$JOURNAL/catalog-context.json" \
+    --value "sidecar=$SIDECAR_REV" --value "plugin=$PLUGIN_REV" --file "$INPUTS_CONTEXT" --file "$EXPORT" "${producer[@]}" \
+    --file "$HERE/performance_runtime.sh" --file "$HERE/dependency_patches.py" --file "$HERE/patches/manifest.json"; then
+    CATALOG_CONTEXT=$JOURNAL/catalog-context.json
+  fi
 }
 
 stage_hit() {  # <stage> [--input path...]; verifies saved inputs AND outputs

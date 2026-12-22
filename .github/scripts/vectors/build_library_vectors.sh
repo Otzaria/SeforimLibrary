@@ -494,6 +494,7 @@ done
 select_model_profile ""
 "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$WORK/input-identity.json" \
   --value "tag=$TAG" --value "index=$archive_sha" --value "database=$db_sha" --value "created=$CREATED" --file "$provenance"
+input_stage_contexts
 INDEX=$WORK/index/index; DB=$WORK/seforim.db
 if stage_hit inputs --input "$WORK/input-identity.json"; then
   echo "input: retained index and database content verified"
