@@ -335,6 +335,104 @@ class LedgerBackups(unittest.TestCase):
                    zstd=shutil.which("zstd"))
         self.assert_same(self.root / "restored")
 
+    def grow(self, version, rows):
+        """The ledger of `version`: rows added throughout, so no chunk keeps its place."""
+        for old in self.source.glob("ledger-v*.keys"):
+            old.unlink()
+        for at in range(0, len(self.rows), len(self.rows) // rows):
+            self.rows.insert(at, self.random.randbytes(16))
+        (self.source / f"ledger-v{version}.keys").write_bytes(b"".join(self.rows))
+
+    def ledgers(self, versions, **options):
+        """Backups of consecutive versions, each on the one before, published as they are made."""
+        self.random = random.Random(5)
+        self.rows = [self.random.randbytes(16) for _ in range(9000)]
+        (self.source / "records.bin").unlink()
+        results, previous = [], None
+        for version in versions:
+            self.grow(version, 20)
+            with mock.patch.object(lb, "MIN_PATCHED", 1024):
+                results.append(lb.create(self.source, self.root / f"backup-v{version}", self.client, f"v{version}",
+                                         name="QA491-12345678", previous_manifest=previous, chunk_size=16384, **options))
+            previous = Path(results[-1]["manifest"])
+            self.client.publish(results[-1])
+        return results
+
+    def restored(self, result):
+        target = self.root / ("restored-" + Path(result["manifest"]).parent.name)
+        lb.restore(Path(result["manifest"]), self.client, target)
+        self.assert_same(target)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_rows_added_throughout_upload_only_the_difference(self):
+        first, second, third = self.ledgers((43, 44, 45))
+        self.assertTrue(first["full"])
+        for result, depth in ((second, 1), (third, 2)):
+            self.assertLess(result["new_bytes"], first["new_bytes"] // 5)
+            self.assertEqual((result["chain_depth"], result["fallback_reason"]), (depth, None))
+            self.assertEqual(result["retention_dependencies"], ["v43"])   # never a patch on a patch
+        # What restores the last one: its own release and the full backup's objects, no manifest but its own
+        del self.client.releases["v44"]
+        assets = self.client.releases["v43"]["assets"]
+        assets[:] = [asset for asset in assets if not asset["name"].endswith("manifest.json")]
+        self.restored(third)
+        self.assertEqual([path for path in (self.root / "backup-v45").iterdir() if path.is_dir()], [])
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_the_chain_ends_in_a_full_backup(self):
+        results = self.ledgers((43, 44, 45), max_chain_depth=1)
+        self.assertEqual([result["full"] for result in results], [True, False, True])
+        self.assertEqual(results[2]["patched_chunks"], 0)
+        self.restored(results[2])
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_what_cannot_be_patched_is_stored_whole(self):
+        create = lb.create
+        def failing(*args, **kwargs):
+            with mock.patch.object(lb, "patch_chunk", side_effect=ValueError("zstd patch failed")):
+                return create(*args, **kwargs)
+        def corrupt(*args, **kwargs):
+            if "v43" in self.client.releases:   # GitHub's digest agrees, the bytes that arrive do not
+                for path in (self.client.root / "v43").glob("*.chunk.zst"):
+                    path.write_bytes(b"corrupt")
+            return create(*args, **kwargs)
+        def unrelated(*args, **kwargs):
+            if "v43" in self.client.releases:
+                (self.source / "ledger-v44.keys").write_bytes(self.random.randbytes(16 * len(self.rows)))
+            return create(*args, **kwargs)
+        for change in (failing, corrupt, unrelated):
+            with self.subTest(change=change.__name__):
+                self.setUp()
+                with mock.patch.object(lb, "create", change):
+                    first, second = self.ledgers((43, 44))
+                self.assertEqual(second["patched_chunks"], 0)
+                self.assertGreater(second["new_bytes"], first["new_bytes"] // 2)
+                self.assertEqual("patches" in (second["fallback_reason"] or ""), change is not unrelated)
+                if change is not corrupt:
+                    self.restored(second)
+
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_a_patch_names_whole_chunks_of_an_earlier_backup(self):
+        _, second = self.ledgers((43, 44))
+        good = lb.read_manifest(Path(second["manifest"]))
+        def patched(value):
+            return next(chunk for row in value["files"] for chunk in row["chunks"] if "reference" in chunk)
+        edits = [
+            lambda value: patched(value).pop("reference"),
+            lambda value: patched(value).update(reference=patched(value)["reference"] * 4),
+            lambda value: patched(value)["reference"][0]["object"].update(codec=lb.PATCH),
+            lambda value: patched(value)["reference"][0]["object"].update(tag="v44"),
+            lambda value: patched(value)["object"].update(codec="zstd"),
+            lambda value: value.update(retention_dependencies=[]),
+            lambda value: value["base"].update(tag="v44"),
+        ]
+        for edit in edits:
+            with self.subTest(edit=edits.index(edit)):
+                bad = copy.deepcopy(good)
+                edit(bad)
+                with self.assertRaises((ValueError, KeyError, TypeError)):
+                    lb.validate_manifest(bad)
+
     def test_cli_executable_overrides_and_result_are_explicit(self):
         result = self.root / "result.json"
         with mock.patch.object(lb, "GitHub", return_value=self.client) as constructor:
