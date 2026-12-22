@@ -1010,7 +1010,7 @@ class Driver(unittest.TestCase):
                  # Existing orchestration cases isolate their own behavior. The
                  # explicit auto/true pilot cases below exercise the new default.
                  VECTORS_RETRIEVAL_PILOT="false", VECTORS_PILOT_RECORDS="0",
-                 OTZARIA_HF_TOKEN="hf_s3cr3t", GITHUB_ACTIONS="",
+                 OTZARIA_HF_TOKEN="hf_s3cr3t", GITHUB_ACTIONS="", INPUT_CACHE_DIR=str(self.root / "input-cache"),
                  PATH=str(self.root / "net") + os.pathsep + os.environ["PATH"])
         e.update({k: str(v) for k, v in env.items()})
         p = subprocess.run(["bash", str(driver), "--tag", tag, "--mode", mode, "--state", str(self.state), "--repo", "o/r",
@@ -2648,6 +2648,24 @@ else:
                     self.assertFalse([c for c in calls if c.startswith("export ") or c.startswith("validate ")])
                     self.assertFalse((self.state / "work" / TAG / "seforim.db").exists())
 
+    def test_the_database_the_release_build_kept_on_this_machine_is_not_downloaded(self):
+        kept = self.root / "input-cache" / (self.db_sha + ".blob")
+        kept.parent.mkdir()
+        kept.write_bytes(self.db_bytes)
+        p, calls = self.run_driver(TO_EMBED=0)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if "--pattern seforim-schema6.db.zst " in c + " "])
+        self.assert_the_planner_and_the_validator_read_the_database(calls)
+        self.assertTrue(kept.exists())
+        # a damaged copy is never used
+        self.reset_execution(ledger=True)
+        kept.chmod(0o644)
+        kept.write_bytes(b"damaged")
+        p, calls = self.run_driver(TO_EMBED=0)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue([c for c in calls if "--pattern seforim-schema6.db.zst " in c + " "])
+        self.assert_the_planner_and_the_validator_read_the_database(calls)
+
     def test_a_database_that_does_not_expand_is_refused_before_the_plan(self):
         p, calls = self.run_driver(TO_EMBED=0, ZSTD_FAIL=1)
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -3210,7 +3228,8 @@ else:
         """A copy of the driver whose pins.env pins rotation/<windows>.bin at `pinned` ("" pins none)."""
         copy = self.root / copy_name
         shutil.copytree(HERE, copy / "vectors")
-        shutil.copy(SCRIPTS / "db_asset_names.sh", copy / "db_asset_names.sh")
+        for name in ("db_asset_names.sh", "input_cache.py"):
+            shutil.copy(SCRIPTS / name, copy / name)
         (copy / "vectors" / "rotation").mkdir(exist_ok=True)
         (copy / "vectors" / "rotation" / f"{WINDOWS}.bin").write_bytes(b"the committed rotation")
         pins = copy / "vectors" / "pins.env"
