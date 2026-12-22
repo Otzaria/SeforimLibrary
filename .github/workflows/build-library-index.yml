@@ -20,12 +20,15 @@ run-name: library-index ${{ github.event.release.tag_name || inputs.release_tag 
 # ----------------------------------
 # The trigger is `release: published`, i.e. this starts only once the database
 # release is already public; manual-generate-release.yml never waits for it.
-# The database build and this job are served by the same runner registration
-# (actions.runner.Otzaria-SeforimLibrary on DESKTOP-67HOCOQ-WSL), which takes
-# one job at a time, so a build still in flight simply queues this one behind
-# itself — and the next weekly build queues behind this one, which is why the
-# ceiling below is bounded rather than generous. The LinkerToOtzaria runner
-# shares the same WSL distro and is NOT serialised against this job.
+#
+# ON A HOSTED RUNNER
+# ------------------
+# The build machine needs 25 of its 46 minutes to upload the index it built
+# (2.1 GB at 1.4 MB/s). A hosted runner builds the same index in a quarter of
+# an hour in all, starts while that machine still finishes the release, and
+# leaves it free for the vectors. `local` stays selectable by hand: that runner
+# takes one job at a time and also serves the weekly build, which is why the
+# ceiling below is bounded rather than generous.
 #
 # PLATFORM-NEUTRAL BY CONSTRUCTION
 # --------------------------------
@@ -74,8 +77,9 @@ on:
         description: 'Which server runs the index build'
         type: choice
         required: true
-        default: 'local'
+        default: 'github'
         options:
+          - 'github'
           - 'local'
           - 'ARM64'
           - 'server-2'
@@ -162,8 +166,9 @@ jobs:
           fi
           echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
 
-          case "${RUNNER_SELECTION:-local}" in
-            local|'') LABELS='["otzaria-db"]' ;;
+          case "${RUNNER_SELECTION:-github}" in
+            github)   LABELS='["ubuntu-latest"]' ;;
+            local)    LABELS='["otzaria-db"]' ;;
             ARM64)    LABELS='["self-hosted","Linux","ARM64"]' ;;
             server-2) LABELS='["self-hosted","Linux","X64","server-2"]' ;;
             *) echo "::error::unknown runner_selection '${RUNNER_SELECTION}'"; exit 1 ;;
@@ -1076,7 +1081,7 @@ jobs:
           UPLOAD
 
       - name: Retain verified local inputs for the vector build
-        if: env.CHANNEL == 'released'
+        if: env.CHANNEL == 'released' && runner.environment == 'self-hosted'
         run: bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"
 
       - name: Release the work directory
