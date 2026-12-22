@@ -31,7 +31,8 @@ jobs:
   pipeline:
     name: Real ONNX numerics and pipeline recovery
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The suite takes 17-23 minutes, by the hosted machine; run 51062142324 was cut at 25.
+    timeout-minutes: 40
     env:
       OMP_NUM_THREADS: '2'
       MKL_NUM_THREADS: '2'
