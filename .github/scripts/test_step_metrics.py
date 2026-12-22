@@ -441,8 +441,10 @@ class StepMetricsTest(unittest.TestCase):
                             ("phase2-linker-links", "--jvm"), ("compact-db", "--jvm"),
                             ("compress-lines-snapshot", ""), ("qa-full-db", ""), ("full-db-finish-wait", "--kind wait"),
                             ("stage-freeze-descriptors", ""), ("relink-child-wait", "--kind wait"),
-                            ("early-upload-wait", "--kind wait"), ("upload-lines-snapshot", "--kind network")):
+                            ("early-upload-wait", "--kind wait")):
             self.assertIn(f"{run} --name {name} {flags}".rstrip() + " --", workflow, name)
+        self.assertIn('step_metrics.py" run --name upload-lines-snapshot --kind network --',
+                      WORKFLOW.parents[1].joinpath("scripts/snapshot_release.sh").read_text(encoding="utf-8"))
         self.assertIn("step_metrics.py end --name publish-upload --kind network", workflow)
         summary = workflow.split("      - name: Summarise step metrics\n", 1)[1].split("\n      - ", 1)[0]
         self.assertIn("if: always()", summary)
