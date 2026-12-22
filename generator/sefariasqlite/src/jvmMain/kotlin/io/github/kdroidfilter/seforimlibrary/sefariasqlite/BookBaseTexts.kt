@@ -77,13 +77,15 @@ internal suspend fun applyBookBaseTexts(
         }
         // Sefaria's own declaration wins; rows of this file for the same book add up.
         val before = basesBefore.getOrPut(bookId) { repository.getBaseBooks(bookId).map { it.id }.toSet() }
-        if (baseId in before) continue
-        if (before.isNotEmpty()) {
-            skipped++
-            continue
+        if (baseId !in before) {
+            if (before.isNotEmpty()) {
+                skipped++
+                continue
+            }
+            repository.insertBookBaseText(bookId, baseId)
+            inserted++
         }
-        repository.insertBookBaseText(bookId, baseId)
-        inserted++
+        markDeclaredBaseLinks(repository, baseBookId = baseId, bookId = bookId)
     }
     if (skipped > 0) {
         logger.w { "$BOOK_BASE_TEXTS_FILE: $skipped row(s) name a book that already declares a base; kept it" }
@@ -96,4 +98,17 @@ internal suspend fun applyBookBaseTexts(
     }
     logger.i { "$BOOK_BASE_TEXTS_FILE: inserted=$inserted skipped=$skipped unmatched=${unmatched.size}" }
     return BookBaseTextsResult(inserted, skipped, unmatched.size)
+}
+
+/**
+ * Links from a declared base get the provenance that [computeBaseProvenance] gives a Sefaria
+ * `base_text_titles` pair (2), keyed on the book pair in the same way. The Otzaria links of these
+ * books are written with 0, so without this the app does not treat their base as declared and
+ * leaves the se'if labels unlinked (Otzaria/otzaria#7850). Idempotent.
+ */
+private suspend fun markDeclaredBaseLinks(repository: SeforimRepository, baseBookId: Long, bookId: Long) {
+    repository.executeRawQuery(
+        "UPDATE link SET baseProvenance = 2 " +
+            "WHERE sourceBookId = $baseBookId AND targetBookId = $bookId AND baseProvenance != 2",
+    )
 }
