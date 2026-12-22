@@ -255,7 +255,41 @@ def create_release(client, tag, title, target, notes, prerelease, marker, draft)
     return info
 
 
-def upload_files(client, tag, info, paths, expected, allow_append, metrics):
+def incomplete(asset):
+    return asset.get("state", "uploaded") != "uploaded"
+
+
+def discard_incomplete(client, tag, info):
+    """Delete what a cut-off upload left in our own draft, and return the release as it is now.
+
+    GitHub keeps the name of an asset whose upload never completed, and refuses every later
+    upload of that name. The caller holds the pipeline state lease, so none of ours is still
+    running. The draft is read again: only while it is the same unpublished draft, with the
+    intent marker it had, is an incomplete asset deleted, by its ID. A complete asset stays,
+    whatever its digest.
+    """
+    marker = re.search(r"<!-- otzaria-vector-intent:[0-9a-f]{64} -->", info.get("body") or "")
+    latest = client.release(tag)
+    for name, asset in asset_map(latest).items():
+        if not incomplete(asset):
+            continue
+        if (marker is None or latest.get("id") != info.get("id") or latest.get("draft") is not True
+                or marker.group() not in (latest.get("body") or "")):
+            raise ValueError(f"incomplete asset is not in an unchanged draft of this publisher: {name}")
+        try:
+            client.call(["api", "--method", "DELETE",
+                         f"repos/{client.repo}/releases/assets/{asset['id']}"], retry=False)
+        except RuntimeError:
+            # Reconcile a lost response, as for the other mutations.
+            if any(left.get("id") == asset["id"] for left in client.release(tag)["assets"]):
+                raise
+        print(f"release transport: removed the incomplete upload of {name} from the draft {tag}", file=sys.stderr)
+    return client.release(tag)
+
+
+def upload_files(client, tag, info, paths, expected, allow_append, metrics, recover=False):
+    if recover and any(map(incomplete, asset_map(info).values())):
+        info = discard_incomplete(client, tag, info)
     assets = asset_map(info)
     # Detect all same-name conflicts before sending any new bytes.
     for name, wanted in expected.items():
@@ -304,7 +338,9 @@ def upload_files(client, tag, info, paths, expected, allow_append, metrics):
                 if uploaded is not None:
                     if matches(client, tag, uploaded, wanted):
                         break
-                    raise ValueError(f"failed upload left a mismatched asset: {path.name}") from error
+                    if not recover or not incomplete(uploaded):
+                        raise ValueError(f"failed upload left a mismatched asset: {path.name} ({error})") from error
+                    discard_incomplete(client, tag, info)
                 if not transient(error) or attempt + 1 == client.attempts:
                     raise
                 time.sleep(min(2 ** attempt, 16))
@@ -363,7 +399,7 @@ def publish(client: GitHub, tag, title, target, notes: Path, prerelease: bool,
         raise ValueError("existing release targets a different commit or prerelease policy")
     if set(asset_map(info)) - set(expected):
         raise ValueError("release contains unexpected assets; refusing to delete them")
-    upload_files(client, tag, info, paths, expected, allow_append=False, metrics=metrics)
+    upload_files(client, tag, info, paths, expected, allow_append=False, metrics=metrics, recover=recover_empty)
     current = client.release(tag)
     if current is None or current.get("target_commitish") != target or current.get("prerelease") is not prerelease:
         raise ValueError("release target or policy changed before finalization")
@@ -456,7 +492,7 @@ def read_small_json(client, tag, asset, work):
 
 def inspect(client, tag, target, identity_file, library_version, library_release_tag,
             min_recall_10=None, min_recall_50=None, passage_package=None,
-            codec_params_sha256=None):
+            codec_params_sha256=None, discard=False):
     expectation = json.loads(Path(identity_file).read_bytes(), object_pairs_hook=object_pairs)
     if (not isinstance(expectation.get("identity"), dict)
             or not valid_sha(expectation.get("identityDigest"))
@@ -476,6 +512,9 @@ def inspect(client, tag, target, identity_file, library_version, library_release
     if info.get("target_commitish") != target:
         raise ValueError("existing release targets a different commit")
     if info.get("draft"):
+        if (discard and any(map(incomplete, asset_map(info).values()))
+                and "<!-- otzaria-vector-intent:" in (info.get("body") or "")):
+            discard_incomplete(client, tag, info)
         return {**result, "status": "draft"}
     assets = asset_map(info)
     identity_digest = expectation["identityDigest"]
@@ -606,7 +645,10 @@ def main(argv=None):
     p.add_argument("--file", action="append", default=[])
     p.add_argument("--stage-only", action="store_true")
     p.add_argument("--recover-empty-draft", action="store_true",
-                   help="recover our empty draft; caller must hold the pipeline state lease")
+                   help="recover our empty draft, or one a cut-off upload left an incomplete asset in; "
+                        "caller must hold the pipeline state lease")
+    p.add_argument("--discard-incomplete", action="store_true",
+                   help="inspect: remove what a cut-off upload left in our draft; caller must hold the pipeline state lease")
     p.add_argument("--result", type=Path)
     p.add_argument("--identity-file", type=Path)
     p.add_argument("--library-version", type=int)
@@ -632,7 +674,7 @@ def main(argv=None):
             p.error("inspect requires tag, target, identity-file, library-version and library-release-tag")
         result = inspect(client, a.tag, a.target, a.identity_file, a.library_version,
                          a.library_release_tag, a.min_recall_10, a.min_recall_50,
-                         a.passage_package, a.codec_params_sha256)
+                         a.passage_package, a.codec_params_sha256, a.discard_incomplete)
         if a.result:
             atomic_json(a.result, result)
         print(json.dumps(result, sort_keys=True))
