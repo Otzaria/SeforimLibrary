@@ -25,6 +25,33 @@ if sys.argv[1:3] != ["api", "--paginate"]:
 print(open(os.environ["STUB_RELEASES"]).read())
 """
 
+# The release server behind the publish step: one JSON document, no network.
+PUBLISH_STUB = """#!{python}
+import hashlib, json, os, sys
+from pathlib import Path
+state = Path(os.environ["STUB_STATE"])
+doc = json.loads(state.read_text())
+args = sys.argv[1:]
+draft = doc["releases"][0] if doc["releases"] else None
+if args[:2] == ["api", "--paginate"]:
+    print(json.dumps(doc["releases"]))
+elif args[:1] == ["api"] and args[1].endswith("/releases/9") and "--jq" in args:
+    print(json.dumps({{"assets": [{{k: a[k] for k in ("name", "size", "digest")}} for a in draft["assets"]]}}))
+elif args[:1] == ["api"] and args[1].endswith("/releases/tags/" + draft["tag_name"]):
+    print(json.dumps(draft))
+elif args[:2] == ["release", "upload"]:
+    path = Path(args[3])
+    draft["assets"].append({{"name": path.name, "size": path.stat().st_size,
+                            "digest": "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()}})
+    doc["uploads"].append(path.name)
+elif args[:2] == ["release", "edit"] and "--draft=false" in args:
+    draft.update(draft=False, prerelease="--prerelease=true" in args)
+else:
+    sys.stderr.write("stub gh: unexpected %r\\n" % args)
+    raise SystemExit(90)
+state.write_text(json.dumps(doc))
+"""
+
 
 class ReleaseCheckpointTest(unittest.TestCase):
     def setUp(self):
@@ -215,6 +242,71 @@ class ReleaseCheckpointTest(unittest.TestCase):
                 done = subprocess.run(["bash", "-c", script], cwd=self.work, capture_output=True, text=True,
                                       env={**self.env, "RELEASE_TAG": TAG, "RUNNER_TEMP": str(self.tmp)})
                 self.assertEqual(done.stdout.strip(), state, done.stderr)
+
+    def publish(self, draft, resumed="true"):
+        """Run the workflow's own publish step against a server holding this draft."""
+        import yaml  # noqa: PLC0415 - PyYAML ships on the runners
+        steps = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["build-and-release"]["steps"]
+        (step,) = [step for step in steps if step["name"] == "Create draft, verify every uploaded asset, then publish"]
+        values = {
+            "secrets.GITHUB_TOKEN": "stub", "secrets.PIPELINE_TOKEN": "stub", "inputs.prerelease": "false",
+            "steps.release_meta.outputs.release_tag": TAG, "inputs.source_commit": "a" * 40,
+            "steps.early_buildstate.outcome": "skipped", "steps.resume.outputs.resume": resumed,
+        }
+        env = {name: values[value.strip("${} ")] for name, value in step["env"].items()}
+        scripts = self.work / ".pipeline-control" / ".github"
+        if not scripts.exists():
+            scripts.mkdir(parents=True)
+            (scripts / "scripts").symlink_to(HERE)
+        stub = self.tmp / "publish-bin"
+        stub.mkdir(exist_ok=True)
+        (stub / "gh").write_text(PUBLISH_STUB.format(python=sys.executable), encoding="utf-8")
+        (stub / "gh").chmod(0o755)
+        state = self.tmp / "server.json"
+        state.write_text(json.dumps({"releases": [draft], "uploads": []}))
+        done = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=self.work, capture_output=True, text=True, timeout=60,
+                              env={**self.env, **env, "PATH": f"{stub}{os.pathsep}{os.environ['PATH']}",
+                                   "STUB_STATE": str(state), "RUNNER_TEMP": str(self.tmp), "GITHUB_ENV": str(self.tmp / "env"),
+                                   "RELEASE_TOKEN_KIND": "automatic", "RELEASE_AUTOMATIC_WRITABLE": "true",
+                                   "RELEASE_CROSS_REPO_WRITABLE": "false"})
+        return done, json.loads(state.read_text())
+
+    @unittest.skipIf(shutil.which("jq") is None, "jq unavailable")
+    def test_a_resumed_publish_completes_the_partial_draft_its_failed_attempt_left(self):
+        expected = self.build_attempt()
+        done, outputs = self.resume()
+        self.assertEqual(outputs["resume"], "true", done.stdout)
+        remote = {name: {"name": name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()}
+                  for name, data in expected.items()}
+        left = ["build_provenance.json", "seforim-schema7.db.zst.manifest.json", "seforim-schema7.db.zst.part-000",
+                "seforim.db.buildstate.zst"]
+        draft = {"id": 9, "tag_name": TAG, "name": TAG, "target_commitish": "a" * 40, "draft": True,
+                 "assets": [remote[name] for name in left]}
+        provenance = remote["build_provenance.json"]
+        part = remote["seforim-schema7.db.zst.part-000"]
+        # Anything the sealed checkpoint does not describe byte for byte is still
+        # refused before a single write, and the draft is left as it was found.
+        for case, assets, change, resumed in (
+            ("foreign digest", [dict(provenance, digest="sha256:" + "0" * 64)], {}, "true"),
+            ("no digest", [dict(provenance, digest=None)], {}, "true"),
+            ("wrong size", [provenance, dict(part, size=part["size"] - 1)], {}, "true"),
+            ("name not in the checkpoint", [provenance, dict(part, name="seforim-schema8.db.zst.part-000")], {}, "true"),
+            ("the same asset twice", [provenance, provenance], {}, "true"),
+            ("another source commit", [provenance], {"target_commitish": "f" * 40}, "true"),
+            ("already published", [provenance], {"draft": False}, "true"),
+            ("not a resumed attempt", [provenance, part], {}, ""),
+        ):
+            with self.subTest(refused=case):
+                found = dict(draft, assets=assets, **change)
+                done, server = self.publish(found, resumed)
+                self.assertNotEqual(done.returncode, 0, done.stdout)
+                self.assertIn("conflicting identity or assets", done.stdout)
+                self.assertEqual(server, {"releases": [found], "uploads": []})
+        done, server = self.publish(draft)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(server["uploads"], ["patch-v41-v42.db.zst"])
+        self.assertFalse(server["releases"][0]["draft"])
+        self.assertEqual(sorted(a["name"] for a in server["releases"][0]["assets"]), sorted(expected))
 
     def test_sealing_refuses_a_stage_changed_after_the_freeze(self):
         stage = self.work / "release-staging"
