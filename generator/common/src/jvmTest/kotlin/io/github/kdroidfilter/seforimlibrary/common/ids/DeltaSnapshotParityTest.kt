@@ -221,6 +221,25 @@ class DeltaSnapshotParityTest {
     }
 
     @Test
+    fun `a few free pages are left alone and many are vacuumed`() {
+        val path = tmp.newFolder().toPath().resolve("seforim.db.buildstate")
+        val seed = InMemoryIdAllocator.load(null)
+        for ((title, lines) in listOf("Large" to 30_000, "Other" to 30_000, "Small" to 400)) {
+            val book = seed.bookId("Sefaria", title)
+            repeat(lines) { seed.lineId(book, hash("$title $it"), 0) }
+        }
+        seed.snapshotTo(path)
+
+        val small = assertParity(path) { a -> a.retireBookKey(BookKey("Sefaria", "Small")) }
+        assertTrue(rows(small.path, "PRAGMA freelist_count").single().toLong() > 0, "premise: the book left free pages")
+        assertTrue("vacuumed" !in deltaLine(small), deltaLine(small))
+
+        val large = assertParity(path) { a -> a.retireBookKey(BookKey("Sefaria", "Large")) }
+        assertTrue("vacuumed" in deltaLine(large), deltaLine(large))
+        assertEquals("0", rows(large.path, "PRAGMA freelist_count").single())
+    }
+
+    @Test
     fun `a re-processed book drops its stale line keys and their links`() {
         assertParity(base()) { a ->
             val book = a.bookId("Sefaria", "A")
