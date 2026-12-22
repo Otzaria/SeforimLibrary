@@ -84,11 +84,13 @@ class BuildStateReader(private val logger: Logger = Logger.withTag("BuildStateRe
 
     /** Why rewriting [conn]'s rows whole would not give back the same tables, or null if it would. */
     private fun baseUnfitReason(conn: Connection): String? {
+        // A PRAGMA alone need not establish a WAL read snapshot. Read the schema first.
+        val schema = schemaOf(conn)
         val journalMode = conn.createStatement().use { st ->
             st.executeQuery("PRAGMA journal_mode").use { rs -> rs.next(); rs.getString(1) }
         }
         if (journalMode.equals("wal", ignoreCase = true)) return "WAL journal"
-        if (schemaOf(conn) != expectedSchema()) return "schema differs from BuildStateSchema"
+        if (schema != expectedSchema()) return "schema differs from BuildStateSchema"
         val kinds = IdTable.values().mapNotNull { it.lookupKind }
         if (countNotIn(conn, "id_lookup", "kind", kinds) > 0) return "unknown id_lookup kinds"
         if (countNotIn(conn, "id_counters", "table_name", IdTable.values().map { it.tableName }) > 0) {
