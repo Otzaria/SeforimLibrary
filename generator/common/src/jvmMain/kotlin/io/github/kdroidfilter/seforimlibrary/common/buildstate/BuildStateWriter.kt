@@ -8,6 +8,9 @@ import java.sql.Connection
 import java.sql.DriverManager
 import java.sql.PreparedStatement
 
+/** VACUUM when more than one page in this many is free. */
+private const val MIN_FREE_SHARE = 100
+
 /**
  * Persists an in-RAM [BuildStateSnapshot] to disk.
  *
@@ -132,16 +135,16 @@ class BuildStateWriter(private val logger: Logger = Logger.withTag("BuildStateWr
             )
             conn.commit()
             conn.autoCommit = true
-            // A full write ends VACUUMed; only deletes can leave free pages behind here.
-            val freePages = conn.createStatement().use { st ->
-                st.executeQuery("PRAGMA freelist_count").use { rs -> rs.next(); rs.getLong(1) }
-            }
-            if (freePages > 0) conn.createStatement().use { it.execute("VACUUM") }
+            // A full write ends VACUUMed; only deletes can leave free pages behind here, and a
+            // few of them are not worth rewriting the whole file.
+            val freePages = pragma(conn, "freelist_count")
+            val compact = freePages * MIN_FREE_SHARE > pragma(conn, "page_count")
+            if (compact) conn.createStatement().use { it.execute("VACUUM") }
             logger.i {
                 "build_state delta over ${base.path.fileName}: " +
                     changed.filterValues { it > 0 }.entries.joinToString { "${it.key}=${it.value}" }
                         .ifEmpty { "no id rows changed" } +
-                    (if (freePages > 0) "; vacuumed $freePages free pages" else "")
+                    (if (compact) "; vacuumed $freePages free pages" else "")
             }
         }
 
@@ -235,6 +238,9 @@ class BuildStateWriter(private val logger: Logger = Logger.withTag("BuildStateWr
             }
         }
     }
+
+    private fun pragma(conn: Connection, name: String): Long =
+        conn.createStatement().use { st -> st.executeQuery("PRAGMA $name").use { rs -> rs.next(); rs.getLong(1) } }
 
     private fun countRows(conn: Connection, table: String): Int =
         conn.createStatement().use { st ->
