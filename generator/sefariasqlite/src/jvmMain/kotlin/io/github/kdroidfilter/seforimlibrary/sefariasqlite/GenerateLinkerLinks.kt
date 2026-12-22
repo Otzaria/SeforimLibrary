@@ -1111,7 +1111,15 @@ internal class LinkerSourceLineReader(
  * importer waits for them: it writes nothing meanwhile, so no read meets a write lock.
  */
 internal class LinkerSourceLines(readers: Int, open: () -> LinkerSourceLineReader) : AutoCloseable {
-    private val readers = List(readers) { open() }
+    private val readers = ArrayList<LinkerSourceLineReader>().apply {
+        require(readers > 0) { "At least one source reader is required" }
+        try {
+            repeat(readers) { add(open()) }
+        } catch (failure: Throwable) {
+            forEach { reader -> runCatching { reader.close() }.exceptionOrNull()?.let(failure::addSuppressed) }
+            throw failure
+        }
+    }
     private var ahead: Map<Pair<Long, Int>, LinkerSourceLine?> = emptyMap()
     private var last: Pair<Pair<Long, Int>, LinkerSourceLine?>? = null
     val reader: LinkerSourceLineReader get() = readers.first()
@@ -1134,17 +1142,29 @@ internal class LinkerSourceLines(readers: Int, open: () -> LinkerSourceLineReade
             cited.getOrPut(bookId to rec.line_index) { ArrayList(1) }.add(rec)
         }
         val share = maxOf(MIN_SHARE, (cited.size + readers.size - 1) / readers.size)
-        ahead = cited.entries.chunked(share).mapIndexed { i, lines ->
+        val pending = cited.entries.chunked(share).mapIndexed { i, lines ->
             CompletableFuture.supplyAsync {
                 lines.map { (at, recs) ->
                     at to readers[i].read(at.first, at.second)?.also { line -> recs.forEach(line::offsetShift) }
                 }
             }
-        }.flatMap { it.join() }.toMap()
+        }
+        // allOf settles every worker before propagating a failure. Otherwise use/close can
+        // close a JDBC connection while another worker is still reading from it.
+        CompletableFuture.allOf(*pending.toTypedArray()).join()
+        ahead = pending.flatMap { it.join() }.toMap()
         window
     }
 
-    override fun close() = readers.forEach { it.close() }
+    override fun close() {
+        var failure: Throwable? = null
+        for (reader in readers) {
+            try { reader.close() } catch (error: Throwable) {
+                if (failure == null) failure = error else failure.addSuppressed(error)
+            }
+        }
+        failure?.let { throw it }
+    }
 
     private companion object {
         const val RECORDS_AHEAD = 20_000
