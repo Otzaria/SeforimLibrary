@@ -119,23 +119,23 @@ class StepMetricsTest(unittest.TestCase):
         self.assertEqual(record["descendants_running_at_exit"], 1)
         self.assertEqual(record["measurement_errors"], [])
 
+    def fake_process(self, pid, ppid, utime=0, stime=0, cutime=0, cstime=0, comm="x", hwm_kib=None, io=None):
+        path = self.tmp / "proc" / str(pid)
+        path.mkdir(parents=True)
+        fields = ["S", ppid] + [0] * 9 + [utime, stime, cutime, cstime] + [0] * 30
+        (path / "stat").write_text(f"{pid} ({comm}) " + " ".join(map(str, fields)))
+        (path / "status").write_text("Name:\tx\n" + (f"VmHWM:\t {hwm_kib} kB\n" if hwm_kib else ""))
+        if io:
+            (path / "io").write_text(f"rchar: 1\nread_bytes: {io[0]}\nwrite_bytes: {io[1]}\n")
+
     def test_running_descendants_reads_only_the_tree_below_the_wrapper(self):
         proc = self.tmp / "proc"
 
-        def process(pid, ppid, utime=0, stime=0, cutime=0, cstime=0, comm="x", hwm_kib=None, io=None):
-            path = proc / str(pid)
-            path.mkdir(parents=True)
-            fields = ["S", ppid] + [0] * 9 + [utime, stime, cutime, cstime] + [0] * 30
-            (path / "stat").write_text(f"{pid} ({comm}) " + " ".join(map(str, fields)))
-            (path / "status").write_text("Name:\tx\n" + (f"VmHWM:\t {hwm_kib} kB\n" if hwm_kib else ""))
-            if io:
-                (path / "io").write_text(f"rchar: 1\nread_bytes: {io[0]}\nwrite_bytes: {io[1]}\n")
-
-        process(100, 1)  # the wrapper
-        process(101, 100, utime=100, stime=10, cutime=200, cstime=20, comm="java) (x", hwm_kib=2048,
-                io=(4096, 8192))
-        process(102, 101, utime=5, stime=50, hwm_kib=4096)  # io unreadable, as for a setuid process
-        process(200, 1, utime=99999, hwm_kib=99999, io=(1, 1))  # not a descendant
+        self.fake_process(100, 1)  # the wrapper
+        self.fake_process(101, 100, utime=100, stime=10, cutime=200, cstime=20, comm="java) (x", hwm_kib=2048,
+                          io=(4096, 8192))
+        self.fake_process(102, 101, utime=5, stime=50, hwm_kib=4096)  # io unreadable, as for a setuid process
+        self.fake_process(200, 1, utime=99999, hwm_kib=99999, io=(1, 1))  # not a descendant
         (proc / "self").mkdir()
         usage = step_metrics.running_descendants(100, proc)
         tick = os.sysconf("SC_CLK_TCK")
@@ -144,6 +144,111 @@ class StepMetricsTest(unittest.TestCase):
         self.assertAlmostEqual(usage["system_s"], 80 / tick)
         self.assertEqual(usage["max_rss_bytes"], 4096 << 10)
         self.assertEqual((usage["read_bytes"], usage["write_bytes"], usage["unreadable"]), (4096, 8192, 1))
+
+    def test_exit_during_snapshot_is_reaped_and_not_counted_twice(self):
+        self.fake_process(101, 100, utime=200, hwm_kib=98304, io=(4096, 8192))
+        proc = self.tmp / "proc"
+        calls = []
+
+        def reap():
+            calls.append(True)
+            if len(calls) == 2:  # daemon exited after the first snapshot
+                shutil.rmtree(proc / "101")
+                return True
+            return False
+
+        with mock.patch.object(step_metrics, "reap_exited", side_effect=reap):
+            usage = step_metrics.running_descendants(100, proc)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(usage["processes"], 0)
+        self.assertEqual(usage["user_s"], 0)
+        self.assertEqual(usage["write_bytes"], 0)
+
+    def test_snapshot_rejects_reaping_reparenting_and_pid_reuse(self):
+        self.fake_process(101, 100, utime=10, io=(0, 0), hwm_kib=2048)
+        proc = self.tmp / "proc"
+        original = step_metrics._proc_usage(proc / "101" / "stat")
+        for index, value in ((0, 1), (1, 12345), (2, "Z"), (5, 999)):
+            with self.subTest(index=index):
+                changed = list(original)
+                changed[index] = value
+                with mock.patch.object(step_metrics, "_proc_usage", side_effect=[original, tuple(changed)]):
+                    with self.assertRaises(ProcessLookupError):
+                        step_metrics._running_snapshot(100, proc)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "process-tree accounting is Linux-only")
+    def test_daemon_exiting_between_wait_and_proc_scan_keeps_peak_rss(self):
+        # Force the race deterministically: the daemon exits during the delay
+        # after the command has been reaped but before /proc is scanned.
+        script = textwrap.dedent("""\
+            import sys, time
+            sys.path.insert(0, sys.argv[1])
+            import step_metrics
+            snapshot = step_metrics.running_descendants
+            def delayed_snapshot(*args, **kwargs):
+                time.sleep(0.4)
+                return snapshot(*args, **kwargs)
+            step_metrics.running_descendants = delayed_snapshot
+            sys.exit(step_metrics.main(sys.argv[2:]))
+            """)
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(SCRIPT.parent), "run", "--name", "exit-race", "--",
+             sys.executable, "-c", self.ORPHANING_CLIENT, "0.1", "0"],
+            env=self.env, cwd=self.tmp, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (record,) = self.records()
+        self.assertGreaterEqual(record["cpu_user_s"] + record["cpu_system_s"], 1.4, record)
+        self.assertGreaterEqual(record["max_rss_bytes"], 96 << 20, record)
+        self.assertEqual(record["descendants_running_at_exit"], 0)
+        self.assertEqual(record["measurement_errors"], [])
+
+    def test_normal_scheduler_state_changes_do_not_invalidate_snapshot(self):
+        self.fake_process(101, 100, utime=10, io=(0, 0), hwm_kib=2048)
+        proc = self.tmp / "proc"
+        original = step_metrics._proc_usage(proc / "101" / "stat")
+        scheduled = list(original)
+        scheduled[2] = "R"
+        with mock.patch.object(step_metrics, "_proc_usage", side_effect=[original, tuple(scheduled)]):
+            usage = step_metrics._running_snapshot(100, proc)
+        self.assertEqual(usage["processes"], 1)
+
+    def test_snapshot_retries_are_bounded(self):
+        with mock.patch.object(step_metrics, "reap_exited", return_value=False), \
+                mock.patch.object(step_metrics, "_running_snapshot", side_effect=ProcessLookupError) as scan:
+            with self.assertRaises(RuntimeError):
+                step_metrics.running_descendants(100)
+        self.assertEqual(scan.call_count, 3)
+
+    def test_zombie_without_hwm_and_inherited_peak_rss_are_explicit(self):
+        self.fake_process(101, 100, cutime=200, io=(0, 0))
+        usage = step_metrics._running_snapshot(100, self.tmp / "proc")
+        self.assertEqual(usage["unreadable"], 1)
+        self.assertEqual(usage["inherited_rss_unknown"], 1)
+
+    def test_rusage_is_read_after_snapshot_reaping(self):
+        usage = dict(processes=0, user_s=0, system_s=0, max_rss_bytes=0,
+                     read_bytes=0, write_bytes=0, unreadable=0, inherited_rss_unknown=0)
+        events = []
+        before = mock.Mock(ru_utime=0, ru_stime=0, ru_inblock=0, ru_oublock=0)
+        after = mock.Mock(ru_utime=2, ru_stime=1, ru_maxrss=98304, ru_inblock=8, ru_oublock=16)
+
+        def snapshot(_pid):
+            events.append("snapshot")
+            return usage
+
+        def rusage(_who):
+            events.append("rusage")
+            return after
+
+        with mock.patch.object(step_metrics.sys, "platform", "linux"), \
+                mock.patch.object(step_metrics, "running_descendants", side_effect=snapshot), \
+                mock.patch.object(step_metrics.resource, "getrusage", side_effect=rusage):
+            record = step_metrics.measure_record("race", "compute", ["x"], 0, 1, 0, before,
+                                                 None, None, None, None, [], [])
+        self.assertEqual(events, ["snapshot", "rusage"])
+        self.assertEqual(record["cpu_user_s"], 2)
+        self.assertEqual(record["max_rss_bytes"], 96 << 20)
+        self.assertEqual(record["disk_write_bytes"], 8192)
 
     def test_a_platform_without_a_child_subreaper_says_what_is_not_counted(self):
         with mock.patch.object(step_metrics.sys, "platform", "darwin"):
@@ -191,7 +296,9 @@ class StepMetricsTest(unittest.TestCase):
         self.assertIsNotNone(jvm["collector"])
         self.assertGreater(jvm["pauses"], 0)
         self.assertGreater(jvm["peak_heap_capacity_bytes"], 0)
-        self.assertEqual(record["measurement_errors"], [])
+        expected = [] if sys.platform.startswith("linux") else [
+            "orphaned descendants not counted (no child subreaper on this OS)"]
+        self.assertEqual(record["measurement_errors"], expected)
 
     def test_gc_log_parsing(self):
         log = self.tmp / "gc-42.log"
