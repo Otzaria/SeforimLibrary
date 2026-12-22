@@ -20,7 +20,10 @@ import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 import io.github.kdroidfilter.seforimlibrary.core.models.Line
 import io.github.kdroidfilter.seforimlibrary.core.text.HebrewTextUtils
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
@@ -536,29 +539,42 @@ class SefariaDirectImporter(
             applyDefaultTargumim(repository, logger, defaultTargumConfig, normalizedTitleToBookId)
         }
 
-        // Build citation lookup for links
-        val refsByCanonical = allRefsWithPath.groupBy { canonicalCitation(it.ref) }
-        val refsByPath = allRefsWithPath.groupBy { it.path }
-        val refsByBase = mutableMapOf<String, RefEntry>()
-        allRefsWithPath.forEach { entry ->
-            val base = canonicalBase(entry.ref)
-            val existing = refsByBase[base]
-            if (existing == null || entry.lineIndex < existing.lineIndex) {
-                refsByBase[base] = entry
+        // Build citation lookup for links. Every pass reads all the refs and changes nothing, so they run side by side.
+        val refsByCanonical: Map<String, List<RefEntry>>
+        val refsByPath: Map<String, List<RefEntry>>
+        val refsByBase: Map<String, RefEntry>
+        coroutineScope {
+            val byCanonical = async(Dispatchers.Default) { allRefsWithPath.groupBy { canonicalCitation(it.ref) } }
+            val byPath = async(Dispatchers.Default) { allRefsWithPath.groupBy { it.path } }
+            val byBase = async(Dispatchers.Default) {
+                mutableMapOf<String, RefEntry>().also { firstByBase ->
+                    allRefsWithPath.forEach { entry ->
+                        val base = canonicalBase(entry.ref)
+                        val existing = firstByBase[base]
+                        if (existing == null || entry.lineIndex < existing.lineIndex) {
+                            firstByBase[base] = entry
+                        }
+                    }
+                }
             }
-        }
 
-        // Linker sidecar (stage 5): when -DlinkerSidecarPath is set, dump every RefEntry with
-        // its resolved lineId so the LINKER Phase-2 importer can rebuild refsByCanonical/
-        // refsByBase and map a resolved ref → lineId. Gated → zero effect on a normal build.
-        System.getProperty("linkerSidecarPath")?.let { sidecarPath ->
-            writeLinkerSidecar(
-                sidecarPath,
-                allRefsWithPath,
-                lineKeyToId,
-                canonicalTitleByBookPath,
-                sourceName,
-            )
+            // Linker sidecar (stage 5): when -DlinkerSidecarPath is set, dump every RefEntry with
+            // its resolved lineId so the LINKER Phase-2 importer can rebuild refsByCanonical/
+            // refsByBase and map a resolved ref → lineId. Gated → zero effect on a normal build.
+            System.getProperty("linkerSidecarPath")?.let { sidecarPath ->
+                launch(Dispatchers.IO) {
+                    writeLinkerSidecar(
+                        sidecarPath,
+                        allRefsWithPath,
+                        lineKeyToId,
+                        canonicalTitleByBookPath,
+                        sourceName,
+                    )
+                }
+            }
+            refsByCanonical = byCanonical.await()
+            refsByPath = byPath.await()
+            refsByBase = byBase.await()
         }
 
         // Resolve deferred base-text keys → bookIds now that every book has been
