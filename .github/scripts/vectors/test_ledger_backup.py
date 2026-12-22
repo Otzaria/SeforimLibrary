@@ -378,6 +378,29 @@ class LedgerBackups(unittest.TestCase):
         self.restored(third)
         self.assertEqual([path for path in (self.root / "backup-v45").iterdir() if path.is_dir()], [])
 
+    @unittest.skipUnless(shutil.which("zstd"), "zstd is not installed")
+    def test_identical_chunks_in_files_with_different_record_sizes_keep_the_patches_own_stride(self):
+        (self.source / "records.bin").unlink()
+        data = bytearray(random.Random(31).randbytes(22000))
+
+        def write(version):
+            for old in self.source.glob("*-v*.bin"):
+                old.unlink()
+            for kind, stride in (("pairs", 20), ("occurrences", 44)):
+                header = b"OXVTEST1" + (len(data) // stride).to_bytes(8, "little")
+                (self.source / f"{kind}-v{version}.bin").write_bytes(header + data)
+
+        write(43)
+        with mock.patch.object(lb, "MIN_PATCHED", 1024):
+            first = self.create("v43", codec="zstd")
+            self.client.publish(first)
+            data[4200:4204] = b"edit"
+            write(44)
+            second = self.create("v44", Path(first["manifest"]), codec="zstd")
+        self.assertGreater(second["patched_chunks"], 0)
+        self.client.publish(second)
+        self.restored(second)
+
     def test_a_lagged_stream_is_undone_whatever_its_block_sizes(self):
         rng = random.Random(3)
         for stride in (1, 20, 44):
