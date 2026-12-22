@@ -161,6 +161,9 @@ concurrency:
 jobs:
   reconcile:
     name: Reuse a complete build with identical pinned inputs
+    permissions:
+      contents: write
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:

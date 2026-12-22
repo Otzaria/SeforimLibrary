@@ -351,6 +351,8 @@ class CiWorkflowTest(unittest.TestCase):
         return result
 
     def test_a_build_reuses_only_a_passing_ci_run_on_its_own_commit(self):
+        reconcile = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))["jobs"]["reconcile"]
+        self.assertEqual(reconcile["permissions"]["actions"], "read")
         steps = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))["jobs"]["reconcile"]["steps"]
         names = [step.get("name") for step in steps]
         contracts = names.index("Validate local orchestration boundary contracts")
