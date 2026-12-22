@@ -350,6 +350,31 @@ class CiWorkflowTest(unittest.TestCase):
                              "a suite did not run")
         return result
 
+    def test_a_build_reuses_only_a_passing_ci_run_on_its_own_commit(self):
+        steps = yaml.safe_load(RELEASE.read_text(encoding="utf-8"))["jobs"]["reconcile"]["steps"]
+        names = [step.get("name") for step in steps]
+        contracts = names.index("Validate local orchestration boundary contracts")
+        self.assertEqual(names[contracts - 1], "Look for these suites' pass in CI on this commit")
+        lookup = steps[contracts - 1]
+        self.assertEqual(steps[contracts]["if"], f"steps.{lookup['id']}.outputs.passed != 'true'")
+
+        sha = "f" * 40
+        for reply, reused in (("echo 1", True), ("echo 0", False), ("echo '{}'; exit 1", False), (":", False)):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "gh").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{root}/args"\n{reply}\n')
+                (root / "gh").chmod(0o755)
+                (root / "output").touch()
+                result = subprocess.run(
+                    ["bash", "-c", lookup["run"]], capture_output=True, text=True,
+                    env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_SHA": sha,
+                         "GITHUB_REPOSITORY": "o/r", "GITHUB_OUTPUT": str(root / "output")})
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((root / "output").read_text(), "passed=true\n" if reused else "")
+                self.assertIn(
+                    f"repos/o/r/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&status=success",
+                    (root / "args").read_text().splitlines())
+
     def test_the_contract_suites_run_side_by_side(self):
         # Each of the two waits for the other to start, so a serial loop fails the first.
         meet = ("deadline = time.monotonic() + 15\n"
