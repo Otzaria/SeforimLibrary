@@ -539,7 +539,12 @@ echo "index: $(du -sh "$INDEX" | cut -f1), $(jq -r .searchEngineVersion "$WORK/d
 # The DB the provenance named, held to that digest: the planner and the validator read official
 # books' line text from it (index schema 5), as the application does.
 DB=$WORK/seforim.db
-if [ -n "$(printf '%s' "$db" | jq -r '.manifest // empty')" ]; then
+db_manifest=""
+# The archive the release build kept on this machine: input_cache.py hands out only these bytes.
+if timeout --kill-after=5 180 "$CONTROL_PYTHON" "$HERE/../input_cache.py" lookup --sha256 "$db_sha" --dest "$WORK/dl/$db_name"; then
+  db_parts=("$WORK/dl/$db_name")
+  need_free_space "$WORK" "$db_bytes" "the expansion of $TAG's database"
+elif [ -n "$(printf '%s' "$db" | jq -r '.manifest // empty')" ]; then
   db_manifest="$WORK/dl/$db_name.manifest.json"
   db_parts=()
   while IFS= read -r part; do
@@ -558,7 +563,7 @@ else
   fetch "$db_name"
 fi
 unpack_args=(); for part in "${db_parts[@]}"; do unpack_args+=(--input "$part"); done
-[ -z "$(printf '%s' "$db" | jq -r '.manifest // empty')" ] || unpack_args+=(--manifest "$db_manifest")
+[ -z "$db_manifest" ] || unpack_args+=(--manifest "$db_manifest")
 measure database-expand "$CONTROL_PYTHON" "$HERE/artifact_io.py" unpack "${unpack_args[@]}" --sha256 "$db_sha" --zstd "$ZSTD" --out "$DB" || die "could not expand $db_name"
 rm -f "${db_parts[@]}"
 [ -s "$DB" ] || die "$db_name expanded to nothing"
