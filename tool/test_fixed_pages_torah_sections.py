@@ -125,11 +125,11 @@ class SectionFingerprintTest(unittest.TestCase):
         self.assert_change(f"UPDATE book SET title='other' WHERE id={CHIZKUNI}", genesis=True, exodus=True)
         self.assert_change(f"UPDATE book SET contentHash=99 WHERE id={CHIZKUNI}", genesis=False, exodus=False)
         self.assertNotEqual(fp.consumed_fingerprint(self.db, CHIZKUNI),
-                            fp.consumed_fingerprint(self.db, CHIZKUNI, section=BERESHIT))
-        self.assertNotEqual(fp.consumed_fingerprint(self.db, CHIZKUNI, section=BERESHIT),
-                            fp.consumed_fingerprint(self.db, CHIZKUNI, section=SHEMOT))
-        self.assertEqual({0, 1, 2, 3, 4, 5, 6}, fp.torah_section_lines(self.db, CHIZKUNI, BERESHIT))
-        self.assertEqual({0, 1, 2, 3, 6, 7, 8}, fp.torah_section_lines(self.db, CHIZKUNI, SHEMOT))
+                            fp.consumed_fingerprint(self.db, CHIZKUNI, scope=BERESHIT))
+        self.assertNotEqual(fp.consumed_fingerprint(self.db, CHIZKUNI, scope=BERESHIT),
+                            fp.consumed_fingerprint(self.db, CHIZKUNI, scope=SHEMOT))
+        self.assertEqual({0, 1, 2, 3, 4, 5, 6}, fp.scope_lines(self.db, CHIZKUNI, BERESHIT))
+        self.assertEqual({0, 1, 2, 3, 6, 7, 8}, fp.scope_lines(self.db, CHIZKUNI, SHEMOT))
 
     def test_contract_4_has_its_own_signature(self):
         contract3 = spec(GENESIS_ID, contract=3)
@@ -166,15 +166,15 @@ class SectionFingerprintTest(unittest.TestCase):
         coverage = {(TITLE, 7): {"bookId": CHIZKUNI, "title": TITLE, "firstLine": 7, "lastLine": 8},
                     (TITLE, 2): {"bookId": CHIZKUNI, "title": TITLE, "firstLine": 2, "lastLine": 2},
                     ("main", 0): {"bookId": 1, "title": "main", "firstLine": 0, "lastLine": 0}}
-        mg.check_torah_sections(self.db, self.exodus, coverage)
-        mg.check_torah_sections(self.db, spec(EXODUS_ID, contract=3), {
+        mg.check_signed_lines(self.db, self.exodus, coverage)
+        mg.check_signed_lines(self.db, spec(EXODUS_ID, contract=3), {
             **coverage, (TITLE, 4): {"bookId": CHIZKUNI, "title": TITLE, "firstLine": 4, "lastLine": 4}})
         for first, last in ((4, 4), (8, 9)):
             with self.subTest(lines=(first, last)):
                 outside = {**coverage, (TITLE, first): {"bookId": CHIZKUNI, "title": TITLE,
                                                         "firstLine": first, "lastLine": last}}
-                with self.assertRaisesRegex(ValueError, "outside its signed Torah section"):
-                    mg.check_torah_sections(self.db, self.exodus, outside)
+                with self.assertRaisesRegex(ValueError, "outside its signed part"):
+                    mg.check_signed_lines(self.db, self.exodus, outside)
 
 
 class TorahEditionsTest(unittest.TestCase):
@@ -198,7 +198,8 @@ class TorahEditionsTest(unittest.TestCase):
                 self.assertEqual(4, built["recipe"]["contract"])
                 self.assertEqual(mg.torah_sections(value), built["recipe"]["torahSections"])
                 self.assertEqual({**bridge.build_recipe(value["recipe"], ENGINE), "contract": 4,
-                                  "torahSections": mg.torah_sections(value)}, built["recipe"])
+                                  "torahSections": mg.torah_sections(value),
+                                  "chapters": mg.haftarah_chapters(value)}, built["recipe"])
                 fp.validate_recipe(built)
                 self.assertEqual(built, bridge.build_spec(built, ENGINE))
                 self.assertEqual({k: v for k, v in value.items() if k != "recipe"},
