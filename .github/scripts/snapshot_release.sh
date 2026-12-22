@@ -214,7 +214,14 @@ stop_upload() {
     kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null || return 0
     sleep 1
   done
-  echo "::warning::background snapshot upload: pid $pid still alive 60s after the signal"
+  # Never start a replacement while the old writer may still own an HTTP upload.
+  kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+  for _ in $(seq 1 10); do
+    kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null || return 0
+    sleep 1
+  done
+  echo "::error::background snapshot upload: process group $pid did not stop; refusing a second writer"
+  return 1
 }
 
 case "$mode" in
@@ -232,14 +239,28 @@ case "$mode" in
     echo "Published immutable snapshot release $tag"
     ;;
   start)
-    rm -f "$state_file".{pid,done,log,file}
+    rm -f "$state_file".{pid,ready,done,log,file}
     # Its own session, so one signal reaches this script and the `gh` it drives.
     setsid nohup bash "$self" run "$1" > "$state_file.log" 2>&1 &
-    echo "$!" > "$state_file.pid"
+    launcher=$!
     printf '%s\n' "$1" > "$state_file.file"
+    # The session launcher can fork. The worker records its own PID/PGID before
+    # acknowledging startup, so an immediate finish/abort cannot miss it.
+    for _ in $(seq 1 100); do
+      [ ! -e "$state_file.ready" ] || break
+      command sleep 0.05
+    done
+    [ -e "$state_file.ready" ] || {
+      stop_upload
+      kill -TERM -- "-$launcher" 2>/dev/null || kill -TERM "$launcher" 2>/dev/null || true
+      echo "::error::the background snapshot uploader did not acknowledge startup"
+      exit 1
+    }
     echo "upload of $1 to $tag started in the background"
     ;;
   run)
+    echo "$$" > "$state_file.pid"
+    touch "$state_file.ready"
     verdict=failed
     if bash "$self" upload "$1"; then verdict=ok; fi
     echo "$verdict" > "$state_file.done"
