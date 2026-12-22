@@ -30,7 +30,7 @@
 # The only assets a build may upload before "Stage release assets" has run, i.e.
 # the ones already byte-final earlier in the job. A draft carrying nothing but
 # these is still unambiguously this build's own draft and is adopted; anything
-# else is a conflict and fails closed.
+# else is a conflict and fails closed (a resumed publish: resumed_release_assets).
 #
 # seforim.db.buildstate.zst is NOT final before the relink wait: Phase-2
 # allocates fresh stable link ids straight into the buildstate
@@ -62,6 +62,19 @@ early_asset_pattern() {
   else
     printf '%s%s' "$patch" "$full"
   fi
+}
+
+# T27: a resumed attempt publishes under the tag its sealed checkpoint carries, so
+# the draft an earlier attempt of this run left half uploaded has exactly that tag
+# and may already hold late assets (provenance, stats, full-DB parts). Only the
+# resumed publish step sets RESUMED_RELEASE_DESCRIPTORS, to the descriptors that
+# release_checkpoint.py re-verified; such a draft is adopted when every asset on it
+# is one of theirs by name, size and digest. Prints those assets, or [] when unset;
+# fails when they cannot be read, so nothing is adopted on a guess.
+resumed_release_assets() {
+  [ -n "${RESUMED_RELEASE_DESCRIPTORS:-}" ] || { echo '[]'; return 0; }
+  jq -ce 'select(.format == "otzaria-release-descriptors-v1") |
+    [.assets[] | {name, size, digest: ("sha256:" + .sha256)}]' "$RESUMED_RELEASE_DESCRIPTORS"
 }
 
 use_token() {
@@ -137,12 +150,14 @@ list_matching_releases() {
 # GitHub's /releases/tags/{tag} REST route, so reconciliation must use the fully
 # paginated release collection. A response-lost create is adopted only when every
 # immutable field matches this invocation and the draft carries nothing but the
-# early assets this build itself uploads; an unrelated release is never
-# overwritten, and a wrong-sized early asset still fails in upload_asset.
+# early assets this build itself uploads (or, on a resumed attempt, nothing but
+# the checkpoint's own assets); an unrelated release is never overwritten, and a
+# wrong-sized early asset still fails in upload_asset.
 release_state() {
-  local output="$RUNNER_TEMP/release-state-$$.json"
+  local output="$RUNNER_TEMP/release-state-$$.json" resumed
+  resumed=$(resumed_release_assets) || return 1
   list_matching_releases > "$output" || return 1
-  python3 - "$output" "$RELEASE_TAG" "$SOURCE_COMMIT" "$EARLY_RELEASE_ASSETS" "$(early_asset_pattern)" <<'PY'
+  python3 - "$output" "$RELEASE_TAG" "$SOURCE_COMMIT" "$EARLY_RELEASE_ASSETS" "$(early_asset_pattern)" "$resumed" <<'PY'
 import json,re,sys
 matches=json.load(open(sys.argv[1],encoding="utf-8"))
 if not matches:
@@ -153,14 +168,19 @@ if len(matches) != 1:
     raise SystemExit(0)
 value=matches[0]
 allowed=set(sys.argv[4].split())
-names=[asset.get("name") for asset in value.get("assets",[])]
+assets=value.get("assets",[])
+names=[asset.get("name") for asset in assets]
+resumed=json.loads(sys.argv[6])
 exact=(
     value.get("tag_name")==sys.argv[2]
     and value.get("name")==sys.argv[2]
     and value.get("target_commitish")==sys.argv[3]
     and value.get("draft") is True
     and len(names)==len(set(names))
-    and all(name in allowed or (sys.argv[5] and re.fullmatch(sys.argv[5], str(name))) for name in names)
+    and (
+        all(name in allowed or (sys.argv[5] and re.fullmatch(sys.argv[5], str(name))) for name in names)
+        or all({key: asset.get(key) for key in ("name","size","digest")} in resumed for asset in assets)
+    )
 )
 print("exact-draft" if exact else "conflict")
 PY
@@ -239,16 +259,18 @@ list_matching_releases_settled() {
 # Same strict filter as ever, applied to the first listing that names a release:
 # a duplicate tag or a non-matching release still fails at once.
 resolve_release_id() {
-  local output="$RUNNER_TEMP/release-id-$$.json" rc=0
+  local output="$RUNNER_TEMP/release-id-$$.json" rc=0 resumed
+  resumed=$(resumed_release_assets) || return 1
   if list_matching_releases_settled "$output"; then
     jq -er \
       --arg tag "$RELEASE_TAG" --arg target "$SOURCE_COMMIT" --arg allowed "$EARLY_RELEASE_ASSETS" \
-      --arg pattern "$(early_asset_pattern)" '
+      --arg pattern "$(early_asset_pattern)" --argjson resumed "$resumed" '
         select(length == 1) | .[0] |
         select(.tag_name == $tag and .name == $tag and .target_commitish == $target and
                .draft == true and
-               ([.assets[].name | select(. as $name | ($allowed | split(" ") | index($name)) == null)
-                 | select($pattern == "" or (test($pattern) | not))] | length) == 0) | .id |
+               (([.assets[].name | select(. as $name | ($allowed | split(" ") | index($name)) == null)
+                  | select($pattern == "" or (test($pattern) | not))] | length) == 0 or
+                ([.assets[] | {name, size, digest}] - $resumed) == [])) | .id |
         select(type == "number" and . > 0)
       ' "$output" || rc=$?
   else
