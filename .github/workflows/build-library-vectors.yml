@@ -298,6 +298,52 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  # The application's repository asks again every half hour while a release lacks vectors, so a cause
+  # that does not heal by itself repeats all day: v44 failed 48 times before anybody looked.
+  alert:
+    name: Keep one issue open while the release has no vectors
+    needs: [gate, vectors]
+    if: >-
+      always() && needs.gate.outputs.mode != 'dry-run'
+      && contains(fromJSON('["","all"]'), inputs.family || '')
+      && (contains(fromJSON('["success","failure"]'), needs.vectors.result)
+        || needs.gate.result == 'failure' && github.event_name == 'workflow_run')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          sparse-checkout: .github/scripts/pipeline_issue.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Open, refresh or close the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate.outputs.release_tag }}
+          VECTORS: ${{ needs.vectors.result }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/alert.md"
+          : > "$body"
+          if [ "$VECTORS" != success ]; then
+            run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            printf 'בניית הווקטורים של %s נכשלה ([הריצה האחרונה](%s)):\n\n' "${TAG:-הגרסה האחרונה}" "$run" > "$body"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+              --jq '.jobs[] | select(.conclusion == "failure") | .id' |
+              while read -r job; do
+                gh api "repos/$GITHUB_REPOSITORY/check-runs/$job/annotations" --jq '.[]
+                  | select(.annotation_level == "failure" and (.message | startswith("Process completed") | not))
+                  | "- " + (.message | split("\n")[0])' >> "$body"
+              done
+            printf '\nהבנייה מנסה שוב לבד כל חצי שעה. ה-issue מתעדכן בלי הודעות נוספות, ונסגר כשהווקטורים מתפרסמים.\n' >> "$body"
+          fi
+          bash .github/scripts/pipeline_issue.sh "לספרייה שפורסמה חסרים וקטורים" "$body"
+
   refresh_assistant:
     name: Notify the application that released vectors are ready
     needs: [gate, vectors]

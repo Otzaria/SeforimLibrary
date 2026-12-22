@@ -649,6 +649,9 @@ jobs:
     name: Build seforim.db + bundle + delta fan, publish release
     needs: reconcile
     if: needs.reconcile.outputs.reuse != 'true'
+    permissions:
+      contents: write
+      issues: write
     outputs:
       release_tag: ${{ steps.publish.outputs.release_tag }}
     runs-on: ${{ inputs.runner_selection == 'local' && fromJSON('["otzaria-db"]') || (inputs.runner_selection == 'server-2' && fromJSON('["self-hosted", "Linux", "X64", "server-2"]') || fromJSON('["self-hosted", "Linux", "ARM64"]')) }}
@@ -846,6 +849,16 @@ jobs:
           if [ -d /mnt/c ]; then
             df -h /mnt/c
           fi
+
+      # Never fatal: how much of the VHDX is free to reuse is not visible from here.
+      - name: Make and check room on the build machine
+        if: inputs.runner_selection == 'local'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/host-space.md"
+          bash .pipeline-control/.github/scripts/host_space.sh "$body"
+          bash .pipeline-control/.github/scripts/pipeline_issue.sh "מחשב הבנייה: המקום בכונן C עומד להיגמר" "$body"
 
       # ─── RAM-backed build dir (tmpfs) ──────────────────────────────────────
       # The DB build is fsync-bound on the OCI network block volume: CPU and RAM
