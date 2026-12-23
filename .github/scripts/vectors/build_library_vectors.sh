@@ -68,6 +68,9 @@ while [ $# -gt 0 ]; do
 done
 echo "$TAG" | grep -Eq '^v[0-9]+-[0-9]{14}$' || { echo "::error::'$TAG' is not a database release tag (v<dbVersion>-<utcTimestamp>)"; exit 64; }
 case "$MODE" in auto|base|dry-run) ;; *) echo "::error::--mode is auto, base or dry-run, not '$MODE'"; exit 64 ;; esac
+INDEX_RUN=${OTZARIA_INDEX_RUN:-}   # an index dry run, whose provenance is read in place of the release's
+[ -z "$INDEX_RUN" ] || { [ "$MODE" = dry-run ] && [ -n "$NEW_ENGINE" ]; } \
+  || { echo "::error::OTZARIA_INDEX_RUN is for a dry run of the new engine's vectors alone: a run that publishes reads the released index"; exit 64; }
 PRERELEASE=${LIBRARY_VECTORS_PRERELEASE:-true}
 case "$PRERELEASE" in true|false) ;; *) echo "::error::LIBRARY_VECTORS_PRERELEASE is true or false, not '$PRERELEASE'"; exit 64 ;; esac
 # The families built: <name>, <release prefix>, <codec> ("" for the sidecar's) and <alias
@@ -400,7 +403,7 @@ released_identity() {  # <family> <identity file> <provenance>
     || die "the index of $TAG is the $engine engine's, and OTZARIA_INDEX_ENGINE is ${OTZARIA_INDEX_ENGINE:-old}"
   [ "$recorded$NEW_ENGINE" != false ] || return 0
   "$CONTROL_PYTHON" "$HERE/released_app_identity.py" --provenance "$3" --identity-file "$2" \
-    --family "$1" ${required:+"$required"} || die "the vectors of $1 are not the released application's (above)"
+    --family "$1" ${required:+"$required"} ${INDEX_RUN:+--dry-run-index} || die "the vectors of $1 are not the released application's (above)"
 }
 family_completed() {  # <family> <release tag>: this work completed that release; the family's two layouts share the work
   [ -f "$WORK/$1/completed-$2.json" ] \
@@ -481,7 +484,12 @@ endgroup
 # ─── 1 index ───────────────────────────────────────────────────────────────
 group "1 index: the search index of $TAG"
 ARCHIVE=otzaria-library-index.tar.zst
-fetch otzaria-library-index.provenance.json
+if [ -n "$INDEX_RUN" ]; then
+  "$CONTROL_PYTHON" "$HERE/dry_run_provenance.py" --repo "$REPO" --run-id "$INDEX_RUN" --tag "$TAG" --gh "$GH" \
+    --out "$WORK/dl/otzaria-library-index.provenance.json" || die "the index dry run $INDEX_RUN cannot be read"
+else
+  fetch otzaria-library-index.provenance.json
+fi
 manifest="$WORK/dl/$ARCHIVE.manifest.json"
 provenance="$WORK/dl/otzaria-library-index.provenance.json"
 prov() { jq -r "$1 // empty" "$provenance"; }

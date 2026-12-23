@@ -145,7 +145,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(on["workflow_run"]["workflows"], [self.index["name"]])
         self.assertEqual(on["workflow_run"]["types"], ["completed"])
         inputs = on["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "keyed", "retrieval_pilot"})
+        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "keyed", "retrieval_pilot", "index_run"})
         self.assertEqual(inputs["retrieval_pilot"]["options"], ["auto", "false"])
         self.assertEqual(inputs["retrieval_pilot"]["default"], "auto")
         # A run after the index workflow has no inputs: the pilot stays automatic.
@@ -445,6 +445,40 @@ class Workflow(unittest.TestCase):
                 p = subprocess.run(["bash", "-c", run_text(self.gate)], env=run, capture_output=True, text=True)
                 self.assertEqual(p.returncode, code, p.stdout + p.stderr)
                 self.assertEqual(out.exists(), code == 0)
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_the_released_index_chooses_the_engine_and_a_manual_input_does_not(self):
+        self.assertNotIn("OTZARIA_INDEX_ENGINE", json.dumps([self.job["env"], self.doc[True], self.gate]))
+        step = next(s for s in self.job["steps"] if s.get("name") == "Select the families the released application requires")
+        family = "daas-p256-e4l8-v2"
+        for index_format, prefix, engine in (("otzaria-search-index", "vectors-daas-p256-windows-", "old"),
+                                             ("otzaria_search", "vectors-daas-p256-keyed-", "new")):
+            with self.subTest(engine), tempfile.TemporaryDirectory() as d:
+                release = Path(d) / "assets" / TAG
+                release.mkdir(parents=True)
+                (release / "otzaria-library-index.provenance.json").write_text(json.dumps({
+                    "channel": "released", "indexFormat": index_format, "requiredSemanticModels": [family],
+                    "semanticModels": {family: {"releasePrefix": prefix}}}))
+                (Path(d) / "gh").write_text(STUB_GH)
+                (Path(d) / "gh").chmod(0o755)
+                env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"], "CALLS": f"{d}/calls", "UPLOADED": f"{d}/uploaded",
+                       "ASSETS": f"{d}/assets", "GITHUB_ENV": f"{d}/env", "RUNNER_TEMP": d, "RELEASE_TAG": TAG, "GITHUB_REPOSITORY": "o/r"}
+                p = subprocess.run(["bash", "-c", step["run"]], cwd=SCRIPTS.parent.parent, env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                entry = next(c for c in PIN["CATALOG_FAMILY_CONFIGS"].strip('"').split() if family in c)
+                self.assertEqual(Path(d, "env").read_text(), f"OTZARIA_RELEASED_FAMILY_CONFIGS={entry}\nOTZARIA_INDEX_ENGINE={engine}\n")
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_an_index_dry_run_is_named_by_a_dry_run_alone(self):
+        self.assertEqual(self.gate["steps"][0]["env"]["INPUT_INDEX_RUN"], "${{ inputs.index_run }}")
+        self.assertEqual(self.job["env"]["OTZARIA_INDEX_RUN"], "${{ inputs.index_run }}")
+        for mode, index_run, code in (("dry-run", "123", 0), ("auto", "123", 1), ("base", "123", 1), ("base", "", 0)):
+            with self.subTest(mode=mode, index_run=index_run), tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "out"
+                run = {**os.environ, "GITHUB_OUTPUT": str(out), "EVENT": "workflow_dispatch", "INPUT_TAG": TAG,
+                       "INPUT_MODE": mode, "INPUT_FAMILY": "all", "INPUT_KEYED": "false", "INPUT_INDEX_RUN": index_run}
+                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=run, capture_output=True, text=True)
+                self.assertEqual((p.returncode, out.exists()), (code, code == 0), p.stdout + p.stderr)
 
     def test_a_prerelease_stays_out_of_the_release_manifest_and_the_history(self):
         # Why the default is a prerelease: every published release that is not one starts
@@ -2423,6 +2457,50 @@ jq -n --argjson passed $passed --argjson segments $releases --slurpfile m "$last
                     self.assertFalse([c for c in calls if c.startswith("build-plan ") and "--out " in c and "/.none" not in c])
         p, _ = self.run_driver(**{**env, "OTZARIA_INDEX_ENGINE": "both"})
         self.assertEqual(p.returncode, 64)
+
+    def index_dry_run(self, artifact="library-index-dry-run-log", path=".github/workflows/build-library-index.yml", conclusion="success", **changes):
+        """The run of an index dry run, whose provenance no release holds."""
+        run = self.root / "index-runs/123"
+        shutil.rmtree(run, ignore_errors=True)
+        (run / artifact / "parts").mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"path": path, "conclusion": conclusion}))
+        provenance = {**json.loads(self.provenance.read_text()), "channel": "dry-run", **changes}
+        (run / artifact / "parts/otzaria-library-index.provenance.json").write_text(json.dumps(provenance))
+        return {"INDEX_RUNS": run.parent, "OTZARIA_INDEX_RUN": "123"}
+
+    def test_a_dry_run_builds_for_an_index_dry_run_before_its_release(self):
+        env = {**self.new_engine(), **self.index_dry_run()}
+        self.provenance.unlink()
+        p, calls = self.run_driver(TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("gh run download 123 --repo o/r --name library-index-dry-run-log ", "\n".join(calls))
+        self.assertEqual(len([c for c in calls if "keyed_gates.py" in c]), 1)
+        # a run that publishes, or one for the old engine, refuses it before anything
+        for mode, engine in (("base", "new"), ("auto", "new"), ("dry-run", "old")):
+            with self.subTest(mode=mode, engine=engine):
+                self.calls.unlink(missing_ok=True)
+                p, calls = self.run_driver(mode=mode, TO_EMBED=0, **{**env, "OTZARIA_INDEX_ENGINE": engine})
+                self.assertEqual((p.returncode, calls), (64, []), p.stdout + p.stderr)
+                self.assertIn("a run that publishes reads the released index", p.stdout)
+
+    def test_only_this_repositorys_index_dry_run_of_the_same_release_is_read(self):
+        out = self.root / "provenance.json"
+        def read(run_id="123", **run):
+            env = {**os.environ, "CALLS": str(self.calls), "ASSETS": "none", "UPLOADED": "none", "INDEX_RUNS": str(self.index_dry_run(**run)["INDEX_RUNS"])}
+            p = subprocess.run([sys.executable, HERE / "dry_run_provenance.py", "--repo", "o/r", "--run-id", run_id, "--tag", TAG,
+                                "--out", out, "--gh", self.root / "bin/gh"], env=env, capture_output=True, text=True)
+            return p.returncode, p.stderr
+        self.assertEqual(read(), (0, ""))
+        self.assertEqual(json.loads(out.read_text())["channel"], "dry-run")
+        out.unlink()
+        for run, why in (({"path": ".github/workflows/build-library-vectors.yml"}, "not a successful one of .github/workflows/build-library-index.yml"),
+                         ({"conclusion": "failure"}, "is a failure run of"), ({"channel": "released"}, "is a released index, not a dry run's"),
+                         ({"libraryReleaseTag": "v31-20261001120000"}, f"is of v31-20261001120000, not of {TAG}"),
+                         ({"artifact": "library-index-dry-run"}, "library-index-dry-run-log"), ({"run_id": "../1"}, "is not the id of a workflow run")):
+            with self.subTest(run):
+                code, log = read(**run)
+                self.assertEqual((code, out.exists()), (1, False), log)
+                self.assertIn(why, log)
 
     def test_a_run_for_the_old_engine_refuses_the_new_engines_index(self):
         self.write_provenance(channel="released", semanticModels={}, indexFormat="otzaria_search")

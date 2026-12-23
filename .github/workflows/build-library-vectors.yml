@@ -15,6 +15,10 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # index (G3 coverage, G4 resolution, G6 retrieval with the int8 query model). Both reports,
 # gates.json and validation.json, are published with the release.
 #
+# The released index names its search engine. For the new one the vectors are made from the
+# database alone, keyed_gates.py runs G3, G4 and G6 on the keyed layout as a device installs it,
+# and that layout is all that is published. Nothing else chooses it.
+#
 # Only the released index is embedded: the one build-library-index.yml stores under the names
 # every application release reads, built for the application users get. An index run that built
 # a candidate (another revision, in its schema's -s<N> slot) is a no-op here, and the driver checks
@@ -76,6 +80,11 @@ on:
         options:
           - auto
           - 'false'
+      index_run:
+        description: 'dry-run only: the id of a dry run of build-library-index.yml, whose index is not released yet, to build for'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -111,6 +120,7 @@ jobs:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_FAMILY: ${{ inputs.family }}
           INPUT_KEYED: ${{ inputs.keyed }}
+          INPUT_INDEX_RUN: ${{ inputs.index_run }}
           PUBLISH: ${{ vars.LIBRARY_VECTORS_PUBLISH }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -124,6 +134,10 @@ jobs:
             # One family alone: the others would publish their segments in the same run
             if [ "$INPUT_KEYED" = true ] && [ "${INPUT_FAMILY:-all}" = all ]; then
               echo "::error::keyed publishes the keyed layout of one family: name it in 'family'"
+              exit 1
+            fi
+            if [ -n "${INPUT_INDEX_RUN:-}" ] && [ "$MODE" != dry-run ]; then
+              echo "::error::index_run is for mode dry-run alone: what is published is built for the released index"
               exit 1
             fi
           else
@@ -238,6 +252,7 @@ jobs:
       VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
       LIBRARY_VECTORS_KEYED: ${{ inputs.keyed && 'true' || 'false' }}
       LIBRARY_VECTORS_PRERELEASE: ${{ inputs.keyed && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
+      OTZARIA_INDEX_RUN: ${{ inputs.index_run }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).
@@ -247,13 +262,22 @@ jobs:
       - name: Select the families the released application requires
         run: |
           set -euo pipefail
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern otzaria-library-index.provenance.json --output "$RUNNER_TEMP/released-index.json"
+          DRY_RUN_INDEX=()
+          if [ -n "${OTZARIA_INDEX_RUN:-}" ]; then
+            python3 .github/scripts/vectors/dry_run_provenance.py --repo "$GITHUB_REPOSITORY" --run-id "$OTZARIA_INDEX_RUN" \
+              --tag "$RELEASE_TAG" --out "$RUNNER_TEMP/released-index.json"
+            DRY_RUN_INDEX=(--dry-run-index)
+          else
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern otzaria-library-index.provenance.json --output "$RUNNER_TEMP/released-index.json"
+          fi
           . .github/scripts/vectors/pins.env
           python3 .github/scripts/vectors/released_families.py "$RUNNER_TEMP/released-index.json" \
-            "$FAMILY_CONFIGS $CATALOG_FAMILY_CONFIGS" > "$RUNNER_TEMP/released-families.env"
+            "$FAMILY_CONFIGS $CATALOG_FAMILY_CONFIGS" --keyed-prefixes "$KEYED_RELEASE_PREFIXES" "${DRY_RUN_INDEX[@]}" \
+            > "$RUNNER_TEMP/released-families.env"
           . "$RUNNER_TEMP/released-families.env"
           echo "OTZARIA_RELEASED_FAMILY_CONFIGS=$OTZARIA_RELEASED_FAMILY_CONFIGS" >> "$GITHUB_ENV"
+          echo "OTZARIA_INDEX_ENGINE=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_ENV"
 
       # Brings the machine to pins.env: rebuilds only what a changed pin left stale, else a no-op.
       # The runner service does not source ~/.cargo/env, so cargo is put on PATH here.
