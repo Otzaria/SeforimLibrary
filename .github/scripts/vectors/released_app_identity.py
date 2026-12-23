@@ -3,7 +3,7 @@
     released_app_identity.py --provenance P --identity-file I --family NAME [--required]
 
 P is the release's stored index provenance (build-library-index.yml); I is the family's
-identity as `export_semantic_plan --identity-only` prints it. The index build records, from
+identity as `export_semantic_plan --identity-only` or plan_identity.py prints it. The index build records, from
 the application revision it built for, the semantic models that application bundles
 (assets/semantic/<family>/model.json: family_id, chunking_identity) and its engine's
 LINE_TEXT_VERSION. The application refuses a vector release whose identity differs, so these
@@ -27,12 +27,13 @@ def main(argv=None):
     p.add_argument("--family", required=True)
     p.add_argument("--required", action="store_true",
                    help="the family is one the application must bundle (FAMILY_CONFIGS)")
+    p.add_argument("--dry-run-index", action="store_true", help="the provenance of an index dry run, and of nothing else")
     a = p.parse_args(argv)
     with open(a.provenance, encoding="utf-8") as handle:
         provenance = json.load(handle)
     channel = provenance.get("channel")
-    if channel not in (None, "released"):
-        print(f"::error::the stored index is a {channel} index, not the released application's: "
+    if channel not in (("dry-run",) if a.dry_run_index else (None, "released")):
+        print(f"::error::the stored index is a {channel} index, not {'a dry run' if a.dry_run_index else 'the released application'}'s: "
               "no vectors are built from it")
         return 1
     otzaria = provenance.get("otzaria") or {}

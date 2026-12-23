@@ -3868,14 +3868,14 @@ class ReleasedAppIdentity(unittest.TestCase):
     MODELS = {"meivin-qa491-windows-onnx": {"familyId": "otzaria/Meivin-Embed-QA491-native256",
                                             "chunkingIdentity": "320260894818558297"}}
 
-    def run_helper(self, provenance, identity, family="meivin-qa491-windows-onnx", required=True):
+    def run_helper(self, provenance, identity, family="meivin-qa491-windows-onnx", required=True, extra=()):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "p.json").write_text(json.dumps(provenance))
             # The identity as export_semantic_plan prints it, its 64-bit integers exact.
             (Path(d) / "i.json").write_text(identity)
             args = [sys.executable, "-I", str(self.HELPER), "--provenance", str(Path(d) / "p.json"),
                     "--identity-file", str(Path(d) / "i.json"), "--family", family]
-            p = subprocess.run(args + (["--required"] if required else []), capture_output=True, text=True)
+            p = subprocess.run([*args, *extra] + (["--required"] if required else []), capture_output=True, text=True)
             return p.returncode, p.stdout
 
     IDENTITY = ('{"identity":{"model":{"family_id":"otzaria/Meivin-Embed-QA491-native256",'
@@ -3906,6 +3906,12 @@ class ReleasedAppIdentity(unittest.TestCase):
         code, log = self.run_helper(self.provenance(channel="candidate"), self.IDENTITY)
         self.assertEqual(code, 1)
         self.assertIn("candidate index", log)
+
+    def test_an_index_dry_run_feeds_only_a_run_that_asked_for_one(self):
+        dry = self.provenance(channel="dry-run")
+        self.assertEqual(self.run_helper(dry, self.IDENTITY)[0], 1)
+        self.assertEqual(self.run_helper(dry, self.IDENTITY, extra=["--dry-run-index"])[0], 0)
+        self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY, extra=["--dry-run-index"])[0], 1)
 
     def test_an_index_from_before_the_record_is_not_held(self):
         code, log = self.run_helper(self.provenance(channel=None, semanticModels=None), self.IDENTITY)
