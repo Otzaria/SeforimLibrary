@@ -106,7 +106,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_validation_policy_change_reuses_build_receipts_but_not_validation_or_publication(self):
-        stages = ("previous", "plan", "rotation", "assemble-base", "assemble-delta", "validation", "prepared")
+        stages = ("previous-segment", "previous-keyed", "plan", "rotation", "assemble-base", "assemble-delta", "validation", "prepared")
         for stage in stages:
             self.assert_passes(self.run_stage(stage, "seal"))
         self.pins.write_text(self.pins.read_text().replace("=2000", "=4000").replace("=0.97,0.97", "=0.98,0.98"))

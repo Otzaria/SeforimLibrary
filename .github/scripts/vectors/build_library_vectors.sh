@@ -991,6 +991,7 @@ key_extras() {  # <out> <release dir>...: the key extras of the set a device hol
 }
 
 keep_file() {  # <built file> <kept file>: a second name for the finished file, or a copy on another filesystem
+  [ ! "$1" -ef "$2" ] || return 0   # a resumed run: mv refuses two names of one file
   ln -f "$1" "$2.next" 2>/dev/null || cp --reflink=auto "$1" "$2.next"
   mv -f "$2.next" "$2"
 }

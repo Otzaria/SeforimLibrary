@@ -2006,6 +2006,20 @@ else:
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()),
                          ["v29.ivf.faiss", "v29.ivf.json", "v30.ivf.faiss", "v30.ivf.json"])
 
+    def test_a_cut_off_keyed_delta_upload_is_completed_by_the_next_run(self):
+        run = self.keyed_tools()
+        self.write_keyed_chain()
+        self.keyed_chain_state(29)
+        manifest = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json"
+        self.run_keyed_auto(FAIL_UPLOAD=manifest, **run)
+        self.assertTrue((self.state / "keys" / "v30.olk").is_file())   # already kept, and the delta still a draft
+        self.assertFalse((self.state / "work" / TAG / WINDOWS / "completed.json").exists())
+        self.calls.unlink()
+        p, calls = self.run_keyed_auto(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit {KEYED}-delta-{TAG} ")])
+        self.assertTrue((self.state / "work" / TAG / WINDOWS / "completed.json").is_file())
+
     def test_a_retrain_ships_in_the_delta_and_the_new_base_takes_its_quantizer(self):
         tools = self.keyed_tools()
         ledger = self.write_keyed_chain()
@@ -2184,6 +2198,39 @@ else:
                 p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **switch, **tools)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertIn("all requested families already verified and published", p.stdout)
+
+    def test_a_layout_is_not_complete_by_the_evidence_of_the_other(self):
+        run = dict(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **self.keyed_tools())
+        p, _ = self.run_driver(LIBRARY_VECTORS_KEYED="true", **run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # the keyed run died between its publication and its ledger
+        shutil.rmtree(self.state / "ledger-keyed")
+        (self.state / "work" / TAG / WINDOWS / "completed.json").unlink()
+        for switch in ({}, {"LIBRARY_VECTORS_KEYED": "true"}):
+            p, _ = self.run_driver(**switch, **run)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").is_file())
+
+    def deltas_of_both_layouts(self, *order):
+        """Runs `segment` and `keyed` of one tag in this order, a keyed chain alone behind them: the delta tags each created."""
+        tools = self.keyed_tools()
+        self.write_keyed_chain()
+        self.keyed_chain_state(29)
+        created = {}
+        for layout in order:
+            switch = {"LIBRARY_VECTORS_KEYED": "true"} if layout == "keyed" else {}
+            p, calls = self.run_driver(mode="auto", TO_EMBED=0, PUBLISHED_TAGS=f"{KEYED}-{self.PREV}",
+                                       args=("--family", WINDOWS), **switch, **tools)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            created[layout] = [c.split()[3] for c in calls if c.startswith("gh release create ") and "-delta-" in c.split()[3]]
+            self.calls.unlink()
+        return created
+
+    def test_a_segment_run_does_not_cost_the_keyed_layout_its_delta(self):
+        self.assertEqual(self.deltas_of_both_layouts("segment", "keyed"), {"segment": [], "keyed": [f"{KEYED}-delta-{TAG}"]})
+
+    def test_a_keyed_run_does_not_lend_its_chain_to_the_segment_layout(self):
+        self.assertEqual(self.deltas_of_both_layouts("keyed", "segment"), {"keyed": [f"{KEYED}-delta-{TAG}"], "segment": []})
 
     def host_without_room_for_the_keyed_layout(self):
         """Run 50734154492's host: room for the largest stage the early gates admit, none for the keyed layout.

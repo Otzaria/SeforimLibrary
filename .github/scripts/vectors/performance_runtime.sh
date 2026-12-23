@@ -42,7 +42,7 @@ stage_context() {  # Build receipts survive validation-only policy changes.
   case "$1" in
     inputs) printf '%s\n' "${INPUTS_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
     source-catalog) printf '%s\n' "${CATALOG_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
-    previous|plan|rotation|assemble-base|assemble-delta)
+    previous-*|plan|rotation|assemble-base|assemble-delta)
       printf '%s\n' "${BUILD_CONTEXT:-$CONTEXT}" ;;
     *) printf '%s\n' "$CONTEXT" ;;
   esac
@@ -208,11 +208,11 @@ freeze_previous() {
     '{previous:$prev,version:$version,tag:$tag,release:$release,chain:$chain,chain_from:$from}' > "$decision"
   local outputs=(--output "$decision")
   [ -z "$PREV" ] || outputs+=(--output "$PREV")
-  stage_seal previous "${outputs[@]}"
+  stage_seal "previous-$layout_name" "${outputs[@]}"
 }
 
 restore_previous_decision() {
-  stage_hit previous || return 1
+  stage_hit "previous-$layout_name" || return 1
   local decision=$FW/previous-decision.json
   PREV=$(jq -r .previous "$decision"); PV=$(jq -r .version "$decision")
   PREV_TAG=$(jq -r .tag "$decision"); PREV_RELEASE=$(jq -r .release "$decision")
