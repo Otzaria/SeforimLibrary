@@ -303,7 +303,7 @@ private fun BookPayload.storedLines(refsByLineIndex: Map<Int, RefEntry>): Stored
         val corrected = SefariaMekhiltaTextCorrection.apply(
             content, enTitle, sourceVersionTitle, refsByLineIndex[idx]?.ref,
             cleanShiftByLineIndex[idx], generatedInsertionByLineIndex[idx],
-        )
+        ).let { SefariaSiddurSongOfSongsLayout.apply(it, enTitle, refsByLineIndex[idx]?.ref) }
         // Editorial "<…>" is stored as text; the char count already counts it.
         val visible = encodeBareAngleBrackets(corrected)
         val bolded = if (boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
