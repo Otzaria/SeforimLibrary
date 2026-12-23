@@ -39,7 +39,7 @@ internal class SefariaBookPayloadReader(
     private val preferredVersions: SefariaPreferredVersions = SefariaPreferredVersions.Empty,
     // ForDB/sefaria_author_changes.csv, applied to the author line in the body
     // so it reads exactly as the `author` table does. Identity by default.
-    private val canonicalAuthorName: (String) -> String = { it },
+    private val canonicalAuthorName: (String) -> String? = { it },
     // Reviewed fixes to `base_text_titles`; empty, so each schema is read as Sefaria ships it.
     private val baseTextCorrections: SefariaBaseTextCorrections = SefariaBaseTextCorrections.Empty,
 ) {
@@ -320,15 +320,18 @@ internal class SefariaBookPayloadReader(
         }.orEmpty()
         // Keep one body line per source author, even when canonical names
         // coincide. Removing a line shifts every later manual-link coordinate.
-        val authorLines = authorEntries.map { (he, slug) ->
+        // A removed name (null) keeps its source line; it only leaves the authors.
+        val mappedAuthors = authorEntries.map { (he, slug) ->
             val displayName = authorTitles.displayName(slug, he)
-            try {
+            val canonical = try {
                 canonicalAuthorName(displayName)
             } catch (e: Exception) {
                 throw SefariaAuthorMappingException(e)
             }
+            displayName to canonical
         }
-        val authors = authorLines.distinct()
+        val authorLines = mappedAuthors.map { (displayName, canonical) -> canonical ?: displayName }
+        val authors = mappedAuthors.mapNotNull { it.second }.distinct()
         // Keep every form for blacklist matching — see BookPayload.authorMatchKeys.
         val authorMatchKeys = (authorEntries.flatMap { (he, slug) ->
             listOf(he) + authorTitles.allNameForms(slug)

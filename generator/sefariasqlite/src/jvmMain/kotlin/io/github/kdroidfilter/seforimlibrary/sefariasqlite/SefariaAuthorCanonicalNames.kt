@@ -16,21 +16,33 @@ internal const val AUTHOR_CHANGES_FILE = "sefaria_author_changes.csv"
  * and `סופר, שמעון בן אברהם שמואל בנימין` look far more alike than these two do.
  * So the pairs are listed by hand, and only the Sefaria side needs them: the
  * Otzaria corpora are spelled directly in otzaria-library's `metadata.json`.
+ *
+ * A row whose second column is `-` removes the name: Sefaria lists an editor or
+ * translator as the author (SeforimLibrary#146), and the book keeps no author
+ * row for him. The source author line stays in the body, so line coordinates
+ * do not move.
  */
 internal class SefariaAuthorCanonicalNames private constructor(
     private val bySefariaName: Map<String, String>,
 ) {
     val size: Int get() = bySefariaName.size
 
-    /** The canonical name for [raw], or [raw] normalized when no row claims it. */
-    fun canonical(raw: String): String {
+    /**
+     * The canonical name for [raw], or [raw] normalized when no row claims it;
+     * null when a `-` row says the book has no such author.
+     */
+    fun canonical(raw: String): String? {
         val normalized = normalizeAuthorName(raw)
-        return bySefariaName[normalized] ?: normalized
+        val mapped = bySefariaName[normalized] ?: return normalized
+        return mapped.takeUnless { it == NO_AUTHOR }
     }
 
     companion object {
         /** No CSV in the pinned archive: every name stays as its corpus spells it. */
         val EMPTY = SefariaAuthorCanonicalNames(emptyMap())
+
+        /** The second column that removes the name instead of renaming it. */
+        const val NO_AUTHOR = "-"
 
         /**
          * `שם בספריא,שם קנוני` rows, header required.
@@ -50,6 +62,9 @@ internal class SefariaAuthorCanonicalNames private constructor(
             rows.forEachIndexed { index, fields ->
                 val from = normalizeAuthorName(fields[0])
                 val to = normalizeAuthorName(fields[1])
+                require(from != NO_AUTHOR) {
+                    "$AUTHOR_CHANGES_FILE row ${index + 2} has '$NO_AUTHOR' as the Sefaria name"
+                }
                 require(from != to) {
                     "$AUTHOR_CHANGES_FILE row ${index + 2} maps '$from' to itself"
                 }

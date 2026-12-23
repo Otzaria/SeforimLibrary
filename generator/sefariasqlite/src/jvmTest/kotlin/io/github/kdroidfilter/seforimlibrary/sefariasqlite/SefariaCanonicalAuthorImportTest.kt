@@ -136,6 +136,35 @@ class SefariaCanonicalAuthorImportTest {
         }
 
     @Test
+    fun aRemovedAuthorLeavesTheBookWithoutThatAuthorAndKeepsBodyCoordinates() =
+        withFixture(listOf("שם ראשון", "שם שני")) { root ->
+            writeArchive(root, "$HEADER\nשם ראשון,-\n")
+            val original = read(root).single()
+            assertSucceeded(runWorker(root, "import"))
+            assertSucceeded(runWorker(root, "index"))
+
+            assertEquals(listOf("1"), query(root, "SELECT COUNT(*) FROM book"))
+            assertEquals(listOf("שם שני"), query(root, "SELECT name FROM author"))
+            assertEquals(listOf("1"), query(root, "SELECT COUNT(*) FROM book_author"))
+            // The source author line stays in the body: removing it would shift
+            // every manual-link coordinate after it.
+            val lines = query(root, "SELECT content FROM line ORDER BY lineIndex")
+            assertEquals(original.lines, lines)
+            assertEquals(1, index(root).getValue("accepted").jsonPrimitive.int)
+            assertEquals(original.lines.size, index(root).getValue("lineCount").jsonPrimitive.int)
+        }
+
+    @Test
+    fun removingTheOnlyAuthorKeepsTheBook() = withFixture { root ->
+        writeArchive(root, "$HEADER\nשם ראשון,-\n")
+        assertSucceeded(runWorker(root, "import"))
+        assertEquals(listOf("1"), query(root, "SELECT COUNT(*) FROM book"))
+        assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM author"))
+        assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM book_author"))
+        assertEquals(listOf("שם ראשון"), query(root, "SELECT content FROM line WHERE lineIndex=1"))
+    }
+
+    @Test
     fun canonicalAndOriginalBlacklistNamesAreBlockedInBothPipelines() {
         // The first case needs the canonical key; the second needs the original
         // key after a rename to an unlisted name. Neither representation may be lost.
@@ -186,10 +215,10 @@ class SefariaCanonicalAuthorImportTest {
         assertSame(failure, error.cause)
     }
 
-    private fun reader(canonical: (String) -> String = { it }) =
+    private fun reader(canonical: (String) -> String? = { it }) =
         SefariaBookPayloadReader(Json { ignoreUnknownKeys = true }, Logger.withTag("CanonicalAuthorTest"), canonicalAuthorName = canonical)
 
-    private fun read(root: Path, canonical: (String) -> String = { it }): List<BookPayload> = runBlocking {
+    private fun read(root: Path, canonical: (String) -> String? = { it }): List<BookPayload> = runBlocking {
         val reader = reader(canonical)
         val schemas = root.resolve("schemas")
         reader.readBooksInParallel(root.resolve("json"), schemas, reader.buildSchemaLookup(schemas))

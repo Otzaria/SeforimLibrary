@@ -3,6 +3,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SefariaAuthorCanonicalNamesTest {
@@ -92,5 +93,39 @@ class SefariaAuthorCanonicalNamesTest {
     fun aDuplicateRowWithTheSameTargetIsFine() {
         val names = parse("אבן עזרא,אברהם אבן עזרא", "אבן עזרא,אברהם אבן עזרא")
         assertEquals(1, names.size)
+    }
+
+    @Test
+    fun aDashTargetMeansTheBookHasNoAuthor() {
+        // SeforimLibrary#146: an editor listed by Sefaria as the author. The
+        // book stays; only the author goes.
+        val names = parse("אברהם דיוויס,-", "חיים בן עֲטַר, - ")
+        assertEquals(2, names.size)
+        assertNull(names.canonical("אברהם דיוויס"))
+        assertNull(names.canonical("חיים בן עטר"))
+        assertEquals("אבן עזרא", names.canonical("אבן עזרא"))
+    }
+
+    @Test
+    fun aDashSourceIsRejected() {
+        val error = assertFailsWith<IllegalArgumentException> { parse("-,אברהם אבן עזרא") }
+        assertTrue("-" in error.message.orEmpty())
+    }
+
+    @Test
+    fun removingAndRenamingTheSameNameIsRejected() {
+        val error = assertFailsWith<IllegalArgumentException> {
+            parse("אברהם דיוויס,-", "אברהם דיוויס,רבי אברהם דיוויס")
+        }
+        assertTrue("both" in error.message.orEmpty())
+    }
+
+    @Test
+    fun removingARenameTargetIsAChain() {
+        // 'א->ב' + 'ב,-' would depend on row order, like any other chain.
+        val error = assertFailsWith<IllegalArgumentException> {
+            parse("אבן עזרא,אברהם אבן עזרא", "אברהם אבן עזרא,-")
+        }
+        assertTrue("chains" in error.message.orEmpty())
     }
 }
