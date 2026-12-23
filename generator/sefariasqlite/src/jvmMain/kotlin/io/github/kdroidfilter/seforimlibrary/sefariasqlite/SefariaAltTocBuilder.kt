@@ -164,7 +164,8 @@ internal class SefariaAltTocBuilder(
                 allowTailFallback: Boolean = true
             ): Pair<Long?, Int?> {
                 if (citation.isNullOrBlank()) return null to null
-                val normalizedCitation = normalizeCitationBookTitle(citation)
+                // Sefaria writes a few alt ranges with an en dash ("Deuteronomy 33:8–12").
+                val normalizedCitation = normalizeCitationBookTitle(citation.replace('\u2013', '-'))
 
                 fun expandedCandidates(base: String): List<String> {
                     if (base.isBlank() || maxColonDepth <= 0) return emptyList()
