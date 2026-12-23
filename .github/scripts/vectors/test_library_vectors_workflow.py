@@ -43,6 +43,7 @@ driver that depends on state the runner lacks fails here too.
 
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -183,6 +184,28 @@ class Workflow(unittest.TestCase):
             self.assertEqual(code, 0, conclusion)
             self.assertIn("proceed=false", output)
         self.assertEqual(self.gate["steps"][0]["env"]["RUN_URL"], "${{ github.event.workflow_run.html_url }}")
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_an_index_dry_run_ends_the_gate_quietly_whatever_its_conclusion(self):
+        def gate(title, conclusion):
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "out"
+                env = {**os.environ, "GITHUB_OUTPUT": str(out), "EVENT": "workflow_run", "RUN_CONCLUSION": conclusion,
+                       "RUN_TITLE": title, "RUN_URL": "https://example/run/1", "PUBLISH": "true"}
+                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=env, capture_output=True, text=True)
+                return p.returncode, p.stdout, out.read_text() if out.exists() else ""
+
+        for title, conclusion in itertools.product((f"library-index dry-run {TAG}", "library-index dry-run"),
+                                                   ("failure", "timed_out", "success")):   # without a tag GitHub may trim the title
+            with self.subTest(title=title, conclusion=conclusion):
+                code, log, output = gate(title, conclusion)
+                self.assertEqual((code, output), (0, "proceed=false\n"), log)   # the alert job reads a failed gate
+                self.assertNotIn("::error::", log)
+        # a real build that failed still fails the gate, a title of its own kind or an empty tag alike
+        for title in (f"library-index {TAG}", "library-index ", "library-index dry-run-like"):
+            for conclusion in ("failure", "timed_out"):
+                with self.subTest(title=title, conclusion=conclusion):
+                    self.assertEqual(gate(title, conclusion)[0], 1)
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_only_an_index_run_for_the_released_application_is_embedded(self):

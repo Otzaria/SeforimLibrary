@@ -114,6 +114,11 @@ jobs:
               exit 1
             fi
           else
+            # The index workflow titles a dry run so: it stores no index, and its failure leaves no release without vectors.
+            if [[ "$RUN_TITLE " == "library-index dry-run "* ]]; then
+              echo "::notice::The index run $RUN_URL was a dry run ($RUN_CONCLUSION) — nothing to embed."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
             if [ "$RUN_CONCLUSION" = failure ] || [ "$RUN_CONCLUSION" = timed_out ]; then
               # Red, not a quiet skip: otherwise the release silently ships without vectors.
               echo "::error::The index build $RUN_URL concluded '$RUN_CONCLUSION' — no vectors without a stored index. Rerun the index build; the vectors follow it."
