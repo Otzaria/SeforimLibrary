@@ -250,7 +250,7 @@ internal class SefariaVersionsImporter(
             val content = SefariaMekhiltaTextCorrection.apply(
                 sourceContent, input.enTitle, versionTitle, ref.ref,
                 walk.cleanShifts[ref.lineIndex - 1], walk.generatedInsertions[ref.lineIndex - 1],
-            )
+            ).let { SefariaSiddurSongOfSongsLayout.apply(it, input.enTitle, ref.ref) }
             rows += VersionLine(
                 versionId = 0,
                 lineId = lineId,
