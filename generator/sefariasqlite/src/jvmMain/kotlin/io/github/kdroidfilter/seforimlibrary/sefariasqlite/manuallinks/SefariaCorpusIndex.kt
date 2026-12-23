@@ -118,7 +118,7 @@ internal class SefariaCorpusIndex private constructor(
                 // The importer preserves the number of author lines too, so
                 // body/ref coordinates are identical in both paths.
                 // Resolve outside parseBookFile: mapping failures must propagate.
-                val canonicalKeys = payload.authors.map { authorNames.canonical(it) }
+                val canonicalKeys = payload.authors.mapNotNull { authorNames.canonical(it) }
                 val matchingPayload = payload.copy(
                     authorMatchKeys = (payload.authorMatchKeys + canonicalKeys).distinct(),
                 )
