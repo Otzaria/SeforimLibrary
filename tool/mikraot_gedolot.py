@@ -8,7 +8,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 import contextlib
 import copy
 import hashlib
@@ -427,11 +427,12 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     count, decoded_size, required = 0, 0, (0, 2, 0)
     temporary = destination.with_name(destination.name + ".partial")
     try:
-        # One thread compresses, in order, while this one checks the next pages.
+        # Zstd compresses blocks of 8 MB side by side, while this thread checks the next pages. The
+        # bytes depend on the size of the blocks, not on the number of threads.
+        parameters = zstandard.ZstdCompressionParameters.from_level(
+            19, write_checksum=True, job_size=8 << 20, threads=os.cpu_count() or 1)
         with temporary.open("wb") as file, zstandard.ZstdCompressor(
-                level=19, write_checksum=True).stream_writer(file) as writer, ThreadPoolExecutor(1) as compressing:
-            written = []
-
+                compression_params=parameters).stream_writer(file) as writer:
             def emit(value):
                 nonlocal decoded_size
                 encoded = value.encode("utf-8")
@@ -439,7 +440,7 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                 decoded_size += len(encoded)
                 if decoded_size > fp.MAX_ARTIFACT_BYTES:
                     raise ValueError("Converted artifact exceeds the importer transport limit")
-                written.append(compressing.submit(writer.write, encoded))
+                writer.write(encoded)
 
             header = {"editionId": spec["id"], "formatVersion": 2, "inputHash": state}
             emit(fp.canonical(header)[:-1] + ',"pages":[')
@@ -466,8 +467,6 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                     emit(f'{{"coverage":{fp.canonical(covered)},"payload":{encoded_payload}}}')
                     count += 1
             emit("]}")
-            for write in written:
-                write.result()
         if not count:
             raise ValueError("No reviewed pages supplied")
         if sequence.hexdigest() != expected_sequence:
