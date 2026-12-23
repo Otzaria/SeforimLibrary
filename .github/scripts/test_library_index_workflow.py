@@ -2507,6 +2507,14 @@ class SeforimEngineIdentityTest(ReleasedAppIdentityTest):
             "package": "otzaria_search", "source": "git", "packageVersion": "0.3.1", "path": "otzaria",
             "repository": "https://github.com/Otzaria/SeforimSearchEngine", "commit": self.git("rev-parse", "HEAD")})
 
+    def test_only_the_catalogue_families_are_required_of_the_vectors(self):
+        catalog = {"profiles": [{"id": "daas-p256-e4l8-v2", "identityJson": json.dumps(self.model),
+                                 "vectorReleasePrefix": "vectors-daas-p256-keyed-"}]}
+        (self.bundle / "data/flutter_assets/assets/semantic/catalog.json").write_text(json.dumps(catalog))
+        identity = self.actual_identity()
+        self.assertIn("meivin-qa491-onnx", identity["semanticModels"])
+        self.assertEqual(identity["requiredSemanticModels"], ["daas-p256-e4l8-v2"])
+
     def test_locked_engine_archive_hash_and_required_source_shape_are_enforced(self):
         good = (self.INDEX_FORMAT, "version: 0.3.1\n")
         for source, pubspec in ((good[0].replace("indexSchemaVersion", "other"), good[1]),
@@ -2630,12 +2638,19 @@ class SeforimAppIndexIdentityTest(unittest.TestCase):
                 (app / ".dart_tool/package_config.json").write_text(json.dumps({"packages": [
                     {"name": "otzaria_search", "rootUri": "../../SeforimSearchEngine/otzaria"}]}))
                 (app / "pubspec.yaml").write_text("version: 0.9.99+99900\n")
+                model = app / "assets/semantic/meivin-qa491-onnx/model.json"
+                model.parent.mkdir(parents=True)
+                model.write_text('{"family_id": "otzaria/Meivin", "chunking_identity": 1}')
+                (app / "assets/semantic/catalog.json").write_text(json.dumps({"profiles": [
+                    {"id": "daas-p256-e4l8-v2", "vectorReleasePrefix": "vectors-daas-p256-keyed-",
+                     "identityJson": '{"family_id": "otzaria/Daas-P256-v1", "chunking_identity": 2}'}]}))
                 done = subprocess.run([sys.executable, "-I", str(APP_IDENTITY), str(app)], capture_output=True, text=True)
                 self.assertEqual(done.returncode, expected, done.stderr)
                 if not expected:
                     actual = json.loads(done.stdout)
                     self.assertEqual((actual["indexFormat"], actual["indexSchemaVersion"], actual["lineTextVersion"]),
                                      ("otzaria_search", "tantivy23", None))
+                    self.assertEqual(actual["requiredSemanticModels"], ["daas-p256-e4l8-v2"])
 
 
 def ci_run_fixture(payload=b"zip bytes", run=None, artifact=None):

@@ -71,13 +71,13 @@ def seforim_index_format(source):
 
 def identity(app):
     app = Path(app)
-    name, root = engine_package(app)
-    engine = root / ENGINE_FILES[name]
+    package, root = engine_package(app)
+    engine = root / ENGINE_FILES[package]
     try:
         source = engine.read_text(encoding="utf-8")
     except OSError as error:
-        fail(f"cannot read the search engine's {ENGINE_FILES[name]}: {error}")
-    if name == SEFORIM_ENGINE:
+        fail(f"cannot read the search engine's {ENGINE_FILES[package]}: {error}")
+    if package == SEFORIM_ENGINE:
         stated = seforim_index_format(source)
         if stated is None:
             fail(f"cannot read indexFormat / indexSchemaVersion from {engine}")
@@ -105,7 +105,9 @@ def identity(app):
             fail(f"{model.relative_to(app)} has no family_id or chunking_identity")
         models[model.parent.name] = {"familyId": str(data["family_id"]),
                                      "chunkingIdentity": str(data["chunking_identity"])}
-    required = [name for name in ("meivin-qa491-onnx", "meivin-qa491-windows-onnx") if name in models]
+    # The new engine installs only the catalog's families; the bundled QA491 models serve the old one.
+    required = [name for name in ("meivin-qa491-onnx", "meivin-qa491-windows-onnx")
+                if name in models and package != SEFORIM_ENGINE]
     catalog_path = app / "assets" / "semantic" / "catalog.json"
     if catalog_path.exists():
         catalog = json.loads(catalog_path.read_text(encoding="utf-8"))

@@ -176,7 +176,7 @@ def engine_identity(plan, sources):
             "indexSchemaVersion": int(schema), **optional}
 
 
-def semantic_models(bundle):
+def semantic_models(bundle, package):
     semantic = bundle / "data/flutter_assets/assets/semantic"
     models = {}
 
@@ -188,7 +188,9 @@ def semantic_models(bundle):
 
     for model in sorted(semantic.glob("*/model.json")):
         models[model.parent.name] = model_identity(load_json(model.read_bytes()))
-    required = [name for name in ("meivin-qa491-onnx", "meivin-qa491-windows-onnx") if name in models]
+    # The new engine installs only the catalog's families; the bundled QA491 models serve the old one.
+    required = [name for name in ("meivin-qa491-onnx", "meivin-qa491-windows-onnx")
+                if name in models and package != SEFORIM_ENGINE]
     catalog = semantic / "catalog.json"
     if catalog.exists():
         value = load_json(catalog.read_bytes())
@@ -225,7 +227,7 @@ def identity(plan, sources, bundle, info, source_sha):
         if other != package and (bundle / library).exists():
             raise ValueError(f"released bundle carries {library} but its source locks {package}")
     engine = engine_identity(plan, sources)
-    models, required = semantic_models(bundle)
+    models, required = semantic_models(bundle, package)
     if plan.get("declaresSemanticAssets") and not models:
         raise ValueError("released application declares semantic assets but its bundle contains no model identities")
     return {"searchEngine": package, **engine, "appVersion": runtime["fullVersion"],
