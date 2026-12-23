@@ -1,6 +1,6 @@
 name: Build and store the library search index
 
-run-name: library-index ${{ github.event.release.tag_name || inputs.release_tag }}
+run-name: library-index ${{ inputs.dry_run && 'dry-run ' || '' }}${{ github.event.release.tag_name || inputs.release_tag }}
 
 # Builds the Tantivy search index for a published library release ONCE and
 # stores it on that same release, so the application's own release pipeline
@@ -52,6 +52,20 @@ run-name: library-index ${{ github.event.release.tag_name || inputs.release_tag 
 # in the gate. The exact published Linux DEB is verified and executed unchanged.
 # Source metadata is read only to check compatibility, never to compile an app.
 # Existing source-built indexes rebuild once to acquire binary asset provenance.
+#
+# WITH WHICH SEARCH ENGINE
+# ------------------------
+# The one the application's pubspec.lock resolves: otzaria_search_engine, or
+# otzaria_search (its library index is in index/library, its schema a name such
+# as tantivy23). Everything else here is the same for both.
+#
+# DRY RUN
+# -------
+# dry_run builds, checks and packs the index as a release would, and keeps it as
+# workflow artifacts of this run: no release asset changes, and the record of the
+# run carries the channel dry-run, which build-library-vectors.yml does not embed.
+# With otzaria_run_id the application is the DEB of that build-and-announce.yml
+# run instead of a published one, so a branch is proved before its release.
 
 on:
   release:
@@ -64,7 +78,7 @@ on:
         required: false
         default: ''
       otzaria_run_id:
-        description: 'Optional legacy build run ID. Its head must match the selected published application release; unpublished runs are refused.'
+        description: 'With dry_run: the Otzaria/otzaria build-and-announce.yml run whose Linux DEB builds the index. Otherwise an optional legacy build run ID: its head must match the selected published application release; unpublished runs are refused.'
         type: string
         required: false
         default: ''
@@ -73,6 +87,11 @@ on:
         type: string
         required: false
         default: ''
+      dry_run:
+        description: 'Build and check the index, keep it as workflow artifacts, and touch no release and no vectors'
+        type: boolean
+        required: false
+        default: false
       runner_selection:
         description: 'Which server runs the index build'
         type: choice
@@ -126,6 +145,7 @@ jobs:
       otzaria_release_tag: ${{ steps.otzaria.outputs.release_tag }}
       released_shas: ${{ steps.otzaria.outputs.released_shas }}
       otzaria_release_id: ${{ steps.otzaria.outputs.release_id }}
+      otzaria_app_run_id: ${{ steps.otzaria.outputs.app_run_id }}
       db_sha: ${{ steps.stored.outputs.db_sha }}
       action: ${{ steps.stored.outputs.action }}
       slot: ${{ steps.stored.outputs.slot }}
@@ -188,6 +208,7 @@ jobs:
           OTZARIA_REF_INPUT: ${{ inputs.otzaria_ref }}
           OTZARIA_RUN_ID: ${{ inputs.otzaria_run_id }}
           RUNNER_SELECTION: ${{ inputs.runner_selection }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/app-release"
@@ -195,6 +216,36 @@ jobs:
           is_sha() { printf '%s' "$1" | grep -Eq '^[0-9a-f]{40}$'; }
           uri() { jq -rn --arg s "$1" '$s | @uri'; }
           REF="$OTZARIA_REF_INPUT"
+          ARCH=x86_64
+          [ "$RUNNER_SELECTION" != ARM64 ] || ARCH=aarch64
+          CHANNEL=released
+          [ "${DRY_RUN:-false}" != true ] || CHANNEL=dry-run
+          if [ "$CHANNEL" = dry-run ] && [ -n "$OTZARIA_RUN_ID" ]; then
+            # The application of a CI run: only a dry run may use one.
+            [ -z "$REF" ] || {
+              echo "::error::a dry run takes its application from otzaria_run_id or from otzaria_ref, not both"; exit 1; }
+            [[ "$OTZARIA_RUN_ID" =~ ^[1-9][0-9]*$ ]] || {
+              echo "::error::otzaria_run_id is not a run ID"; exit 1; }
+            NAME=otzaria-linux-deb
+            [ "$ARCH" != aarch64 ] || NAME=otzaria-linux-deb-arm64
+            timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/actions/runs/$OTZARIA_RUN_ID" > "$WORK/run.json"
+            timeout --kill-after=30 5m gh api \
+              "repos/$OTZARIA_REPO/actions/runs/$OTZARIA_RUN_ID/artifacts?per_page=100&name=$NAME" > "$WORK/artifacts.json"
+            python3 .github/scripts/ci_app_bundle.py select --run "$WORK/run.json" --artifacts "$WORK/artifacts.json" \
+              --run-id "$OTZARIA_RUN_ID" --arch "$ARCH" --receipt "$WORK/ci-selection.json"
+            SHA=$(jq -r .headSha "$WORK/ci-selection.json")
+            {
+              echo "sha=$SHA"
+              echo "ref=$(jq -r .headBranch "$WORK/ci-selection.json")"
+              echo "channel=$CHANNEL"
+              echo "release_tag="
+              echo "release_id=null"
+              echo "released_shas="
+              echo "app_run_id=$OTZARIA_RUN_ID"
+            } >> "$GITHUB_OUTPUT"
+            echo "Dry run with the application of run $OTZARIA_RUN_ID, source expectation $SHA"
+            exit 0
+          fi
           if [ -z "$REF" ] || is_sha "$REF"; then
             endpoint="repos/$OTZARIA_REPO/releases/latest"
           else
@@ -229,14 +280,12 @@ jobs:
           MANIFEST_ID=$(jq -er '[.assets[] | select(.name == "otzaria-release-manifest.json")] | if length == 1 then .[0].id else error("release manifest missing or ambiguous") end' "$WORK/release.json")
           timeout --kill-after=30 5m gh api -H 'Accept: application/octet-stream' \
             "repos/$OTZARIA_REPO/releases/assets/$MANIFEST_ID" > "$WORK/manifest.json"
-          ARCH=x86_64
-          [ "$RUNNER_SELECTION" != ARM64 ] || ARCH=aarch64
           python3 .github/scripts/released_app_bundle.py select --release "$WORK/release.json" \
             --manifest "$WORK/manifest.json" --arch "$ARCH" --receipt "$WORK/selection.json"
           {
             echo "sha=$SHA"
             echo "ref=$RELEASE"
-            echo "channel=released"
+            echo "channel=$CHANNEL"
             echo "release_tag=$RELEASE"
             echo "release_id=$RELEASE_ID"
             echo "released_shas=$SHA"
@@ -251,6 +300,7 @@ jobs:
           path: |
             ${{ runner.temp }}/app-release/release.json
             ${{ runner.temp }}/app-release/manifest.json
+            ${{ runner.temp }}/app-release/ci-selection.json
           retention-days: 30
           if-no-files-found: error
 
@@ -279,6 +329,11 @@ jobs:
           printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$' || {
             echo "::error::release $RELEASE_TAG publishes no sha256 digest for $DB_ASSET"; exit 1; }
           echo "db_sha=$EXPECTED" >> "$GITHUB_OUTPUT"
+          if [ "$CHANNEL" = dry-run ]; then
+            # Nothing stored answers a dry run, and it takes no slot.
+            printf 'action=build\nslot=\n' | tee -a "$GITHUB_OUTPUT"
+            exit 0
+          fi
           python3 .github/scripts/library_index_slots.py decide --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_TAG" \
             --db-sha "$EXPECTED" --channel "$CHANNEL" --target-sha "$OTZARIA_SHA" --released-shas "$RELEASED_SHAS" \
             --app-release "$RUNNER_TEMP/app-release/release.json" --app-manifest "$RUNNER_TEMP/app-release/manifest.json" \
@@ -335,6 +390,8 @@ jobs:
       CHANNEL: ${{ needs.gate.outputs.channel }}
       OTZARIA_RELEASE_TAG: ${{ needs.gate.outputs.otzaria_release_tag }}
       OTZARIA_RELEASE_ID: ${{ needs.gate.outputs.otzaria_release_id }}
+      # Set only in a dry run that takes its application from a CI run.
+      OTZARIA_APP_RUN_ID: ${{ needs.gate.outputs.otzaria_app_run_id }}
       # GitHub refuses an asset of 2 GiB or more; same part size as the
       # application's own split assets.
       PART_SIZE: '1992294400'
@@ -445,7 +502,7 @@ jobs:
                 ca-certificates curl git jq zstd dpkg python3 python3-yaml \
                 libgtk-3-0 libblkid1 liblzma5 libcurl4 libsecret-1-0 \
                 libglib2.0-0 libsoup-3.0-0 libxkbcommon0 libwebkit2gtk-4.1-0 \
-                libharfbuzz-icu0 libgl1 libegl1 libgles2 xvfb xauth \
+                libharfbuzz-icu0 libgl1 libegl1 libgles2 libgomp1 xvfb xauth \
            && rm -rf /var/lib/apt/lists/* \
            && git config --system --add safe.directory /work/engine-git
           COPY host-ca-bundle.crt /tmp/host-ca-bundle.crt
@@ -470,6 +527,7 @@ jobs:
           docker image inspect "$BUILDER_IMAGE" > /dev/null
 
       - name: Download and verify the published application binary
+        if: env.OTZARIA_APP_RUN_ID == ''
         run: |
           set -euo pipefail
           . .github/scripts/bounded_docker_run.sh
@@ -499,6 +557,21 @@ jobs:
             || echo "::warning::application archive cache store unavailable"
           rm -f "$WORK/app.deb"
           echo "Using published release $OTZARIA_RELEASE_TAG asset $ASSET_ID ($ASSET_SHA)"
+
+      - name: Download and verify the CI application of a dry run
+        if: env.OTZARIA_APP_RUN_ID != '' && env.CHANNEL == 'dry-run'
+        run: |
+          set -euo pipefail
+          . .github/scripts/bounded_docker_run.sh
+          ARTIFACT_ID=$(jq -r .artifact.id "$WORK/app-release/ci-selection.json")
+          timeout --kill-after=60 30m gh api "repos/$OTZARIA_REPO/actions/artifacts/$ARTIFACT_ID/zip" > "$WORK/app.zip"
+          bounded_run 300 extract-app --rm --network none \
+            -v "$WORK":/work -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
+            python3 /scripts/ci_app_bundle.py extract --selection /work/app-release/ci-selection.json \
+              --archive /work/app.zip --arch "$APP_ARCH" --out /work/app --receipt /work/released-app.json
+          sudo chown -R "$(id -u):$(id -g)" "$WORK/app" "$WORK/released-app.json"
+          rm -f "$WORK/app.zip"
+          echo "Using the application of run $OTZARIA_APP_RUN_ID, artifact $ARTIFACT_ID"
 
       - name: Verify the running application and inspect locked compatibility metadata
         run: |
@@ -556,24 +629,32 @@ jobs:
         id: engine
         run: |
           set -euo pipefail
-          # Expected native version is read from the locked Cargo manifest and
+          # Expected version is read from the locked engine package's manifest and
           # confirmed against the actual generated index before publication.
           VERSION=$(jq -er .searchEngineVersion "$WORK/app-identity.json")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "otzaria_search_engine $VERSION"
+          ENGINE=$(jq -r '.searchEngine // "otzaria_search_engine"' "$WORK/app-identity.json")
+          echo "$ENGINE $VERSION"
           # Exact format/schema from locked engine source; the output sidecar must agree.
           IDENTITY="$WORK/app-identity.json"
           FORMAT=$(jq -r '.indexFormat // empty' "$IDENTITY")
           SCHEMA=$(jq -r '.indexSchemaVersion // empty' "$IDENTITY")
-          printf '%s' "$SCHEMA" | grep -Eq '^[1-9][0-9]*$' && [ -n "$FORMAT" ] || {
+          # otzaria_search_engine counts its schemas; otzaria_search names them.
+          SCHEMA_PATTERN='^[1-9][0-9]*$'
+          [ "$ENGINE" != otzaria_search ] || SCHEMA_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          [[ "$SCHEMA" =~ $SCHEMA_PATTERN ]] && [ -n "$FORMAT" ] || {
             echo "::error::the application's search engine states no index format and schema"; exit 1; }
           echo "index $FORMAT $SCHEMA, application $(jq -r .appVersion "$IDENTITY")"
-          [ "$CHANNEL" = released ] || { echo "::error::only published application releases may index"; exit 1; }
+          case "$CHANNEL" in
+            released|dry-run) ;;
+            *) echo "::error::only published application releases may index"; exit 1 ;;
+          esac
           STEM=otzaria-library-index
           {
             echo "INDEX_ARCHIVE=$STEM.tar.zst"
             echo "PROVENANCE_ASSET=$STEM.provenance.json"
             echo "INDEX_SCHEMA=$SCHEMA"
+            echo "INDEX_ENGINE=$ENGINE"
           } >> "$GITHUB_ENV"
           echo "Stored as $STEM.* ($CHANNEL)"
 
@@ -705,7 +786,10 @@ jobs:
             exit 1
           fi
           # An engine that skips compressed line_note bodies would index every book without its notes.
-          python3 -I .github/scripts/check_note_body_engine.py "$WORK/books/seforim.db" "$SEARCH_ENGINE_VERSION"
+          # Only otzaria_search_engine had such versions; otzaria_search decodes them in every one.
+          if [ "$INDEX_ENGINE" = otzaria_search_engine ]; then
+            python3 -I .github/scripts/check_note_body_engine.py "$WORK/books/seforim.db" "$SEARCH_ENGINE_VERSION"
+          fi
 
       # The bundled Talmud Bavli volumes are NEVER indexed — IndexingRepository
       # .isIndexableBook excludes them outright (their text is already in the
@@ -828,7 +912,10 @@ jobs:
           bounded_run 120 index-identity --rm --network none \
             -v "$WORK":/work:ro -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
             python3 /scripts/released_app_identity.py verify-index \
-              --identity /work/app-identity.json --metadata /work/index/otzaria_index_meta.json
+              --identity /work/app-identity.json --metadata /work/index/otzaria_index_meta.json \
+              > "$WORK/index-identity.json"
+          # What the index confirmed is what the provenance records.
+          mv -f "$WORK/index-identity.json" "$WORK/app-identity.json"
 
           # Everything the container wrote is root-owned; hand the whole work
           # tree back so the packing steps and the cleanup need no sudo of their
@@ -860,8 +947,10 @@ jobs:
           # lock files produce under this field separator. A segment id is
           # thirty-two hex characters and nothing else here is. The length test
           # avoids an interval expression, which mawk honours only by version.
+          SEGMENTS_DIR="$WORK/index"
+          [ "$INDEX_ENGINE" != otzaria_search ] || SEGMENTS_DIR="$WORK/index/library"
           echo "segment sizes on disk, ascending (bytes, segment):"
-          find "$WORK/index" -maxdepth 1 -type f -printf '%f %s\n' \
+          find "$SEGMENTS_DIR" -maxdepth 1 -type f -printf '%f %s\n' \
             | awk -F'[. ]' 'length($1) == 32 && $1 ~ /^[0-9a-f]+$/ { b[$1] += $NF } \
                             END { for (s in b) printf "%14d  %s\n", b[s], s }' \
             | sort -n
@@ -884,13 +973,18 @@ jobs:
           # what makes a future regression visible.
           # grep would exit 1 on no match and, under pipefail, take the step
           # down before anything could say why. sed reports nothing.
-          SEGMENTS=$(sed -n 's/.*optimize: [0-9][0-9]* [^ ][^ ]* \([0-9][0-9]*\) segments in .*/\1/p' "$WORK/index-build.log" | tail -n1)
+          # otzaria_search has no such line: its own meta.json lists the segments.
+          if [ "$INDEX_ENGINE" = otzaria_search ]; then
+            SEGMENTS=$(jq -er '.segments | length' "$SEGMENTS_DIR/meta.json")
+          else
+            SEGMENTS=$(sed -n 's/.*optimize: [0-9][0-9]* [^ ][^ ]* \([0-9][0-9]*\) segments in .*/\1/p' "$WORK/index-build.log" | tail -n1)
+          fi
           if [ -z "$SEGMENTS" ]; then
             echo "::warning::the build printed no optimize line — the engine no longer reports its segment count, so this index ships without one"
             SEGMENTS=null
           elif [ "$SEGMENTS" -gt 8 ]; then
             echo "::warning::the index came out in $SEGMENTS segments against the engine's own target of 8 — a query reads every segment, so this index searches slower than one that compacted fully"
-            grep -E 'optimize:' "$WORK/index-build.log" | tail -5
+            sed -n '/optimize:/p' "$WORK/index-build.log" | tail -5
           fi
           echo "INDEX_SEGMENTS=$SEGMENTS" >> "$GITHUB_ENV"
           # The one property that makes a stored index shippable to Windows,
@@ -922,8 +1016,9 @@ jobs:
           echo "Catalogue of ${CATALOGUE:-an unreported number of} books indexed into $(du -sh "$WORK/index" | cut -f1)"
 
       # The vectors embed only the released index; a candidate gets no source catalog.
+      # The producer reads the index of otzaria_search_engine only.
       - name: Prepare an authenticated vector source catalog when available
-        if: env.CHANNEL == 'released'
+        if: env.CHANNEL == 'released' && env.INDEX_ENGINE == 'otzaria_search_engine'
         run: bash .github/scripts/vectors/index_handoff.sh catalog "$WORK" "$RELEASE_TAG"
 
       - name: Pack, describe and split the index
@@ -1026,7 +1121,32 @@ jobs:
           fi
           ls -l "$WORK/parts"
 
+      # The archive (or its parts and manifest) and its provenance, under their release
+      # names: the application's fetch script reads this directory as it reads a release.
+      - name: Keep the index of a dry run as a workflow artifact
+        if: env.CHANNEL == 'dry-run'
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-index-dry-run
+          path: ${{ env.WORK }}/parts/*
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Keep the build log of a dry run
+        if: env.CHANNEL == 'dry-run'
+        uses: actions/upload-artifact@v4
+        with:
+          name: library-index-dry-run-log
+          path: |
+            ${{ env.WORK }}/index-build.log
+            ${{ env.WORK }}/app-identity.json
+            ${{ env.WORK }}/index/otzaria_index_meta.json
+          retention-days: 7
+          if-no-files-found: error
+
       - name: Attach the index to the library release
+        if: env.CHANNEL == 'released'
         run: |
           set -euo pipefail
           # The deadline covers reconciliation, backoff and stale-asset cleanup too.
