@@ -226,11 +226,24 @@ internal object DibburMatcher {
                 val plural = expandPlural && words[from].abbreviatedPlural && token.letters == word + "ת"
                 if (plural || plainMatches(token.letters, word, near)) listOf(from + 1) else emptyList()
             }
-            is Token.Truncated -> if (word.startsWith(token.letters)) listOf(from + 1) else emptyList()
+            is Token.Truncated -> if (truncatedMatches(token.letters, word)) listOf(from + 1) else emptyList()
             // The base may print the same abbreviation (`אלפ"א`) as one word.
             is Token.Abbreviation ->
                 if (word == token.head + token.tail) listOf(from + 1) else abbreviationEnds(token, words, from)
         }
+    }
+
+    /**
+     * A truncated word is a prefix of the base word, also when it ends in a full-spelling ו/י that
+     * the base spells defectively: `אפי'` is `אפלו` (Otzaria/otzaria#7989). Three letters or more,
+     * so `ר'`/`רי'` keep their plain prefix rule. The base word must still be longer than the
+     * truncation, as a word cut short is: `טמאי'` (`טמאים`) is not `טמאה`.
+     */
+    private fun truncatedMatches(letters: String, word: String): Boolean {
+        if (word.startsWith(letters)) return true
+        if (letters.length < 3 || (letters.last() != 'ו' && letters.last() != 'י')) return false
+        val stem = letters.dropLast(1)
+        return word.length > letters.length && word.startsWith(stem) && word[stem.length] != letters.last()
     }
 
     private fun abbreviationEnds(token: Token.Abbreviation, words: List<Word>, from: Int): List<Int> {
@@ -306,15 +319,41 @@ internal object DibburMatcher {
         var fromWord = 0
         var minEnd = 0
         var requireUnique = false
-        return dibburim.map { tokens ->
-            val match = findCandidate(tokens, words, fromWord, minEnd, requireUnique)
+        return dibburim.mapIndexed { i, tokens ->
+            val found = findCandidate(tokens, words, fromWord, minEnd, requireUnique)
+            // A spelling variant that jumps over the next two comments, both quoted exactly and
+            // uniquely before it, is not this comment's place (#7989: `באהלין` for the base's
+            // `כאהלין` took the later `באהל`). It is dropped, not guessed, and the next comments
+            // are searched as before it.
+            val jumped = found != null && jumpsOverNext(found, tokens, dibburim, i, words, fromWord, minEnd)
+            val match = if (jumped) null else found
             if (match != null) {
                 fromWord = match.firstWord
                 minEnd = match.lastWord + 2
             }
-            requireUnique = match == null
+            requireUnique = match == null && !jumped
             match
         }
+    }
+
+    private fun jumpsOverNext(
+        match: Match, tokens: List<Token>, dibburim: List<List<Token>>, i: Int,
+        words: List<Word>, fromWord: Int, minEnd: Int,
+    ): Boolean {
+        // Only a short quotation (one or two words) is weak enough to give way.
+        if (i + 2 >= dibburim.size || tokens.size > 2 || isLiteral(tokens, words, match.firstWord)) return false
+        // Up to its last word: the next comment may quote the very word the variant took.
+        val before = words.subList(0, match.lastWord + 1)
+        var from = fromWord
+        var end = minEnd
+        for (next in dibburim.subList(i + 1, i + 3)) {
+            if (next.isEmpty()) return false
+            val m = findCandidate(next, before, from, end, requireUnique = true) ?: return false
+            if (m.quality != Quality.EXACT) return false
+            from = m.firstWord
+            end = m.lastWord + 2
+        }
+        return true
     }
 
     /**
