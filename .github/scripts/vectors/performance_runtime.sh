@@ -479,6 +479,7 @@ installed_release() {  # <release dir> <dir>: adds to INSTALLED the manifest and
 validate_keyed_delta() {  # the delta after the base of $PREV_TAG, then at the end of the device's chain
   local dir=$FW/keyed/installed chain=() kept="" newest="" retrain r INSTALLED=()
   local delta=("$FW/keyed/files/$DELTA_STEM.manifest.json" "$FW/keyed/delta/segment.ivf.faiss")
+  rm -rf "$dir"   # a killed run's: build_ivf.py writes over no index
   chain_quantizer
   retrain=$(keyed_retrain | sed -n 1p)
   # A retrain writes every code of the set anew

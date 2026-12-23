@@ -2519,6 +2519,8 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
         self.keyed_chain_state(28)
         fw, dtag = self.state / "work" / TAG / WINDOWS, f"{KEYED}-delta-{TAG}"
         manifest = f"otzaria-vectors-{self.digest[:8]}-v29-v30.manifest.json"
+        build_ivf = self.root / "ivf/build_ivf.py"   # the real one writes over no index
+        build_ivf.write_text(build_ivf.read_text().replace("import uuid\n", "import uuid\nassert not seg.with_suffix('.ivf.faiss').exists(), seg\n"))
         gates = []
         for cut in (manifest, manifest, ""):
             p, calls = self.run_driver(TO_EMBED=0, RETRAIN=1, FAIL_UPLOAD=cut, **env)
@@ -2529,6 +2531,8 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
             self.calls.unlink()
             if len(gates) == 1:   # the second run gates the chain again, with this release's files among the kept ones
                 pipeline_state.receipt_path(fw.parent / "checkpoints", f"{WINDOWS}:validation").unlink()
+                (fw / "keyed/installed/chain-1").mkdir(parents=True)   # and with what a run killed at its gates left
+                (fw / "keyed/installed/chain-1/segment.ivf.faiss").write_text("half")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(([c.count("--release ") for c in gates[0]], gates[1], gates[2]), ([1, 2, 3], gates[0], []))
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit {dtag} ")])
