@@ -124,6 +124,40 @@ def run_text(job):
     return "\n".join(step["run"] for step in job.get("steps") or [] if "run" in step)
 
 
+# Verbatim from Otzaria/otzaria@838c48d8 tool/release/sync_library_release.py: what a release needs before
+# the application's manifest names it.
+LIBRARY = "Otzaria/SeforimLibrary"
+
+
+def vectors_ready(gh, tag, provenance):
+    models = provenance.get("semanticModels", {})
+    required = provenance.get("requiredSemanticModels", ["meivin-qa491-onnx", "meivin-qa491-windows-onnx"])
+    legacy = {"meivin-qa491-onnx": "vectors-qa491-",
+              "meivin-qa491-windows-onnx": "vectors-qa491-windows-"}
+    for family in required:
+        prefix = models.get(family, {}).get("releasePrefix") or legacy.get(family)
+        if not prefix:
+            raise ValueError(f"no vector prefix recorded for {family}")
+        release = gh.get(f"repos/{LIBRARY}/releases/tags/{prefix}{tag}", missing=True)
+        if not release or release["draft"]:
+            return False
+        if not {"gates.json", "validation.json"} <= {a["name"] for a in release["assets"]}:
+            return False
+        manifests = [a["name"] for a in release["assets"] if a["name"].endswith('.manifest.json') and '.oxv.' not in a["name"]]
+        if len(manifests) != 1:
+            return False
+        manifest = gh.asset(prefix + tag, manifests[0], LIBRARY)
+        identity = manifest.get('identity', {})
+        model = identity.get('model', {})
+        expected = models.get(family, {})
+        if (manifest.get('libraryReleaseTag') != tag
+                or (expected.get('familyId') and model.get('family_id') != expected['familyId'])
+                or (expected.get('chunkingIdentity') and str(model.get('chunking_identity')) != str(expected['chunkingIdentity']))
+                or (provenance.get('lineTextVersion') and identity.get('text', {}).get('line_text_version') != provenance['lineTextVersion'])):
+            return False
+    return True
+
+
 def linux_tools():
     if not all(shutil.which(t) for t in ("bash", "jq", "sha256sum", "split", "flock", "tar")):
         return False
@@ -2418,6 +2452,35 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
         p, calls = self.run_driver(mode="base", TO_EMBED=0, **env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("all requested families already verified and published", p.stdout)
+
+    def test_the_applications_release_sync_finds_a_keyed_release_ready(self):
+        env = self.new_engine()
+        self.write_provenance(**{**json.loads(self.provenance.read_text()), "requiredSemanticModels": [WINDOWS]})
+        driver = self.unpinned_driver()   # the index in two parts, as a real one of over 1.9 GB
+        driver.write_text(driver.read_text().replace("PART_SIZE=1992294400", "PART_SIZE=40"))
+        p, _ = self.run_driver(mode="base", TO_EMBED=0, driver=driver, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        remote = self.root / "uploaded.tsv.d"
+        stem = f"otzaria-vectors-{self.digest[:8]}-v30-base"
+        release = remote / f"{KEYED}-{TAG}"
+        self.assertEqual({f.name for f in release.iterdir() if not f.name.startswith(".")},
+                         {f"{stem}.ivf.faiss.zst.part-000", f"{stem}.ivf.faiss.zst.part-001", "keys.olk", "keys.oka", "gates.json",
+                          "validation.json", f"{stem}.manifest.json"})
+
+        class GitHub:
+            def get(self, path, missing=False):
+                tag = path.rsplit("/", 1)[1]
+                return {"draft": json.loads((remote / tag / ".release.json").read_text())["draft"],
+                        "assets": [{"name": f.name} for f in (remote / tag).iterdir()]} if (remote / tag).is_dir() else None
+
+            def asset(self, tag, name, repo):
+                return json.loads((remote / tag / name).read_text())
+        provenance = json.loads(self.provenance.read_text())
+        self.assertTrue(vectors_ready(GitHub(), TAG, provenance))
+        self.assertTrue(vectors_ready(GitHub(), TAG, {**provenance, "lineTextVersion": 4}))
+        self.assertFalse(vectors_ready(GitHub(), TAG, {**provenance, "lineTextVersion": 5}))
+        (release / "validation.json").unlink()
+        self.assertFalse(vectors_ready(GitHub(), TAG, provenance))
 
     def test_the_new_engine_embeds_with_no_retrieval_pilot(self):
         p, calls = self.run_driver(TO_EMBED=100000, VECTORS_RETRIEVAL_PILOT="true", **self.new_engine())
