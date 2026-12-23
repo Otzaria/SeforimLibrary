@@ -572,7 +572,9 @@ def inspect(client, tag, target, identity_file, library_version, library_release
     if (type(counts.get("slots")) is not int or counts["slots"] <= 0
             or counts.get("tombstones") != 0 or counts.get("foreign") != 0):
         raise ValueError("published base has invalid slot/tombstone/foreign counts")
-    if (validation.get("tool") != "validate_semantic_vectors"
+    # keyed_gates.py installs the keyed layout; a segment is checked by the engine's own tool alone
+    tools = {"validate_semantic_vectors"} | ({"keyed_gates"} if isinstance(manifest.get("ivf"), dict) else set())
+    if (validation.get("tool") not in tools
             or type(validation.get("reportVersion")) is not int or validation.get("reportVersion") != 1
             or validation.get("passed") is not True or validation.get("skipped") != []
             or state.get("identityDigest") != identity_digest

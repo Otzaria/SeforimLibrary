@@ -572,6 +572,13 @@ class Inspection(TransportFixture):
         self.assertTrue(result["verified"])
         self.assertEqual(set(result["assets"]), {self.stem + ".ivf.faiss.zst", "keys.olk", "keys.oka", "gates.json",
                                                  "validation.json", self.stem + ".manifest.json"})
+        for tool, verified in (("keyed_gates", True), ("another_tool", False)):
+            self.validation["tool"] = tool
+            self.sync_reports()
+            with contextlib.nullcontext() if verified else self.assertRaisesRegex(ValueError, "validation is incomplete"):
+                self.assertTrue(self.inspect()["verified"])
+        self.validation["tool"] = "keyed_gates"
+        self.sync_reports()
         self.client.releases["vectors-v41"]["assets"] = [a for a in self.client.releases["vectors-v41"]["assets"]
                                                          if a["name"] != "keys.oka"]
         with self.assertRaisesRegex(ValueError, "lacks its key files"):
@@ -613,6 +620,7 @@ class Inspection(TransportFixture):
             lambda: self.gates["gates"][0].update(status="failed"),
             lambda: self.gates["gates"].pop(),
             lambda: self.validation.update(skipped=["G6"]),
+            lambda: self.validation.update(tool="keyed_gates"),   # which checks no segment
             lambda: self.validation["gates"][-1].update(status="skipped"),
             lambda: self.validation["gates"][-1]["metrics"].update(queries=0),
             lambda: self.validation["gates"][-1]["metrics"].update(recallAt10=0.95),
