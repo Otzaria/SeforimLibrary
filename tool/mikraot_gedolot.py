@@ -8,12 +8,14 @@ from __future__ import annotations
 import argparse
 import bisect
 import collections
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import contextlib
 import copy
 import hashlib
 from html.parser import HTMLParser
 import itertools
 import json
+import marshal
 import os
 from pathlib import Path
 import re
@@ -342,7 +344,8 @@ def normalize_page_anchors(payload, line_words):
     third members of each anchor change; text, flags, geometry and srcs stay as they are.
     The tally counts anchored and changed runs and every reviewed display category.
     """
-    normalized = copy.deepcopy(payload)
+    # A payload is parsed JSON; marshal copies it exactly, many times faster than deepcopy.
+    normalized = marshal.loads(marshal.dumps(payload))
     sources = normalized.get("srcs", [])
     tally = collections.Counter()
     for element_index, element in enumerate(normalized["els"]):
@@ -424,8 +427,11 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     count, decoded_size, required = 0, 0, (0, 2, 0)
     temporary = destination.with_name(destination.name + ".partial")
     try:
+        # One thread compresses, in order, while this one checks the next pages.
         with temporary.open("wb") as file, zstandard.ZstdCompressor(
-                level=19, write_checksum=True).stream_writer(file) as writer:
+                level=19, write_checksum=True).stream_writer(file) as writer, ThreadPoolExecutor(1) as compressing:
+            written = []
+
             def emit(value):
                 nonlocal decoded_size
                 encoded = value.encode("utf-8")
@@ -433,7 +439,7 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                 decoded_size += len(encoded)
                 if decoded_size > fp.MAX_ARTIFACT_BYTES:
                     raise ValueError("Converted artifact exceeds the importer transport limit")
-                writer.write(encoded)
+                written.append(compressing.submit(writer.write, encoded))
 
             header = {"editionId": spec["id"], "formatVersion": 2, "inputHash": state}
             emit(fp.canonical(header)[:-1] + ',"pages":[')
@@ -448,16 +454,20 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
                                                   fp.digest(fp.canonical(payload))]).encode() + b"\n")
                     payload, tally = normalize_page_anchors(payload, line_words)
                     anchors.update(tally)
-                    record = {"payload": payload, "coverage": format_2_coverage(payload, coverage, anchors)}
+                    covered = format_2_coverage(payload, coverage, anchors)
+                    record = {"payload": payload, "coverage": covered}
                     encoded_payload = fp.verify_page_v2(db, record, source_ids, verified, inputs)
                     artifact_sequence.update(fp.canonical([payload["tract"], payload["page"], count,
                                                            fp.digest(encoded_payload)]).encode() + b"\n")
                     required = max(required, fp.required_renderer(payload))
                     if count:
                         emit(",")
-                    emit(fp.canonical(record))
+                    # fp.canonical(record), without encoding the payload again.
+                    emit(f'{{"coverage":{fp.canonical(covered)},"payload":{encoded_payload}}}')
                     count += 1
             emit("]}")
+            for write in written:
+                write.result()
         if not count:
             raise ValueError("No reviewed pages supplied")
         if sequence.hexdigest() != expected_sequence:
@@ -473,6 +483,19 @@ def _write_artifact(db, directory, destination, spec, state, expected_sequence):
     finally:
         if temporary.exists():
             temporary.unlink()
+
+
+def _convert_book(database, job):
+    with source_connection(database) as db:
+        return _write_artifact(db, *job)
+
+
+def _convert_books(database, jobs):
+    """The receipts of the artifacts, in order. Books are independent, so those of a library file run together."""
+    if isinstance(database, sqlite3.Connection) or len(jobs) == 1:
+        return [_convert_book(database, job) for job in jobs]
+    with ProcessPoolExecutor(min(len(jobs), os.cpu_count() or 1)) as pool:
+        return list(pool.map(_convert_book, itertools.repeat(database), jobs))
 
 
 def compose_fonts(font_manifest, producer, frozen):
@@ -536,7 +559,7 @@ def convert_all(db, final_build_root, output_dir, private_engine_commit, font_di
             shutil.copyfile(path, font_output / path.name)
     if licenses.is_dir() and (output / "font-licenses").resolve() != licenses.resolve():
         shutil.copytree(licenses, output / "font-licenses", dirs_exist_ok=True)
-    specs, artifacts = [], []
+    specs, jobs, receipts = [], [], []
     with source_connection(db) as source:
         cache = {}
         for key in keys:
@@ -603,12 +626,16 @@ def convert_all(db, final_build_root, output_dir, private_engine_commit, font_di
             if destination.exists():
                 raise FileExistsError(destination)
             expected_sequence = approved["payloadSequenceSha256"] if frozen else producer["payloadSequenceSha256"]
-            artifact = _write_artifact(source, directory, destination, spec, state, expected_sequence)
-            if artifact["pageCount"] != (approved["pageCount"] if frozen else producer.get("pageCount")):
-                raise ValueError("Converted page count differs from the reviewed producer")
             specs.append(spec)
-            artifacts.append({"editionId": edition_id, "artifact": spec["artifact"], "inputHash": state,
-                              "pagesSha256": page_sha, "inputSha256": input_sha, "historicalR031": frozen, **artifact})
+            jobs.append((directory, destination, spec, state, expected_sequence))
+            receipts.append(({"editionId": edition_id, "artifact": spec["artifact"], "inputHash": state,
+                              "pagesSha256": page_sha, "inputSha256": input_sha, "historicalR031": frozen},
+                             approved["pageCount"] if frozen else producer.get("pageCount")))
+    artifacts = []
+    for (receipt, page_count), artifact in zip(receipts, _convert_books(db, jobs)):
+        if artifact["pageCount"] != page_count:
+            raise ValueError("Converted page count differs from the reviewed producer")
+        artifacts.append({**receipt, **artifact})
     bundle_registry = {"editions": specs}
     registry_path = output / "registry.json"
     write_json(registry_path, bundle_registry)

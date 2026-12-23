@@ -153,6 +153,20 @@ class ReviewedConversionTest(unittest.TestCase):
         self.assertEqual(sorted(c["source"]["bookId"] for c in self.record["coverage"]),
                          [c["bookId"] for c in artifact["pages"][0]["coverage"]])
 
+    def test_books_converted_together_are_the_artifacts_converted_one_by_one(self):
+        with mock.patch.object(mg, "_convert_books", wraps=mg._convert_books) as convert:
+            self.convert()
+        (directory, first, *rest), = convert.call_args.args[1]
+        self.fixture.db.commit()
+        jobs = [(directory, first.with_name(f"together-{number}"), *rest) for number in range(3)]
+        path = self.fixture.db.execute("PRAGMA database_list").fetchone()[2]
+        receipts = mg._convert_books(path, jobs)
+        self.assertEqual(receipts, mg._convert_books(self.fixture.db, [(directory, first.with_name("alone"), *rest)]) * 3)
+        for _, together, *_ in jobs:
+            self.assertEqual(together.read_bytes(), first.read_bytes())
+        with self.assertRaisesRegex(ValueError, "changed the reviewed page payload sequence"):
+            mg._convert_books(path, [jobs[0], (*jobs[1][:-1], "0" * 64)])
+
     def test_a_reviewed_run_without_a_source_gets_an_explicit_null_anchor(self):
         runs = [["כל מצות שבתורה", [], [0, 0, 3]], [" ", []], ["(א)", ["small"]], ["כתב רבינו", [], [1, 0, 2]]]
         self.write_book(runs=runs)
