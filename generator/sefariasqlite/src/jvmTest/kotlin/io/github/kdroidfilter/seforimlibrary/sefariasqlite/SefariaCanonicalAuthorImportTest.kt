@@ -168,7 +168,7 @@ class SefariaCanonicalAuthorImportTest {
     fun canonicalAndOriginalBlacklistNamesAreBlockedInBothPipelines() {
         // The first case needs the canonical key; the second needs the original
         // key after a rename to an unlisted name. Neither representation may be lost.
-        for ((source, target) in listOf("שם ראשון" to "דניאל רוז", "דניאל רוז" to "שם מותר")) {
+        for ((source, target) in listOf("שם ראשון" to "דניאל רוז", "דניאל רוז" to "שם מותר", "דניאל רוז" to "-")) {
             withFixture(listOf(source)) { root ->
                 writeArchive(root, "$HEADER\n$source,$target\n")
                 assertSucceeded(runWorker(root, "import"))
