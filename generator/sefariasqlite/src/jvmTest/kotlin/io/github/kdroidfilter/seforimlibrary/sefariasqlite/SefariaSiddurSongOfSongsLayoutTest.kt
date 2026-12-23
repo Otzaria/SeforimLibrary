@@ -5,7 +5,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
-/** Otzaria/otzaria-library#1559: verses and ketiv/qere of שיר השירים in סידור עדות המזרח. */
+/** Otzaria/otzaria-library#1559: chapters and ketiv/qere of שיר השירים in סידור עדות המזרח. */
 class SefariaSiddurSongOfSongsLayoutTest {
     private val book = "Siddur Edot HaMizrach"
     private val ref = "$book, Song of Songs 5"
@@ -15,10 +15,25 @@ class SefariaSiddurSongOfSongsLayoutTest {
         "הִשְׁבַּ֨עְתִּי אֶתְכֶ֜ם בְּנ֤וֹת יְרוּשָׁלַ֙\u200Dִם֙ בִּצְבָא֔וֹת א֖וֹ בְּאַיְל֣וֹת הַשָּׂדֶ֑ה אִם־תָּעִ֧ירוּ\u2009׀\u2009וְֽאִם־תְּע֥וֹרְר֛וּ אֶת־הָאַהֲבָ֖ה עַ֥ד שֶׁתֶּחְפָּֽץ׃ <br><br><b>ק֣וֹל</b> דּוֹדִ֔י הִנֵּה־זֶ֖ה בָּ֑א מְדַלֵּג֙ עַל־הֶ֣הָרִ֔ים מְקַפֵּ֖ץ עַל־הַגְּבָעֽוֹת׃ "
 
     @Test
-    fun breaksBetweenVersesAndMarksKetivQereLikeTheTanakh() {
-        val expected = "הִנְּךָ֨ יָפֶ֤ה דוֹדִי֙ אַ֣ף נָעִ֔ים אַף־עַרְשֵׂ֖נוּ רַעֲנָנָֽה׃ <br>קֹר֤וֹת בָּתֵּ֙ינוּ֙ אֲרָזִ֔ים <span class=\"mam-kq\"><span class=\"mam-kq-k\">(רחיטנו)</span> <span class=\"mam-kq-q\">[רַהִיטֵ֖נוּ]</span></span> בְּרוֹתִֽים׃ <br>אֲנִי֙ חֲבַצֶּ֣לֶת הַשָּׁר֔וֹן שֽׁוֹשַׁנַּ֖ת הָעֲמָקִֽים׃ <br>" +
+    fun breaksBetweenChaptersOnlyAndMarksKetivQereLikeTheTanakh() {
+        val expected = "הִנְּךָ֨ יָפֶ֤ה דוֹדִי֙ אַ֣ף נָעִ֔ים אַף־עַרְשֵׂ֖נוּ רַעֲנָנָֽה׃ קֹר֤וֹת בָּתֵּ֙ינוּ֙ אֲרָזִ֔ים <span class=\"mam-kq\"><span class=\"mam-kq-k\">(רחיטנו)</span> <span class=\"mam-kq-q\">[רַהִיטֵ֖נוּ]</span></span> בְּרוֹתִֽים׃ <br><br>אֲנִי֙ חֲבַצֶּ֣לֶת הַשָּׁר֔וֹן שֽׁוֹשַׁנַּ֖ת הָעֲמָקִֽים׃ " +
             "הִשְׁבַּ֨עְתִּי אֶתְכֶ֜ם בְּנ֤וֹת יְרוּשָׁלַ֙\u200Dִם֙ בִּצְבָא֔וֹת א֖וֹ בְּאַיְל֣וֹת הַשָּׂדֶ֑ה אִם־תָּעִ֧ירוּ\u2009׀\u2009וְֽאִם־תְּע֥וֹרְר֛וּ אֶת־הָאַהֲבָ֖ה עַ֥ד שֶׁתֶּחְפָּֽץ׃ <br><br><b>ק֣וֹל</b> דּוֹדִ֔י הִנֵּה־זֶ֖ה בָּ֑א מְדַלֵּג֙ עַל־הֶ֣הָרִ֔ים מְקַפֵּ֖ץ עַל־הַגְּבָעֽוֹת׃ "
         assertEquals(expected, SefariaSiddurSongOfSongsLayout.apply(raw, book, ref))
+    }
+
+    @Test
+    fun breaksBeforeEveryChapterThatBeginsInsideAParagraph() {
+        // The last words of chapters 1, 4, 5, 6 and 7, and the first of the next, as stored in the library.
+        val chapterStarts = listOf(
+            "רַהִיטֵ֖נוּ בְּרוֹתִֽים׃ " to "אֲנִי֙ חֲבַצֶּ֣לֶת הַשָּׁר֔וֹן", // 2
+            "פְּרִ֥י מְגָדָֽיו׃ " to "בָּ֣אתִי לְגַנִּי֮ אֲחֹתִ֣י", // 5
+            "בְּנ֖וֹת יְרוּשָׁלָֽ\u200Dִם׃ " to "אָ֚נָה הָלַ֣ךְ דּוֹדֵ֔ךְ", // 6
+            "עַמִּ֥י נָדִֽיב׃ " to "שׁ֤וּבִי שׁ֙וּבִי֙ הַשּׁ֣וּלַמִּ֔ית", // 7
+            "צָפַ֥נְתִּי לָֽךְ׃ " to "מִ֤י יִתֶּנְךָ֙ כְּאָ֣ח לִ֔י", // 8
+        )
+        for ((end, start) in chapterStarts) {
+            assertEquals("$end<br><br>$start", SefariaSiddurSongOfSongsLayout.apply(end + start, book, ref))
+        }
     }
 
     @Test

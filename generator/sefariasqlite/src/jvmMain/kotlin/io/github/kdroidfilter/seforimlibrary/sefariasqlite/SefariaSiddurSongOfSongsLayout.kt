@@ -3,14 +3,13 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 /**
  * Layout of שיר השירים in סידור נוסח עדות המזרח (Otzaria/otzaria-library#1559).
  *
- * Sefaria stores the song as a few long paragraphs: the verses run on, separated only
- * by a sof pasuq and a space, and the three ketiv/qere places read "(K) Q" with nothing
- * that sets the qere apart. The same verses in שיר השירים of the library (one verse per
- * line, `mam-kq` spans) are easy to read in prayer.
+ * Sefaria stores the song as nine paragraphs, broken where the Tanakh has a parashah.
+ * Where a chapter ends inside a paragraph nothing shows it, and the three ketiv/qere
+ * places read "(K) Q" with nothing that sets the qere apart.
  *
  * Without changing one letter, mark or line:
- * - after every sof pasuq that another verse follows on the same line, a `<br>` is added
- *   (the space stays, so copied and indexed text is unchanged);
+ * - the five chapters that begin inside a paragraph get the paragraph break Sefaria uses
+ *   in this text. Verses run on, and the sof pasuq marks their end;
  * - the three reviewed ketiv/qere places get the markup of the library's Tanakh:
  *   `(K)` in `mam-kq-k`, the qere in square brackets in `mam-kq-q`.
  *
@@ -22,7 +21,19 @@ internal object SefariaSiddurSongOfSongsLayout {
     private val NODE_PREFIX = canonicalCitation("$BOOK, Song of Songs") + " "
 
     private const val SOF_PASUQ = '\u05C3'
-    private const val VERSE_BREAK = "<br>"
+    private const val PARAGRAPH_BREAK = "<br><br>"
+
+    /**
+     * Opening letters of the chapters that begin inside a paragraph: ב, ה, ו, ז, ח
+     * (ג and ד begin a paragraph of their own).
+     */
+    private val CHAPTER_OPENINGS = listOf(
+        "אניחבצלתהשרון",
+        "באתילגניאחתי",
+        "אנההלךדודך",
+        "שובישוביהשולמית",
+        "מייתנךכאחלי",
+    )
 
     /** Ketiv/qere places of the song, as Sefaria writes them in this siddur. */
     private val KETIV_QERE = listOf(
@@ -35,7 +46,7 @@ internal object SefariaSiddurSongOfSongsLayout {
         if (bookTitle != BOOK || ref == null) return content
         if (!canonicalCitation(ref).startsWith(NODE_PREFIX)) return content
         val marked = markKetivQere(content)
-        val broken = breakVerses(marked)
+        val broken = breakChapters(marked)
         return if (broken == content) content else broken
     }
 
@@ -52,24 +63,18 @@ internal object SefariaSiddurSongOfSongsLayout {
         return result
     }
 
-    /** "׃ " followed by more text on the line, and not already by a line break. */
-    private fun breakVerses(content: String): String {
-        val sb = StringBuilder(content.length + 64)
-        var i = 0
-        while (i < content.length) {
-            val c = content[i]
-            sb.append(c)
-            if (c == SOF_PASUQ && i + 1 < content.length && content[i + 1] == ' ') {
-                val next = i + 2
-                val rest = content.substring(next)
-                if (rest.isNotBlank() && !rest.startsWith(VERSE_BREAK) && !rest.startsWith("</")) {
-                    sb.append(' ').append(VERSE_BREAK)
-                    i = next
-                    continue
-                }
-            }
-            i++
+    /** The break goes after the space that follows the sof pasuq, as Sefaria writes it. */
+    private fun breakChapters(content: String): String {
+        val sb = StringBuilder(content)
+        for (i in content.length - 2 downTo 0) {
+            if (content[i] != SOF_PASUQ || content[i + 1] != ' ') continue
+            val verse = lettersFrom(content, i + 2)
+            if (CHAPTER_OPENINGS.any(verse::startsWith)) sb.insert(i + 2, PARAGRAPH_BREAK)
         }
         return sb.toString()
     }
+
+    /** Letters of the verse that starts right at [start]; empty where markup starts there. */
+    private fun lettersFrom(content: String, start: Int): String =
+        content.substring(start).takeWhile { it != '<' && it != SOF_PASUQ }.filter { it in 'א'..'ת' }
 }
