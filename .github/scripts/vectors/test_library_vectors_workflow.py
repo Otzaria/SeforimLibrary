@@ -61,6 +61,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import pipeline_state
 import plan_identity
 
 try:
@@ -2511,6 +2512,26 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
         self.assertEqual(self.keyed_uploads(calls, dtag)[-4:], ["gates.json", "validation.json", "validation-chain.json",
                                                                 f"otzaria-vectors-{self.digest[:8]}-v29-v30.manifest.json"])
         self.assertIn("(keyed_gates.py on the installed index, the delta installed after the base of", (self.root / f"uploaded.tsv.notes.{dtag}").read_text())
+        self.assertEqual(self.published_kind(), "delta")
+
+    def test_a_new_engine_run_that_died_after_its_key_files_were_kept_is_finished_by_the_next(self):
+        env = self.new_engine_chain(self.new_engine(), chain=1)
+        self.keyed_chain_state(28)
+        fw, dtag = self.state / "work" / TAG / WINDOWS, f"{KEYED}-delta-{TAG}"
+        manifest = f"otzaria-vectors-{self.digest[:8]}-v29-v30.manifest.json"
+        gates = []
+        for cut in (manifest, manifest, ""):
+            p, calls = self.run_driver(TO_EMBED=0, RETRAIN=1, FAIL_UPLOAD=cut, **env)
+            self.assertEqual((fw / "completed.json").is_file(), not cut, p.stdout + p.stderr)
+            self.assertTrue((self.state / "keys/v30.olk").samefile(fw / "keyed/files/keys.olk"))
+            self.assertEqual("previous-keyed verified; reuse" in p.stdout, len(gates) > 0)
+            gates.append([c for c in calls if "keyed_gates.py" in c])
+            self.calls.unlink()
+            if len(gates) == 1:   # the second run gates the chain again, with this release's files among the kept ones
+                pipeline_state.receipt_path(fw.parent / "checkpoints", f"{WINDOWS}:validation").unlink()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(([c.count("--release ") for c in gates[0]], gates[1], gates[2]), ([1, 2, 3], gates[0], []))
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit {dtag} ")])
         self.assertEqual(self.published_kind(), "delta")
 
     def test_a_chain_base_from_before_a_retrain_is_checked_on_the_retrains_quantizer(self):
