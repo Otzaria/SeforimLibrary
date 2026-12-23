@@ -147,6 +147,7 @@ internal class SefariaLinksImporter(
                     refsByPath = refsByPath,
                     dafAlignedPairs = typedEvidence.dafAlignedPairs,
                     mishnahEvidence = typedEvidence.mishnah,
+                    seifHomes = typedEvidence.seifHomes,
                     wholeUnitCitations = wholeUnitCitations,
                     suppressionChannel = suppressionChannel,
                     observedVisibility = observedVisibility,
@@ -229,7 +230,8 @@ internal class SefariaLinksImporter(
      * daf gate in [inferBlankConnectionType] — books with their own pagination (Rif,
      * Baal HaMaor, Milchamot) never reach a same-daf majority and stay exempt.
      *
-     * The same pass gathers [MishnahCommentaryEvidence] for the blank-row mishnah gate.
+     * The same pass gathers [MishnahCommentaryEvidence] for the blank-row mishnah gate,
+     * and the typed homes of the comments on שולחן ערוך for the blank-row se'if gate.
      */
     private suspend fun computeTypedCommentaryEvidence(
         csvFiles: List<Path>,
@@ -244,11 +246,13 @@ internal class SefariaLinksImporter(
         val mishnahEqualByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
         val mishnahDifferByPair = ConcurrentHashMap<Pair<Long, Long>, LongAdder>()
         val mishnahHomes = ConcurrentHashMap<String, Set<String>>()
+        val seifHomes = ConcurrentHashMap<String, Set<String>>()
         // Resolve numeric rows only if one endpoint can be a Mishnah base; otherwise this
         // would resolve both sides of virtually every Tanakh or halakhah commentary row too.
         val bases = bookMetaById.values.filter(::isMishnahBaseText)
         val baseTitles = bases.mapNotNullTo(HashSet()) { it.enTitle?.let(::canonicalCitation) }
         val hasUnnamedBase = bases.any { it.enTitle == null }
+        val seifBaseTitles = SHULCHAN_ARUKH_TITLES.mapTo(HashSet(), ::canonicalCitation)
         csvFiles.map { file ->
             launch(Dispatchers.IO) {
                 Files.newBufferedReader(file).use { reader ->
@@ -279,10 +283,14 @@ internal class SefariaLinksImporter(
                         val tok1 = topLevelAddressToken(c1)
                         val tok2 = topLevelAddressToken(c2)
                         val dafRow = tok1.matches(DAF_TOKEN_REGEX) && tok2.matches(DAF_TOKEN_REGEX)
-                        val mishnahRow = !dafRow && tok1.toIntOrNull() != null && tok2.toIntOrNull() != null &&
+                        val numericRow = !dafRow && tok1.toIntOrNull() != null && tok2.toIntOrNull() != null
+                        val mishnahRow = numericRow &&
                             (hasUnnamedBase || canonicalCitation(c1.substringBeforeLast(' ')) in baseTitles ||
                                 canonicalCitation(c2.substringBeforeLast(' ')) in baseTitles)
-                        if (!dafRow && !mishnahRow) continue
+                        val seifRow = numericRow &&
+                            (canonicalCitation(c1.substringBeforeLast(' ')) in seifBaseTitles ||
+                                canonicalCitation(c2.substringBeforeLast(' ')) in seifBaseTitles)
+                        if (!dafRow && !mishnahRow && !seifRow) continue
                         for (from in resolveRefs(c1, refsByCanonical, refsByBase)) {
                             for (to in resolveRefs(c2, refsByCanonical, refsByBase)) {
                                 val srcLine = lineKeyToId[from.path to (from.lineIndex - 1)] ?: continue
@@ -305,17 +313,13 @@ internal class SefariaLinksImporter(
                                         .computeIfAbsent(pair) { LongAdder() }.increment()
                                     continue
                                 }
-                                if (!isMishnahBaseText(bookMetaById[pair.second])) continue
                                 val (depRef, baseRef) = if (tgtDependsOnSrc) c2 to c1 else c1 to c2
-                                // Most comments have one home. Keep singleton sets instead of a
-                                // separate concurrent hash table for every segment.
-                                mishnahHomes.compute(depRef) { _, homes ->
-                                    when {
-                                        homes == null -> setOf(baseRef)
-                                        baseRef in homes -> homes
-                                        else -> homes + baseRef
-                                    }
+                                if (isShulchanArukhBaseText(bookMetaById[pair.second])) {
+                                    seifHomes.addHome(depRef, baseRef)
+                                    continue
                                 }
+                                if (!isMishnahBaseText(bookMetaById[pair.second])) continue
+                                mishnahHomes.addHome(depRef, baseRef)
                                 val base = mishnahChapterSegment(baseRef) ?: continue
                                 val depSegment = dependantSegmentIndex(depRef) ?: continue
                                 if (depTok.toIntOrNull() != base.first) continue
@@ -348,9 +352,11 @@ internal class SefariaLinksImporter(
             "Mishnah pre-scan: ${mishnahHomes.size} commentary segments with typed homes; " +
                 "$scanned pairs, ${mishnahAligned.size} segment-aligned"
         }
+        logger.i { "Shulchan Arukh pre-scan: ${seifHomes.size} commentary segments with typed homes" }
         TypedCommentaryEvidence(
             dafAlignedPairs = aligned,
             mishnah = MishnahCommentaryEvidence(mishnahAligned, mishnahHomes),
+            seifHomes = seifHomes,
         )
     }
 
@@ -461,6 +467,7 @@ internal class SefariaLinksImporter(
         refsByPath: Map<String, List<RefEntry>> = emptyMap(),
         dafAlignedPairs: Set<Pair<Long, Long>> = emptySet(),
         mishnahEvidence: MishnahCommentaryEvidence = MishnahCommentaryEvidence.EMPTY,
+        seifHomes: Map<String, Set<String>> = emptyMap(),
         wholeUnitCitations: Set<String> = emptySet(),
         suppressionChannel: Channel<List<SuppressionContribution>>,
         observedVisibility: LinkVisibilityObservedCounts?,
@@ -630,6 +637,7 @@ internal class SefariaLinksImporter(
                                 tgtRef = c2,
                                 dafAlignedPairs = dafAlignedPairs,
                                 mishnahEvidence = mishnahEvidence,
+                                seifHomes = seifHomes,
                             ) ?: csvConnectionType
                         } else {
                             reclassifyProvenanceConnectionType(
@@ -1654,7 +1662,34 @@ private val KNOWN_MULTI_MISHNAH_COMMENTARY = mapOf(
 internal class TypedCommentaryEvidence(
     val dafAlignedPairs: Set<Pair<Long, Long>>,
     val mishnah: MishnahCommentaryEvidence,
+    // Otzaria/otzaria#8042: the se'ifim each comment on שולחן ערוך expounds by its typed rows.
+    val seifHomes: Map<String, Set<String>> = emptyMap(),
 )
+
+// Most comments have one home. Keep singleton sets instead of a separate
+// concurrent hash table for every segment.
+private fun ConcurrentHashMap<String, Set<String>>.addHome(depRef: String, baseRef: String) {
+    compute(depRef) { _, homes ->
+        when {
+            homes == null -> setOf(baseRef)
+            baseRef in homes -> homes
+            else -> homes + baseRef
+        }
+    }
+}
+
+// The four parts. Their commentaries are numbered per siman, so a blank row inside the
+// comment's own siman passes the top-level check even when it only cites another se'if.
+private val SHULCHAN_ARUKH_TITLES = setOf(
+    "Shulchan Arukh, Orach Chayim",
+    "Shulchan Arukh, Yoreh De'ah",
+    "Shulchan Arukh, Even HaEzer",
+    "Shulchan Arukh, Choshen Mishpat",
+)
+
+/** One of the four parts of שולחן ערוך as a base text. */
+internal fun isShulchanArukhBaseText(meta: BookMeta?): Boolean =
+    meta != null && meta.dependence == null && meta.enTitle in SHULCHAN_ARUKH_TITLES
 
 // Require at least 10 agreements and at least 20 agreements for each disagreement
 // (Boaz on Mishnah Niddah has only 2 rows, both by chance on their own number).
@@ -1729,6 +1764,8 @@ internal fun isSameChapterMishnahCitation(
  * segment-level cross-references in [KNOWN_SEGMENT_CROSS_REFERENCES]. Mishnah
  * commentaries are per-mishnah, so inside one chapter [mishnahEvidence] demotes
  * a link to another mishnah (see [isSameChapterMishnahCitation]).
+ * On שולחן ערוך, [seifHomes] demotes a link to a se'if that the comment's typed
+ * rows do not place it on, inside its own siman.
  *
  * Daf-style tokens (`4b` vs `11a`) are compared only when [dafAlignedPairs] contains the
  * (dependant, base) book pair — i.e. the pair's explicitly-typed commentary rows proved
@@ -1745,6 +1782,7 @@ internal fun inferBlankConnectionType(
     tgtRef: String,
     dafAlignedPairs: Set<Pair<Long, Long>> = emptySet(),
     mishnahEvidence: MishnahCommentaryEvidence = MishnahCommentaryEvidence.EMPTY,
+    seifHomes: Map<String, Set<String>> = emptyMap(),
 ): ConnectionType? {
     val inferred = inferConnectionTypeFromSchema(srcBookId, tgtBookId, srcMeta, tgtMeta)
         ?: return null
@@ -1772,6 +1810,19 @@ internal fun inferBlankConnectionType(
     if (dependantNum != null && baseNum != null) {
         if (dependantNum != baseNum) return ConnectionType.REFERENCE
         val baseMeta = if (targetDependsOnSource) srcMeta else tgtMeta
+        // Otzaria/otzaria#8042: a comment whose typed rows place it on one se'if links,
+        // blank, to the other se'ifim of its siman that it cites («כדלקמן סכ"ה»).
+        // Those rows are citations; COMMENTARY would show the comment on every cited se'if.
+        if (inferred == ConnectionType.COMMENTARY && isShulchanArukhBaseText(baseMeta) &&
+            isSameChapterMishnahCitation(
+                dependantRef = dependantRef,
+                baseRef = baseRef,
+                segmentAligned = false,
+                homes = seifHomes[dependantRef],
+            )
+        ) {
+            return ConnectionType.REFERENCE
+        }
         if (inferred == ConnectionType.COMMENTARY && isMishnahBaseText(baseMeta) &&
             isSameChapterMishnahCitation(
                 dependantRef = dependantRef,
