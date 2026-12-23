@@ -65,7 +65,8 @@ input_stage_contexts() {  # INPUTS_CONTEXT and CATALOG_CONTEXT: what decides the
   else
     return 0
   fi
-  [ -z "${COMPLETE_NOTES:-}" ] || return 0   # its catalog is of an index this run rebuilt, not the released one
+  # A complete-notes catalog is of an index this run rebuilt, not the released one; the new engine has none
+  [ -z "${COMPLETE_NOTES:-}${NEW_ENGINE:-}" ] || return 0
   for suffix in rev build patches; do [ ! -f "$EXPORT.$suffix" ] || producer+=(--file "$EXPORT.$suffix"); done
   if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$JOURNAL/catalog-context.json" \
     --value "sidecar=$SIDECAR_REV" --value "plugin=$PLUGIN_REV" --file "$INPUTS_CONTEXT" --file "$EXPORT" "${producer[@]}" \
@@ -223,6 +224,7 @@ restore_previous_decision() {
 }
 
 source_catalog() {  # A producer catalog is independent of the plan/validator caches.
+  [ -z "${NEW_ENGINE:-}" ] || return 0   # the old engine's planner and validator read it
   SOURCE_CATALOG=$WORK/source-catalog.json
   if ! stage_hit source-catalog --input "$WORK/input-identity.json"; then
     preserve_output "$SOURCE_CATALOG"
@@ -303,6 +305,10 @@ PY
 
 prepare_retrieval_pilot() {
   PILOT_CONFIG=""
+  if [ -n "${NEW_ENGINE:-}" ]; then
+    echo "retrieval pilot: not run for the new engine; G6 decides on the finished layout"
+    return 0
+  fi
   case "${VECTORS_RETRIEVAL_PILOT:-auto}" in
     auto|true) ;;
     false) return 0 ;;
@@ -425,11 +431,85 @@ validate_candidates() {  # Independent topology reports; shared source/query pre
     && ! jq -e '.passed == true' "$FW/delta/validation-chain.json" >/dev/null; then
     no_delta "the independently validated chain failed"; DELTA=""
   fi
+  report_recall
+}
+
+report_recall() {  # G6's numbers, to the log and the job summary
+  local r recall
   for r in "$FW/release/validation.json" "$FW/delta/validation.json" "$FW/delta/validation-chain.json"; do
     [ -f "$r" ] || continue
-    local recall
     recall=$(jq -r '.gates[] | select(.gate=="G6") | .metrics | "recall@10 \(.recallAt10), recall@50 \(.recallAt50), \(.queries) queries"' "$r")
     echo "$name (${r##*/}): $recall"
     [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '\n- `%s`, %s: %s\n' "$name" "${r#"$FW/"}" "$recall" >> "$GITHUB_STEP_SUMMARY"
   done
+}
+
+keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases as a device installs them, oldest first
+  local report=$1 options=() entry r
+  [ -z "$2" ] || options=(--retrain "$2")
+  shift 2
+  while [ $# -gt 0 ]; do options+=(--release "$1" "$2"); shift 2; done
+  for entry in ${G6_FLOORS:-}; do
+    [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; options+=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
+  done
+  for entry in ${G6_QUERIES:-}; do
+    [ "${entry%%=*}" != "$name" ] || options+=(--sample-queries "${entry#*=}")
+  done
+  measure keyed-gates "$PY" "$HERE/keyed_gates.py" "${options[@]}" --keys "$FW/keyed/files/keys.olk" --extras "$FW/keyed/files/keys.oka" \
+    --plan "$PLAN" --seforim-db "$DB" --warehouse "$WAREHOUSE" --query-model "$QPKG/$QUERY_GRAPH" --model-identity "$FAMILY" \
+    --ivf-tools "$IVF_TOOLS" --key-delta "$KEY_DELTA" --zstd "$ZSTD" --threads "$VECTOR_THREADS" --work "$FW/keyed/gates" --report "$report"
+}
+
+installed_release() {  # <release dir> <dir>: adds to INSTALLED the manifest and index a device of the delta's chain holds it by, on the chain's quantizer
+  local version index
+  version=$(jq -r .toLibraryVersion "$1/release.json"); index=$IVF_KEPT/$name/v$version.ivf.faiss
+  mkdir -p "$2"
+  if [ "$(jq -r .kind "$1/release.json")" != base ] || [ ! -f "$index" ] || [ "$version" -lt "$newest" ]; then
+    # No index of an earlier delta is kept, and an older base's is on the quantizer of before the last retrain
+    need_free_space "$FW" "$(stat -c %s "$1/segment.oxv")" "the index of v$version, to check the chain"
+    ln -f "$1/segment.oxv" "$1/release.json" "$2/"
+    measure ivf-installed "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$2/segment.oxv" --warehouse "$WAREHOUSE" \
+      --base-index "$kept" --threads "$VECTOR_THREADS"
+    index=$2/segment.ivf.faiss
+  fi
+  "$CLI" release-ivf --release "$1/release.json" --index "$index" --out "$2/release.ivf.json"
+  INSTALLED+=("$2/release.ivf.json" "$index")
+}
+
+validate_keyed_delta() {  # the delta after the base of $PREV_TAG, then at the end of the device's chain
+  local dir=$FW/keyed/installed chain=() kept="" newest="" retrain r INSTALLED=()
+  local delta=("$FW/keyed/files/$DELTA_STEM.manifest.json" "$FW/keyed/delta/segment.ivf.faiss")
+  chain_quantizer
+  retrain=$(keyed_retrain | sed -n 1p)
+  # A retrain writes every code of the set anew
+  [ -z "$retrain" ] || need_free_space "$FW" "$((2 * $(stat -c %s "$FW/keyed/base/segment.ivf.faiss")))" "the retrain of $prefix-delta-$TAG"
+  installed_release "$PREV_RELEASE" "$dir/previous"
+  keyed_gates "$FW/delta/validation.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}"
+  if [ "${#CHAIN[@]}" -gt 0 ]; then
+    INSTALLED=()
+    for r in "${!CHAIN[@]}"; do installed_release "${CHAIN[$r]}" "$dir/chain-$r"; done
+    keyed_gates "$FW/delta/validation-chain.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}"
+  fi
+}
+
+validate_keyed() {  # G3, G4 and G6 of the keyed layout step 6 built, as devices install it
+  local files=$FW/keyed/files reports=("$FW/release/validation.json" "$FW/delta/validation.json" "$FW/delta/validation-chain.json") outputs=() r status=0
+  local inputs=(--input "$files" --input "$PLAN/plan-manifest.json" --input "$FAMILY")
+  if ! stage_hit validation "${inputs[@]}"; then
+    for r in "${reports[@]}"; do preserve_output "$r"; done
+    need_free_space "$FW" "$((2 * $(stat -c %s "$files/keys.olk")))" "the key directory of $RELEASE_TAG"
+    keyed_gates "${reports[0]}" "" "$files/$STEM.manifest.json" "$FW/keyed/base/segment.ivf.faiss" \
+      || { echo "::error::base validation failed; nothing is published"; return 2; }
+    if [ -n "$DELTA" ]; then
+      set +e; ( set -e; validate_keyed_delta ); status=$?; set -e
+      rm -rf "$FW/keyed/installed"
+    fi
+    if [ "$status" -eq 0 ]; then
+      for r in "${reports[@]}"; do [ ! -f "$r" ] || outputs+=(--output "$r"); done
+      stage_seal validation "${inputs[@]}" "${outputs[@]}"
+    else
+      no_delta "the delta, installed as a device installs it, did not pass its gates (exit $status)"; DELTA=""
+    fi
+  fi
+  report_recall
 }

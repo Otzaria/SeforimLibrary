@@ -61,6 +61,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import plan_identity
+
 try:
     import yaml
 except ImportError:  # pragma: no cover
@@ -2232,6 +2234,212 @@ else:
     def test_a_keyed_run_does_not_lend_its_chain_to_the_segment_layout(self):
         self.assertEqual(self.deltas_of_both_layouts("keyed", "segment"), {"keyed": [f"{KEYED}-delta-{TAG}"], "segment": []})
 
+    def new_engine(self):
+        """A release whose application holds the new engine, on a machine with none of the plugin's tools."""
+        env = self.keyed_tools()
+        model = self.model(WINDOWS)
+        model.write_text(json.dumps({"family_id": "test/keyed", "chunking_identity": 320260894818558297,
+                                     "query_packages": [{"checksum": "7" * 64, "quantization": "fp32"}]}))
+        self.write_provenance(channel="released", indexFormat="otzaria_search", indexArchive="search.zip", indexArchiveSha256="9" * 64,
+                              semanticModels={WINDOWS: {"familyId": "test/keyed", "chunkingIdentity": "320260894818558297",
+                                                        "releasePrefix": KEYED + "-"}})
+        (self.root / "assets" / TAG / "otzaria-library-index.tar.zst.manifest.json").unlink()
+        wrap = {
+            # build-plan writes the plan the plugin's exporter does, under the engine's own identity
+            "build-plan": """case " $* " in *" --out "*/plan" "*) ;; *) exec "$0.probe" "$@";; esac
+echo "build-plan $*" >> "$CALLS"
+out=""; for ((i=1; i<=$#; i++)); do [ "${!i}" != --out ] || { j=$((i+1)); out=${!j}; }; done
+CALLS=/dev/null "$EXPORT_STUB" "$@"
+identity=$("$REAL_PYTHON" "$SCRIPTS/plan_identity.py" --model "$out/model.json" --passage-quantization fp32)
+jq --argjson i "$identity" --arg other "${ANOTHER_IDENTITY:-}" '.identity = $i.identity | .parity = {checked: 0, mismatches: 0}
+  | if $other == "" then . else .identity.text.line_text_version = 5 end' "$out/plan-manifest.json" > "$out/m"
+mv "$out/m" "$out/plan-manifest.json"
+""",
+            # the engine's identity of the codec, in place of the plan's and the hash of the model file
+            "cli": """"$0.probe" "$@" || exit
+[ "$1" = assemble ] || exit 0
+out=""; for ((i=1; i<=$#; i++)); do [ "${!i}" != --out ] || { j=$((i+1)); out=${!j}; }; done
+jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv "$out/r" "$out/release.json"
+""",
+            "py": """case "$1" in */keyed_gates.py) ;; *) exec "$0.probe" "$@";; esac
+echo "py $*" >> "$CALLS"
+report=""; releases=0; last=""
+for ((i=1; i<=$#; i++)); do j=$((i+1)); k=$((i+2))
+  case "${!i}" in --report) report=${!j};; --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;; --keys|--extras|--retrain|--query-model) [ -f "${!j}" ] || exit 2;; esac
+done
+[ "$releases" != "${GATES_ERROR:-}" ] || exit 2
+passed=true; [ "$releases" -lt "${GATES_FAIL_FROM:-99}" ] || passed=false
+jq -n --argjson passed $passed --argjson segments $releases --slurpfile m "$last" '{tool: "keyed_gates", reportVersion: 1, passed: $passed, skipped: [],
+  set: {identityDigest: $m[0].identityDigest, libraryVersion: 30, libraryReleaseTag: $m[0].libraryReleaseTag, segments: $segments, slotsDead: 0, slotsLive: 9},
+  gates: [{gate: "G3", status: "passed"}, {gate: "G4", status: "passed"}, {gate: "G6", status: (if $passed then "passed" else "failed" end),
+    metrics: {queries: 200, recallAt10: 0.991, recallAt50: 0.987, minRecallAt10: 0.98, minRecallAt50: 0.98}}]}' > "$report"
+[ $passed = true ]
+"""}
+        for name, body in wrap.items():
+            path = self.root / "bin" / name
+            path.rename(self.root / "bin" / (name + ".probe"))
+            path.write_text("#!/usr/bin/env bash\n" + body)
+            path.chmod(0o755)
+        identity = plan_identity.identity_of(json.loads(model.read_text()), "rot192-i8i4")
+        self.digest = plan_identity.digest_of(identity)
+        exporter = self.root / "bin" / "stub-planner"
+        (self.root / "bin" / "export").rename(exporter)
+        (self.root / "bin" / "validate").unlink()
+        return {**env, "OTZARIA_INDEX_ENGINE": "new", "EXPORT_STUB": exporter, "SCRIPTS": HERE, "REAL_PYTHON": sys.executable,
+                "RELEASE_IDENTITY": json.dumps({"identity": identity, "identityDigest": self.digest}), "args": ("--family", WINDOWS)}
+
+    def new_engine_chain(self, env, **changes):
+        """What a keyed release of the previous library left, under the engine's identity."""
+        identity = json.loads(subprocess.run([sys.executable, HERE / "plan_identity.py", "--model", self.model(WINDOWS), "--passage-quantization",
+                                              "fp32"], capture_output=True, text=True, check=True).stdout)["identity"]
+        text = json.dumps(identity, sort_keys=True, separators=(",", ":")) + "\n"
+        self.write_keyed_chain(plan_identity_sha256=hashlib.sha256(text.encode()).hexdigest(), **changes)
+        self.keyed_chain_state(29)
+        return {**env, "mode": "auto", "PUBLISHED_TAGS": f"{KEYED}-{self.PREV}"}
+
+    def published_kind(self):
+        return json.loads((self.state / "ledger-keyed" / self.digest[:8] / "published.json").read_text())["kind"]
+
+    def test_the_new_engines_vectors_come_from_the_database_alone(self):
+        env = self.new_engine()
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # neither the plugin's tools nor the index, which no tool here opens
+        self.assertFalse([c for c in calls if c.startswith(("export ", "validate"))])
+        self.assertFalse([c for c in calls if "release download" in c and "otzaria-library-index.tar" in c])
+        self.assertFalse((self.state / "work" / TAG / "index").exists())
+        plan = calls[self.index_of(calls, "/plan")]
+        self.assertTrue(plan.startswith(f"build-plan --seforim-db {self.state / 'work' / TAG / 'seforim.db'} --library-version 30 --release-tag {TAG} "), plan)
+        self.assertNotIn("--index", plan)
+        self.assertIn("--threads ", plan)
+        # the published index is what the gates are given, before anything is uploaded
+        fw, stem, tag = self.state / "work" / TAG / WINDOWS, f"otzaria-vectors-{self.digest[:8]}-v30-base", f"{KEYED}-{TAG}"
+        gates = [c for c in calls if "keyed_gates.py" in c]
+        self.assertEqual(len(gates), 1, gates)
+        self.assertIn(f"--release {fw}/keyed/files/{stem}.manifest.json {fw}/keyed/base/segment.ivf.faiss ", gates[0])
+        self.assertIn(f"--plan {fw}/plan ", gates[0])
+        self.assertNotIn("--retrain", gates[0])
+        self.assertLess(calls.index(gates[0]), self.index_of(calls, f"gh release create {tag} "))
+        self.assertIn("(validation.json): recall@10 0.991, recall@50 0.987, 200 queries", p.stdout)
+        self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {tag})
+        uploads = self.keyed_uploads(calls, tag)
+        self.assertEqual(uploads[-5:], ["keys.olk", "keys.oka", "gates.json", "validation.json", f"{stem}.manifest.json"])
+        self.assertIn("--prerelease=true", calls[self.index_of(calls, f"gh release create {tag} ")])
+        built_by = re.search(r"--built-by (\{.*?\})", calls[self.index_of(calls, "cli assemble --kind base")]).group(1)
+        self.assertEqual((json.loads(built_by)["sidecar"], "plugin" in json.loads(built_by)), (PIN["SIDECAR_REV"], False))
+        self.assertIn("(keyed_gates.py on the installed index: G3, G4, G6)", (self.root / f"uploaded.tsv.notes.{tag}").read_text())
+        # and a second run finds the release verified
+        self.calls.unlink()
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("all requested families already verified and published", p.stdout)
+
+    def test_the_new_engine_embeds_with_no_retrieval_pilot(self):
+        p, calls = self.run_driver(TO_EMBED=100000, VECTORS_RETRIEVAL_PILOT="true", **self.new_engine())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("retrieval pilot: not run for the new engine", p.stdout)
+        self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
+        self.assertFalse([c for c in calls if "retrieval_pilot" in c or "retrieval-pilot" in c or c.startswith("gh release create")])
+        self.assertEqual(len([c for c in calls if "keyed_gates.py" in c]), 1)   # a dry run is checked too
+
+    def test_the_new_engines_delta_is_checked_after_the_previous_base_and_at_the_end_of_the_chain(self):
+        env = self.new_engine_chain(self.new_engine(), chain=2)
+        self.keyed_chain_state(27)   # the chain's base
+        p, calls = self.run_driver(TO_EMBED=0, RETRAIN=1, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        fw, dtag = self.state / "work" / TAG / WINDOWS, f"{KEYED}-delta-{TAG}"
+        gates = [c for c in calls if "keyed_gates.py" in c]
+        self.assertEqual([c.count("--release ") for c in gates], [1, 2, 4])
+        kept, retrain = self.state / "ivf" / WINDOWS, f"--retrain {fw}/keyed/files/{'ab' * 16}.retrain.json "
+        delta = f"--release {fw}/keyed/files/otzaria-vectors-{self.digest[:8]}-v29-v30.manifest.json {fw}/keyed/delta/segment.ivf.faiss "
+        self.assertIn(f"{retrain}--release {fw}/keyed/installed/previous/release.ivf.json {kept}/v29.ivf.faiss {delta}", gates[1])
+        # a chain's deltas keep no index, and are made again on its quantizer; its base's is kept
+        self.assertIn(f"{retrain}--release {fw}/keyed/installed/chain-0/release.ivf.json {kept}/v27.ivf.faiss "
+                      f"--release {fw}/keyed/installed/chain-1/release.ivf.json {fw}/keyed/installed/chain-1/segment.ivf.faiss "
+                      f"--release {fw}/keyed/installed/chain-2/release.ivf.json {fw}/keyed/installed/chain-2/segment.ivf.faiss {delta}", gates[2])
+        rebuilt = [c for c in calls if "build_ivf.py" in c and "/installed/" in c]
+        self.assertEqual([f"--base-index {kept}/v27.ivf.faiss " in c for c in rebuilt], [True, True], rebuilt)
+        self.assertFalse((fw / "keyed" / "installed").exists())
+        self.assertEqual(self.keyed_uploads(calls, dtag)[-4:], ["gates.json", "validation.json", "validation-chain.json",
+                                                                f"otzaria-vectors-{self.digest[:8]}-v29-v30.manifest.json"])
+        self.assertIn("(keyed_gates.py on the installed index, the delta installed after the base of", (self.root / f"uploaded.tsv.notes.{dtag}").read_text())
+        self.assertEqual(self.published_kind(), "delta")
+
+    def test_a_chain_base_from_before_a_retrain_is_checked_on_the_retrains_quantizer(self):
+        env = self.new_engine_chain(self.new_engine(), chain=1)
+        self.keyed_chain_state(28)
+        ivf = self.state / "ivf" / WINDOWS
+        (ivf / "cd.quantizer.ivf.faiss").write_text("q")
+        (ivf / "cd.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 29}}))
+        p, calls = self.run_driver(TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rebuilt = [c for c in calls if "build_ivf.py" in c and "/installed/" in c]
+        self.assertEqual([("/chain-0/" in c, f"--base-index {ivf}/cd.quantizer.ivf.faiss " in c) for c in rebuilt], [(True, True), (False, True)])
+        self.assertIn(f"/installed/previous/release.ivf.json {ivf}/v29.ivf.faiss ", next(c for c in calls if "keyed_gates.py" in c and "/previous/" in c))
+
+    def test_a_delta_that_fails_the_new_gates_leaves_the_base_alone(self):
+        for fault in ({"GATES_FAIL_FROM": 2}, {"GATES_ERROR": 2}, {"GATES_FAIL_FROM": 3}):
+            with self.subTest(fault):
+                self.tearDown(); self.setUp()
+                env = self.new_engine_chain(self.new_engine(), chain=1)
+                self.keyed_chain_state(28)
+                p, calls = self.run_driver(TO_EMBED=0, **fault, **env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(f"::warning::{KEYED}-{TAG} is published as a base alone, with no delta: the delta, installed as a device installs it", p.stdout)
+                self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {f"{KEYED}-{TAG}"})
+                self.assertEqual(self.published_kind(), "base")
+
+    def test_a_base_that_fails_the_new_gates_publishes_nothing(self):
+        env = self.new_engine_chain(self.new_engine())
+        for fault in ({"GATES_FAIL_FROM": 1}, {"GATES_ERROR": 1}):
+            with self.subTest(fault):
+                p, calls = self.run_driver(TO_EMBED=0, **fault, **env)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("base validation failed; nothing is published", p.stdout)
+                self.assertFalse([c for c in calls if c.startswith(("gh release create", "gh release upload"))])
+
+    def test_the_new_engines_identity_is_held_at_the_plan_and_in_the_release(self):
+        env = self.new_engine()
+        p, calls = self.run_driver(TO_EMBED=0, ANOTHER_IDENTITY=1, **env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("build-plan wrote another identity than plan_identity.py", p.stdout)
+        self.assertFalse([c for c in calls if "cli assemble" in c])
+        self.reset_execution()
+        p, _ = self.run_driver(TO_EMBED=0, **{**env, "RELEASE_IDENTITY": json.dumps({"identityDigest": "0" * 64})})
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("was assembled under another identity than plan_identity.py's", p.stdout)
+
+    def test_the_engine_of_a_run_is_the_released_indexs(self):
+        env = self.new_engine()
+        for mode in ("dry-run", "base"):
+            for index_format, engine, why in (("otzaria-search-index", "new", "is the old engine's, and OTZARIA_INDEX_ENGINE is new"),
+                                              ("tantivy", "new", "names no engine known here")):
+                with self.subTest(mode=mode, index_format=index_format):
+                    self.reset_execution()
+                    self.write_provenance(channel="released", semanticModels={}, indexFormat=index_format)
+                    p, calls = self.run_driver(mode=mode, TO_EMBED=0, **{**env, "OTZARIA_INDEX_ENGINE": engine})
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(why, p.stdout)
+                    self.assertFalse([c for c in calls if c.startswith("build-plan ") and "--out " in c and "/.none" not in c])
+        p, _ = self.run_driver(**{**env, "OTZARIA_INDEX_ENGINE": "both"})
+        self.assertEqual(p.returncode, 64)
+
+    def test_a_run_for_the_old_engine_refuses_the_new_engines_index(self):
+        self.write_provenance(channel="released", semanticModels={}, indexFormat="otzaria_search")
+        for mode in ("dry-run", "base"):
+            p, calls = self.run_driver(mode=mode, TO_EMBED=0)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("is the new engine's, and OTZARIA_INDEX_ENGINE is old", p.stdout)
+            self.assertFalse([c for c in calls if c.startswith("export ") and "--out" in c])
+
+    def test_the_new_engine_takes_no_family_installed_from_its_segment(self):
+        env = self.new_engine()
+        (self.root / "bundled").write_text("test/keyed\n")
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn(f"{WINDOWS} is installed from its segment, and the application of {TAG} reads the keyed layout alone", p.stdout)
+        self.assertFalse([c for c in calls if "gh release" in c])
+
     def host_without_room_for_the_keyed_layout(self):
         """Run 50734154492's host: room for the largest stage the early gates admit, none for the keyed layout.
 
@@ -4069,6 +4277,14 @@ esac
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse([c for c in calls if c.startswith("cargo ")])
         self.assertFalse([c for c in calls if c.startswith("git clone ") or " -m pip install " in c])
+
+    def test_a_run_for_the_new_engine_fetches_and_builds_nothing_of_the_plugins(self):
+        p, calls = self.run_bootstrap(OTZARIA_INDEX_ENGINE="new")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("not needed for an index of the new engine", p.stdout)
+        self.assertEqual(len([c for c in calls if c.startswith("git clone ")]), 1)
+        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 2)
+        self.assertEqual({f.name for f in (self.state / "bin").glob("*.rev")}, {"otzaria-semantic-search.rev", "build-plan.rev", "key-delta.rev"})
 
     def test_a_stale_validator_receipt_rebuilds_the_plugin_pair_together(self):
         p, _ = self.run_bootstrap()

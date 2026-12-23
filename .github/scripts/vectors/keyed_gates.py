@@ -1,12 +1,11 @@
 """G3, G4 and G6 of releases in the keyed layout, as a device holds them, with no search engine.
 
-    keyed_gates.py --candidates C.json --plan DIR --keys keys.olk --extras keys.oka --seforim-db DB
-                   --warehouse DIR --query-model GRAPH --model-identity model.json
-                   --ivf-tools DIR --key-delta BIN --work DIR
+    keyed_gates.py --release MANIFEST INDEX [--release ...] [--retrain FILE] --keys keys.olk --extras keys.oka
+                   --plan DIR --seforim-db DB --warehouse DIR --query-model GRAPH --model-identity model.json
+                   --ivf-tools DIR --key-delta BIN --work DIR --report FILE
 
-C names candidates: each one's releases, oldest first ({"manifest", "index"}), the retrain that
-ships in the last of them ("retrain", or null) and where its report goes. key-delta installs a
-candidate into a set of its own, beside the key files of the plan's library version, and then:
+key-delta installs the releases, oldest first, and the retrain that ships in the last of them into
+one set, beside the key files of the plan's library version, and then:
 
   G3 coverage    the key file holds the plan's windows, each on its line, and no other; every
                  window has a code, its own or, for a short line, its alias owner's
@@ -15,7 +14,7 @@ candidate into a set of its own, beside the key files of the plan's library vers
   G6 retrieval   recall of the indexes, searched as a device searches them, against an exact
                  scan of the warehouse's f32 vectors of the same codes
 
-Exit 0: every candidate passed. 1: a gate failed, as the reports say. 2: an input or a tool failed.
+Exit 0: every gate passed. 1: one failed, as the report says. 2: an input or a tool failed, and there is no report.
 """
 import argparse
 import bisect
@@ -151,24 +150,24 @@ def numbers(pattern, output):
     return [int(number) for number in found.groups()]
 
 
-def install(candidate, args):
-    """The set of a device that took the candidate's releases: its directory, and the last manifest."""
+def install(args):
+    """The set of a device that took the releases: its directory, and the last manifest."""
     device = args.work / "set"
     shutil.rmtree(device, ignore_errors=True)
     (device / "incoming").mkdir(parents=True)
-    for number, release in enumerate(candidate["releases"]):
+    for number, (manifest, source) in enumerate(args.release):
         index = device / "incoming" / f"{number}.ivf.faiss"
         try:
-            os.link(release["index"], index)   # which the install moves into place
+            os.link(source, index)   # which the install moves into place
         except OSError:
-            index = release["index"]           # another filesystem: the install copies it
-        key_delta(args, "install", "--vectors", device, "--manifest", release["manifest"], "--index", index)
-    manifest = json.loads(Path(release["manifest"]).read_text())
+            index = source           # another filesystem: the install copies it
+        key_delta(args, "install", "--vectors", device, "--manifest", manifest, "--index", index)
+    manifest = json.loads(manifest.read_text())
     (device / "keys").mkdir(exist_ok=True)
     for source, suffix in ((args.keys, "olk"), (args.extras, "oka")):
         os.link(source, device / "keys" / f"v{manifest['toLibraryVersion']}.{suffix}")
-    if candidate["retrain"]:
-        key_delta(args, "retrain", "--vectors", device, "--release", candidate["retrain"])
+    if args.retrain:
+        key_delta(args, "retrain", "--vectors", device, "--release", args.retrain)
     return device, manifest
 
 
@@ -224,10 +223,12 @@ def recall(found, exact, k):
     return [len(set(a[:k]) & set(b[:k])) / len(b[:k]) for a, b in zip(found, exact)]
 
 
-def check(candidate, windows, plan, queries, tools, args):
-    device, manifest = install(candidate, args)
+def check(queries, tools, args):
+    device, manifest = install(args)
+    books = book_windows(args.keys)
+    planned, differences = plan_differences(args.plan, books)
+    windows = np.concatenate([keys for _, _, keys in books.values()])
     keys = np.unique(windows)
-    planned, differences = plan
     generation, indexes = open_indexes(device, tools)
     codes = np.unique(np.concatenate([held for _, held in indexes]))
     uncovered, live = used_codes(keys, tools.read_extras(args.extras), codes)
@@ -274,16 +275,15 @@ def check(candidate, windows, plan, queries, tools, args):
                       "segments": len(indexes), "slotsDead": dead, "slotsLive": len(live)}}
     del indexes, vectors   # their mappings, before the set goes
     shutil.rmtree(device)
-    atomic_json(Path(candidate["report"]), report)
-    for gate in report["gates"]:
-        print(f"{candidate['name']} {gate['gate']} {gate['status']}: {gate['detail']}", flush=True)
-    return report["passed"]
+    return report
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    for name in ("candidates", "plan", "keys", "extras", "seforim-db", "warehouse", "query-model", "model-identity",
-                 "ivf-tools", "key-delta", "work"):
+    parser.add_argument("--release", type=Path, nargs=2, action="append", required=True, metavar=("MANIFEST", "INDEX"))
+    parser.add_argument("--retrain", type=Path)
+    for name in ("keys", "extras", "plan", "seforim-db", "warehouse", "query-model", "model-identity", "ivf-tools",
+                 "key-delta", "work", "report"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--threads", type=int, default=os.cpu_count())
     parser.add_argument("--zstd", default="zstd")
@@ -304,15 +304,14 @@ def main(argv=None):
         (args.work / "queries.txt").write_text("\n".join(queries) + "\n")
         vectors = embed(queries, args)
         vectors.tofile(args.work / "queries.f32")
-        books = book_windows(args.keys)
-        windows = np.concatenate([keys for _, _, keys in books.values()])
-        plan = plan_differences(args.plan, books)
-        passed = [check(candidate, windows, plan, vectors, tools, args)
-                  for candidate in json.loads(args.candidates.read_text())["candidates"]]
+        report = check(vectors, tools, args)
     except (OSError, ValueError, KeyError, sqlite3.Error, subprocess.CalledProcessError, build_ivf.BuildError) as error:
         print(f"::error::keyed gates: {error}", file=sys.stderr)
         return 2
-    return 0 if all(passed) else 1
+    atomic_json(args.report, report)
+    for gate in report["gates"]:
+        print(f"{gate['gate']} {gate['status']}: {gate['detail']}")
+    return 0 if report["passed"] else 1
 
 
 if __name__ == "__main__":

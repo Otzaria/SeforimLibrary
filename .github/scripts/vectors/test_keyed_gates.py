@@ -205,18 +205,20 @@ class KeyedGates(unittest.TestCase):
         manifest = {"kind": "base" if name == "base" else "delta", "identityDigest": "a" * 64,
                     "libraryReleaseTag": "v2-20260101000000", "toLibraryVersion": 2}
         (self.root / f"{name}.manifest.json").write_text(json.dumps(manifest))
-        return {"manifest": str(self.root / f"{name}.manifest.json"), "index": str(self.root / f"{name}.ivf.faiss")}
+        return self.root / f"{name}.manifest.json", self.root / f"{name}.ivf.faiss"
 
     def run_gates(self, *releases, retrain=None, **environment):
-        """(exit code, report or None, output) of one candidate of `releases`."""
+        """(exit code, report or None, output) of a device that took `releases`."""
         report = self.root / "validation.json"
         report.unlink(missing_ok=True)
-        (self.root / "candidates.json").write_text(json.dumps({"version": 1, "candidates": [
-            {"name": "candidate", "releases": list(releases), "retrain": retrain, "report": str(report)}]}))
-        arguments = ["--candidates", "candidates.json", "--plan", "plan", "--keys", "keys.olk", "--extras", "keys.oka",
+        arguments = ["--report", "validation.json", "--plan", "plan", "--keys", "keys.olk", "--extras", "keys.oka",
                      "--seforim-db", "seforim.db", "--warehouse", "warehouse", "--query-model", "model.onnx",
                      "--model-identity", "model.json", "--key-delta", "key-delta", "--work", "work"]
         arguments = [value if value.startswith("--") else str(self.root / value) for value in arguments]
+        for manifest, index in releases:
+            arguments += ["--release", str(manifest), str(index)]
+        if retrain:
+            arguments += ["--retrain", retrain]
         out = io.StringIO()
         with patch.dict(os.environ, {"CALLS": str(self.calls), **environment}), \
              patch.object(keyed_gates, "embed", lambda queries, args: np.stack([vector_of(query) for query in queries])), \
