@@ -373,7 +373,7 @@ def normalize_page_anchors(payload, line_words):
 def format_2_coverage(payload, coverage, tally):
     """Give each unanchored text run an explicit null anchor (its text was reviewed as sourceless)
     and return the page's covered ranges once each, ordered by book and line."""
-    sources, ranges = payload.get("srcs", []), {}
+    sources, ranges, seen = payload.get("srcs", []), {}, set()
     for element in payload["els"]:
         for run in element["runs"]:
             if len(run) == 2 and not fp.SPACE_RUN.fullmatch(run[0]):
@@ -381,7 +381,8 @@ def format_2_coverage(payload, coverage, tally):
                 # or a reviewed producer manifest whose source pins were checked.
                 run.append(None)
                 tally["unsourcedRuns"] += 1
-            elif len(run) >= 3 and run[2] is not None:
+            elif len(run) >= 3 and run[2] is not None and run[2][0] not in seen:
+                seen.add(run[2][0])
                 source = sources[run[2][0]]
                 covered = coverage[(source["title"], source["lineIndex"])]
                 ranges.setdefault(fp.canonical(covered), covered)

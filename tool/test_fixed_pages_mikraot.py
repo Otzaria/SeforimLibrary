@@ -1,4 +1,5 @@
 """Reviewed Mikraot source subsets and conversion retain the canonical payloads."""
+import collections
 import contextlib
 import copy
 import hashlib
@@ -373,6 +374,21 @@ class AnchorWordsTest(unittest.TestCase):
             mg.check_anchor(words, ["יד וַיֹּאמֶר", [], [0, 0, 1]])
         with self.assertRaisesRegex(mg.AnchorError, "exceed the line's 5 words"):
             mg.check_anchor(words, ["הָאָרֶץ", [], [0, 4, 2]])
+
+    def test_each_source_of_a_page_is_covered_once(self):
+        passage = {"bookId": 7, "title": "ספר", "firstLine": 3, "lastLine": 4, "contentSha256": "x"}
+        other = {"bookId": 7, "title": "ספר", "firstLine": 1, "lastLine": 1, "contentSha256": "y"}
+        # The two lines of the passage carry equal copies of its range, as in a parsed input.
+        coverage = {("ספר", 3): passage, ("ספר", 4): dict(passage), ("ספר", 1): other}
+        payload = {"srcs": [{"title": "ספר", "lineIndex": line} for line in (3, 4, 1)],
+                   "els": [{"runs": [["א", [], [0, word, 1]] for word in range(5)]},
+                           {"runs": [["א", [], [1, 0, 1]], ["א", [], [2, 0, 1]], ["א", [], [0, 9, 1]], ["ב", []], [" ", []]]}]}
+        tally = collections.Counter()
+        with mock.patch.object(mg.fp, "canonical", wraps=mg.fp.canonical) as canonical:
+            self.assertEqual([other, passage], mg.format_2_coverage(payload, coverage, tally))
+        self.assertEqual(3, canonical.call_count)
+        self.assertEqual({"unsourcedRuns": 1}, dict(tally))
+        self.assertIsNone(payload["els"][1]["runs"][3][2])
 
     def test_normalized_page_changes_only_anchor_words(self):
         payload = {"tract": "ת", "page": "א", "srcs": [{"ref": "0", "title": "ס", "lineIndex": 0}],
