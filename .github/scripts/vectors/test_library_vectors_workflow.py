@@ -2268,17 +2268,13 @@ else:
     def test_a_keyed_run_does_not_lend_its_chain_to_the_segment_layout(self):
         self.assertEqual(self.deltas_of_both_layouts("keyed", "segment"), {"keyed": [f"{KEYED}-delta-{TAG}"], "segment": []})
 
-    def new_engine(self):
-        """A release whose application holds the new engine, on a machine with none of the plugin's tools."""
+    def engine_stubs(self):
+        """keyed_tools with a build-plan that plans, and with keyed_gates.py; the family's model.json is one the engine reads."""
         env = self.keyed_tools()
         model = self.model(WINDOWS)
         model.write_text(json.dumps({"family_id": "test/keyed", "chunking_identity": 320260894818558297,
                                      "query_packages": [{"checksum": "7" * 64, "quantization": "fp32"}]}))
-        self.write_provenance(channel="released", indexFormat="otzaria_search", indexArchive="search.zip", indexArchiveSha256="9" * 64,
-                              semanticModels={WINDOWS: {"familyId": "test/keyed", "chunkingIdentity": "320260894818558297",
-                                                        "releasePrefix": KEYED + "-"}})
-        (self.root / "assets" / TAG / "otzaria-library-index.tar.zst.manifest.json").unlink()
-        wrap = {
+        self.wrap_stubs({
             # build-plan writes the plan the plugin's exporter does, under the engine's own identity
             "build-plan": """case " $* " in *" --out "*/plan" "*) ;; *) exec "$0.probe" "$@";; esac
 echo "build-plan $*" >> "$CALLS"
@@ -2289,38 +2285,52 @@ jq --argjson i "$identity" --arg other "${ANOTHER_IDENTITY:-}" '.identity = $i.i
   | if $other == "" then . else .identity.text.line_text_version = 5 end' "$out/plan-manifest.json" > "$out/m"
 mv "$out/m" "$out/plan-manifest.json"
 """,
-            # the engine's identity of the codec, in place of the plan's and the hash of the model file
-            "cli": """"$0.probe" "$@" || exit
-[ "$1" = assemble ] || exit 0
-out=""; for ((i=1; i<=$#; i++)); do [ "${!i}" != --out ] || { j=$((i+1)); out=${!j}; }; done
-jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv "$out/r" "$out/release.json"
-""",
             "py": """case "$1" in */keyed_gates.py) ;; *) exec "$0.probe" "$@";; esac
 echo "py $*" >> "$CALLS"
-report=""; releases=0; last=""
+report=""; releases=0; last=""; work=""
 for ((i=1; i<=$#; i++)); do j=$((i+1)); k=$((i+2))
-  case "${!i}" in --report) report=${!j};; --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;; --keys|--extras|--retrain|--query-model) [ -f "${!j}" ] || exit 2;; esac
+  case "${!i}" in --report) report=${!j};; --work) work=${!j};; --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;; --keys|--extras|--retrain|--query-model) [ -f "${!j}" ] || exit 2;; esac
 done
 [ "$releases" != "${GATES_ERROR:-}" ] || exit 2
+mkdir -p "$work"; printf 'a query\\nanother\\n' > "$work/queries.txt"
 passed=true; [ "$releases" -lt "${GATES_FAIL_FROM:-99}" ] || passed=false
 jq -n --argjson passed $passed --argjson segments $releases --slurpfile m "$last" '{tool: "keyed_gates", reportVersion: 1, passed: $passed, skipped: [],
   set: {identityDigest: $m[0].identityDigest, libraryVersion: 30, libraryReleaseTag: $m[0].libraryReleaseTag, segments: $segments, slotsDead: 0, slotsLive: 9},
   gates: [{gate: "G3", status: "passed"}, {gate: "G4", status: "passed"}, {gate: "G6", status: (if $passed then "passed" else "failed" end),
     metrics: {queries: 200, recallAt10: 0.991, recallAt50: 0.987, minRecallAt10: 0.98, minRecallAt50: 0.98}}]}' > "$report"
 [ $passed = true ]
-"""}
+"""})
+        return {**env, "EXPORT_STUB": self.root / "bin/export", "SCRIPTS": HERE, "REAL_PYTHON": sys.executable, "args": ("--family", WINDOWS)}
+
+    def wrap_stubs(self, wrap):
+        """Each stub of `wrap` runs its body, and calls the one it replaces as "$0.probe"."""
         for name, body in wrap.items():
             path = self.root / "bin" / name
             path.rename(self.root / "bin" / (name + ".probe"))
             path.write_text("#!/usr/bin/env bash\n" + body)
             path.chmod(0o755)
-        identity = plan_identity.identity_of(json.loads(model.read_text()), "rot192-i8i4")
+
+    def new_engine(self):
+        """A release whose application holds the new engine, on a machine with none of the plugin's tools."""
+        env = self.engine_stubs()
+        self.write_provenance(channel="released", indexFormat="otzaria_search", indexArchive="search.zip", indexArchiveSha256="9" * 64,
+                              semanticModels={WINDOWS: {"familyId": "test/keyed", "chunkingIdentity": "320260894818558297",
+                                                        "releasePrefix": KEYED + "-"}})
+        (self.root / "assets" / TAG / "otzaria-library-index.tar.zst.manifest.json").unlink()
+        self.wrap_stubs({
+            # the engine's identity of the codec, in place of the plan's and the hash of the model file
+            "cli": """"$0.probe" "$@" || exit
+[ "$1" = assemble ] || exit 0
+out=""; for ((i=1; i<=$#; i++)); do [ "${!i}" != --out ] || { j=$((i+1)); out=${!j}; }; done
+jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv "$out/r" "$out/release.json"
+"""})
+        identity = plan_identity.identity_of(json.loads(self.model(WINDOWS).read_text()), "rot192-i8i4")
         self.digest = plan_identity.digest_of(identity)
-        exporter = self.root / "bin" / "stub-planner"
-        (self.root / "bin" / "export").rename(exporter)
-        (self.root / "bin" / "validate").unlink()
-        return {**env, "OTZARIA_INDEX_ENGINE": "new", "EXPORT_STUB": exporter, "SCRIPTS": HERE, "REAL_PYTHON": sys.executable,
-                "RELEASE_IDENTITY": json.dumps({"identity": identity, "identityDigest": self.digest}), "args": ("--family", WINDOWS)}
+        exporter = self.root / "bin/stub-planner"
+        (self.root / "bin/export").rename(exporter)
+        (self.root / "bin/validate").unlink()
+        return {**env, "OTZARIA_INDEX_ENGINE": "new", "EXPORT_STUB": exporter,
+                "RELEASE_IDENTITY": json.dumps({"identity": identity, "identityDigest": self.digest})}
 
     def new_engine_chain(self, env, **changes):
         """What a keyed release of the previous library left, under the engine's identity."""
@@ -2333,6 +2343,47 @@ jq -n --argjson passed $passed --argjson segments $releases --slurpfile m "$last
 
     def published_kind(self):
         return json.loads((self.state / "ledger-keyed" / self.digest[:8] / "published.json").read_text())["kind"]
+
+    def test_a_keyed_dry_run_of_an_old_engine_release_reports_the_new_path_beside_it(self):
+        summary = self.root / "summary.md"
+        env = {**self.engine_stubs(), "LIBRARY_VECTORS_KEYED": "true", "GITHUB_STEP_SUMMARY": summary}
+        p, calls = self.run_driver(TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        fw = self.state / "work" / TAG / WINDOWS
+        report = summary.read_text()
+        self.assertIn((fw / "compare-new-engine/report.md").read_text(), report)
+        for line in ("| `records.bin` | yes |", "| `embed.jsonl` | yes |", "| recallAt10 | 0.991 | 0.991 | 0 |", "the same 2 queries",
+                     f"- `keys.olk`: SHA-256 `{hashlib.sha256((fw / 'keyed/files/keys.olk').read_bytes()).hexdigest()}`"):
+            self.assertIn(line, report)
+        old = next(c for c in calls if c.startswith("validate ") and "--queries" in c)
+        self.assertIn(f"--queries {fw}/keyed/gates/queries.txt --skip G3 --skip G4", old)
+        self.assertFalse((fw / "compare-new-engine/plan").exists())
+        # A publishing run, and a dry run of the segment, compare nothing
+        for mode, keyed in (("base", "true"), ("dry-run", "false")):
+            self.reset_execution()
+            p, calls = self.run_driver(mode=mode, TO_EMBED=0, **{**env, "LIBRARY_VECTORS_KEYED": keyed})
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertFalse([c for c in calls if "keyed_gates.py" in c or "compare-new-engine" in c])
+
+    def test_the_comparison_never_changes_the_runs_result(self):
+        env = {**self.engine_stubs(), "LIBRARY_VECTORS_KEYED": "true"}
+        planner = self.root / "bin/build-plan"
+        works = planner.read_text()
+        du = self.root / "net/du"
+        full = f'#!/usr/bin/env bash\n[ "$1" = -sb ] || exec {shlex.quote(shutil.which("du"))} "$@"\nprintf "9000000000000000\\t%s\\n" "$2"\n'
+        for label, plan, space, why in (("no plan", works.replace("jq --argjson", "exit 7; jq --argjson"), "", "stopped (exit 7)"),
+                                        ("another plan", works + 'echo more >> "$out/records.bin"\n', "", "| `records.bin` | **no** |"),
+                                        ("no room", works, full, "comparison with the new engine: skipped, only ")):
+            with self.subTest(label):
+                self.reset_execution()
+                planner.write_text(plan)
+                du.write_text(space or f'#!/usr/bin/env bash\nexec {shlex.quote(shutil.which("du"))} "$@"\n')
+                du.chmod(0o755)
+                p, _ = self.run_driver(TO_EMBED=0, GATES_FAIL_FROM=1, VALIDATE_FAILS="", **env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(why, p.stdout)
+                self.assertNotIn("::error::", p.stdout)
+                self.assertIn("dry run: built and verified", p.stdout)
 
     def test_the_new_engines_vectors_come_from_the_database_alone(self):
         env = self.new_engine()

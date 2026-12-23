@@ -1417,6 +1417,7 @@ PY
   endgroup
 
   if [ "$MODE" = dry-run ]; then
+    [ -n "$NEW_ENGINE" ] || ! keyed_family "$prefix" || ( . "$HERE/compare_new_engine.sh" ) || echo "comparison with the new engine: stopped (exit $?)"
     # Receipts and atomic shards remain available for a no-op rerun or inspection.
     echo "dry run: built and verified $STEM ($name); nothing published, the ledger is not persisted; $(du -sh "$FW" | cut -f1) kept in $FW"
     return 0
