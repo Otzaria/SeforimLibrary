@@ -150,7 +150,7 @@ checkpoint_release() {  # <stage> <release dir>: mutable validation files are se
 }
 
 publication_budget() {  # <typed capsule>; actual immutable file sizes, including retained chains
-  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" <<'PY'
+  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" "${KEYED_PREFIXES:-}" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -168,7 +168,9 @@ if v["DELTA"]:
     assets.append(work / "files" / (v["DELTA_STEM"] + ".manifest.json"))
     if (work / "delta/validation-chain.json").is_file(): assets.append(work / "delta/validation-chain.json")
 rotation = next((Path(p) for p in (v["ROTATION"], v["ROTATION_KEPT"]) if p and Path(p).is_file()), None)
-budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(),
+keyed = v["prefix"] in sys.argv[7].split()
+if keyed: assets += [p for p in (work / "keyed/files").iterdir() if p.is_file()]
+budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(), backup=not keyed,
     previous_release=Path(v["PREV_RELEASE"]) if v["PREV_RELEASE"] else None,
     previous_chain=Path(v["PREV"]) / "chain" if v["PREV"] else None,
     delta=work / "delta" if v["DELTA"] else None, chain_count=len(arrays["CHAIN"]),

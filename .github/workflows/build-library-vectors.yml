@@ -24,8 +24,9 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`. What it
 # publishes is a prerelease unless the repository variable LIBRARY_VECTORS_PRERELEASE is
 # "false": a prerelease stays out of update-release-manifest.yml and the database history.
-# Families the engine takes in the keyed layout publish it only when the repository variable
-# LIBRARY_VECTORS_KEYED is "true"; until then every family publishes its segment, as before.
+# Every family publishes its segment. A manual run with `keyed` publishes one family's keyed layout
+# instead, always as a prerelease and under a prefix of its own (KEYED_RELEASE_PREFIXES in pins.env),
+# where no application that reads segments looks; no variable and no triggered run turns it on.
 
 on:
   workflow_run:
@@ -59,6 +60,11 @@ on:
           - daas-p256-e4l8-v2
       resume:
         description: 'Verify and resume retained checkpoints (all families and stages)'
+        type: boolean
+        required: false
+        default: false
+      keyed:
+        description: 'Publish the keyed layout of the one family named above, under its own prefix (KEYED_RELEASE_PREFIXES), instead of its segment'
         type: boolean
         required: false
         default: false
@@ -103,6 +109,8 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_MODE: ${{ inputs.mode }}
+          INPUT_FAMILY: ${{ inputs.family }}
+          INPUT_KEYED: ${{ inputs.keyed }}
           PUBLISH: ${{ vars.LIBRARY_VECTORS_PUBLISH }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -111,6 +119,11 @@ jobs:
             TAG=$INPUT_TAG; MODE=$INPUT_MODE
             if ! echo "$TAG" | grep -Eq '^v[0-9]+-[0-9]{14}$'; then
               echo "::error::release_tag '$TAG' is not a database release tag (v<dbVersion>-<utcTimestamp>)"
+              exit 1
+            fi
+            # One family alone: the others would publish their segments in the same run
+            if [ "$INPUT_KEYED" = true ] && [ "${INPUT_FAMILY:-all}" = all ]; then
+              echo "::error::keyed publishes the keyed layout of one family: name it in 'family'"
               exit 1
             fi
           else
@@ -223,9 +236,8 @@ jobs:
       RESUME: ${{ inputs.resume }}
       # PERFORMANCE.md: false is the explicit operational opt-out; the full gates still run.
       VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
-      # Off unless "true": keyed families publish the keyed layout (build_library_vectors.sh, LIBRARY_VECTORS_KEYED)
-      LIBRARY_VECTORS_KEYED: ${{ vars.LIBRARY_VECTORS_KEYED || 'false' }}
-      LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
+      LIBRARY_VECTORS_KEYED: ${{ inputs.keyed && 'true' || 'false' }}
+      LIBRARY_VECTORS_PRERELEASE: ${{ inputs.keyed && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).
@@ -358,7 +370,8 @@ jobs:
   refresh_assistant:
     name: Notify the application that released vectors are ready
     needs: [gate, vectors]
-    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run'
+    # The released application does not read the keyed layout: its publication is no news to it.
+    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run' && !inputs.keyed
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

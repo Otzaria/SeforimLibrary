@@ -86,6 +86,7 @@ if [ "$FIXTURE_SCOPE" = family ]; then
   PASSAGE_PACKAGE_CHECKSUM=passage
   QUERY_PACKAGE_CHECKSUM=query
   STAGE_SCOPE=family
+  layout_name=${FIXTURE_LAYOUT:-segment}
 ''' + family_context + r'''
 fi
 if [ "$FIXTURE_ACTION" = seal ]; then
@@ -116,6 +117,14 @@ fi
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 else:
                     self.assert_passes(result)
+
+    def test_the_familys_other_layout_reuses_the_assembly_and_nothing_prepared_for_publication(self):
+        for stage in ("assemble-base", "keyed", "prepared"):
+            self.assert_passes(self.run_stage(stage, "seal"))
+        self.assert_passes(self.run_stage("assemble-base", FIXTURE_LAYOUT="keyed"))
+        for stage in ("keyed", "prepared"):
+            with self.subTest(stage=stage):
+                self.assertEqual(self.run_stage(stage, FIXTURE_LAYOUT="keyed").returncode, 1)
 
     def test_input_expansion_and_source_catalog_survive_sample_change(self):
         for stage in ("inputs", "source-catalog"):

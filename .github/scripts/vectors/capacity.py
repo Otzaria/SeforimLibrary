@@ -108,7 +108,7 @@ def _tree_size(path):
 
 def publication_budgets(release, *, keep_base, previous_release=None,
                         previous_chain=None, delta=None, chain_count=0,
-                        chain_limit=8, rotation=None, upload_assets=()):
+                        chain_limit=8, rotation=None, upload_assets=(), backup=True):
     """Additional publisher allocations from a sealed, immutable prepared family.
 
     The caller has checked its typed capsule/content receipt and holds STATE's
@@ -118,9 +118,10 @@ def publication_budgets(release, *, keep_base, previous_release=None,
     charged again. Pass every upload asset for the no-API-digest transfer bound,
     and keep publisher TMPDIR on WORK. These are upper budgets, including a full
     backup fallback even when old content-addressed objects can be reused.
+    `backup` is false for the keyed layout, whose ledger is kept on this machine alone.
     """
-    if type(keep_base) is not bool:
-        raise ValueError("keep_base must be a boolean")
+    if type(keep_base) is not bool or type(backup) is not bool:
+        raise ValueError("keep_base and backup must be booleans")
     chain_count = byte_count(chain_count, "chain_count")
     chain_limit = byte_count(chain_limit, "chain_limit")
     if chain_limit == 0 or not isinstance(upload_assets, (list, tuple)):
@@ -159,14 +160,15 @@ def publication_budgets(release, *, keep_base, previous_release=None,
              "retained_previous_chain": chosen_chain, "retained_new_delta": delta_bytes,
              "retained_rotation": rotation_bytes}
     state["metadata_and_allocation_margin"] = max(64 * MIB, (sum(state.values()) + 127) // 128)
-    backup = compression_bound(core + state["metadata_and_allocation_margin"]) if keep_base else 0
+    backed_up = keep_base and backup
+    backup = compression_bound(core + state["metadata_and_allocation_margin"]) if backed_up else 0
     largest_asset = max((_ordinary_size(p) for p in upload_assets), default=0)
     # Client.digest falls back to a temporary download when GitHub omits SHA256.
     # A prior backup object may use the protocol's maximum 512 MiB chunk even
     # when today's core ledger is smaller; verification is sequential.
-    backup_object = compression_bound(512 * MIB) if keep_base else 0
+    backup_object = compression_bound(512 * MIB) if backed_up else 0
     work = {"full_core_backup": backup,
-            "rotation_upload_copy": rotation_bytes if keep_base else 0,
+            "rotation_upload_copy": rotation_bytes if backed_up else 0,
             "one_asset_digest_fallback": max(largest_asset, backup, backup_object)}
     work["metadata_and_allocation_margin"] = max(64 * MIB, (sum(work.values()) + 127) // 128)
     return {"work": work, "state": state,
