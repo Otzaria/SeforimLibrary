@@ -459,13 +459,22 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.job["env"]["LIBRARY_VECTORS_PRERELEASE"],
                          "${{ inputs.keyed && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}")
 
-    def test_only_a_manual_run_asks_for_the_keyed_layout_and_the_application_is_not_told(self):
+    def test_only_a_manual_run_asks_for_the_keyed_layout_and_an_old_engines_application_is_not_told(self):
         keyed = self.doc[True]["workflow_dispatch"]["inputs"]["keyed"]
         self.assertEqual((keyed["type"], keyed["default"]), ("boolean", False))
         # a triggered run has no inputs, and no repository variable turns it on
         self.assertEqual(self.job["env"]["LIBRARY_VECTORS_KEYED"], "${{ inputs.keyed && 'true' || 'false' }}")
         self.assertNotIn("vars.LIBRARY_VECTORS_KEYED", VECTORS.read_text(encoding="utf-8"))
-        self.assertIn("&& !inputs.keyed", self.doc["jobs"]["refresh_assistant"]["if"])
+        self.assertEqual(self.job["outputs"], {"index_engine": "${{ steps.families.outputs.index_engine }}"})
+        condition = self.doc["jobs"]["refresh_assistant"]["if"]
+        for expression, python in (("&&", "and"), ("||", "or"), ("!inputs.keyed", "not keyed"), ("needs.vectors.result", "result"),
+                                   ("needs.gate.outputs.mode", "mode"), ("needs.vectors.outputs.index_engine", "engine")):
+            condition = condition.replace(expression, python)
+        for result, mode, keyed, engine, told in (("success", "auto", None, "old", True), ("success", "auto", None, "new", True),
+                                                  ("success", "base", True, "old", False), ("success", "base", True, "new", True),
+                                                  ("success", "dry-run", True, "new", False), ("failure", "base", True, "new", False)):
+            with self.subTest(result=result, mode=mode, keyed=keyed, engine=engine):
+                self.assertIs(bool(eval(condition, {"result": result, "mode": mode, "keyed": keyed, "engine": engine})), told)
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_a_keyed_run_names_one_family(self):
@@ -497,11 +506,12 @@ class Workflow(unittest.TestCase):
                 (Path(d) / "gh").write_text(STUB_GH)
                 (Path(d) / "gh").chmod(0o755)
                 env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"], "CALLS": f"{d}/calls", "UPLOADED": f"{d}/uploaded",
-                       "ASSETS": f"{d}/assets", "GITHUB_ENV": f"{d}/env", "RUNNER_TEMP": d, "RELEASE_TAG": TAG, "GITHUB_REPOSITORY": "o/r"}
+                       "ASSETS": f"{d}/assets", "GITHUB_ENV": f"{d}/env", "GITHUB_OUTPUT": f"{d}/output", "RUNNER_TEMP": d, "RELEASE_TAG": TAG, "GITHUB_REPOSITORY": "o/r"}
                 p = subprocess.run(["bash", "-c", step["run"]], cwd=SCRIPTS.parent.parent, env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 entry = next(c for c in PIN["CATALOG_FAMILY_CONFIGS"].strip('"').split() if family in c)
                 self.assertEqual(Path(d, "env").read_text(), f"OTZARIA_RELEASED_FAMILY_CONFIGS={entry}\nOTZARIA_INDEX_ENGINE={engine}\n")
+                self.assertEqual(Path(d, "output").read_text(), f"index_engine={engine}\n")
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_an_index_dry_run_is_named_by_a_dry_run_alone(self):

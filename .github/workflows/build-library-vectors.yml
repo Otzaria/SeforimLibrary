@@ -28,9 +28,9 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`. What it
 # publishes is a prerelease unless the repository variable LIBRARY_VECTORS_PRERELEASE is
 # "false": a prerelease stays out of update-release-manifest.yml and the database history.
-# Every family publishes its segment. A manual run with `keyed` publishes one family's keyed layout
-# instead, always as a prerelease and under a prefix of its own (KEYED_RELEASE_PREFIXES in pins.env),
-# where no application that reads segments looks; no variable and no triggered run turns it on.
+# Every family publishes its segment, or for the new engine its keyed layout, always as a prerelease
+# under a prefix of its own (KEYED_RELEASE_PREFIXES in pins.env). A manual run with `keyed` publishes
+# one family's keyed layout for the old engine's index too; no variable and no triggered run does.
 
 on:
   workflow_run:
@@ -226,6 +226,8 @@ jobs:
     name: Embed, assemble, verify, validate and publish the vectors
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
+    outputs:
+      index_engine: ${{ steps.families.outputs.index_engine }}
     # Cheap classification runs before this queue. Only a real state-mutating
     # vector job consumes its slot; active work is never cancelled by a trigger.
     concurrency:
@@ -260,6 +262,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Select the families the released application requires
+        id: families
         run: |
           set -euo pipefail
           DRY_RUN_INDEX=()
@@ -278,6 +281,7 @@ jobs:
           . "$RUNNER_TEMP/released-families.env"
           echo "OTZARIA_RELEASED_FAMILY_CONFIGS=$OTZARIA_RELEASED_FAMILY_CONFIGS" >> "$GITHUB_ENV"
           echo "OTZARIA_INDEX_ENGINE=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_ENV"
+          echo "index_engine=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_OUTPUT"
 
       # Brings the machine to pins.env: rebuilds only what a changed pin left stale, else a no-op.
       # The runner service does not source ~/.cargo/env, so cargo is put on PATH here.
@@ -394,8 +398,8 @@ jobs:
   refresh_assistant:
     name: Notify the application that released vectors are ready
     needs: [gate, vectors]
-    # The released application does not read the keyed layout: its publication is no news to it.
-    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run' && !inputs.keyed
+    # An application of the old engine does not read the keyed layout: its publication is no news to it.
+    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run' && (!inputs.keyed || needs.vectors.outputs.index_engine == 'new')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
