@@ -558,7 +558,7 @@ class Inspection(TransportFixture):
                          {"gates.json", "validation.json", self.stem + ".manifest.json"})
         self.assertEqual(self.mutations(), [])
 
-    def test_a_keyed_base_is_verified_by_its_index_parts_and_key_files(self):
+    def keyed_fixture(self):
         self.fixture()
         data = b"compressed index bytes"
         self.client.releases.clear()
@@ -568,6 +568,9 @@ class Inspection(TransportFixture):
                                    "uncompressedSize": 4321, "uncompressedSha256": "9" * 64}]
         self.client.seed("vectors-v41", {self.stem + ".ivf.faiss.zst": data, "keys.olk": b"keys", "keys.oka": b"extras"})
         self.sync_reports()
+
+    def test_a_keyed_base_is_verified_by_its_index_parts_and_key_files(self):
+        self.keyed_fixture()
         result = self.inspect()
         self.assertTrue(result["verified"])
         self.assertEqual(set(result["assets"]), {self.stem + ".ivf.faiss.zst", "keys.olk", "keys.oka", "gates.json",
@@ -583,6 +586,31 @@ class Inspection(TransportFixture):
                                                          if a["name"] != "keys.oka"]
         with self.assertRaisesRegex(ValueError, "lacks its key files"):
             self.inspect()
+
+    def test_a_keyed_base_says_whether_the_new_gates_saw_it(self):
+        self.keyed_fixture()
+        self.assertEqual((self.inspect()["verified"], self.inspect()["keyed_gates"]), (True, False))
+        # a report added later counts as the release's own does
+        report = {**self.validation, "tool": "keyed_gates"}
+        self.client.put("vectors-v41", rt.KEYED_REPORT, json.dumps(report).encode())
+        result = self.inspect()
+        self.assertEqual((result["verified"], result["keyed_gates"]), (True, True))
+        self.assertIn(rt.KEYED_REPORT, result["assets"])
+        for change in ({"passed": False}, {"skipped": ["G6"]}, {"set": {**self.validation["set"], "slotsDead": 1}}):
+            with self.subTest(change), self.assertRaisesRegex(ValueError, "validation is incomplete"):
+                self.client.put("vectors-v41", rt.KEYED_REPORT, json.dumps({**report, **change}).encode())
+                self.inspect()
+        # one whose upload was cut off is none, and stays for the next upload to replace
+        assets = self.client.releases["vectors-v41"]["assets"]
+        assets[:] = [asset for asset in assets if asset["name"] != rt.KEYED_REPORT]
+        self.client.put_incomplete("vectors-v41", rt.KEYED_REPORT)
+        result = self.inspect()
+        self.assertEqual((result["verified"], result["keyed_gates"], rt.KEYED_REPORT in result["assets"]), (True, False, False))
+        self.assertEqual(self.mutations(), [])
+        self.validation["tool"] = "keyed_gates"
+        assets[:] = [asset for asset in assets if asset["name"] != rt.KEYED_REPORT]
+        self.sync_reports()
+        self.assertTrue(self.inspect()["keyed_gates"])
 
     def test_absent_api_digest_streams_and_hashes_data(self):
         self.fixture()

@@ -2454,6 +2454,80 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("all requested families already verified and published", p.stdout)
 
+    def old_engines_release(self, env):
+        """A keyed base published for the released index, its report the old engine's tool's: (release, its files)."""
+        p, _ = self.run_driver(mode="base", TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        release = self.root / f"uploaded.tsv.d/{KEYED}-{TAG}"
+        report = release / "validation.json"
+        report.write_text(json.dumps({**json.loads(report.read_text()), "tool": "validate_semantic_vectors"}))
+        with (self.root / "uploaded.tsv").open("a") as sizes:
+            sizes.write(f"{release.name}\t{report.name}\t{report.stat().st_size}\n")
+        self.calls.unlink()
+        return release, {f.name: f.read_bytes() for f in release.iterdir()}
+
+    def test_a_published_release_the_new_gates_have_not_seen_is_gated_as_it_is_published(self):
+        env = {**self.new_engine(), "mode": "base", "TO_EMBED": 0}
+        run = {k: v for k, v in env.items() if k not in ("mode", "TO_EMBED")}
+        release, files = self.old_engines_release(run)
+        work, stem = self.state / "work" / TAG, f"otzaria-vectors-{self.digest[:8]}-v30-base"
+        for label, before in (("where it was built", lambda: None), ("on a machine that kept nothing of it", lambda: shutil.rmtree(work))):
+            with self.subTest(label):
+                before()
+                p, calls = self.run_driver(**env, PUBLISHED_TAGS=f"{KEYED}-delta-{TAG}")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(f"::warning::{KEYED}-delta-{TAG} was checked by the old engine's tool alone", p.stdout)
+                gates = [c for c in calls if "keyed_gates.py" in c]
+                published = work / WINDOWS / "published"
+                self.assertEqual(len(gates), 1, gates)
+                for argument in (f"--release {published}/files/{stem}.manifest.json {published}/segment.ivf.faiss ",
+                                 f"--keys {published}/files/keys.olk --extras {published}/files/keys.oka ", f"--plan {published}/plan "):
+                    self.assertIn(argument, gates[0])
+                # only the report is new, and nothing is built
+                self.assertEqual([c for c in calls if c.startswith("gh release upload ")],
+                                 [f"gh release upload {release.name} {published}/validation-keyed.json --repo o/r --clobber"])
+                self.assertEqual({f.name: f.read_bytes() for f in release.iterdir() if f.name != "validation-keyed.json"}, files)
+                self.assertEqual(json.loads((release / "validation-keyed.json").read_text())["tool"], "keyed_gates")
+                self.assertFalse([c for c in calls if "cli assemble" in c or "build_ivf.py" in c or c.startswith("gh release create ")])
+                self.assertFalse(published.exists())
+                # and the next run has nothing left to do
+                self.calls.unlink()
+                p, calls = self.run_driver(**env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("all requested families already verified and published", p.stdout)
+                self.assertFalse([c for c in calls if "keyed_gates.py" in c])
+                self.calls.unlink()
+                (release / "validation-keyed.json").unlink()
+
+    def test_a_published_release_that_fails_the_new_gates_stops_the_run_and_keeps_its_files(self):
+        run = self.new_engine()
+        release, files = self.old_engines_release(run)
+        self.wrap_stubs({"gh": """"$0.probe" "$@" || exit
+case " $* " in " release download "*"/published/files "*) [ -z "${SPOIL:-}" ] || echo more >> "$(echo "${*}" | sed 's/.*--dir \\([^ ]*\\) .*/\\1/')/$SPOIL";; esac
+"""})
+        for fault, why in (({"GATES_FAIL_FROM": 1}, "did not pass the gates of the new engine (exit 1)"), ({"GATES_ERROR": 1}, "(exit 2)"),
+                           ({"TO_EMBED": 5}, "the warehouse lacks 5 text(s)"), ({"SPOIL": "keys.olk"}, "are not the published ones")):
+            with self.subTest(fault):
+                p, calls = self.run_driver(mode="base", **{"TO_EMBED": 0, **fault}, **run)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(why, p.stdout)
+                self.assertFalse([c for c in calls if c.startswith(("gh release upload", "gh release create", "gh release delete", "gh release edit"))])
+                self.assertEqual({f.name: f.read_bytes() for f in release.iterdir()}, files)
+                self.calls.unlink()
+
+    def test_an_unfinished_publication_of_the_old_engine_is_gated_and_then_finished(self):
+        run = self.new_engine()
+        release, files = self.old_engines_release(run)
+        fw = self.state / "work" / TAG / WINDOWS
+        (fw / "completed.json").unlink()
+        shutil.rmtree(self.state / "ledger-keyed")
+        (fw.parent / "checkpoints" / pipeline_state.receipt_path(fw.parent / "checkpoints", f"{WINDOWS}:persist").name).unlink()
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, **run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.keyed_uploads(calls, release.name), ["validation-keyed.json"])
+        self.assertTrue((fw / "completed.json").is_file())
+        self.assertEqual(self.published_kind(), "base")
+
     def test_the_applications_release_sync_finds_a_keyed_release_ready(self):
         env = self.new_engine()
         self.write_provenance(**{**json.loads(self.provenance.read_text()), "requiredSemanticModels": [WINDOWS]})

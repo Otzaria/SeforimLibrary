@@ -410,6 +410,7 @@ family_completed() {  # <family> <release tag>: this work completed that release
     || { [ -f "$WORK/$1/completed.json" ] && [ "$(jq -r '.values.tag // empty' "$WORK/$1/completed.json")" = "$2" ]; }
 }
 SKIP_FAMILIES=" "
+UNGATED=()   # of a new engine's run: families whose published base keyed_gates.py has not seen
 if [ "$MODE" != dry-run ]; then
   # The skip below is keyed on the released application's identity too, so its provenance
   # is read first (again, held to this release's assets, in stage 1).
@@ -440,11 +441,12 @@ if [ "$MODE" != dry-run ]; then
       SKIP_FAMILIES="$SKIP_FAMILIES$name "
       echo "published family $name: exact assets, identity and gates verified; skip computation"
     fi
+    if [ -n "$NEW_ENGINE" ] && jq -e '.verified and (.keyed_gates | not)' "$WORK/published-$name.json" >/dev/null; then UNGATED+=("$i"); fi
   done
   select_model_profile ""
   remaining=0
   for name in "${NAMES[@]}"; do [[ "$SKIP_FAMILIES" == *" $name "* ]] || remaining=$((remaining + 1)); done
-  [ "$remaining" -gt 0 ] || { echo "all requested families already verified and published"; exit 0; }
+  [ "$((remaining + ${#UNGATED[@]}))" -gt 0 ] || { echo "all requested families already verified and published"; exit 0; }
 fi
 # A successful older invocation cannot authorize collecting new unfinished
 # work in this same directory. Recreate this marker only after all work succeeds.
@@ -1382,9 +1384,7 @@ PY
   endgroup
 
   group "5 validate the release ($name) on its index: G3 coverage, G4 resolution, G6 retrieval"
-  [ -n "$QPKG" ] || QPKG=$(measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
-    --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"}) \
-    || die "could not fetch the query package $QUERY_PACKAGE_CHECKSUM"
+  [ -n "$QPKG" ] || QPKG=$(query_package) || die "could not fetch the query package $QUERY_PACKAGE_CHECKSUM"
   if [ -n "$NEW_ENGINE" ]; then
     echo "the gates check the keyed layout, once step 6 has built it"
   else
@@ -1735,6 +1735,7 @@ trap stop_pipeline INT TERM
 # A failed family's publisher is waited for below. Any other exit stops outstanding work before
 # releasing the inherited global lock; no publisher survives the job that owns it.
 trap 'status=$?; if [ -n "${PUBLISH_PID:-}" ]; then "$CONTROL_PYTHON" "$HERE/process_control.py" --root "$$" || true; fi; exit "$status"' EXIT
+for i in ${UNGATED[@]+"${UNGATED[@]}"}; do ( gate_published "${NAMES[$i]}" "${PREFIXES[$i]}" ); done
 for i in "${!NAMES[@]}"; do
   if [[ "$SKIP_FAMILIES" == *" ${NAMES[$i]} "* ]]; then
     PUBLISHED+=("${PREFIXES[$i]}-$TAG")

@@ -303,6 +303,11 @@ PY
     --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
 }
 
+query_package() {  # the family's query model, fetched and verified: its directory
+  measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
+    --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"}
+}
+
 prepare_retrieval_pilot() {
   PILOT_CONFIG=""
   if [ -n "${NEW_ENGINE:-}" ]; then
@@ -331,9 +336,7 @@ prepare_retrieval_pilot() {
   for entry in ${G6_FLOORS:-}; do
     if [ "${entry%%=*}" = "$name" ]; then values=${entry#*=}; r10=${values%,*}; r50=${values#*,}; fi
   done
-  QPKG=$(measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
-    --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN "${CACHE_POLICY[@]}") \
-    || die "could not verify the pilot query package"
+  QPKG=$(query_package) || die "could not verify the pilot query package"
   ORT=$(onnx_runtime) || die "the venv holds no ONNX Runtime library for the retrieval pilot"
   PILOT_CONFIG=$FW/retrieval-pilot-config.json
   jq -n --arg plan "$PLAN" --arg out "$FW/retrieval-pilot" --arg index "$INDEX" --arg db "$DB" \
@@ -444,8 +447,8 @@ report_recall() {  # G6's numbers, to the log and the job summary
   done
 }
 
-keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases as a device installs them, oldest first
-  local report=$1 options=() entry r
+keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases as a device installs them, oldest first; the key files are beside the last one's manifest
+  local report=$1 files=${*: -2:1} options=() entry r
   [ -z "$2" ] || options=(--retrain "$2")
   shift 2
   while [ $# -gt 0 ]; do options+=(--release "$1" "$2"); shift 2; done
@@ -455,9 +458,46 @@ keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases
   for entry in ${G6_QUERIES:-}; do
     [ "${entry%%=*}" != "$name" ] || options+=(--sample-queries "${entry#*=}")
   done
-  measure keyed-gates "$PY" "$HERE/keyed_gates.py" "${options[@]}" --keys "$FW/keyed/files/keys.olk" --extras "$FW/keyed/files/keys.oka" \
+  measure keyed-gates "$PY" "$HERE/keyed_gates.py" "${options[@]}" --keys "${files%/*}/keys.olk" --extras "${files%/*}/keys.oka" \
     --plan "$PLAN" --seforim-db "$DB" --warehouse "$WAREHOUSE" --query-model "$QPKG/$QUERY_GRAPH" --model-identity "$FAMILY" \
     --ivf-tools "$IVF_TOOLS" --key-delta "$KEY_DELTA" --zstd "$ZSTD" --threads "$VECTOR_THREADS" --work "$FW/keyed/gates" --report "$report"
+}
+
+gate_published() {  # <family> <release prefix>: the published base only the old engine's tool checked, through keyed_gates; the report joins the release, whose files stay as they are
+  local name=$1 prefix=$2 STAGE_SCOPE=$1-published RELEASE_TAG=$2-$TAG FW=$WORK/$1/published held=$WORK/published-$1.json f
+  local PREV="" PV="" FRESH="" LEGACY_RESUME="" CACHE_POLICY=() names=() parts=()
+  select_model_profile "$name"
+  local WAREHOUSE=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8} FAMILY=$STATE/bin/families/$name/model.json
+  [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
+  group "gate the published $RELEASE_TAG, which only the old engine's tool checked"
+  need_free_space "$WORK" 0 "the plan of $RELEASE_TAG"
+  rm -rf "$FW"; mkdir -p "$FW/files"
+  export TMPDIR=$FW
+  [ -f "$WAREHOUSE/warehouse.json" ] || FRESH=1
+  make_plan
+  [ "$TO_EMBED" -eq 0 ] || die "$RELEASE_TAG is published and the new engine's gates have not seen it; the warehouse lacks $TO_EMBED text(s) to measure it against"
+  need_free_space "$FW" "$(jq '[.assets[].size] | add' "$held")" "the published files of $RELEASE_TAG"
+  while IFS= read -r f; do names+=(--pattern "$f"); done < <(jq -r '.assets | keys[]' "$held")
+  measure published-files "$GH" release download "$RELEASE_TAG" --repo "$REPO" --dir "$FW/files" "${names[@]}"
+  jq -r '.assets | to_entries[] | "\(.value.sha256)  \(.key)"' "$held" | (cd "$FW/files" && sha256sum -c --quiet -) \
+    || die "the files downloaded of $RELEASE_TAG are not the published ones"
+  local manifest index=$FW/segment.ivf.faiss
+  manifest=$FW/files/$(jq -r .manifest "$held")
+  need_free_space "$FW" "$(($(jq .ivf.index.size "$manifest") + 2 * $(stat -c %s "$FW/files/keys.olk")))" "the index and the key directory of $RELEASE_TAG"
+  while IFS= read -r f; do parts+=("$FW/files/$f"); done < <(jq -r '.files[].file' "$manifest")
+  cat "${parts[@]}" | "$ZSTD" -dc > "$index"
+  [ "$(sha256sum < "$index" | cut -d' ' -f1)" = "$(jq -r .ivf.index.sha256 "$manifest")" ] || die "the index of $RELEASE_TAG is not the one its manifest names"
+  local QPKG
+  QPKG=$(query_package) || die "could not fetch the query package $QUERY_PACKAGE_CHECKSUM"
+  keyed_gates "$FW/validation-keyed.json" "" "$manifest" "$index" \
+    || die "$RELEASE_TAG is published and did not pass the gates of the new engine (exit $?): its files stay as they are, and the run stops here"
+  # Over a report whose upload was cut off; no other file of the release is touched
+  measure publish "$GH" release upload "$RELEASE_TAG" "$FW/validation-keyed.json" --repo "$REPO" --clobber
+  echo "$RELEASE_TAG: its published files passed; the report is added to it as validation-keyed.json"
+  ! "$GH" release view "$prefix-delta-$TAG" --repo "$REPO" >/dev/null 2>&1 \
+    || echo "::warning::$prefix-delta-$TAG was checked by the old engine's tool alone, and is not gated here"
+  rm -rf "$FW"
+  endgroup
 }
 
 installed_release() {  # <release dir> <dir>: adds to INSTALLED the manifest and index a device of the delta's chain holds it by, on the chain's quantizer
