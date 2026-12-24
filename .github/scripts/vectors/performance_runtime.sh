@@ -476,7 +476,7 @@ installed_release() {  # <release dir> <dir>: adds to INSTALLED the manifest and
   INSTALLED+=("$2/release.ivf.json" "$index")
 }
 
-validate_keyed_delta() {  # the delta after the base of $PREV_TAG, then at the end of the device's chain
+validate_keyed_delta() {  # the delta after the base of $PREV_TAG, then at the end of the device's chain; status is not 0 when a gate failed
   local dir=$FW/keyed/installed chain=() kept="" newest="" retrain r INSTALLED=()
   local delta=("$FW/keyed/files/$DELTA_STEM.manifest.json" "$FW/keyed/delta/segment.ivf.faiss")
   rm -rf "$dir"   # a killed run's: build_ivf.py writes over no index
@@ -485,12 +485,16 @@ validate_keyed_delta() {  # the delta after the base of $PREV_TAG, then at the e
   # A retrain writes every code of the set anew
   [ -z "$retrain" ] || need_free_space "$FW" "$((2 * $(stat -c %s "$FW/keyed/base/segment.ivf.faiss")))" "the retrain of $prefix-delta-$TAG"
   installed_release "$PREV_RELEASE" "$dir/previous"
-  keyed_gates "$FW/delta/validation.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}"
-  if [ "${#CHAIN[@]}" -gt 0 ]; then
+  keyed_gates "$FW/delta/validation.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}" || status=$?
+  if [ "$status" -eq 0 ] && [ "${#CHAIN[@]}" -gt 0 ]; then
     INSTALLED=()
     for r in "${!CHAIN[@]}"; do installed_release "${CHAIN[$r]}" "$dir/chain-$r"; done
-    keyed_gates "$FW/delta/validation-chain.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}"
+    keyed_gates "$FW/delta/validation-chain.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}" || status=$?
   fi
+  rm -rf "$dir"
+  # Only a verdict costs the delta: no space, or a tool that failed, stops the run
+  [ "$status" -eq 0 ] || cat "$FW"/delta/validation*.json | jq -se 'any(.passed | not)' >/dev/null \
+    || die "the gates of the delta ended without a verdict (exit $status); nothing is published"
 }
 
 validate_keyed() {  # G3, G4 and G6 of the keyed layout step 6 built, as devices install it
@@ -501,15 +505,12 @@ validate_keyed() {  # G3, G4 and G6 of the keyed layout step 6 built, as devices
     need_free_space "$FW" "$((2 * $(stat -c %s "$files/keys.olk")))" "the key directory of $RELEASE_TAG"
     keyed_gates "${reports[0]}" "" "$files/$STEM.manifest.json" "$FW/keyed/base/segment.ivf.faiss" \
       || { echo "::error::base validation failed; nothing is published"; return 2; }
-    if [ -n "$DELTA" ]; then
-      set +e; ( set -e; validate_keyed_delta ); status=$?; set -e
-      rm -rf "$FW/keyed/installed"
-    fi
+    [ -z "$DELTA" ] || validate_keyed_delta
     if [ "$status" -eq 0 ]; then
       for r in "${reports[@]}"; do [ ! -f "$r" ] || outputs+=(--output "$r"); done
       stage_seal validation "${inputs[@]}" "${outputs[@]}"
     else
-      no_delta "the delta, installed as a device installs it, did not pass its gates (exit $status)"; DELTA=""
+      no_delta "the delta, installed as a device installs it, did not pass its gates"; DELTA=""
     fi
   fi
   report_recall

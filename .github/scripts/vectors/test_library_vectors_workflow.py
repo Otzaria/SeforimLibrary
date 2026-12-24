@@ -2326,7 +2326,7 @@ report=""; releases=0; last=""; work=""
 for ((i=1; i<=$#; i++)); do j=$((i+1)); k=$((i+2))
   case "${!i}" in --report) report=${!j};; --work) work=${!j};; --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;; --keys|--extras|--retrain|--query-model) [ -f "${!j}" ] || exit 2;; esac
 done
-[ "$releases" != "${GATES_ERROR:-}" ] || exit 2
+[ "$releases" != "${GATES_ERROR:-}" ] || exit "${GATES_EXIT:-2}"
 mkdir -p "$work"; printf 'a query\\nanother\\n' > "$work/queries.txt"
 passed=true; [ "$releases" -lt "${GATES_FAIL_FROM:-99}" ] || passed=false
 jq -n --argjson passed $passed --argjson segments $releases --slurpfile m "$last" '{tool: "keyed_gates", reportVersion: 1, passed: $passed, skipped: [],
@@ -2551,7 +2551,7 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
         self.assertIn(f"/installed/previous/release.ivf.json {ivf}/v29.ivf.faiss ", next(c for c in calls if "keyed_gates.py" in c and "/previous/" in c))
 
     def test_a_delta_that_fails_the_new_gates_leaves_the_base_alone(self):
-        for fault in ({"GATES_FAIL_FROM": 2}, {"GATES_ERROR": 2}, {"GATES_FAIL_FROM": 3}):
+        for fault in ({"GATES_FAIL_FROM": 2}, {"GATES_FAIL_FROM": 3}):
             with self.subTest(fault):
                 self.tearDown(); self.setUp()
                 env = self.new_engine_chain(self.new_engine(), chain=1)
@@ -2562,6 +2562,35 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
                 self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {f"{KEYED}-{TAG}"})
                 self.assertEqual(self.published_kind(), "base")
 
+    def test_gates_of_a_delta_that_gave_no_verdict_stop_the_run_and_the_next_publishes_both(self):
+        for label, chain, fault, why in (("no space for a chain's index", 2, {}, "the index of v28, to check the chain"),
+                                         ("no space for a retrain", 1, {"RETRAIN": 1}, "the retrain of "),
+                                         ("a chain's index that fails", 2, {"NO_INDEX_FOR": "/installed/"}, "AssertionError: no index"),
+                                         ("a tool's error", 1, {"GATES_ERROR": 2}, "the gates of the delta ended without a verdict (exit 2)"),
+                                         ("a crash", 1, {"GATES_ERROR": 3, "GATES_EXIT": 1}, "the gates of the delta ended without a verdict (exit 1)")):
+            with self.subTest(label):
+                self.tearDown(); self.setUp()
+                env = self.new_engine_chain(self.new_engine(), chain=chain)
+                self.keyed_chain_state(29 - chain)
+                build_ivf = self.root / "ivf/build_ivf.py"
+                build_ivf.write_text("import os, sys\nassert os.environ.get('NO_INDEX_FOR', 'none') not in ' '.join(sys.argv), 'no index'\n" + build_ivf.read_text())
+                if label.startswith("no space"):   # none from the base's verdict on
+                    fault = {**fault, "GATED": self.state / "work" / TAG / WINDOWS / "release/validation.json"}
+                df = self.root / "net/df"
+                df.write_text('#!/usr/bin/env bash\nfree=999999999; [ ! -f "${GATED:-/none}" ] || free=0\n'
+                              'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\nstub 1 1 $free 1%% /\\n"\n')
+                df.chmod(0o755)
+                p, calls = self.run_driver(TO_EMBED=0, **fault, **env)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(why, p.stdout + p.stderr)
+                self.assertNotIn("is published as a base alone", p.stdout)
+                self.assertFalse([c for c in calls if c.startswith("gh release create ")])
+                self.calls.unlink()
+                p, calls = self.run_driver(TO_EMBED=0, **env, **{k: v for k, v in fault.items() if k == "RETRAIN"})
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {f"{KEYED}-{TAG}", f"{KEYED}-delta-{TAG}"})
+                self.assertFalse([c for c in calls if "cli assemble" in c])
+
     def test_a_base_that_fails_the_new_gates_publishes_nothing(self):
         env = self.new_engine_chain(self.new_engine())
         for fault in ({"GATES_FAIL_FROM": 1}, {"GATES_ERROR": 1}):
@@ -2570,6 +2599,15 @@ jq --argjson i "$RELEASE_IDENTITY" '. + $i' "$out/release.json" > "$out/r" && mv
                 self.assertNotEqual(p.returncode, 0)
                 self.assertIn("base validation failed; nothing is published", p.stdout)
                 self.assertFalse([c for c in calls if c.startswith(("gh release create", "gh release upload"))])
+
+    def test_another_build_of_the_index_is_gated_again(self):
+        env, keyed = self.new_engine(), self.state / "work" / TAG / WINDOWS / "keyed"
+        for gated, after in ((1, lambda: shutil.rmtree(keyed)), (1, lambda: None), (0, lambda: None)):
+            p, calls = self.run_driver(TO_EMBED=0, **env)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(len([c for c in calls if "keyed_gates.py" in c]), gated)
+            self.calls.unlink()
+            after()
 
     def test_the_new_engines_identity_is_held_at_the_plan_and_in_the_release(self):
         env = self.new_engine()
