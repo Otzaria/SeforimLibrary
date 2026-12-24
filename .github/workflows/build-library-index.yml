@@ -1142,6 +1142,7 @@ jobs:
             ${{ env.WORK }}/index-build.log
             ${{ env.WORK }}/app-identity.json
             ${{ env.WORK }}/index/otzaria_index_meta.json
+            ${{ env.WORK }}/parts/*.provenance.json
           retention-days: 7
           if-no-files-found: error
 

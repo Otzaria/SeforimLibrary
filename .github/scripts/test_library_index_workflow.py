@@ -2799,6 +2799,8 @@ esac
         self.assertEqual([(s["with"]["name"], s["if"]) for s in kept],
                          [("library-index-dry-run", "env.CHANNEL == 'dry-run'"),
                           ("library-index-dry-run-log", "env.CHANNEL == 'dry-run'")])
+        # a dry run of the vectors reads the provenance there, without the archive
+        self.assertIn("/parts/*.provenance.json", kept[1]["with"]["path"])
         published = self.step(self.index, "Download and verify the published application binary")
         ci = self.step(self.index, "Download and verify the CI application of a dry run")
         self.assertEqual(published["if"], "env.OTZARIA_APP_RUN_ID == ''")
