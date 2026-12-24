@@ -4343,6 +4343,13 @@ class ReleasedAppIdentity(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("::warning::", log)
 
+    def test_an_index_that_states_no_line_text_version_is_named_as_unchecked(self):
+        code, log = self.run_helper(self.provenance(lineTextVersion=None), self.IDENTITY)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::the index provenance states no lineTextVersion", log)
+        self.assertIn("line_text_version 4 is not held to the released application's", log)
+        self.assertNotIn("::warning::", self.run_helper(self.provenance(), self.IDENTITY)[1])
+
     def test_a_family_the_application_lacks(self):
         self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY, family="meivin-qa491-onnx")[0], 1)
         code, log = self.run_helper(self.provenance(), self.IDENTITY, family="pardesqa491-windows-onnx",

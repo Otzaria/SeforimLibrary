@@ -10,7 +10,8 @@ LINE_TEXT_VERSION. The application refuses a vector release whose identity diffe
 vectors are built, or found already published, only when they match: an application release
 that changes them makes this refuse until pins.env follows, and one that changes nothing passes.
 
-Exit 0: they match, or the provenance predates the record (a warning: nothing to hold them to).
+Exit 0: they match, or the provenance predates the record (a warning: nothing to hold them to);
+a warning too when it states no lineTextVersion, the one part then not compared.
 Exit 1: the index is not the released application's, or the identity differs, or --required
 and the application bundles no such family.
 """
@@ -61,7 +62,10 @@ def main(argv=None):
     if str(model.get("chunking_identity")) != str(bundled.get("chunkingIdentity")):
         differences.append(f"chunking_identity {model.get('chunking_identity')} against {bundled.get('chunkingIdentity')}")
     line_text = provenance.get("lineTextVersion")
-    if line_text is not None and text.get("line_text_version") != line_text:
+    if line_text is None:   # the new engine's index states what the application wrote in otzaria_index_meta.json
+        print(f"::warning::the index provenance states no lineTextVersion: {a.family}'s line_text_version "
+              f"{text.get('line_text_version')} is not held to the released application's")
+    elif text.get("line_text_version") != line_text:
         differences.append(f"line_text_version {text.get('line_text_version')} against {line_text}")
     if differences:
         print(f"::error::{a.family} would not install in the released application {app}: "
