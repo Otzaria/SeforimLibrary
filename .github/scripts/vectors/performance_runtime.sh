@@ -447,7 +447,7 @@ report_recall() {  # G6's numbers, to the log and the job summary
   done
 }
 
-keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases as a device installs them, oldest first; the key files are beside the last one's manifest
+keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: as a device installs them, oldest first; the key files are beside the last manifest
   local report=$1 files=${*: -2:1} options=() entry r
   [ -z "$2" ] || options=(--retrain "$2")
   shift 2
@@ -464,7 +464,7 @@ keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases
     --ivf-tools "$IVF_TOOLS" --key-delta "$KEY_DELTA" --zstd "$ZSTD" --threads "$VECTOR_THREADS" --work "$FW/keyed/gates" --report "$report"
 }
 
-gate_published() {  # <family> <release prefix>: the published base only the old engine's tool checked, through keyed_gates; the report joins the release, whose files stay as they are
+gate_published() {  # <family> <release prefix>: keyed_gates.py on the published base; its report joins the release, whose files stay as they are
   local name=$1 prefix=$2 STAGE_SCOPE=$1-published RELEASE_TAG=$2-$TAG FW=$WORK/$1/published held=$WORK/published-$1.json f
   local PREV="" PV="" FRESH="" LEGACY_RESUME="" CACHE_POLICY=() names=() parts=()
   select_model_profile "$name"
