@@ -220,7 +220,8 @@ def exact_top(vectors, live, queries, k):
 
 
 def recall(found, exact, k):
-    return [len(set(a[:k]) & set(b[:k])) / len(b[:k]) for a, b in zip(found, exact)]
+    """Of each query's `k` best, the share found; 0 when no code is in use."""
+    return [len(set(a[:k]) & set(b[:k])) / max(len(b[:k]), 1) for a, b in zip(found, exact)]
 
 
 def check(queries, tools, args):

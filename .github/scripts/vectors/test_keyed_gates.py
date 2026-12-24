@@ -207,7 +207,7 @@ class KeyedGates(unittest.TestCase):
         (self.root / f"{name}.manifest.json").write_text(json.dumps(manifest))
         return self.root / f"{name}.manifest.json", self.root / f"{name}.ivf.faiss"
 
-    def run_gates(self, *releases, retrain=None, **environment):
+    def run_gates(self, *releases, retrain=None, options=("--sample-queries", "40"), **environment):
         """(exit code, report or None, output) of a device that took `releases`."""
         report = self.root / "validation.json"
         report.unlink(missing_ok=True)
@@ -224,7 +224,7 @@ class KeyedGates(unittest.TestCase):
              patch.object(keyed_gates, "embed", lambda queries, args: np.stack([vector_of(query) for query in queries])), \
              patch.object(keyed_gates, "BLOCK", 100), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = keyed_gates.main([*arguments, "--ivf-tools", os.environ.get("IVF_TOOLS", str(self.tools)),
-                                     "--threads", "2", "--sample-queries", "40"])
+                                     "--threads", "2", *options])
         return code, json.loads(report.read_text()) if report.exists() else None, out.getvalue()
 
     def failed(self, report):
@@ -246,6 +246,10 @@ class KeyedGates(unittest.TestCase):
         queries = (self.root / "work" / "queries.txt").read_text().splitlines()
         self.assertEqual(len(queries), 40)
         self.assertEqual(recall["queryTextSha256"], hashlib.sha256(("\n".join(queries) + "\n").encode()).hexdigest())
+
+    def test_the_gates_ask_200_queries_unless_told_otherwise(self):
+        code, report, out = self.run_gates(self.index("base", self.texts), options=())
+        self.assertEqual((code, report["gates"][2]["metrics"]["queries"]), (0, 200), out)
 
     def test_a_delta_serves_a_key_shipped_again_by_its_newest_code(self):
         gone, again, new = ["gone 1", "gone 2"], self.texts[:60], self.texts[-50:]
@@ -294,9 +298,39 @@ class KeyedGates(unittest.TestCase):
                 self.assertEqual((code, report["gates"][0]["metrics"]["differingBooks"]), (1, 1))
                 self.assertIn("1 book(s) differ: book 1: ", report["gates"][0]["detail"])
 
+    def test_a_window_under_another_number(self):
+        books = keyed_gates.book_windows(self.root / "keys.olk")
+        self.assertEqual(keyed_gates.plan_differences(self.root / "plan", books), (len(self.texts), []))
+        lines, windows, keys = books[1]
+        windows = windows.copy()
+        windows[[4, 5]] = windows[[5, 4]]   # of line 3, the first after line 0 that has two
+        self.assertEqual(keyed_gates.plan_differences(self.root / "plan", {**books, 1: (lines, windows, keys)}),
+                         (len(self.texts), ["book 1: 2 window(s) differ, the first on line 3"]))
+
     def test_a_dead_code_in_a_base(self):
         code, report, _ = self.run_gates(self.index("base", self.texts + ["of no line"]))
         self.assertEqual((code, self.failed(report), report["set"]["slotsDead"]), (1, ["G4"], 1))
+
+    def test_a_base_with_no_code_in_use_fails_with_a_report(self):
+        code, report, out = self.run_gates(self.index("base", [f"of no line {number}" for number in range(60)]))
+        self.assertEqual((code, self.failed(report)), (1, ["G3", "G4", "G6"]), out)
+        self.assertEqual((report["set"]["slotsLive"], report["gates"][2]["metrics"]["recallAt10"]), (0, 0))
+
+    def test_a_search_is_as_wide_as_a_devices_and_returns_no_dead_code(self):
+        query = vector_of("a query")
+        away = vector_of("another direction")
+        for k, width in ((50, 200), (10, 74)):
+            for dead, found in ((width - 1, [[0]]), (width, [[]])):
+                with self.subTest(k=k, dead=dead):
+                    # Key 0 is in use, behind `dead` codes no line uses
+                    index = faiss.IndexIDMap(faiss.IndexFlatIP(D))
+                    index.add_with_ids(np.stack([away * 0.1 + query * 0.1] + [query] * dead), np.arange(dead + 1))
+                    self.assertEqual(keyed_gates.device_top([(index, None)], np.array([0], np.uint64), query[None], k), found)
+
+    def test_recall_counts_only_the_first_k_of_what_was_found(self):
+        exact = list(range(50))
+        self.assertEqual(keyed_gates.recall([exact[10:] + exact[:10]], [exact], 10), [0])
+        self.assertEqual(keyed_gates.recall([exact[10:] + exact[:10]], [exact], 50), [1])
 
     def test_what_the_engine_resolves_is_held_to_the_key_file_and_the_text(self):
         base = self.index("base", self.texts)
@@ -344,6 +378,7 @@ class KeyedGates(unittest.TestCase):
         for query in queries:
             self.assertTrue(3 <= len(query.split()) <= 10 and any(query in line for line in lines), query)
         self.assertGreater(len(set(queries)), 30)
+        self.assertEqual({query.split()[0] for query in queries if query[0] == "b"}, {"b1", "b2", "b10"})   # of every book
 
     def test_a_query_is_cleaned_and_given_as_the_recipe_says(self):
         self.assertEqual(keyed_gates.clean("<b>הֲלָכָה</b>\u00a0ב״ש  ׳א"), "הלכה ב\"ש 'א")
