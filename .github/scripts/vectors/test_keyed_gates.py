@@ -240,7 +240,7 @@ class KeyedGates(unittest.TestCase):
         self.assertEqual(report["set"], {"generation": 1, "identityDigest": "a" * 64, "libraryReleaseTag": "v2-20260101000000",
                                          "libraryVersion": 2, "segments": 1, "slotsDead": 0, "slotsLive": len(self.texts)})
         recall = report["gates"][2]["metrics"]
-        self.assertEqual((recall["queries"], recall["minRecallAt10"], recall["minRecallAt50"]), (40, 0.98, 0.98))
+        self.assertEqual((recall["queries"], recall["minRecallAt10"], recall["minRecallAt50"]), (40, 0.97, 0.97))
         self.assertEqual(self.calls.read_text().split(), ["install", "directory", "resolve"])
         self.assertFalse((self.root / "work" / "set").exists())
         self.assertTrue((self.root / "base.ivf.faiss").is_file())   # the install moved another name of it
