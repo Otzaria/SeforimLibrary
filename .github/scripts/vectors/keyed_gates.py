@@ -1,6 +1,7 @@
 """G3, G4 and G6 of releases in the keyed layout, as a device holds them, with no search engine.
 
     keyed_gates.py --release MANIFEST INDEX [--release ...] [--retrain FILE] --keys keys.olk --extras keys.oka
+                   [--extras-delta OLD_OKA keys.okadelta]
                    --plan DIR --seforim-db DB --warehouse DIR --query-model GRAPH --model-identity model.json
                    --ivf-tools DIR --key-delta BIN --work DIR --report FILE
 
@@ -150,6 +151,31 @@ def numbers(pattern, output):
     return [int(number) for number in found.groups()]
 
 
+def apply_extras(old, delta):
+    """The file `delta` makes of the extras file `old`: the engine's crates/line-keys/src/extras.rs, apply_delta."""
+    old, delta = old.read_bytes(), delta.read_bytes()
+    if (delta[:12] != b"OTZKXDL\0\1\0\0\0" or hashlib.sha256(delta[:-32]).digest() != delta[-32:]
+            or delta[12:16] != old[12:16] or delta[24:56] != old[-32:]):
+        raise ValueError("keys.okadelta is damaged, or not made from the extras of the library before")
+    at, aliases = 88, int.from_bytes(old[16:24], "little")
+
+    def rows(kinds):
+        nonlocal at
+        out = np.frombuffer(delta, kinds, int.from_bytes(delta[at:at + 8], "little"), at + 8)
+        at += 8 + out.nbytes
+        return out.tolist()
+
+    removed, added, gone, changed = rows("<u8,<u8"), rows("<u8,<u8"), set(rows("<i8")), rows("<i8,<u8")
+    pairs = sorted(set(np.frombuffer(old, "<u8,<u8", aliases, 32).tolist()) - set(removed) | set(added))
+    books = {**dict(np.frombuffer(old[32 + 16 * aliases:-32], "<i8,<u8").tolist()), **dict(changed)}
+    books = sorted(book for book in books.items() if book[0] not in gone)
+    body = (b"OTZKEXT\0\1\0\0\0" + delta[16:20] + struct.pack("<QQ", len(pairs), len(books))
+            + np.array(pairs, "<u8,<u8").tobytes() + np.array(books, "<i8,<u8").tobytes())
+    if hashlib.sha256(body).digest() != delta[56:88]:
+        raise ValueError("keys.okadelta does not lead to the file it names")
+    return body + delta[56:88]
+
+
 def install(args):
     """The set of a device that took the releases: its directory, and the last manifest."""
     device = args.work / "set"
@@ -225,6 +251,8 @@ def recall(found, exact, k):
 
 
 def check(queries, tools, args):
+    if args.extras_delta and apply_extras(*args.extras_delta) != args.extras.read_bytes():
+        raise ValueError("keys.okadelta leads to another file than the keys.oka of its library")
     device, manifest = install(args)
     books = book_windows(args.keys)
     planned, differences = plan_differences(args.plan, books)
@@ -283,6 +311,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--release", type=Path, nargs=2, action="append", required=True, metavar=("MANIFEST", "INDEX"))
     parser.add_argument("--retrain", type=Path)
+    parser.add_argument("--extras-delta", type=Path, nargs=2, metavar=("OLD_OKA", "DELTA"))
     for name in ("keys", "extras", "plan", "seforim-db", "warehouse", "query-model", "model-identity", "ivf-tools",
                  "key-delta", "work", "report"):
         parser.add_argument(f"--{name}", type=Path, required=True)

@@ -2334,7 +2334,7 @@ mv "$out/m" "$out/plan-manifest.json"
 echo "py $*" >> "$CALLS"
 report=""; releases=0; last=""; work=""
 for ((i=1; i<=$#; i++)); do j=$((i+1)); k=$((i+2))
-  case "${!i}" in --report) report=${!j};; --work) work=${!j};; --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;; --keys|--extras|--retrain|--query-model) [ -f "${!j}" ] || exit 2;; esac
+  case "${!i}" in --report) report=${!j};; --work) work=${!j};; --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;; --keys|--extras|--extras-delta|--retrain|--query-model) [ -f "${!j}" ] || exit 2;; esac
 done
 [ "$releases" != "${GATES_ERROR:-}" ] || exit "${GATES_EXIT:-2}"
 mkdir -p "$work"; printf 'a query\\nanother\\n' > "$work/queries.txt"
@@ -2583,6 +2583,8 @@ case " $* " in " release download "*"/published/files "*) [ -z "${SPOIL:-}" ] ||
         fw, dtag = self.state / "work" / TAG / WINDOWS, f"{KEYED}-delta-{TAG}"
         gates = [c for c in calls if "keyed_gates.py" in c]
         self.assertEqual([c.count("--release ") for c in gates], [1, 2, 4])
+        extras = f"--extras-delta {self.state}/keys/v29.oka {fw}/keyed/files/keys.okadelta "
+        self.assertEqual([extras in c for c in gates], [False, True, True])
         kept, retrain = self.state / "ivf" / WINDOWS, f"--retrain {fw}/keyed/files/{'ab' * 16}.retrain.json "
         delta = f"--release {fw}/keyed/files/otzaria-vectors-{self.digest[:8]}-v29-v30.manifest.json {fw}/keyed/delta/segment.ivf.faiss "
         self.assertIn(f"{retrain}--release {fw}/keyed/installed/previous/release.ivf.json {kept}/v29.ivf.faiss {delta}", gates[1])

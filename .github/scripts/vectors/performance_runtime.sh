@@ -452,6 +452,7 @@ keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: the releases
   [ -z "$2" ] || options=(--retrain "$2")
   shift 2
   while [ $# -gt 0 ]; do options+=(--release "$1" "$2"); shift 2; done
+  [[ "$report" != "$FW/delta/"* ]] || options+=(--extras-delta "$KEYS/v$PV.oka" "${files%/*}/keys.okadelta")
   for entry in ${G6_FLOORS:-}; do
     [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; options+=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
   done

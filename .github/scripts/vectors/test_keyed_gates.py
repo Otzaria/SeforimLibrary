@@ -298,6 +298,42 @@ class KeyedGates(unittest.TestCase):
                 self.assertEqual((code, report["gates"][0]["metrics"]["differingBooks"]), (1, 1))
                 self.assertIn("1 book(s) differ: book 1: ", report["gates"][0]["detail"])
 
+    def test_a_delta_brings_the_extras_as_a_device_of_the_library_before_rebuilds_them(self):
+        def extras(version, aliases, books):
+            body = b"OTZKEXT\0" + struct.pack("<IIQQ", 1, version, len(aliases), len(books))
+            body += b"".join(struct.pack("<QQ", *pair) for pair in aliases) + b"".join(struct.pack("<qQ", *book) for book in books)
+            return body + hashlib.sha256(body).digest()
+
+        def rows(layout, *values):
+            return struct.pack("<Q", len(values)) + b"".join(struct.pack(layout, *value) for value in values)
+
+        pairs = sorted((key_of(f"short {number}"), key_of("owner")) for number in range(5))
+        gone, books = (key_of("gone"), key_of("owner")), [(-1, 5), (1, 10), (2, 21), (8, 80)]
+        old = extras(1, sorted([*pairs[1:], gone]), [(1, 10), (2, 20), (7, 70)])
+        new = extras(2, pairs, books)
+        body = b"OTZKXDL\0" + struct.pack("<IIII", 1, 1, 2, 0) + old[-32:] + new[-32:] + rows("<QQ", gone) + rows("<QQ", pairs[0])
+        body += rows("<q", (7,)) + rows("<qQ", (-1, 5), (2, 21), (8, 80))
+        delta = body + hashlib.sha256(body).digest()
+        (self.root / "keys.oka").write_bytes(new)
+        (self.root / "v1.oka").write_bytes(old)
+        releases = self.index("base", self.texts[:-50]), self.index("delta", self.texts[-50:])
+        for label, sent, code in (("the delta of these files", delta, 0), ("cut", delta[:-1], 2),
+                                  ("of another file before", delta.replace(old[-32:], bytes(32)), 2),
+                                  ("to another file", delta.replace(new[-32:], bytes(32)), 2)):
+            with self.subTest(label):
+                if len(sent) == len(delta):
+                    sent = sent[:-32] + hashlib.sha256(sent[:-32]).digest()
+                (self.root / "keys.okadelta").write_bytes(sent)
+                options = ("--sample-queries", "40", "--extras-delta", str(self.root / "v1.oka"), str(self.root / "keys.okadelta"))
+                got, report, out = self.run_gates(*releases, options=options)
+                self.assertEqual((got, report is None), (code, code == 2), out)
+                self.assertEqual("keys.okadelta" in out, code == 2, out)
+        # the files are the published ones, whichever way the device got them
+        (self.root / "keys.okadelta").write_bytes(delta)
+        (self.root / "keys.oka").write_bytes(extras(2, pairs, books[1:]))
+        got, report, out = self.run_gates(*releases, options=options)
+        self.assertEqual((got, report), (2, None), out)
+
     def test_a_window_under_another_number(self):
         books = keyed_gates.book_windows(self.root / "keys.olk")
         self.assertEqual(keyed_gates.plan_differences(self.root / "plan", books), (len(self.texts), []))
