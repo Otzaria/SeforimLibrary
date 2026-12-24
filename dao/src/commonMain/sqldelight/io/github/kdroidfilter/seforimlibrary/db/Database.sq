@@ -426,6 +426,8 @@ CREATE INDEX IF NOT EXISTS idx_link_type_target_line ON link(connectionTypeId, t
 --             letters printed in Shulchan Arukh / Mishnah Berurah editions).
 -- The PK is composite over columns that are already build-stable (link ids come
 -- from the IdAllocator), so this table needs no IdAllocator/buildstate wiring.
+-- WITHOUT ROWID here, in link_range, link_coverage and line_alt_toc: their composite
+-- key would otherwise be stored twice, in the table and in its automatic index.
 CREATE TABLE IF NOT EXISTS link_anchor (
     linkId INTEGER NOT NULL,
     side INTEGER NOT NULL DEFAULT 0,
@@ -434,7 +436,7 @@ CREATE TABLE IF NOT EXISTS link_anchor (
     label TEXT,
     PRIMARY KEY (linkId, side, charStart),
     FOREIGN KEY (linkId) REFERENCES link(id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 -- Range extent of a link whose citation spans multiple lines (e.g. "Exodus 1:1-6:1").
 -- The link row is anchored at the range's FIRST line; this row records the last line
@@ -448,7 +450,7 @@ CREATE TABLE IF NOT EXISTS link_range (
     PRIMARY KEY (linkId, side),
     FOREIGN KEY (linkId) REFERENCES link(id) ON DELETE CASCADE,
     FOREIGN KEY (endLineId) REFERENCES line(id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_link_range_end_line ON link_range(endLineId);
 
@@ -463,7 +465,7 @@ CREATE TABLE IF NOT EXISTS link_coverage (
     PRIMARY KEY (lineId, linkId, side),
     FOREIGN KEY (lineId) REFERENCES line(id) ON DELETE CASCADE,
     FOREIGN KEY (linkId) REFERENCES link(id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_link_coverage_link ON link_coverage(linkId);
 
@@ -585,7 +587,7 @@ CREATE TABLE IF NOT EXISTS line_alt_toc (
     FOREIGN KEY (lineId) REFERENCES line(id) ON DELETE CASCADE,
     FOREIGN KEY (structureId) REFERENCES alt_toc_structure(id) ON DELETE CASCADE,
     FOREIGN KEY (altTocEntryId) REFERENCES alt_toc_entry(id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS idx_line_alt_toc_entry ON line_alt_toc(altTocEntryId);
 CREATE INDEX IF NOT EXISTS idx_line_alt_toc_structure ON line_alt_toc(structureId);

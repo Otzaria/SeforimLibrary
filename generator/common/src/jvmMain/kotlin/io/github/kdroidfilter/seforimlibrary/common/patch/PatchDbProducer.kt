@@ -44,6 +44,9 @@ import java.sql.DriverManager
  * lacks ships as `DROP INDEX IF EXISTS main."<name>"` through the same
  * `migrations` channel, so patch-updated clients converge with full downloads.
  *
+ * **Tables that became `WITHOUT ROWID`.** The same channel copies the client's rows
+ * into the new layout, once; the rows themselves are still diffed as usual.
+ *
  * **Snapshot tables.** A [SNAPSHOT_MIGRATION_TABLES] table is outside the contract and
  * the hash; when its definition or rows differ, the same channel replaces it whole.
  */
@@ -123,10 +126,12 @@ class PatchDbProducer(
             )
             val preDropMigrations = migrations + createTableMigrations + addColumnMigrations
             var dropVersion = (preDropMigrations.maxOfOrNull { it.first } ?: 0) + 1
+            val withoutRowidMigrations = planWithoutRowidMigrations(conn, targetTables, promotedTables)
+                .map { dropVersion++ to it }
             val dropIndexMigrations = planDroppedIndexMigrations(conn, targetTables)
                 .map { dropVersion++ to it }
             val snapshotMigrations = planSnapshotTableMigrations(conn).map { dropVersion++ to it }
-            writeMigrations(conn, preDropMigrations + dropIndexMigrations + snapshotMigrations)
+            writeMigrations(conn, preDropMigrations + withoutRowidMigrations + dropIndexMigrations + snapshotMigrations)
             if (dropIndexMigrations.isNotEmpty()) {
                 logger.i { "Emitting ${dropIndexMigrations.size} DROP INDEX migration(s)" }
             }
@@ -464,6 +469,37 @@ class PatchDbProducer(
         }
         return created.mapNotNull { it.sql }
     }
+
+    /**
+     * Copies each table that is `WITHOUT ROWID` only in new into that layout, in key order.
+     * Such a table must not be referenced by another one: RENAME would move the reference.
+     */
+    private fun planWithoutRowidMigrations(
+        conn: Connection,
+        targetTables: List<PatchTable>,
+        promotedTables: Set<String>,
+    ): List<String> = targetTables
+        .filter { it.name !in promotedTables }
+        .filter { withoutRowid(conn, "prev", it.name) == false && withoutRowid(conn, "new", it.name) == true }
+        .flatMap { (name, primaryKey) ->
+            val cols = PatchDbSchema.readTableInfo(conn, "new", name).joinToString(",") { "\"${it.name}\"" }
+            val key = primaryKey.joinToString(",") { "\"$it\"" }
+            logger.i { "Table '$name' became WITHOUT ROWID — rebuilding it on the client" }
+            listOf(
+                "ALTER TABLE main.\"$name\" RENAME TO \"${name}_rowid\"",
+                checkNotNull(readCreateSql(conn, "new", "table", name)),
+                "INSERT INTO main.\"$name\" ($cols) SELECT $cols FROM main.\"${name}_rowid\" ORDER BY $key",
+                "DROP TABLE main.\"${name}_rowid\"",
+            ) + readIndexSqlForTable(conn, "new", name)
+        }
+
+    /** Whether [table] is `WITHOUT ROWID`, or null when the DB has no such table. */
+    private fun withoutRowid(conn: Connection, schemaAlias: String, table: String): Boolean? =
+        conn.createStatement().use { st ->
+            st.executeQuery("PRAGMA $schemaAlias.table_list(\"$table\")").use { rs ->
+                if (rs.next()) rs.getInt("wr") == 1 else null
+            }
+        }
 
     /**
      * Explicit indexes that prev has and new lacks. The drop is idempotent, so a
