@@ -235,7 +235,7 @@ class AltTocEntryDeltaInvariantsTest {
             conn.createStatement().use { st ->
                 st.executeUpdate(
                     "UPDATE line_alt_toc SET altTocEntryId = 999999 " +
-                        "WHERE rowid = (SELECT MIN(rowid) FROM line_alt_toc)",
+                        "WHERE lineId = (SELECT MIN(lineId) FROM line_alt_toc)",
                 )
             }
         }
