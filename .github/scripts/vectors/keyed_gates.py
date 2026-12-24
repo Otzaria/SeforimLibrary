@@ -220,6 +220,8 @@ def used_codes(windows, extras, codes):
 def device_top(indexes, live, queries, k):
     """Each query's `k` best keys, as the engine's KeyedSet::search ranks them before its penalties."""
     found = [index.search(queries, max(4 * k, k + 64)) for index, _ in indexes]
+    # Once for all queries: each `isin` sorts the whole of the array it looks in
+    live = np.intersect1d(np.concatenate([ids.ravel() for _, ids in found]).view(np.uint64), live)
     out = []
     for query in range(len(queries)):
         best = {}
