@@ -29,6 +29,8 @@ BUILD_IVF = '''
 import json
 import numpy as np
 
+NPROBE = 64
+
 class BuildError(Exception):
     pass
 
@@ -193,12 +195,12 @@ class KeyedGates(unittest.TestCase):
         body = b"OTZKEXT\0" + struct.pack("<IIQQ", 1, 2, len(self.aliases), 0) + pairs
         (self.root / "keys.oka").write_bytes(body + hashlib.sha256(body).digest())
 
-    def index(self, name, texts, vectors=None):
+    def index(self, name, texts, vectors=None, nprobe=NLIST):
         """A release of `texts`: its manifest and the index beside it, under `vectors` in place of their own."""
         vectors = np.stack([vector_of(text) for text in texts]) if vectors is None else vectors
         index = faiss.IndexIVFScalarQuantizer(faiss.IndexFlatIP(D), D, NLIST, faiss.ScalarQuantizer.QT_8bit, faiss.METRIC_INNER_PRODUCT)
         index.by_residual = False
-        index.nprobe = NLIST
+        index.nprobe = nprobe
         index.train(np.stack([vector_of(str(i)) for i in range(400)]))
         index.add_with_ids(vectors, np.array([key_of(text) for text in texts], np.uint64).view(np.int64))
         faiss.write_index(index, str(self.root / f"{name}.ivf.faiss"))
@@ -362,6 +364,10 @@ class KeyedGates(unittest.TestCase):
                     index = faiss.IndexIDMap(faiss.IndexFlatIP(D))
                     index.add_with_ids(np.stack([away * 0.1 + query * 0.1] + [query] * dead), np.arange(dead + 1))
                     self.assertEqual(keyed_gates.device_top([(index, None)], np.array([0], np.uint64), query[None], k), found)
+
+    def test_a_search_is_as_wide_as_the_engines_whatever_the_file_stores(self):
+        code, report, out = self.run_gates(self.index("base", self.texts, nprobe=1))
+        self.assertEqual((code, self.failed(report), report["gates"][2]["metrics"]["nprobe"]), (0, [], NLIST), out)
 
     def test_recall_counts_only_the_first_k_of_what_was_found(self):
         exact = list(range(50))

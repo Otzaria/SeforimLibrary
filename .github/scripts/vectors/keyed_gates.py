@@ -204,6 +204,8 @@ def open_indexes(device, tools):
     out = []
     for segment in document["segments"]:
         index = tools.read_index(tools.faiss, device / segment["index"]["file"])
+        # The engine searches at its own width, whatever width the file stores
+        index.nprobe = min(tools.ivf.NPROBE, index.nlist)
         out.append((index, np.concatenate(tools.ivf.list_ids(tools.faiss, index)).view(np.uint64)))
     return generation, out
 
@@ -293,7 +295,8 @@ def check(queries, tools, args):
         ("G6", "retrieval", scores["recallAt10"] >= args.min_recall_10 and scores["recallAt50"] >= args.min_recall_50,
          f"recall@10 {scores['recallAt10']:.4f} (at least {args.min_recall_10}), recall@50 {scores['recallAt50']:.4f} "
          f"(at least {args.min_recall_50}), on {len(queries)} queries against {len(live)} exact key(s)",
-         {"queries": len(queries), **scores, "minRecallAt10": args.min_recall_10, "minRecallAt50": args.min_recall_50,
+         {"queries": len(queries), "nprobe": indexes[0][0].nprobe, **scores,
+          "minRecallAt10": args.min_recall_10, "minRecallAt50": args.min_recall_50,
           "worstRecallAt10": min(at10), "worstRecallAt50": min(at50), "exactKeys": len(live),
           "queryTextSha256": hashlib.sha256((args.work / "queries.txt").read_bytes()).hexdigest()})]
     report = {"tool": "keyed_gates", "reportVersion": 1, "passed": all(gate[2] for gate in gates), "skipped": [],
