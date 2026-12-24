@@ -82,6 +82,9 @@ class RetiredIndexesTest {
             "idx_link_type" to "CREATE INDEX idx_link_type ON link(connectionTypeId)",
             "idx_line_heref" to "CREATE INDEX idx_line_heref ON line(heRef)",
             "idx_link_source_line" to "CREATE INDEX idx_link_source_line ON link(sourceLineId)",
+            "idx_toc_text" to "CREATE INDEX idx_toc_text ON tocText(text)",
+            "idx_toctext_text_length" to "CREATE INDEX idx_toctext_text_length ON tocText(text, length(text))",
+            "idx_toc_text_id" to "CREATE INDEX idx_toc_text_id ON tocEntry(textId)",
         )
     }
 }
