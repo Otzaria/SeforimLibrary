@@ -27,11 +27,22 @@ ARCHITECTURES = {
     "aarch64": ("arm64", "arm64", 183),
 }
 SHA256 = re.compile(r"[0-9a-f]{64}")
-REQUIRED = (
-    "otzaria", "otzaria.bin", "lib/libapp.so", "lib/libflutter_linux_gtk.so",
-    "lib/libsearch_engine.so", "lib/libWPEInjectedBundle.so",
-    "lib/WPEWebProcess", "lib/WPENetworkProcess", "data/flutter_assets/version.json",
-)
+# The native library of each search engine package an application may be built with.
+ENGINE_LIBRARIES = {
+    "otzaria_search_engine": "lib/libsearch_engine.so",
+    "otzaria_search": "lib/libseforim_search_native.so",
+}
+
+
+def required_files(engine):
+    return (
+        "otzaria", "otzaria.bin", "lib/libapp.so", "lib/libflutter_linux_gtk.so",
+        ENGINE_LIBRARIES[engine], "lib/libWPEInjectedBundle.so",
+        "lib/WPEWebProcess", "lib/WPENetworkProcess", "data/flutter_assets/version.json",
+    )
+
+
+REQUIRED = required_files("otzaria_search_engine")  # the bundle the published application ships today
 
 
 def load_json(raw):
@@ -184,11 +195,14 @@ def extract_application(tar_path, output, architecture):
         for name in members:
             if PurePosixPath(name).name == "otzaria.bin":
                 parent = PurePosixPath(name).parent.as_posix()
-                if all(f"{parent}/{required}" in members for required in REQUIRED):
-                    candidates.append(parent)
+                for engine in ENGINE_LIBRARIES:
+                    if all(f"{parent}/{required}" in members for required in required_files(engine)):
+                        candidates.append((parent, engine))
         if len(candidates) != 1:
-            raise ValueError("DEB must contain exactly one complete Otzaria application bundle")
-        prefix = candidates[0] + "/"
+            raise ValueError("DEB must contain exactly one complete Otzaria application bundle with one search engine")
+        application, engine = candidates[0]
+        needed = required_files(engine)
+        prefix = application + "/"
         selected = {name[len(prefix):]: member for name, member in members.items() if name.startswith(prefix)}
         for name, member in selected.items():
             if not (member.isdir() or member.isfile() or member.issym() or member.islnk()):
@@ -213,7 +227,7 @@ def extract_application(tar_path, output, architecture):
                     raise ValueError(f"application link leaves its bundle or dangles: {name}")
                 if member.islnk() and not selected[target].isfile():
                     raise ValueError(f"application hardlink does not name a regular file: {name}")
-        for required in REQUIRED:
+        for required in needed:
             if not selected[required].isfile():
                 raise ValueError(f"required application file is not regular: {required}")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -247,14 +261,14 @@ def extract_application(tar_path, output, architecture):
                 if not (root / name).stat().st_mode & 0o111:
                     raise ValueError(f"released executable lacks execute permission: {name}")
             machine = ARCHITECTURES[architecture][2]
-            for name in REQUIRED:
+            for name in needed:
                 if name not in ("otzaria", "data/flutter_assets/version.json"):
                     validate_elf(root / name, machine)
             for name, member in sorted(selected.items(), key=lambda item: item[0].count("/"), reverse=True):
                 if member.isdir():
                     os.chmod(root / name, member.mode & 0o777)
             os.rename(root, output)
-    return candidates[0]
+    return application
 
 
 def extract_deb(path, output, selected):
