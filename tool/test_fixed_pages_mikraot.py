@@ -127,9 +127,10 @@ class ReviewedConversionTest(unittest.TestCase):
         license_directory.mkdir()
         (license_directory / "LICENSE").write_text("Original layout license\n", encoding="utf-8")
 
-    def convert(self, **options):
+    def convert(self, database=None, **options):
         with mock.patch.object(mg, "DATA", self.fixture.base / "empty-licenses"):
-            return mg.convert_all(self.fixture.db, self.root, self.fixture.base / "bundle", "a" * 40,
+            return mg.convert_all(self.fixture.db if database is None else database,
+                                  self.root, self.fixture.base / "bundle", "a" * 40,
                                   font_directory=self.fonts, book_keys=["Genesis"], baseline_path=self.baseline,
                                   font_manifest_path=self.font_manifest, **options)
 
@@ -137,6 +138,8 @@ class ReviewedConversionTest(unittest.TestCase):
         result = self.convert()
         artifact_path = Path(result["artifactFiles"][0])
         artifact, sha = fp.read_artifact(artifact_path, None)
+        with artifact_path.open("rb") as stream, zstandard.ZstdDecompressor().stream_reader(stream) as reader:
+            self.assertEqual(fp.canonical(artifact).encode(), reader.read())
         self.assertEqual(self.record["payload"], artifact["pages"][0]["payload"])
         self.assertNotIn("audit", artifact["pages"][0])
         self.assertEqual(sha, result["manifest"]["files"][artifact_path.name]["sha256"])
@@ -166,6 +169,22 @@ class ReviewedConversionTest(unittest.TestCase):
             self.assertEqual(together.read_bytes(), first.read_bytes())
         with self.assertRaisesRegex(ValueError, "changed the reviewed page payload sequence"):
             mg._convert_books(path, [jobs[0], (*jobs[1][:-1], "0" * 64)])
+
+    def test_sources_are_rechecked_in_the_conversion_snapshot(self):
+        self.fixture.db.commit()
+        convert_books = mg._convert_books
+
+        def change_source_then_convert(database, jobs):
+            # This signed line is not printed on the fixture's page, so page checks cannot catch it.
+            with self.fixture.db:
+                self.fixture.db.execute("UPDATE line SET content='changed' WHERE bookId=101 AND lineIndex=1")
+            return convert_books(database, jobs)
+
+        with mock.patch.object(mg, "_convert_books", side_effect=change_source_then_convert):
+            with self.assertRaisesRegex(ValueError, "source content changed"):
+                self.convert(database=self.fixture.path)
+        self.assertFalse((self.fixture.base / "bundle" / "registry.json").exists())
+        self.assertEqual([], list((self.fixture.base / "bundle").glob("*.json.zst*")))
 
     def test_a_reviewed_run_without_a_source_gets_an_explicit_null_anchor(self):
         runs = [["כל מצות שבתורה", [], [0, 0, 3]], [" ", []], ["(א)", ["small"]], ["כתב רבינו", [], [1, 0, 2]]]
@@ -364,6 +383,30 @@ class AnchorWordsTest(unittest.TestCase):
         self.assertEqual([[0, 0, 1], [0, 0, 1]], [run[2] for run in normalized["els"][0]["runs"][:2]])
         self.assertEqual([0, 1, 1], payload["els"][0]["runs"][1][2])
         self.assertEqual({"anchoredRuns": 2, "changedAnchors": 1}, dict(tally))
+
+
+class ConversionResourcesTest(unittest.TestCase):
+    def test_books_share_the_cpu_budget_and_keep_receipt_order(self):
+        jobs = list(range(5))
+        for cpus in (None, 1, 2, 3, 4, 10, 32):
+            with self.subTest(cpus=cpus), \
+                    mock.patch.object(mg.os, "process_cpu_count", return_value=cpus, create=True), \
+                    mock.patch.object(mg, "_convert_book", side_effect=lambda db, job, threads: job) as convert, \
+                    mock.patch.object(mg, "ProcessPoolExecutor") as executor:
+                executor.return_value.__enter__.return_value.map.side_effect = map
+                self.assertEqual(jobs, mg._convert_books("source.db", jobs))
+                workers = executor.call_args.args[0] if executor.called else 1
+                threads = {call.args[2] for call in convert.call_args_list}
+                self.assertEqual(1, len(threads))
+                self.assertGreaterEqual(next(iter(threads)), 1)
+                self.assertLessEqual(workers * (1 + next(iter(threads))), max(2, cpus or 1))
+
+    def test_caller_connection_stays_in_the_current_process(self):
+        with contextlib.closing(sqlite3.connect(":memory:")) as db, \
+                mock.patch.object(mg, "_convert_book", side_effect=lambda db, job, threads: job), \
+                mock.patch.object(mg, "ProcessPoolExecutor") as executor:
+            self.assertEqual([1, 2], mg._convert_books(db, [1, 2]))
+            executor.assert_not_called()
 
 
 class DeclaredEditionsTest(unittest.TestCase):
