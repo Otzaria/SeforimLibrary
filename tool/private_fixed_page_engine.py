@@ -286,7 +286,12 @@ def validate_approval(receipt, request, run, build_run):
     elif approval.get("kind") == "unchanged-layout":
         trusted_run(run, request, WORKFLOW)
         if receipt["layoutChanged"] is not False or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
-            raise ValueError("A changed layout requires explicit manual approval")
+            raise ValueError("A changed layout cannot be sealed as unchanged")
+    elif approval.get("kind") == "automated-qa":
+        # Sealed by its own build after every automatic check; no person reviewed it.
+        trusted_run(run, request, WORKFLOW)
+        if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
+            raise ValueError("Only the build that checked a changed layout may seal it")
     else:
         raise ValueError("Unsupported approval method")
 

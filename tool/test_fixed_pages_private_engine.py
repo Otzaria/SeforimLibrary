@@ -115,6 +115,32 @@ class PrivateEngineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed layout"):
             self.unpack(self.bundle(change, automatic=True), run=self.build_run)
 
+    @staticmethod
+    def sealed_by_build(receipt, files):
+        receipt["layoutChanged"] = True
+        receipt["approval"]["kind"] = "automated-qa"
+
+    def test_changed_layout_sealed_by_its_own_build_needs_no_person(self):
+        run = self.build_run | {"actor": {"login": "otzaria-bot[bot]"}, "triggering_actor": {"login": "otzaria-bot[bot]"}}
+        self.unpack(self.bundle(self.sealed_by_build, automatic=True), run=run, build_run=run)
+        self.assertEqual((self.output / "genesis.json.zst").read_bytes(), b"reviewed bytes")
+
+    def test_automatic_seal_is_bound_to_the_build_that_checked_the_layout(self):
+        raw = self.bundle(self.sealed_by_build, automatic=True)
+        other = self.build_run | {"id": 3}
+        for run, build in ((self.approval_run, self.build_run), (other, self.build_run), (other, other),
+                           (self.build_run | {"run_attempt": 2}, self.build_run),
+                           (self.build_run | {"head_sha": "f" * 40},) * 2, (self.build_run | {"conclusion": "failure"},) * 2):
+            with self.subTest(run=run["id"], build=build["id"]), self.assertRaises(ValueError):
+                self.unpack(raw, run=run, build_run=build)
+            self.assertFalse(self.output.exists())
+
+        def unchanged(receipt, files):
+            self.sealed_by_build(receipt, files)
+            receipt["layoutChanged"] = False
+        with self.assertRaisesRegex(ValueError, "changed layout"):
+            self.unpack(self.bundle(unchanged, automatic=True), run=self.build_run)
+
     def test_unreviewed_and_traversal_files_are_rejected(self):
         for name in ("unreviewed.json", "../outside", "C:/outside", "nested\\outside"):
             with self.subTest(name=name), self.assertRaises(ValueError):
@@ -169,6 +195,14 @@ class PrivateEngineTest(unittest.TestCase):
                     "workflow_run": {"id": 1}}
         replies = [{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": [self.build_run]},
                    self.build_run, {"artifacts": [artifact]}, self.bundle(automatic=True)]
+        with patch.object(bridge, "api", side_effect=replies):
+            self.assertTrue(bridge.ensure(self.request, self.tag, self.output))
+
+    def test_changed_layout_is_collected_from_the_build_workflow_without_waiting(self):
+        artifact = {"id": 99, "name": f"approved-fixed-pages-{self.request['requestId']}-1", "expired": False,
+                    "workflow_run": {"id": 1}}
+        replies = [{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": [self.build_run]},
+                   self.build_run, {"artifacts": [artifact]}, self.bundle(self.sealed_by_build, automatic=True)]
         with patch.object(bridge, "api", side_effect=replies):
             self.assertTrue(bridge.ensure(self.request, self.tag, self.output))
 
