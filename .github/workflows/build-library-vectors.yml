@@ -15,6 +15,10 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # index (G3 coverage, G4 resolution, G6 retrieval with the int8 query model). Both reports,
 # gates.json and validation.json, are published with the release.
 #
+# The released index names its search engine. For the new one the vectors are made from the
+# database alone, keyed_gates.py runs G3, G4 and G6 on the keyed layout as a device installs it,
+# and that layout is all that is published. Nothing else chooses it.
+#
 # Only the released index is embedded: the one build-library-index.yml stores under the names
 # every application release reads, built for the application users get. An index run that built
 # a candidate (another revision, in its schema's -s<N> slot) is a no-op here, and the driver checks
@@ -24,8 +28,9 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`. What it
 # publishes is a prerelease unless the repository variable LIBRARY_VECTORS_PRERELEASE is
 # "false": a prerelease stays out of update-release-manifest.yml and the database history.
-# Families the engine takes in the keyed layout publish it only when the repository variable
-# LIBRARY_VECTORS_KEYED is "true"; until then every family publishes its segment, as before.
+# Every family publishes its segment, or for the new engine its keyed layout, always as a prerelease
+# under a prefix of its own (KEYED_RELEASE_PREFIXES in pins.env). A manual run with `keyed` publishes
+# one family's keyed layout for the old engine's index too; no variable and no triggered run does.
 
 on:
   workflow_run:
@@ -62,6 +67,11 @@ on:
         type: boolean
         required: false
         default: false
+      keyed:
+        description: 'Publish the keyed layout of the one family named above, under its own prefix (KEYED_RELEASE_PREFIXES), instead of its segment'
+        type: boolean
+        required: false
+        default: false
       retrieval_pilot:
         description: 'auto: the bounded G6 pilot before embedding an unqualified profile; false: skip it (full G3/G4/G6 still decide), when the first committed shard cannot form a pilot sample'
         type: choice
@@ -70,6 +80,11 @@ on:
         options:
           - auto
           - 'false'
+      index_run:
+        description: 'dry-run only: the id of a dry run of build-library-index.yml, whose index is not released yet, to build for'
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: write
@@ -103,6 +118,9 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_MODE: ${{ inputs.mode }}
+          INPUT_FAMILY: ${{ inputs.family }}
+          INPUT_KEYED: ${{ inputs.keyed }}
+          INPUT_INDEX_RUN: ${{ inputs.index_run }}
           PUBLISH: ${{ vars.LIBRARY_VECTORS_PUBLISH }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -113,7 +131,21 @@ jobs:
               echo "::error::release_tag '$TAG' is not a database release tag (v<dbVersion>-<utcTimestamp>)"
               exit 1
             fi
+            # One family alone: the others would publish their segments in the same run
+            if [ "$INPUT_KEYED" = true ] && [ "${INPUT_FAMILY:-all}" = all ]; then
+              echo "::error::keyed publishes the keyed layout of one family: name it in 'family'"
+              exit 1
+            fi
+            if [ -n "${INPUT_INDEX_RUN:-}" ] && [ "$MODE" != dry-run ]; then
+              echo "::error::index_run is for mode dry-run alone: what is published is built for the released index"
+              exit 1
+            fi
           else
+            # The index workflow titles a dry run so: it stores no index, and its failure leaves no release without vectors.
+            if [[ "$RUN_TITLE " == "library-index dry-run "* ]]; then
+              echo "::notice::The index run $RUN_URL was a dry run ($RUN_CONCLUSION) — nothing to embed."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
             if [ "$RUN_CONCLUSION" = failure ] || [ "$RUN_CONCLUSION" = timed_out ]; then
               # Red, not a quiet skip: otherwise the release silently ships without vectors.
               echo "::error::The index build $RUN_URL concluded '$RUN_CONCLUSION' — no vectors without a stored index. Rerun the index build; the vectors follow it."
@@ -194,6 +226,8 @@ jobs:
     name: Embed, assemble, verify, validate and publish the vectors
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
+    outputs:
+      index_engine: ${{ steps.families.outputs.index_engine }}
     # Cheap classification runs before this queue. Only a real state-mutating
     # vector job consumes its slot; active work is never cancelled by a trigger.
     concurrency:
@@ -218,9 +252,9 @@ jobs:
       RESUME: ${{ inputs.resume }}
       # PERFORMANCE.md: false is the explicit operational opt-out; the full gates still run.
       VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
-      # Off unless "true": keyed families publish the keyed layout (build_library_vectors.sh, LIBRARY_VECTORS_KEYED)
-      LIBRARY_VECTORS_KEYED: ${{ vars.LIBRARY_VECTORS_KEYED || 'false' }}
-      LIBRARY_VECTORS_PRERELEASE: ${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
+      LIBRARY_VECTORS_KEYED: ${{ inputs.keyed && 'true' || 'false' }}
+      LIBRARY_VECTORS_PRERELEASE: ${{ inputs.keyed && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
+      OTZARIA_INDEX_RUN: ${{ inputs.index_run }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
       # support is not proven (test_ci_workflows.SELF_HOSTED_JOBS).
@@ -228,15 +262,26 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Select the families the released application requires
+        id: families
         run: |
           set -euo pipefail
-          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern otzaria-library-index.provenance.json --output "$RUNNER_TEMP/released-index.json"
+          DRY_RUN_INDEX=()
+          if [ -n "${OTZARIA_INDEX_RUN:-}" ]; then
+            python3 .github/scripts/vectors/dry_run_provenance.py --repo "$GITHUB_REPOSITORY" --run-id "$OTZARIA_INDEX_RUN" \
+              --tag "$RELEASE_TAG" --out "$RUNNER_TEMP/released-index.json"
+            DRY_RUN_INDEX=(--dry-run-index)
+          else
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern otzaria-library-index.provenance.json --output "$RUNNER_TEMP/released-index.json"
+          fi
           . .github/scripts/vectors/pins.env
           python3 .github/scripts/vectors/released_families.py "$RUNNER_TEMP/released-index.json" \
-            "$FAMILY_CONFIGS $CATALOG_FAMILY_CONFIGS" > "$RUNNER_TEMP/released-families.env"
+            "$FAMILY_CONFIGS $CATALOG_FAMILY_CONFIGS" --keyed-prefixes "$KEYED_RELEASE_PREFIXES" "${DRY_RUN_INDEX[@]}" \
+            > "$RUNNER_TEMP/released-families.env"
           . "$RUNNER_TEMP/released-families.env"
           echo "OTZARIA_RELEASED_FAMILY_CONFIGS=$OTZARIA_RELEASED_FAMILY_CONFIGS" >> "$GITHUB_ENV"
+          echo "OTZARIA_INDEX_ENGINE=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_ENV"
+          echo "index_engine=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_OUTPUT"
 
       # Brings the machine to pins.env: rebuilds only what a changed pin left stale, else a no-op.
       # The runner service does not source ~/.cargo/env, so cargo is put on PATH here.
@@ -353,7 +398,8 @@ jobs:
   refresh_assistant:
     name: Notify the application that released vectors are ready
     needs: [gate, vectors]
-    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run'
+    # An application of the old engine does not read the keyed layout: its publication is no news to it.
+    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run' && (!inputs.keyed || needs.vectors.outputs.index_engine == 'new')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

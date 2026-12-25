@@ -55,6 +55,7 @@ def main(argv=None):
     p.add_argument("--source", type=Path, required=True)
     p = sub.add_parser("check-installed")
     p.add_argument("--state", type=Path, required=True)
+    p.add_argument("--new-engine", action="store_true", help="the tools a build for the new engine runs")
     args = parser.parse_args(argv)
     load(args.manifest)
     identity = sha256(args.manifest)
@@ -63,7 +64,8 @@ def main(argv=None):
     elif args.action == "apply":
         apply(args.manifest, args.name, args.source)
     else:
-        for name in ("otzaria-semantic-search", "export_semantic_plan", "validate_semantic_vectors"):
+        tools = ("build-plan", "key-delta") if args.new_engine else ("export_semantic_plan", "validate_semantic_vectors")
+        for name in ("otzaria-semantic-search", *tools):
             receipt = args.state / "bin" / (name + ".patches")
             if not receipt.is_file() or receipt.read_text().strip() != identity:
                 raise ValueError(f"{name} does not match dependency patchset {identity}; run bootstrap")

@@ -9,7 +9,7 @@
     "sidecar": {
       "patch": "sidecar.patch",
       "repository": "Otzaria/SeforimSemanticSearch",
-      "revision": "7b440d565fe3c68e744dd34f27f6babfc56ffa9b",
+      "revision": "25f4188ad1add2ed68f2e0ad13ed80a9310fc7df",
       "sha256": "a88fcfb5fef568278f1c6a455c36289ff65c3563edb27ce48e3ef37b4a7a29c4"
     }
   },

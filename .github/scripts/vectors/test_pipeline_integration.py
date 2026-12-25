@@ -106,6 +106,12 @@ class DependencyPatchContracts(Fixture):
         (state / "bin" / "validate_semantic_vectors.patches").write_text("stale")
         with self.assertRaisesRegex(ValueError, "validate_semantic_vectors"):
             dependency_patches.main(["--manifest", str(self.manifest), "check-installed", "--state", str(state)])
+        new = ["--manifest", str(self.manifest), "check-installed", "--state", str(state), "--new-engine"]
+        with self.assertRaisesRegex(ValueError, "build-plan does not match"):
+            dependency_patches.main(new)
+        for name in ("build-plan", "key-delta"):
+            (state / "bin" / (name + ".patches")).write_text(sha256(self.manifest))
+        dependency_patches.main(new)
 
 
 class RetentionContracts(Fixture):

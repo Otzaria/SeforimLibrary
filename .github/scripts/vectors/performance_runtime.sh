@@ -42,7 +42,7 @@ stage_context() {  # Build receipts survive validation-only policy changes.
   case "$1" in
     inputs) printf '%s\n' "${INPUTS_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
     source-catalog) printf '%s\n' "${CATALOG_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
-    previous|plan|rotation|assemble-base|assemble-delta)
+    previous-*|plan|rotation|assemble-base|assemble-delta)
       printf '%s\n' "${BUILD_CONTEXT:-$CONTEXT}" ;;
     *) printf '%s\n' "$CONTEXT" ;;
   esac
@@ -65,7 +65,8 @@ input_stage_contexts() {  # INPUTS_CONTEXT and CATALOG_CONTEXT: what decides the
   else
     return 0
   fi
-  [ -z "${COMPLETE_NOTES:-}" ] || return 0   # its catalog is of an index this run rebuilt, not the released one
+  # A complete-notes catalog is of an index this run rebuilt, not the released one; the new engine has none
+  [ -z "${COMPLETE_NOTES:-}${NEW_ENGINE:-}" ] || return 0
   for suffix in rev build patches; do [ ! -f "$EXPORT.$suffix" ] || producer+=(--file "$EXPORT.$suffix"); done
   if "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$JOURNAL/catalog-context.json" \
     --value "sidecar=$SIDECAR_REV" --value "plugin=$PLUGIN_REV" --file "$INPUTS_CONTEXT" --file "$EXPORT" "${producer[@]}" \
@@ -150,7 +151,7 @@ checkpoint_release() {  # <stage> <release dir>: mutable validation files are se
 }
 
 publication_budget() {  # <typed capsule>; actual immutable file sizes, including retained chains
-  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" <<'PY'
+  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" "${KEYED_PREFIXES:-}" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -168,7 +169,9 @@ if v["DELTA"]:
     assets.append(work / "files" / (v["DELTA_STEM"] + ".manifest.json"))
     if (work / "delta/validation-chain.json").is_file(): assets.append(work / "delta/validation-chain.json")
 rotation = next((Path(p) for p in (v["ROTATION"], v["ROTATION_KEPT"]) if p and Path(p).is_file()), None)
-budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(),
+keyed = v["prefix"] in sys.argv[7].split()
+if keyed: assets += [p for p in (work / "keyed/files").iterdir() if p.is_file()]
+budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(), backup=not keyed,
     previous_release=Path(v["PREV_RELEASE"]) if v["PREV_RELEASE"] else None,
     previous_chain=Path(v["PREV"]) / "chain" if v["PREV"] else None,
     delta=work / "delta" if v["DELTA"] else None, chain_count=len(arrays["CHAIN"]),
@@ -206,11 +209,11 @@ freeze_previous() {
     '{previous:$prev,version:$version,tag:$tag,release:$release,chain:$chain,chain_from:$from}' > "$decision"
   local outputs=(--output "$decision")
   [ -z "$PREV" ] || outputs+=(--output "$PREV")
-  stage_seal previous "${outputs[@]}"
+  stage_seal "previous-$layout_name" "${outputs[@]}"
 }
 
 restore_previous_decision() {
-  stage_hit previous || return 1
+  stage_hit "previous-$layout_name" || return 1
   local decision=$FW/previous-decision.json
   PREV=$(jq -r .previous "$decision"); PV=$(jq -r .version "$decision")
   PREV_TAG=$(jq -r .tag "$decision"); PREV_RELEASE=$(jq -r .release "$decision")
@@ -221,6 +224,7 @@ restore_previous_decision() {
 }
 
 source_catalog() {  # A producer catalog is independent of the plan/validator caches.
+  [ -z "${NEW_ENGINE:-}" ] || return 0   # the old engine's planner and validator read it
   SOURCE_CATALOG=$WORK/source-catalog.json
   if ! stage_hit source-catalog --input "$WORK/input-identity.json"; then
     preserve_output "$SOURCE_CATALOG"
@@ -299,8 +303,17 @@ PY
     --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
 }
 
+query_package() {  # the family's query model, fetched and verified: its directory
+  measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
+    --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN ${CACHE_POLICY[@]+"${CACHE_POLICY[@]}"}
+}
+
 prepare_retrieval_pilot() {
   PILOT_CONFIG=""
+  if [ -n "${NEW_ENGINE:-}" ]; then
+    echo "retrieval pilot: not run for the new engine; G6 decides on the finished layout"
+    return 0
+  fi
   case "${VECTORS_RETRIEVAL_PILOT:-auto}" in
     auto|true) ;;
     false) return 0 ;;
@@ -323,9 +336,7 @@ prepare_retrieval_pilot() {
   for entry in ${G6_FLOORS:-}; do
     if [ "${entry%%=*}" = "$name" ]; then values=${entry#*=}; r10=${values%,*}; r50=${values#*,}; fi
   done
-  QPKG=$(measure query-package "$PY" "$HERE/model_package.py" fetch --cache "$STATE/model-cache" --checksum "$QUERY_PACKAGE_CHECKSUM" \
-    --graph "$QUERY_GRAPH" --remote-graph "${QUERY_REMOTE_GRAPH:-}" --repo "$MODEL_REPO" --revision "$MODEL_REVISION" --token-env OTZARIA_HF_TOKEN "${CACHE_POLICY[@]}") \
-    || die "could not verify the pilot query package"
+  QPKG=$(query_package) || die "could not verify the pilot query package"
   ORT=$(onnx_runtime) || die "the venv holds no ONNX Runtime library for the retrieval pilot"
   PILOT_CONFIG=$FW/retrieval-pilot-config.json
   jq -n --arg plan "$PLAN" --arg out "$FW/retrieval-pilot" --arg index "$INDEX" --arg db "$DB" \
@@ -423,11 +434,125 @@ validate_candidates() {  # Independent topology reports; shared source/query pre
     && ! jq -e '.passed == true' "$FW/delta/validation-chain.json" >/dev/null; then
     no_delta "the independently validated chain failed"; DELTA=""
   fi
+  report_recall
+}
+
+report_recall() {  # G6's numbers, to the log and the job summary
+  local r recall
   for r in "$FW/release/validation.json" "$FW/delta/validation.json" "$FW/delta/validation-chain.json"; do
     [ -f "$r" ] || continue
-    local recall
     recall=$(jq -r '.gates[] | select(.gate=="G6") | .metrics | "recall@10 \(.recallAt10), recall@50 \(.recallAt50), \(.queries) queries"' "$r")
     echo "$name (${r##*/}): $recall"
     [ -z "${GITHUB_STEP_SUMMARY:-}" ] || printf '\n- `%s`, %s: %s\n' "$name" "${r#"$FW/"}" "$recall" >> "$GITHUB_STEP_SUMMARY"
   done
+}
+
+keyed_gates() {  # <report> <retrain, or ""> <manifest> <index>...: as a device installs them, oldest first; the key files are beside the last manifest
+  local report=$1 files=${*: -2:1} options=() entry r
+  [ -z "$2" ] || options=(--retrain "$2")
+  shift 2
+  while [ $# -gt 0 ]; do options+=(--release "$1" "$2"); shift 2; done
+  [[ "$report" != "$FW/delta/"* ]] || options+=(--extras-delta "$KEYS/v$PV.oka" "${files%/*}/keys.okadelta")
+  for entry in ${G6_FLOORS:-}; do
+    [ "${entry%%=*}" != "$name" ] || { r=${entry#*=}; options+=(--min-recall-10 "${r%,*}" --min-recall-50 "${r#*,}"); }
+  done
+  for entry in ${G6_QUERIES:-}; do
+    [ "${entry%%=*}" != "$name" ] || options+=(--sample-queries "${entry#*=}")
+  done
+  measure keyed-gates "$PY" "$HERE/keyed_gates.py" "${options[@]}" --keys "${files%/*}/keys.olk" --extras "${files%/*}/keys.oka" \
+    --plan "$PLAN" --seforim-db "$DB" --warehouse "$WAREHOUSE" --query-model "$QPKG/$QUERY_GRAPH" --model-identity "$FAMILY" \
+    --ivf-tools "$IVF_TOOLS" --key-delta "$KEY_DELTA" --zstd "$ZSTD" --threads "$VECTOR_THREADS" --work "$FW/keyed/gates" --report "$report"
+}
+
+gate_published() {  # <family> <release prefix>: keyed_gates.py on the published base; its report joins the release, whose files stay as they are
+  local name=$1 prefix=$2 STAGE_SCOPE=$1-published RELEASE_TAG=$2-$TAG FW=$WORK/$1/published held=$WORK/published-$1.json f
+  local PREV="" PV="" FRESH="" LEGACY_RESUME="" CACHE_POLICY=() names=() parts=()
+  select_model_profile "$name"
+  local WAREHOUSE=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8} FAMILY=$STATE/bin/families/$name/model.json
+  [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
+  group "gate the published $RELEASE_TAG, which only the old engine's tool checked"
+  need_free_space "$WORK" 0 "the plan of $RELEASE_TAG"
+  rm -rf "$FW"; mkdir -p "$FW/files"
+  export TMPDIR=$FW
+  [ -f "$WAREHOUSE/warehouse.json" ] || FRESH=1
+  make_plan
+  [ "$TO_EMBED" -eq 0 ] || die "$RELEASE_TAG is published and the new engine's gates have not seen it; the warehouse lacks $TO_EMBED text(s) to measure it against"
+  need_free_space "$FW" "$(jq '[.assets[].size] | add' "$held")" "the published files of $RELEASE_TAG"
+  while IFS= read -r f; do names+=(--pattern "$f"); done < <(jq -r '.assets | keys[]' "$held")
+  measure published-files "$GH" release download "$RELEASE_TAG" --repo "$REPO" --dir "$FW/files" "${names[@]}"
+  jq -r '.assets | to_entries[] | "\(.value.sha256)  \(.key)"' "$held" | (cd "$FW/files" && sha256sum -c --quiet -) \
+    || die "the files downloaded of $RELEASE_TAG are not the published ones"
+  local manifest index=$FW/segment.ivf.faiss
+  manifest=$FW/files/$(jq -r .manifest "$held")
+  need_free_space "$FW" "$(($(jq .ivf.index.size "$manifest") + 2 * $(stat -c %s "$FW/files/keys.olk")))" "the index and the key directory of $RELEASE_TAG"
+  while IFS= read -r f; do parts+=("$FW/files/$f"); done < <(jq -r '.files[].file' "$manifest")
+  cat "${parts[@]}" | "$ZSTD" -dc > "$index"
+  [ "$(sha256sum < "$index" | cut -d' ' -f1)" = "$(jq -r .ivf.index.sha256 "$manifest")" ] || die "the index of $RELEASE_TAG is not the one its manifest names"
+  local QPKG
+  QPKG=$(query_package) || die "could not fetch the query package $QUERY_PACKAGE_CHECKSUM"
+  keyed_gates "$FW/validation-keyed.json" "" "$manifest" "$index" \
+    || die "$RELEASE_TAG is published and did not pass the gates of the new engine (exit $?): its files stay as they are, and the run stops here"
+  # Over a report whose upload was cut off; no other file of the release is touched
+  measure publish "$GH" release upload "$RELEASE_TAG" "$FW/validation-keyed.json" --repo "$REPO" --clobber
+  echo "$RELEASE_TAG: its published files passed; the report is added to it as validation-keyed.json"
+  ! "$GH" release view "$prefix-delta-$TAG" --repo "$REPO" >/dev/null 2>&1 \
+    || echo "::warning::$prefix-delta-$TAG was checked by the old engine's tool alone, and is not gated here"
+  rm -rf "$FW"
+  endgroup
+}
+
+installed_release() {  # <release dir> <dir>: adds to INSTALLED the manifest and index a device of the delta's chain holds it by, on the chain's quantizer
+  local version index
+  version=$(jq -r .toLibraryVersion "$1/release.json"); index=$IVF_KEPT/$name/v$version.ivf.faiss
+  mkdir -p "$2"
+  if [ "$(jq -r .kind "$1/release.json")" != base ] || [ ! -f "$index" ] || [ "$version" -lt "$newest" ]; then
+    # No index of an earlier delta is kept, and an older base's is on the quantizer of before the last retrain
+    need_free_space "$FW" "$(stat -c %s "$1/segment.oxv")" "the index of v$version, to check the chain"
+    ln -f "$1/segment.oxv" "$1/release.json" "$2/"
+    measure ivf-installed "$PY" "$IVF_TOOLS/build_ivf.py" --segment "$2/segment.oxv" --warehouse "$WAREHOUSE" \
+      --base-index "$kept" --threads "$VECTOR_THREADS"
+    index=$2/segment.ivf.faiss
+  fi
+  "$CLI" release-ivf --release "$1/release.json" --index "$index" --out "$2/release.ivf.json"
+  INSTALLED+=("$2/release.ivf.json" "$index")
+}
+
+validate_keyed_delta() {  # the delta after the base of $PREV_TAG, then at the end of the device's chain; status is not 0 when a gate failed
+  local dir=$FW/keyed/installed chain=() kept="" newest="" retrain r INSTALLED=()
+  local delta=("$FW/keyed/files/$DELTA_STEM.manifest.json" "$FW/keyed/delta/segment.ivf.faiss")
+  rm -rf "$dir"   # a killed run's: build_ivf.py writes over no index
+  chain_quantizer
+  retrain=$(keyed_retrain | sed -n 1p)
+  # A retrain writes every code of the set anew
+  [ -z "$retrain" ] || need_free_space "$FW" "$((2 * $(stat -c %s "$FW/keyed/base/segment.ivf.faiss")))" "the retrain of $prefix-delta-$TAG"
+  installed_release "$PREV_RELEASE" "$dir/previous"
+  keyed_gates "$FW/delta/validation.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}" || status=$?
+  if [ "$status" -eq 0 ] && [ "${#CHAIN[@]}" -gt 0 ]; then
+    INSTALLED=()
+    for r in "${!CHAIN[@]}"; do installed_release "${CHAIN[$r]}" "$dir/chain-$r"; done
+    keyed_gates "$FW/delta/validation-chain.json" "$retrain" "${INSTALLED[@]}" "${delta[@]}" || status=$?
+  fi
+  rm -rf "$dir"
+  # Only a verdict costs the delta: no space, or a tool that failed, stops the run
+  [ "$status" -eq 0 ] || cat "$FW"/delta/validation*.json | jq -se 'any(.passed | not)' >/dev/null \
+    || die "the gates of the delta ended without a verdict (exit $status); nothing is published"
+}
+
+validate_keyed() {  # G3, G4 and G6 of the keyed layout step 6 built, as devices install it
+  local files=$FW/keyed/files reports=("$FW/release/validation.json" "$FW/delta/validation.json" "$FW/delta/validation-chain.json") outputs=() r status=0
+  local inputs=(--input "$files" --input "$PLAN/plan-manifest.json" --input "$FAMILY")
+  if ! stage_hit validation "${inputs[@]}"; then
+    for r in "${reports[@]}"; do preserve_output "$r"; done
+    need_free_space "$FW" "$((2 * $(stat -c %s "$files/keys.olk")))" "the key directory of $RELEASE_TAG"
+    keyed_gates "${reports[0]}" "" "$files/$STEM.manifest.json" "$FW/keyed/base/segment.ivf.faiss" \
+      || { echo "::error::base validation failed; nothing is published"; return 2; }
+    [ -z "$DELTA" ] || validate_keyed_delta
+    if [ "$status" -eq 0 ]; then
+      for r in "${reports[@]}"; do [ ! -f "$r" ] || outputs+=(--output "$r"); done
+      stage_seal validation "${inputs[@]}" "${outputs[@]}"
+    else
+      no_delta "the delta, installed as a device installs it, did not pass its gates"; DELTA=""
+    fi
+  fi
+  report_recall
 }

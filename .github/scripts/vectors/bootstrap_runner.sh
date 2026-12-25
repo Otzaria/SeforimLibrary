@@ -136,7 +136,9 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
 
 build_bin otzaria-semantic-search "$SIDECAR_REPO" "$SIDECAR_REV" . -p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search
 build_bin build-plan "$SIDECAR_REPO" "$SIDECAR_REV" . -p build-plan -p key-delta --bin build-plan --bin key-delta
-if [ -n "$PLUGIN_REV" ]; then
+if [ "${OTZARIA_INDEX_ENGINE:-old}" = new ]; then
+  echo "export_semantic_plan, validate_semantic_vectors: not needed for an index of the new engine"
+elif [ -n "$PLUGIN_REV" ]; then
   build_bin export_semantic_plan "$PLUGIN_REPO" "$PLUGIN_REV" rust --features semantic \
     --bin export_semantic_plan --bin validate_semantic_vectors
 else
