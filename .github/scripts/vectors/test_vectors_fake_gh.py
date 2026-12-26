@@ -87,6 +87,9 @@ def main(args):
             tags.update(p.parent.name for p in remote.glob("*/.release.json") if not json.loads(p.read_text())["draft"])
             print("\n".join(sorted(tags)))
             return 0
+        if "/actions/runs/" in endpoint:
+            print(Path(os.environ["INDEX_RUNS"], endpoint.rsplit("/", 1)[1], "run.json").read_text())
+            return 0
         if endpoint.count("/") == 2:
             print(json.dumps({"permissions": {"push": not bool(os.environ.get("GH_UNAUTHENTICATED"))}, "archived": False}))
             return 0
@@ -96,6 +99,9 @@ def main(args):
         return 1 if os.environ.get("GH_UNAUTHENTICATED") else 0
     if args[:2] == ["release", "list"]:
         print("\n".join(os.environ.get("PUBLISHED_TAGS", "").split()))
+        return 0
+    if args[:2] == ["run", "download"]:
+        shutil.copytree(Path(os.environ["INDEX_RUNS"], args[2], option("--name")), option("--dir"), dirs_exist_ok=True)
         return 0
     command, tag = args[1:3]
     if command == "view":

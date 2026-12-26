@@ -483,6 +483,9 @@ def backup(client: GitHub, tag, title, target, notes, files, receipt, metrics=No
     return result
 
 
+KEYED_REPORT = "validation-keyed.json"   # keyed_gates.py's, added to a published base another tool had checked
+
+
 def read_small_json(client, tag, asset, work):
     if type(asset.get("size")) is not int or not 0 < asset["size"] <= 32 * 1024 * 1024:
         raise ValueError("release JSON asset has an invalid or excessive size")
@@ -525,6 +528,8 @@ def inspect(client, tag, target, identity_file, library_version, library_release
             discard_incomplete(client, tag, info)
         return {**result, "status": "draft"}
     assets = asset_map(info)
+    if incomplete(assets.get(KEYED_REPORT, {})):   # its upload was cut off: there is no report yet
+        info["assets"].remove(assets.pop(KEYED_REPORT))
     identity_digest = expectation["identityDigest"]
     stem = f"otzaria-vectors-{identity_digest[:8]}-v{library_version}-base"
     manifest_name = stem + ".manifest.json"
@@ -535,7 +540,8 @@ def inspect(client, tag, target, identity_file, library_version, library_release
         work = Path(work)
         manifest, manifest_asset = read_small_json(client, tag, assets[manifest_name], work)
         gates, gates_asset = read_small_json(client, tag, assets["gates.json"], work)
-        validation, validation_asset = read_small_json(client, tag, assets["validation.json"], work)
+        reports = {name: read_small_json(client, tag, assets[name], work)
+                   for name in ("validation.json", KEYED_REPORT) if name in assets}
     if (manifest.get("format") != "otzaria-vectors-release"
             or type(manifest.get("formatVersion")) is not int or manifest["formatVersion"] != 1
             or manifest.get("kind") != "base" or type(manifest.get("fromLibraryVersion")) is not int
@@ -567,33 +573,36 @@ def inspect(client, tag, target, identity_file, library_version, library_release
         allowed = ("passed", "notApplicable") if name == "G10" else ("passed",)
         if gate.get("passed") is not True or gate.get("status") not in allowed:
             raise ValueError(f"published assembly gate is not passed: {name}")
-    state = validation.get("set", {})
     counts = manifest.get("counts", {})
     if (type(counts.get("slots")) is not int or counts["slots"] <= 0
             or counts.get("tombstones") != 0 or counts.get("foreign") != 0):
         raise ValueError("published base has invalid slot/tombstone/foreign counts")
-    if (validation.get("tool") != "validate_semantic_vectors"
-            or type(validation.get("reportVersion")) is not int or validation.get("reportVersion") != 1
-            or validation.get("passed") is not True or validation.get("skipped") != []
-            or state.get("identityDigest") != identity_digest
-            or any(type(state.get(field)) is not int for field in ("libraryVersion", "segments", "slotsDead", "slotsLive"))
-            or state.get("libraryVersion") != library_version
-            or state.get("libraryReleaseTag") != library_release_tag or state.get("segments") != 1
-            or state.get("slotsDead") != 0 or state.get("slotsLive") != counts["slots"]):
-        raise ValueError("published validation is incomplete, skipped or describes another set")
-    checks = {row["gate"]: row for row in validation.get("gates", [])}
-    if len(checks) != len(validation.get("gates", [])) or set(checks) != {"G3", "G4", "G6"}:
-        raise ValueError("validation must contain exactly G3, G4 and G6")
-    if any(row.get("status") != "passed" for row in checks.values()):
-        raise ValueError("published validation contains a failed or skipped gate")
-    recall = checks["G6"].get("metrics", {})
-    if type(recall.get("queries")) is not int or recall["queries"] <= 0:
-        raise ValueError("G6 checked no queries")
-    for label, requested in (("10", min_recall_10), ("50", min_recall_50)):
-        score, floor = recall.get("recallAt" + label), recall.get("minRecallAt" + label)
-        if any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
-               for value in (score, floor)) or score < max(floor, requested or 0):
-            raise ValueError("G6 recall does not meet the recorded/current floor")
+    # keyed_gates.py installs the keyed layout; a segment is checked by the engine's own tool alone
+    tools = {"validate_semantic_vectors"} | ({"keyed_gates"} if isinstance(manifest.get("ivf"), dict) else set())
+    for validation, _ in reports.values():
+        state = validation.get("set", {})
+        if (validation.get("tool") not in tools
+                or type(validation.get("reportVersion")) is not int or validation.get("reportVersion") != 1
+                or validation.get("passed") is not True or validation.get("skipped") != []
+                or state.get("identityDigest") != identity_digest
+                or any(type(state.get(field)) is not int for field in ("libraryVersion", "segments", "slotsDead", "slotsLive"))
+                or state.get("libraryVersion") != library_version
+                or state.get("libraryReleaseTag") != library_release_tag or state.get("segments") != 1
+                or state.get("slotsDead") != 0 or state.get("slotsLive") != counts["slots"]):
+            raise ValueError("published validation is incomplete, skipped or describes another set")
+        checks = {row["gate"]: row for row in validation.get("gates", [])}
+        if len(checks) != len(validation.get("gates", [])) or set(checks) != {"G3", "G4", "G6"}:
+            raise ValueError("validation must contain exactly G3, G4 and G6")
+        if any(row.get("status") != "passed" for row in checks.values()):
+            raise ValueError("published validation contains a failed or skipped gate")
+        recall = checks["G6"].get("metrics", {})
+        if type(recall.get("queries")) is not int or recall["queries"] <= 0:
+            raise ValueError("G6 checked no queries")
+        for label, requested in (("10", min_recall_10), ("50", min_recall_50)):
+            score, floor = recall.get("recallAt" + label), recall.get("minRecallAt" + label)
+            if any(type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1
+                   for value in (score, floor)) or score < max(floor, requested or 0):
+                raise ValueError("G6 recall does not meet the recorded/current floor")
     files = manifest.get("files")
     if not isinstance(files, list) or not files:
         raise ValueError("published manifest declares no data assets")
@@ -605,7 +614,7 @@ def inspect(client, tag, target, identity_file, library_version, library_release
     split = [stem + f"{suffix}.part-{index:03d}" for index in range(len(files))]
     if names != single and names != split:
         raise ValueError("published compressed parts are missing, duplicated or unordered")
-    expected = {manifest_name: manifest_asset, "gates.json": gates_asset, "validation.json": validation_asset}
+    expected = {manifest_name: manifest_asset, "gates.json": gates_asset, **{name: asset for name, (_, asset) in reports.items()}}
     if isinstance(ivf, dict):
         keyed = ["keys.olk", "keys.oka"] + ([stem + ".ivf.rot"] if ivf.get("rotation") else [])
         if not set(keyed).issubset(assets):
@@ -627,6 +636,7 @@ def inspect(client, tag, target, identity_file, library_version, library_release
             "published": True, "identity": manifest["identity"],
             "segment_sha256": segment["sha256"], "segment_size": segment["size"],
             "segment_id": manifest["segmentId"],
+            "keyed_gates": any(validation["tool"] == "keyed_gates" for validation, _ in reports.values()),
             "data_bytes": sum(row["size"] for row in files), "inference_performed": False}
 
 
