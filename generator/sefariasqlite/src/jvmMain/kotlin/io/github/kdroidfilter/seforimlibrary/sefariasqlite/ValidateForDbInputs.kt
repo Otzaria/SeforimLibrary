@@ -164,6 +164,7 @@ fun main(args: Array<String>) {
         ?.let(::parseGemaraDafRules).orEmpty()
     val shelfLeadingRows = downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)
         ?.let(::parseShelfLeadingBooks).orEmpty()
+    val unlistedRows = downloadOptionalForDbFile(UNLISTED_BOOKS_FILE, logger)?.let(::parseUnlistedBooks).orEmpty()
     val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder).orEmpty()
     val categoryOrder =
         downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder).orEmpty()
@@ -275,6 +276,10 @@ fun main(args: Array<String>) {
             )
             applyShelfLeadingBooks(conn, overrides, logger)
         }
+        val unlistedCount = DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
+            val unlisted = planUnlistedBooks(conn, unlistedRows, loadRetitledBooks(conn), logger, checkRestoredQuoteTitles)
+            applyUnlistedBooks(conn, unlisted, logger)
+        }
         // Fails like the build on a missing list or an unreadable row; unmatched refs only warn.
         val divineNameOverrides = DriverManager.getConnection("jdbc:sqlite:$tempDb").use {
             validateDivineNameOverrides(it, logger)
@@ -290,6 +295,7 @@ fun main(args: Array<String>) {
                 "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
                 "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules, " +
                 "${shelfLeadingRows.size} shelf-leading overrides (${shelfLeading.leading} books lead), " +
+                "${unlistedRows.size} unlisted-book rows ($unlistedCount books), " +
                 "${bookOrder.size} book-order rows, ${categoryOrder.size} category-order rows. " +
                 "Original DB/buildstate untouched."
         }

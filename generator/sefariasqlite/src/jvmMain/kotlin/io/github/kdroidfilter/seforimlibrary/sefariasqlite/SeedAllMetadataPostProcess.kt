@@ -37,6 +37,7 @@ import kotlin.system.exitProcess
  *    last so they win over both files above (see [applyBookInfoExtensions]).
  *  - ForDB/shelf_leading_books.csv — overrides of book.leadsShelf, which this stage then
  *    rewrites from the final book_base_text and tree (see [applyShelfLeadingBooks]); optional.
+ *  - ForDB/unlisted_books.csv — the books with book.unlisted > 0 (see [applyUnlistedBooks]); optional.
  *  - ForDB/book_base_texts.csv — declared base texts of non-Sefaria books, into
  *    book_base_text (see [applyBookBaseTexts]); optional in older archives.
  *  - ForDB/book_order.csv, ForDB/category_order.csv — explicit `orderIndex` of books
@@ -84,9 +85,14 @@ fun main(args: Array<String>) = runBlocking {
     if (bookInfo == null) logger.w { "$BOOK_INFO_FILE is not in this ForDB archive; no book-info fields to apply" }
     val shelfLeading = downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)?.let(::parseShelfLeadingBooks)
     if (shelfLeading == null) logger.w { "$SHELF_LEADING_BOOKS_FILE is not in this ForDB archive; leadsShelf by rule only" }
-    // Its title gate fails before any write of this stage; book ids and titles do not change here.
+    val unlistedRows = downloadOptionalForDbFile(UNLISTED_BOOKS_FILE, logger)?.let(::parseUnlistedBooks)
+    if (unlistedRows == null) logger.w { "$UNLISTED_BOOKS_FILE is not in this ForDB archive; every book is listed" }
+    // Both title gates fail before any write of this stage; book ids and titles do not change here.
     val shelfLeadingOverrides = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
         planShelfLeadingOverrides(conn, shelfLeading.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
+    }
+    val unlistedBooks = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+        planUnlistedBooks(conn, unlistedRows.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
     }
     val baseTexts = downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts)
     if (baseTexts == null) logger.w { "$BOOK_BASE_TEXTS_FILE is not in this ForDB archive; no base texts to declare" }
@@ -134,6 +140,9 @@ fun main(args: Array<String>) = runBlocking {
         val shelfResult = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
             applyShelfLeadingBooks(conn, shelfLeadingOverrides, logger)
         }
+        val unlistedCount = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
+            applyUnlistedBooks(conn, unlistedBooks, logger)
+        }
         // This stage writes straight to the on-disk DB (no VACUUM INTO), so there
         // is no persist step for the snapshot to run ahead of.
         val buildStateMeta = mapOf(
@@ -160,7 +169,7 @@ fun main(args: Array<String>) = runBlocking {
             "All-metadata done: updated=${result.updated} unmatched=${result.unmatched}; " +
                 "book-info updated=${bookInfoResult.updated} unmatched=${bookInfoResult.unmatched}; " +
                 "category records=${categoryResult.records} updates=${categoryResult.updated} " +
-                "unchanged=${categoryResult.unchanged}; leadsShelf=${shelfResult.leading}"
+                "unchanged=${categoryResult.unchanged}; leadsShelf=${shelfResult.leading}; unlisted=$unlistedCount"
         }
         reportUnmatchedMetadataTitles(result.unmatchedTitles, logger)
     } catch (e: Exception) {
