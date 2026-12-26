@@ -86,6 +86,7 @@ if [ "$FIXTURE_SCOPE" = family ]; then
   PASSAGE_PACKAGE_CHECKSUM=passage
   QUERY_PACKAGE_CHECKSUM=query
   STAGE_SCOPE=family
+  layout_name=${FIXTURE_LAYOUT:-segment}
 ''' + family_context + r'''
 fi
 if [ "$FIXTURE_ACTION" = seal ]; then
@@ -105,7 +106,7 @@ fi
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_validation_policy_change_reuses_build_receipts_but_not_validation_or_publication(self):
-        stages = ("previous", "plan", "rotation", "assemble-base", "assemble-delta", "validation", "prepared")
+        stages = ("previous-segment", "previous-keyed", "plan", "rotation", "assemble-base", "assemble-delta", "validation", "prepared")
         for stage in stages:
             self.assert_passes(self.run_stage(stage, "seal"))
         self.pins.write_text(self.pins.read_text().replace("=2000", "=4000").replace("=0.97,0.97", "=0.98,0.98"))
@@ -116,6 +117,14 @@ fi
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 else:
                     self.assert_passes(result)
+
+    def test_the_familys_other_layout_reuses_the_assembly_and_nothing_prepared_for_publication(self):
+        for stage in ("assemble-base", "keyed", "prepared"):
+            self.assert_passes(self.run_stage(stage, "seal"))
+        self.assert_passes(self.run_stage("assemble-base", FIXTURE_LAYOUT="keyed"))
+        for stage in ("keyed", "prepared"):
+            with self.subTest(stage=stage):
+                self.assertEqual(self.run_stage(stage, FIXTURE_LAYOUT="keyed").returncode, 1)
 
     def test_input_expansion_and_source_catalog_survive_sample_change(self):
         for stage in ("inputs", "source-catalog"):

@@ -43,6 +43,7 @@ driver that depends on state the runner lacks fails here too.
 
 import hashlib
 import io
+import itertools
 import json
 import os
 import re
@@ -76,6 +77,7 @@ PINS = HERE / "pins.env"
 DATABASE_TAG = re.compile(r"^v[0-9]+-[0-9]{14}$")
 BOOTSTRAP = HERE / "bootstrap_runner.sh"
 PIN = dict(line.split("=", 1) for line in PINS.read_text().splitlines() if line and not line.startswith("#") and "=" in line)
+KEYED = "vectors-windows-keyed"   # the test family's KEYED_RELEASE_PREFIXES entry
 TAG = "v30-20260930165019"
 TAG_COMMIT = "c66256253b25c0aa0b13d04e399647496f3b0bee"   # the commit TAG names (the stub gh's answer)
 # (name, release prefix) of each family, in build order
@@ -141,7 +143,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(on["workflow_run"]["workflows"], [self.index["name"]])
         self.assertEqual(on["workflow_run"]["types"], ["completed"])
         inputs = on["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "retrieval_pilot"})
+        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "keyed", "retrieval_pilot"})
         self.assertEqual(inputs["retrieval_pilot"]["options"], ["auto", "false"])
         self.assertEqual(inputs["retrieval_pilot"]["default"], "auto")
         # A run after the index workflow has no inputs: the pilot stays automatic.
@@ -183,6 +185,28 @@ class Workflow(unittest.TestCase):
             self.assertEqual(code, 0, conclusion)
             self.assertIn("proceed=false", output)
         self.assertEqual(self.gate["steps"][0]["env"]["RUN_URL"], "${{ github.event.workflow_run.html_url }}")
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_an_index_dry_run_ends_the_gate_quietly_whatever_its_conclusion(self):
+        def gate(title, conclusion):
+            with tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "out"
+                env = {**os.environ, "GITHUB_OUTPUT": str(out), "EVENT": "workflow_run", "RUN_CONCLUSION": conclusion,
+                       "RUN_TITLE": title, "RUN_URL": "https://example/run/1", "PUBLISH": "true"}
+                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=env, capture_output=True, text=True)
+                return p.returncode, p.stdout, out.read_text() if out.exists() else ""
+
+        for title, conclusion in itertools.product((f"library-index dry-run {TAG}", "library-index dry-run"),
+                                                   ("failure", "timed_out", "success")):   # without a tag GitHub may trim the title
+            with self.subTest(title=title, conclusion=conclusion):
+                code, log, output = gate(title, conclusion)
+                self.assertEqual((code, output), (0, "proceed=false\n"), log)   # the alert job reads a failed gate
+                self.assertNotIn("::error::", log)
+        # a real build that failed still fails the gate, a title of its own kind or an empty tag alike
+        for title in (f"library-index {TAG}", "library-index ", "library-index dry-run-like"):
+            for conclusion in ("failure", "timed_out"):
+                with self.subTest(title=title, conclusion=conclusion):
+                    self.assertEqual(gate(title, conclusion)[0], 1)
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_only_an_index_run_for_the_released_application_is_embedded(self):
@@ -394,7 +418,31 @@ class Workflow(unittest.TestCase):
         self.assertEqual(env["OTZARIA_HF_TOKEN"], "${{ secrets.OTZARIA_HF_TOKEN }}")
 
     def test_a_publish_is_a_prerelease_unless_the_repository_says_otherwise(self):
-        self.assertEqual(self.job["env"]["LIBRARY_VECTORS_PRERELEASE"], "${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}")
+        # a keyed run is one whatever the repository says
+        self.assertEqual(self.job["env"]["LIBRARY_VECTORS_PRERELEASE"],
+                         "${{ inputs.keyed && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}")
+
+    def test_only_a_manual_run_asks_for_the_keyed_layout_and_the_application_is_not_told(self):
+        keyed = self.doc[True]["workflow_dispatch"]["inputs"]["keyed"]
+        self.assertEqual((keyed["type"], keyed["default"]), ("boolean", False))
+        # a triggered run has no inputs, and no repository variable turns it on
+        self.assertEqual(self.job["env"]["LIBRARY_VECTORS_KEYED"], "${{ inputs.keyed && 'true' || 'false' }}")
+        self.assertNotIn("vars.LIBRARY_VECTORS_KEYED", VECTORS.read_text(encoding="utf-8"))
+        self.assertIn("&& !inputs.keyed", self.doc["jobs"]["refresh_assistant"]["if"])
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_a_keyed_run_names_one_family(self):
+        env = self.gate["steps"][0]["env"]
+        self.assertEqual((env["INPUT_FAMILY"], env["INPUT_KEYED"]), ("${{ inputs.family }}", "${{ inputs.keyed }}"))
+        for keyed, family, code in (("true", "all", 1), ("true", "", 1), ("true", "daas-p256-e4l8-v2", 0),
+                                    ("false", "all", 0), ("", "", 0)):
+            with self.subTest(keyed=keyed, family=family), tempfile.TemporaryDirectory() as d:
+                out = Path(d) / "out"
+                run = {**os.environ, "GITHUB_OUTPUT": str(out), "EVENT": "workflow_dispatch", "INPUT_TAG": TAG,
+                       "INPUT_MODE": "base", "INPUT_FAMILY": family, "INPUT_KEYED": keyed}
+                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=run, capture_output=True, text=True)
+                self.assertEqual(p.returncode, code, p.stdout + p.stderr)
+                self.assertEqual(out.exists(), code == 0)
 
     def test_a_prerelease_stays_out_of_the_release_manifest_and_the_history(self):
         # Why the default is a prerelease: every published release that is not one starts
@@ -419,6 +467,15 @@ class Workflow(unittest.TestCase):
 
 
 class Pins(unittest.TestCase):
+    def test_a_keyed_layout_never_takes_a_prefix_applications_read_segments_under(self):
+        prefixes = dict(entry.split("=") for entry in PIN["KEYED_RELEASE_PREFIXES"].strip(chr(34)).split())
+        segments = {prefix for _, prefix in CONFIGURED_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES}
+        self.assertEqual(prefixes, {"daas-p256-e4l8-v2": "vectors-daas-p256-keyed"})
+        for prefix in prefixes.values():
+            self.assertRegex(prefix, r"^vectors-[a-z0-9][a-z0-9-]*$")
+            self.assertFalse([s for s in segments if f"{prefix}-{TAG}".startswith(f"{s}-")
+                              or f"{s}-{TAG}".startswith(f"{prefix}-")])
+
     def test_qa491_uses_its_immutable_profile_and_restores_default_packages(self):
         profile = dict(line.split("=", 1) for line in (HERE / "model-pins/qa491.env").read_text().splitlines()
                        if line and not line.startswith("#") and "=" in line)
@@ -583,7 +640,7 @@ while [ $# -gt 0 ]; do case "$1" in
   --kind) kind=$2; shift 2;; --previous) previous=$2; shift 2;; --previous-version) prevver=$2; shift 2;; --keep-epoch) keep=1; shift;;
   --out) out=$2; shift 2;; --plan) plan=$2; shift 2;; --files) files+=("$2"); shift 2;; --verify) verify=1; shift;;
   --report) report=$2; shift 2;; --out-dir) outdir=$2; shift 2;;
-  --release) release=$2; shift 2;;
+  --release) release=$2; shift 2;; --index) index=$2; shift 2;;
   --warehouse) warehouse=$2; shift 2;; --create) create=1; shift;; --model) model=$2; shift 2;;
   --shards) shards+=("$2"); shift 2;; --processes) processes=$2; shift 2;; --repair) repair=1; shift;; *) shift;; esac; done
 # as the sidecar does: --create makes a missing warehouse for --model; everything else needs one
@@ -731,13 +788,15 @@ import hashlib,json,sys
 from pathlib import Path
 release,out,*files=sys.argv[1:]
 document=json.loads(Path(release).read_text())
+data=document['ivf']['index'] if 'ivf' in document else document['segment']   # as release-files names the packed file
 document['files']=[{'file':Path(p).name,'compression':'zstd','size':Path(p).stat().st_size,
     'sha256':hashlib.sha256(Path(p).read_bytes()).hexdigest(),
-    'uncompressedSha256':document['segment']['sha256'],'uncompressedSize':document['segment']['size']} for p in files]
+    'uncompressedSha256':data['sha256'],'uncompressedSize':data['size']} for p in files]
 Path(out).write_text(json.dumps(document,sort_keys=True))
 PY
     echo "=== stem ==="; echo "Manifest SHA-256 $(sha256sum < "$out" | cut -d' ' -f1)" ;;
-  release-ivf) cp "$release" "$out" ;;
+  release-ivf) jq --arg sha "$(sha256sum < "$index" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$index")" \
+      '. + {ivf: {index: {size: $size, sha256: $sha}, nlist: 8}}' "$release" > "$out" ;;
   strip-vectors) [ -d "$outdir" ] || exit 91; printf 'vectorless' > "$outdir/stripped.oxv" ;;
   *) echo "stub cli: $sub" >&2; exit 90 ;;
 esac
@@ -1774,7 +1833,8 @@ else:
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
             "assert '--warehouse' in a and ('--no-residual' in a) != ('--base-index' in a), a\n"
             "seg = Path(a[a.index('--segment') + 1])\n"
-            "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
+            "import uuid\n"
+            "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{\"build\": \"%s\"}' % uuid.uuid4())\n")
         (tools / "retrain_ivf.py").write_text(
             "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
             "if a[0] == 'release':\n    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a\n"
@@ -1883,7 +1943,7 @@ else:
         uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload vectors-{TAG} ")]
         self.assertEqual(uploads, [self.stem(LEGACY) + ".oxv.zst", "gates.json", "validation.json", self.stem(LEGACY) + ".manifest.json"])
         # the keyed family: the IVF parts and key files in place of the segment, the gate reports, the manifest last
-        stem, tag = self.stem(WINDOWS), f"vectors-windows-{TAG}"
+        stem, tag = self.stem(WINDOWS), f"{KEYED}-{TAG}"
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         parts = sorted(f.name for f in files.glob(f"{stem}.ivf.faiss.zst*"))
         self.assertTrue(parts)
@@ -1898,7 +1958,7 @@ else:
         for key in ("keys.olk", "keys.oka"):
             self.assertIn(f"`{key}`, SHA-256 `{hashlib.sha256((files / key).read_bytes()).hexdigest()}`", notes)
         # the ledger names the manifest the release carries; the key file and quantizer of v30 are kept
-        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
+        published = json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())
         self.assertEqual(published["manifest_sha256"], sha)
         self.assertEqual(sorted(f.name for f in (self.state / "keys").iterdir()), ["v30.oka", "v30.olk"])
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()), ["v30.ivf.faiss", "v30.ivf.json"])
@@ -1916,10 +1976,10 @@ else:
 
     def test_the_keyed_switch_publishes_a_keyed_delta_on_the_quantizer_of_its_chains_base(self):
         tools = self.keyed_tools()
-        ledger = self.write_chain()
+        ledger = self.write_keyed_chain()
         self.keyed_chain_state(29)
         self.keyed_chain_state(28)   # no later delta extends it
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+        p, calls = self.run_keyed_auto(**tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         # the delta and the new base on the chain base's quantizer: a device on either base takes the next delta
         quantizer = f"--base-index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} "
@@ -1929,7 +1989,7 @@ else:
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         self.assertTrue([c for c in calls if c.startswith(f"key-delta extras-delta {self.state / 'keys' / 'v29.oka'} {files / 'keys.oka'} ")])
         self.assertTrue([c for c in calls if c.startswith(f"key-delta delta {self.state / 'keys' / 'v29.olk'} ")])
-        stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"vectors-windows-delta-{TAG}"
+        stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"{KEYED}-delta-{TAG}"
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         parts = sorted(f.name for f in files.glob(f"{stem}.ivf.faiss.zst*"))
         self.assertTrue(parts)
@@ -1946,11 +2006,25 @@ else:
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()),
                          ["v29.ivf.faiss", "v29.ivf.json", "v30.ivf.faiss", "v30.ivf.json"])
 
+    def test_a_cut_off_keyed_delta_upload_is_completed_by_the_next_run(self):
+        run = self.keyed_tools()
+        self.write_keyed_chain()
+        self.keyed_chain_state(29)
+        manifest = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json"
+        self.run_keyed_auto(FAIL_UPLOAD=manifest, **run)
+        self.assertTrue((self.state / "keys" / "v30.olk").is_file())   # already kept, and the delta still a draft
+        self.assertFalse((self.state / "work" / TAG / WINDOWS / "completed.json").exists())
+        self.calls.unlink()
+        p, calls = self.run_keyed_auto(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit {KEYED}-delta-{TAG} ")])
+        self.assertTrue((self.state / "work" / TAG / WINDOWS / "completed.json").is_file())
+
     def test_a_retrain_ships_in_the_delta_and_the_new_base_takes_its_quantizer(self):
         tools = self.keyed_tools()
-        ledger = self.write_chain()
+        ledger = self.write_keyed_chain()
         self.keyed_chain_state(29)
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", RETRAIN="1", **tools)
+        p, calls = self.run_keyed_auto(RETRAIN="1", **tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         rid, work = "ab" * 16, self.state / "work" / TAG / WINDOWS / "keyed"
         # made over the v30 set on the chain's quantizer: the chain's segments, then this delta
@@ -1962,14 +2036,14 @@ else:
         self.assertIn(f"--base-index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} ", next(c for c in builds if "/delta/" in c) + " ")
         self.assertIn(f"--base-index {work / 'retrain' / (rid + '.quantizer.ivf.faiss')} ", next(c for c in builds if "/keyed/base/" in c) + " ")
         # the retrain's files before the delta's gate reports and manifest; each named in the notes
-        stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"vectors-windows-delta-{TAG}"
+        stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"{KEYED}-delta-{TAG}"
         retrain = [f"{rid}.retrain.json", f"{rid}.centroids.f32", f"{rid}.assign.u16"]
         uploads = self.keyed_uploads(calls, dtag)
         self.assertEqual(uploads[-8:], ["keys.kdelta", "keys.okadelta", *retrain, "gates.json", "validation.json", f"{stem}.manifest.json"])
         notes = (self.root / f"uploaded.tsv.notes.{dtag}").read_text()
         for name in retrain:
             self.assertIn(f"`{name}`, SHA-256 `{hashlib.sha256((work / 'files' / name).read_bytes()).hexdigest()}`", notes)
-        self.assertFalse([n for n in self.keyed_uploads(calls, f"vectors-windows-{TAG}") if rid in n])   # not in the base
+        self.assertFalse([n for n in self.keyed_uploads(calls, f"{KEYED}-{TAG}") if rid in n])   # not in the base
         # counted in the delta's download
         size = sum((work / "files" / n).stat().st_size for n in retrain) + sum(
             r["size"] for r in json.loads((work / "files" / f"{stem}.manifest.json").read_text())["files"])
@@ -1982,14 +2056,14 @@ else:
 
     def test_the_next_delta_extends_the_last_retrains_quantizer(self):
         tools = self.keyed_tools()
-        self.write_chain()
+        self.write_keyed_chain()
         self.keyed_chain_state(29)
         ivf = self.state / "ivf" / WINDOWS
         (ivf / "cd.quantizer.ivf.faiss").write_text("q")
         (ivf / "cd.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 29}}))
         (ivf / "ef.quantizer.ivf.faiss").write_text("q")   # an older chain's
         (ivf / "ef.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 27}}))
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+        p, calls = self.run_keyed_auto(**tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         quantizer = f"--base-index {ivf / 'cd.quantizer.ivf.faiss'} "
         builds = [c for c in calls if "build_ivf.py" in c]
@@ -2002,15 +2076,161 @@ else:
 
     def test_the_keyed_switch_publishes_a_base_alone_when_no_delta_state_is_kept(self):
         tools = self.keyed_tools()
-        self.write_chain()
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+        self.write_keyed_chain()
+        p, calls = self.run_keyed_auto(**tools)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(f"::warning::vectors-windows: no keyed delta from v29", p.stdout)
-        self.assertFalse([c for c in calls if f"vectors-windows-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload"))])
-        self.assertEqual(self.keyed_uploads(calls, f"vectors-windows-{TAG}")[-3:], ["gates.json", "validation.json", self.stem(WINDOWS) + ".manifest.json"])
-        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
+        self.assertIn(f"::warning::{KEYED}: no keyed delta from v29", p.stdout)
+        self.assertFalse([c for c in calls if f"{KEYED}-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload"))])
+        self.assertEqual(self.keyed_uploads(calls, f"{KEYED}-{TAG}")[-3:], ["gates.json", "validation.json", self.stem(WINDOWS) + ".manifest.json"])
+        published = json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())
         self.assertEqual((published["kind"], published["to"]), ("base", 30))
         self.assertTrue((self.state / "keys" / "v30.olk").is_file())
+
+    def test_the_keyed_release_leaves_the_segments_names_ledger_and_backup_alone(self):
+        tools = self.keyed_tools()
+        ledger = self.write_chain()   # what the family's last segment publish kept, of the same identity
+        before = {f.relative_to(ledger): f.read_bytes() for f in ledger.rglob("*") if f.is_file()}
+        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", args=("--family", WINDOWS), **tools)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        changed = {c.split()[3] for c in calls if c.startswith(("gh release create ", "gh release upload ", "gh release edit "))}
+        self.assertEqual(changed, {f"{KEYED}-{TAG}"})
+        self.assertEqual({f.relative_to(ledger): f.read_bytes() for f in ledger.rglob("*") if f.is_file()}, before)
+        self.assertEqual(json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())["published"],
+                         f"{KEYED}-{TAG}")
+        self.assertIn("The keyed layout", (self.root / f"uploaded.tsv.notes.{KEYED}-{TAG}").read_text())
+
+    def test_the_keyed_switch_needs_a_prefix_of_its_own_a_prerelease_and_a_keyed_family(self):
+        tools = self.keyed_tools()
+        driver = self.unpinned_driver()
+        pins = driver.parent / "pins.env"
+        text = pins.read_text()
+        for value in ("", f"{WINDOWS}=vectors-windows"):
+            with self.subTest(prefixes=value):
+                pins.write_text(text + f'KEYED_RELEASE_PREFIXES="{value}"\n')
+                p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), LIBRARY_VECTORS_KEYED="true", **tools)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("names no release prefix of its own", p.stdout)
+                self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
+        pins.write_text(text)
+        for args, env, why in ((WINDOWS, {"LIBRARY_VECTORS_PRERELEASE": "false"}, "as a prerelease alone"),
+                               (LEGACY, {}, "is a family the engine publishes in the keyed layout")):
+            with self.subTest(why=why):
+                p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", args), LIBRARY_VECTORS_KEYED="true", **env, **tools)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn(why, p.stdout)
+                self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
+
+    def test_a_cut_off_keyed_upload_resumes_with_the_very_files_its_draft_holds(self):
+        run = dict(mode="base", TO_EMBED=0, args=("--family", WINDOWS), LIBRARY_VECTORS_KEYED="true", **self.keyed_tools())
+        p, calls = self.run_driver(FAIL_UPLOAD="validation.json", **run)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if c.startswith("gh release edit ")])   # still a draft
+        self.assertFalse((self.state / "ledger-keyed").exists() or (self.state / "keys").exists())
+        first = self.keyed_uploads(calls, f"{KEYED}-{TAG}")
+        files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
+        built = {f.name: f.read_bytes() for f in files.iterdir()}
+        self.calls.unlink()
+        p, calls = self.run_driver(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual({f.name: f.read_bytes() for f in files.iterdir()}, built)
+        self.assertFalse([c for c in calls if "build_ivf.py" in c])
+        again = self.keyed_uploads(calls, f"{KEYED}-{TAG}")
+        self.assertEqual(again, ["validation.json", self.stem(WINDOWS) + ".manifest.json"])
+        self.assertIn("keys.olk", first)
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit {KEYED}-{TAG} ")])
+
+    def test_a_published_keyed_release_rebuilt_differently_keeps_no_quantizer_for_a_delta(self):
+        run = dict(mode="base", TO_EMBED=0, args=("--family", WINDOWS), LIBRARY_VECTORS_KEYED="true", **self.keyed_tools())
+        p, _ = self.run_driver(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # the machine lost the keyed layout it had built, and what it kept of it; the segment is still here
+        work = self.state / "work" / TAG / WINDOWS
+        for path in (self.state / "ledger-keyed", self.state / "keys", self.state / "ivf", work / "keyed"):
+            shutil.rmtree(path)
+        (work / "completed.json").unlink()
+        (work / f"publication-{KEYED}-{TAG}.json").unlink()
+        self.calls.unlink()
+        p, calls = self.run_driver(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("is published with another build of its keyed layout", p.stdout)
+        self.assertFalse(self.keyed_uploads(calls, f"{KEYED}-{TAG}"))
+        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
+
+    def test_a_key_file_of_another_engine_is_not_reused(self):
+        stale = self.state / "work" / TAG / "keys" / "v30.olk"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("another engine's")
+        p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS), **self.keyed_tools())
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.state / "work" / TAG / WINDOWS / "keyed" / "files" / "keys.olk").read_text(), "keys\n")
+
+    def test_a_keyed_publication_without_room_for_its_ledger_is_refused_before_its_upload(self):
+        control = self.root / "bin/control-python"
+        control.write_text("#!" + sys.executable + "\n" + r'''
+import json,os,runpy,shutil,sys
+from pathlib import Path
+args=sys.argv[1:]
+if args and Path(args[0]).name=='capacity.py' and '--stage' in args and args[args.index('--stage')+1]=='publication':
+    sys.path.insert(0,str(Path(args[0]).parent))
+    report=Path(args[args.index('--report')+1]).with_name('capacity-publication-forecast.json')
+    free=json.loads(report.read_text())['budgets']['work_bytes']
+    original=shutil.disk_usage
+    shutil.disk_usage=lambda path: original(path)._replace(free=free)
+    sys.argv=args
+    runpy.run_path(args[0],run_name='__main__')
+else:
+    os.execv(sys.executable,[sys.executable,*args])
+''')
+        control.chmod(0o755)
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), LIBRARY_VECTORS_KEYED="true",
+                                   VECTORS_CONTROL_PYTHON=control, **self.keyed_tools())
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse([c for c in calls if "release create" in c or "release upload" in c], calls)
+
+    def test_each_layout_of_a_family_keeps_its_own_completion_evidence(self):
+        tools = self.keyed_tools()
+        for switch in ({}, {"LIBRARY_VECTORS_KEYED": "true"}):
+            p, _ = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **switch, **tools)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for switch in ({}, {"LIBRARY_VECTORS_KEYED": "true"}):
+            with self.subTest(switch=switch):
+                self.calls.unlink()
+                p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **switch, **tools)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("all requested families already verified and published", p.stdout)
+
+    def test_a_layout_is_not_complete_by_the_evidence_of_the_other(self):
+        run = dict(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **self.keyed_tools())
+        p, _ = self.run_driver(LIBRARY_VECTORS_KEYED="true", **run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # the keyed run died between its publication and its ledger
+        shutil.rmtree(self.state / "ledger-keyed")
+        (self.state / "work" / TAG / WINDOWS / "completed.json").unlink()
+        for switch in ({}, {"LIBRARY_VECTORS_KEYED": "true"}):
+            p, _ = self.run_driver(**switch, **run)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").is_file())
+
+    def deltas_of_both_layouts(self, *order):
+        """Runs `segment` and `keyed` of one tag in this order, a keyed chain alone behind them: the delta tags each created."""
+        tools = self.keyed_tools()
+        self.write_keyed_chain()
+        self.keyed_chain_state(29)
+        created = {}
+        for layout in order:
+            switch = {"LIBRARY_VECTORS_KEYED": "true"} if layout == "keyed" else {}
+            p, calls = self.run_driver(mode="auto", TO_EMBED=0, PUBLISHED_TAGS=f"{KEYED}-{self.PREV}",
+                                       args=("--family", WINDOWS), **switch, **tools)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            created[layout] = [c.split()[3] for c in calls if c.startswith("gh release create ") and "-delta-" in c.split()[3]]
+            self.calls.unlink()
+        return created
+
+    def test_a_segment_run_does_not_cost_the_keyed_layout_its_delta(self):
+        self.assertEqual(self.deltas_of_both_layouts("segment", "keyed"), {"segment": [], "keyed": [f"{KEYED}-delta-{TAG}"]})
+
+    def test_a_keyed_run_does_not_lend_its_chain_to_the_segment_layout(self):
+        self.assertEqual(self.deltas_of_both_layouts("keyed", "segment"), {"keyed": [f"{KEYED}-delta-{TAG}"], "segment": []})
 
     def host_without_room_for_the_keyed_layout(self):
         """Run 50734154492's host: room for the largest stage the early gates admit, none for the keyed layout.
@@ -3045,11 +3265,11 @@ else:
         self.assertNotRegex(path.name,r"^otzaria-vectors-.*\.manifest\.json$")
         return path
 
-    def write_chain(self, keep_release=True, chain=0, **changes):
+    def write_chain(self, keep_release=True, chain=0, prefix="vectors-windows", ledgers="ledger", **changes):
         """The windows family's ledger as a publish of PREV persisted it, with a chain of a base and
         `chain` deltas a device applied before it; changes override published.json (None drops a
         field), or with `ledger_manifest` the ledger's manifest."""
-        ledger = self.state / "ledger" / self.id8(WINDOWS)
+        ledger = self.state / ledgers / self.id8(WINDOWS)
         ledger.mkdir(parents=True)
         for i in range(chain + 1 if chain else 0):
             d = ledger / "chain" / ("base" if i == 0 else f"delta-{i}")
@@ -3074,13 +3294,13 @@ else:
             (ledger / "release" / "release.json").write_text(json.dumps(release))
         # the published base, as a device downloads it (the stub zstd passes data through)
         published_manifest = json.dumps({**release, "files": [{"file": stem + ".oxv.zst", "sha256": hashlib.sha256(self.prev_segment).hexdigest()}]}).encode()
-        assets = self.root / "assets" / f"vectors-windows-{self.PREV}"
+        assets = self.root / "assets" / f"{prefix}-{self.PREV}"
         assets.mkdir(parents=True, exist_ok=True)
         (assets / (stem + ".manifest.json")).write_bytes(published_manifest)
         (assets / (stem + ".oxv.zst")).write_bytes(self.prev_segment)
-        published = {"published": f"vectors-windows-{self.PREV}", "library_release_tag": self.PREV,
+        published = {"published": f"{prefix}-{self.PREV}", "library_release_tag": self.PREV,
                      "manifest": stem + ".manifest.json", "manifest_sha256": hashlib.sha256(published_manifest).hexdigest(),
-                     "family": WINDOWS, "to": 29, "base_tag": f"vectors-windows-{self.PREV}", "codec": "rot192-i8i4",
+                     "family": WINDOWS, "to": 29, "base_tag": f"{prefix}-{self.PREV}", "codec": "rot192-i8i4",
                      "alias_threshold": "0.99", "epoch_sha256": "e" * 64,
                      "passage_package": LEGACY_PIN["PASSAGE_PACKAGE_CHECKSUM"], "plan_identity_sha256": self.identity_sha(WINDOWS),
                      "kind": "base", "from": None, "deltas_since_base": 0}
@@ -3091,6 +3311,14 @@ else:
                 published[key] = value
         (ledger / "published.json").write_text(json.dumps(published))
         return ledger
+
+    def write_keyed_chain(self, **changes):
+        """The chain of the family's keyed layout: its own releases and its own ledger."""
+        return self.write_chain(prefix=KEYED, ledgers="ledger-keyed", **changes)
+
+    def run_keyed_auto(self, **env):
+        return self.run_auto(LIBRARY_VECTORS_KEYED="true", PUBLISHED_TAGS=f"{KEYED}-{self.PREV}",
+                             args=("--family", WINDOWS), **env)
 
     def run_auto(self, **env):
         env.setdefault("PUBLISHED_TAGS", f"vectors-{self.PREV} vectors-windows-{self.PREV} vectors-windows-delta-{self.PREV} vectors-ledger-{self.PREV}")
@@ -3296,6 +3524,7 @@ else:
                       'config/models/meivin-qa491-complete-notes-onnx:vectors-qa491-complete-notes:i8-sym-vec"\n'
                       'FAMILY_MODEL_PROFILES="$FAMILY_MODEL_PROFILES meivin-qa491-complete-notes-onnx:qa491"\n'
                       'DELTA_PREFIXES="$DELTA_PREFIXES vectors-windows"\n'
+                      f'KEYED_RELEASE_PREFIXES="$KEYED_RELEASE_PREFIXES {WINDOWS}={KEYED}"\n'
                       'G6_FLOORS="$G6_FLOORS meivin-round2-windows-onnx=0.97,0.97 '
                       'meivin-qa491-complete-notes-onnx=0.98,0.99"\n'
                       'G6_QUERIES="$G6_QUERIES meivin-round2-windows-onnx=2000"\n')

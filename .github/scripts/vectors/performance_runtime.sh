@@ -42,7 +42,7 @@ stage_context() {  # Build receipts survive validation-only policy changes.
   case "$1" in
     inputs) printf '%s\n' "${INPUTS_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
     source-catalog) printf '%s\n' "${CATALOG_CONTEXT:-${BUILD_CONTEXT:-$CONTEXT}}" ;;
-    previous|plan|rotation|assemble-base|assemble-delta)
+    previous-*|plan|rotation|assemble-base|assemble-delta)
       printf '%s\n' "${BUILD_CONTEXT:-$CONTEXT}" ;;
     *) printf '%s\n' "$CONTEXT" ;;
   esac
@@ -150,7 +150,7 @@ checkpoint_release() {  # <stage> <release dir>: mutable validation files are se
 }
 
 publication_budget() {  # <typed capsule>; actual immutable file sizes, including retained chains
-  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" <<'PY'
+  "$CONTROL_PYTHON" - "$HERE" "$1" "$WORK" "$STATE" "${DELTA_PREFIXES:-}" "$MAX_CHAIN" "${KEYED_PREFIXES:-}" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -168,7 +168,9 @@ if v["DELTA"]:
     assets.append(work / "files" / (v["DELTA_STEM"] + ".manifest.json"))
     if (work / "delta/validation-chain.json").is_file(): assets.append(work / "delta/validation-chain.json")
 rotation = next((Path(p) for p in (v["ROTATION"], v["ROTATION_KEPT"]) if p and Path(p).is_file()), None)
-budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(),
+keyed = v["prefix"] in sys.argv[7].split()
+if keyed: assets += [p for p in (work / "keyed/files").iterdir() if p.is_file()]
+budget = publication_budgets(work / "release", keep_base=v["prefix"] in sys.argv[5].split(), backup=not keyed,
     previous_release=Path(v["PREV_RELEASE"]) if v["PREV_RELEASE"] else None,
     previous_chain=Path(v["PREV"]) / "chain" if v["PREV"] else None,
     delta=work / "delta" if v["DELTA"] else None, chain_count=len(arrays["CHAIN"]),
@@ -206,11 +208,11 @@ freeze_previous() {
     '{previous:$prev,version:$version,tag:$tag,release:$release,chain:$chain,chain_from:$from}' > "$decision"
   local outputs=(--output "$decision")
   [ -z "$PREV" ] || outputs+=(--output "$PREV")
-  stage_seal previous "${outputs[@]}"
+  stage_seal "previous-$layout_name" "${outputs[@]}"
 }
 
 restore_previous_decision() {
-  stage_hit previous || return 1
+  stage_hit "previous-$layout_name" || return 1
   local decision=$FW/previous-decision.json
   PREV=$(jq -r .previous "$decision"); PV=$(jq -r .version "$decision")
   PREV_TAG=$(jq -r .tag "$decision"); PREV_RELEASE=$(jq -r .release "$decision")
