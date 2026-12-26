@@ -116,6 +116,7 @@ PY=${VECTOR_PYTHON:-$STATE/venv/bin/python}
 GH=${GH:-gh}
 ZSTD=${ZSTD:-zstd}
 LEDGERS=$STATE/ledger   # one ledger per family identity: ledger/<identityDigest[0:8]>
+KEYED_LEDGERS=$STATE/ledger-keyed   # the keyed layout's: a family has one identity in both layouts, and a chain of its own in each
 PART_SIZE=1992294400
 export HSA_ENABLE_DXG_DETECTION=1
 # shellcheck source=performance_runtime.sh
@@ -192,7 +193,7 @@ contains "$work_path" "$state_path" && die "--work $WORK contains the persistent
 # across builds, including symlinked caches and custom tool paths outside state.
 PERSISTENT=("$STATE/bin" "$STATE/venv" "$STATE/model-cache" "$STATE/warehouse"
   "$STATE/source-cache" "$STATE/plan-cache" "$STATE/input-cache" "$STATE/compiler-cache" "$STATE/metrics" "$STATE/qualifications"
-  "$LEDGERS" "$LEDGERS.next" "$LEDGERS.prev" "$LEDGERS.migrating" "$STATE/.lock" "$CLI" "$EXPORT" "$VALIDATE" "$PY")
+  "$LEDGERS" "$LEDGERS.next" "$LEDGERS.prev" "$LEDGERS.migrating" "$KEYED_LEDGERS" "$KEYS" "$IVF_KEPT" "$STATE/.lock" "$CLI" "$EXPORT" "$VALIDATE" "$PY")
 # gh and zstd may be command names, or overridden executable paths.
 for tool in "$GH" "$ZSTD"; do case "$tool" in */*) PERSISTENT+=("$tool");; esac; done
 for persistent in "${PERSISTENT[@]}"; do
@@ -265,7 +266,7 @@ select_model_profile ""
 # identity, which its published manifest's name carries.
 [ -e "$LEDGERS" ] || [ ! -d "$LEDGERS.migrating" ] || mv "$LEDGERS.migrating" "$LEDGERS"
 # Recover interrupted, content-sealed swaps before selecting a predecessor.
-for transaction in "$LEDGERS"/*.next "$LEDGERS"/*.prev; do
+for transaction in "$LEDGERS"/*.next "$LEDGERS"/*.prev "$KEYED_LEDGERS"/*.next "$KEYED_LEDGERS"/*.prev; do
   [ -d "$transaction" ] || continue
   current=${transaction%.next}; current=${current%.prev}
   [[ ${current##*/} =~ ^[0-9a-f]{8}$ ]] || continue
@@ -281,19 +282,9 @@ if [ -f "$LEDGERS/published.json" ]; then
   mv "$LEDGERS" "$LEDGERS.migrating/$id8"; mv "$LEDGERS.migrating" "$LEDGERS"
   echo "ledger: moved to $LEDGERS/$id8"
 fi
-echo "gh: $({ "$GH" --version 2>/dev/null || echo unavailable; } | head -n1)"
-if "$GH" auth status >/dev/null 2>&1; then GH_OK=1; else GH_OK=""; fi
-if [ "$MODE" != dry-run ]; then
-  [ -n "$GH_OK" ] || die "mode $MODE publishes through gh, and gh is not authenticated"
-  "$CONTROL_PYTHON" "$HERE/release_transport.py" preflight --repo "$REPO" --gh "$GH"
-  # Each release is tagged at the commit <tag> names (an annotated tag resolves to its commit)
-  TARGET=$("$GH" api "repos/$REPO/commits/$TAG" --jq .sha) || die "could not resolve the commit of $TAG"
-  echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
-  echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
-fi
 # LIBRARY_VECTORS_KEYED, off unless true. On, a family the engine takes in the keyed layout publishes
-# that layout in place of its segment, as a base and a <prefix>-delta-<tag>, and keeps here the key
-# file and the IVF quantizer its next delta is made from. Switching it on moves devices to the keyed layout.
+# that layout in place of its segment, under a prefix of its own (KEYED_RELEASE_PREFIXES): a base and a
+# <prefix>-delta-<tag>. It keeps here the key file and the IVF quantizer its next delta is made from.
 LIBRARY_VECTORS_KEYED=${LIBRARY_VECTORS_KEYED:-false}
 KEYED_PREFIXES=""
 case "$LIBRARY_VECTORS_KEYED" in
@@ -305,13 +296,32 @@ case "$LIBRARY_VECTORS_KEYED" in
       select_model_profile "${NAMES[$i]}"
       layout=$(keyed_layout "$STATE/bin/families/${NAMES[$i]}/model.json") || die "LIBRARY_VECTORS_KEYED: ${NAMES[$i]} has no layout the engine publishes"
       [ "$layout" = keyed ] || continue
-      KEYED_PREFIXES="$KEYED_PREFIXES ${PREFIXES[$i]}"
-      [[ " ${DELTA_PREFIXES:-} " == *" ${PREFIXES[$i]} "* ]] || DELTA_PREFIXES="${DELTA_PREFIXES:+$DELTA_PREFIXES }${PREFIXES[$i]}"
+      keyed_prefix=""
+      for entry in ${KEYED_RELEASE_PREFIXES:-}; do [ "${entry%%=*}" != "${NAMES[$i]}" ] || keyed_prefix=${entry#*=}; done
+      # An application that reads segments looks its sets up by the segment's prefix, and must never find this layout there
+      [ -n "$keyed_prefix" ] && [ "$keyed_prefix" != "${PREFIXES[$i]}" ] \
+        || die "LIBRARY_VECTORS_KEYED: KEYED_RELEASE_PREFIXES in pins.env names no release prefix of its own for ${NAMES[$i]}"
+      [ "$PRERELEASE" = true ] || die "LIBRARY_VECTORS_KEYED: the keyed layout of ${NAMES[$i]} is published as a prerelease alone (LIBRARY_VECTORS_PRERELEASE=true)"
+      PREFIXES[i]=$keyed_prefix
+      KEYED_PREFIXES="$KEYED_PREFIXES $keyed_prefix"
+      [[ " ${DELTA_PREFIXES:-} " == *" $keyed_prefix "* ]] || DELTA_PREFIXES="${DELTA_PREFIXES:+$DELTA_PREFIXES }$keyed_prefix"
     done
     select_model_profile ""
-    echo "keyed layout: published for${KEYED_PREFIXES:- no family}" ;;
+    # Going on would publish these families' segments under the names applications read, which nobody asked for
+    [ -n "$KEYED_PREFIXES" ] || die "LIBRARY_VECTORS_KEYED: none of ${NAMES[*]} is a family the engine publishes in the keyed layout"
+    echo "keyed layout: published for$KEYED_PREFIXES" ;;
   *) die "LIBRARY_VECTORS_KEYED must be true or false, not '$LIBRARY_VECTORS_KEYED'" ;;
 esac
+echo "gh: $({ "$GH" --version 2>/dev/null || echo unavailable; } | head -n1)"
+if "$GH" auth status >/dev/null 2>&1; then GH_OK=1; else GH_OK=""; fi
+if [ "$MODE" != dry-run ]; then
+  [ -n "$GH_OK" ] || die "mode $MODE publishes through gh, and gh is not authenticated"
+  "$CONTROL_PYTHON" "$HERE/release_transport.py" preflight --repo "$REPO" --gh "$GH"
+  # Each release is tagged at the commit <tag> names (an annotated tag resolves to its commit)
+  TARGET=$("$GH" api "repos/$REPO/commits/$TAG" --jq .sha) || die "could not resolve the commit of $TAG"
+  echo "$TARGET" | grep -Eq '^[0-9a-f]{40}$' || die "$TAG resolves to '$TARGET', not a commit"
+  echo "publish: ${PREFIXES[*]/%/-$TAG} at $TARGET, prerelease $PRERELEASE"
+fi
 if [[ " ${NAMES[*]} " == *" pardesqa491-windows-onnx "* ]] && [ ! -f "$RUN_CONTEXT" ] \
   && [ -d "$WORK" ] && [ -n "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
   [ -n "$RESUME" ] || die "retained compact Pardes work exists at $WORK; use --resume to verify and retain its atomic shards (refusing to erase it)"
@@ -373,6 +383,10 @@ released_identity() {  # <family> <identity file> <provenance>
   "$CONTROL_PYTHON" "$HERE/released_app_identity.py" --provenance "$3" --identity-file "$2" \
     --family "$1" ${required:+"$required"} || die "the vectors of $1 are not the released application's (above)"
 }
+family_completed() {  # <family> <release tag>: this work completed that release; the family's two layouts share the work
+  [ -f "$WORK/$1/completed-$2.json" ] \
+    || { [ -f "$WORK/$1/completed.json" ] && [ "$(jq -r '.values.tag // empty' "$WORK/$1/completed.json")" = "$2" ]; }
+}
 SKIP_FAMILIES=" "
 if [ "$MODE" != dry-run ]; then
   # The skip below is keyed on the released application's identity too, so its provenance
@@ -400,7 +414,7 @@ if [ "$MODE" != dry-run ]; then
       --library-version "$VERSION" --library-release-tag "$TAG" --passage-package "$PASSAGE_PACKAGE_CHECKSUM" \
       --result "$WORK/published-$name.json" "${inspect_floors[@]}" > /dev/null
     if [ "$(jq -r .verified "$WORK/published-$name.json")" = true ] \
-      && { [ -f "$WORK/$name/completed.json" ] || [ ! -d "$WORK/$name/plan" ]; }; then
+      && { family_completed "$name" "$prefix-$TAG" || [ ! -d "$WORK/$name/plan" ]; }; then
       SKIP_FAMILIES="$SKIP_FAMILIES$name "
       echo "published family $name: exact assets, identity and gates verified; skip computation"
     fi
@@ -858,13 +872,13 @@ prune_family_ledgers() {  # <prefix> <ledger kept>: the family's ledgers of earl
 }
 
 release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/files: the IVF index's parts and manifest, the key file and key delta; built and checked, not published yet
-  local dir=$FW/keyed keys=$WORK/keys/v$VERSION.olk kept="" previous="" best=0 v f
+  local dir=$FW/keyed keys=$WORK/keys/${SIDECAR_REV:0:8}/v$VERSION.olk kept="" previous="" best=0 v f
   for f in "$KEYS"/v*.olk; do
     v=${f##*/v}; v=${v%.olk}
     if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -lt "$VERSION" ] && [ "$v" -gt "$best" ]; then best=$v; previous=$f; fi
   done
-  if [ ! -f "$keys" ]; then
-    mkdir -p "$WORK/keys"
+  if [ ! -f "$keys" ] || ! "$KEY_DELTA" verify "$keys"; then
+    mkdir -p "${keys%/*}"
     measure keys "$BUILD_PLAN" --keys-only --seforim-db "$DB" --library-version "$VERSION" --keys "$keys.next" \
       ${previous:+--previous-keys "$previous"}
     "$KEY_DELTA" verify "$keys.next"
@@ -890,6 +904,13 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
       if [ "$m" -ge "$from" ] && [ "$m" -le "$PV" ] && [ "$m" -gt "$newest" ]; then newest=$m; kept=${q%.json}.faiss; fi
     done
   fi
+  # An upload cut off midway left a draft of exactly these files, and a second build would differ from it
+  local built=(--input "$FW/release/release.json" --input "$keys") outputs
+  if [ -n "$DELTA" ]; then
+    built+=(--input "$FW/delta/release.json")
+    for f in "$kept" "$IVF_KEPT/$name/v$PV.ivf.faiss" "$KEYS/v$PV.olk" "$KEYS/v$PV.oka"; do [ ! -f "$f" ] || built+=(--input "$f"); done
+  fi
+  if stage_hit keyed "${built[@]}"; then return 0; fi
   rm -rf "$dir"
   # At most a device set (a segment, gone before the IVF), then the IVF index and its parts
   need_free_space "$FW" "$((2 * $(stat -c %s "$FW/release/segment.oxv")))" "the keyed layout of $RELEASE_TAG"
@@ -954,6 +975,9 @@ release_keyed() {  # the keyed layout of the release (and delta) in $FW/keyed/fi
       --threads "$VECTOR_THREADS" --created-at "$CREATED"
     "$PY" "$HERE/ivf_check.py" --retrain "$dir/retrain" --keys "$keys" | tee "$dir/retrain/check.json"
   fi
+  outputs=(--output "$dir/files" --output "$dir/base/segment.ivf.faiss" --output "$dir/base/segment.ivf.json")
+  [ ! -d "$dir/retrain" ] || outputs+=(--output "$dir/retrain")
+  stage_seal keyed "${built[@]}" "${outputs[@]}"
   echo "keyed: segment $(stat -c %s "$FW/release/segment.oxv") B kept on the server; index $(stat -c %s "$dir/base/segment.ivf.faiss") B;" \
     "published: $(cd "$dir/files" && find . -maxdepth 1 -type f -printf '%f %s B, ' | sort)"
 }
@@ -964,6 +988,12 @@ key_extras() {  # <out> <release dir>...: the key extras of the set a device hol
   "$KEY_DELTA" simulate-device "$set" "${@:2}"
   "$KEY_DELTA" extras --set "$set" --version "$VERSION" --out "$1"
   rm -rf "$set"
+}
+
+keep_file() {  # <built file> <kept file>: a second name for the finished file, or a copy on another filesystem
+  [ ! "$1" -ef "$2" ] || return 0   # a resumed run: mv refuses two names of one file
+  ln -f "$1" "$2.next" 2>/dev/null || cp --reflink=auto "$1" "$2.next"
+  mv -f "$2.next" "$2"
 }
 
 keyed_assets() {  # <stem> <base|delta>: a keyed release's assets in upload order, the manifest last (the engine's release_assets.rs)
@@ -1049,10 +1079,19 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
   local WAREHOUSE=$STATE/warehouse/$PASSAGE_QUANTIZATION-${PASSAGE_PACKAGE_CHECKSUM:0:8}
   local CACHE_POLICY=()
   [ "${MODEL_REQUIRE_CACHE:-false}" != true ] || CACHE_POLICY=(--cache-only)
-  local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor
+  local FAMILY=$STATE/bin/families/$name/model.json FW=$WORK/$name RELEASE_TAG=$prefix-$TAG FRESH="" anchor completed_tag layout_name=segment
+  # A fitted rotation is the family's in either layout
+  local ROTATIONS_KEPT=$LEDGERS/rotations LEDGERS=$LEDGERS
+  if keyed_family "$prefix"; then layout_name=keyed; LEDGERS=$KEYED_LEDGERS; fi
   # A new attempt owns its completion evidence. An older success must not make
   # later failed or partially prepared work eligible for whole-run collection.
-  if [ -f "$FW/completed.json" ]; then mv "$FW/completed.json" "$FW/last-completed.json"; fi
+  # The evidence of the family's other layout stays its own.
+  if [ -f "$FW/completed.json" ]; then
+    completed_tag=$(jq -r '.values.tag // empty' "$FW/completed.json")
+    if [ -n "$completed_tag" ] && [ "$completed_tag" != "$RELEASE_TAG" ]; then mv "$FW/completed.json" "$FW/completed-$completed_tag.json"
+    else mv "$FW/completed.json" "$FW/last-completed.json"; fi
+  fi
+  rm -f "$FW/completed-$RELEASE_TAG.json"
   local TOKEN_AUDIT=() CPU_AUDIT=() RETAINED_PLAN="" COMPLETE_RECOVERY="" PLAN_NEW=""
   local PILOT_CONFIG="" PILOT_ROTATION="" QPKG=""
   if [ -n "$RESUME" ] && [ "$name" = meivin-qa491-complete-notes-onnx ]; then
@@ -1075,14 +1114,14 @@ build_family() {  # <name> <release prefix> <codec, or ""> <alias threshold, or 
     --file "$RUN_CONTEXT" --file "$WORK/input-identity.json" --file "$FAMILY" \
     --value "mode=$MODE" --value "codec=$codec" --value "alias=$threshold" --value "floors=${G6_FLOORS:-}" \
     --value "queries=${G6_QUERIES:-}" --value "query-batch=${VECTORS_QUERY_BATCH:-8}" \
-    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
+    --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM" --value "layout=$layout_name"
   "$CONTROL_PYTHON" "$HERE/pipeline_state.py" context --out "$BUILD_CONTEXT" \
     --file "$BUILD_RUN_CONTEXT" --file "$WORK/input-identity.json" --file "$FAMILY" \
     --value "mode=$MODE" --value "codec=$codec" --value "alias=$threshold" \
     --value "passage=$PASSAGE_PACKAGE_CHECKSUM" --value "query=$QUERY_PACKAGE_CHECKSUM"
   PREV=""; PV=""; PREV_TAG=""; PREV_RELEASE=""; PREVIOUS=(); CHAIN=(); ROTATION=""; ROTATION_FITTED=""
   # A fitted rotation is the warehouse's: another warehouse fits its own.
-  ROTATION_KEY=$name.${WAREHOUSE##*/}; ROTATION_KEPT=$LEDGERS/rotations/$ROTATION_KEY.bin
+  ROTATION_KEY=$name.${WAREHOUSE##*/}; ROTATION_KEPT=$ROTATIONS_KEPT/$ROTATION_KEY.bin
 
   # ─── 2 plan ──────────────────────────────────────────────────────────────
   group "2 plan ($name)"
@@ -1349,6 +1388,10 @@ PY
   fi
   [ -z "$PREV" ] || prepared_outputs+=(--output "$PREV")
   [ -z "$ROTATION" ] || prepared_outputs+=(--output "$ROTATION")
+  if keyed_family "$prefix"; then
+    prepared_outputs+=(--output "$FW/keyed/files" --output "$FW/keyed/base/segment.ivf.faiss" --output "$FW/keyed/base/segment.ivf.json")
+    [ ! -d "$FW/keyed/retrain" ] || prepared_outputs+=(--output "$FW/keyed/retrain")
+  fi
   stage_seal prepared --input "$CONTEXT" "${prepared_outputs[@]}"
   jq -n --arg capsule "$FW/publication-context.json" '{capsule:$capsule}' > "$WORK/ready-$name.json"
 }
@@ -1369,15 +1412,15 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
   [ "$RELEASE_TAG" = "$prefix-$TAG" ] || die "publisher context names another library release"
   select_model_profile "$name"
   stage_hit prepared --input "$CONTEXT" || die "prepared publication inputs changed; retained work must be revalidated"
-  publication_budget "$capsule"
-  capacity publication "$(jq -r '.budgets.work_bytes' "$FW/capacity-publication-forecast.json")"
-
   # In the keyed layout: its IVF parts and key files in place of the segment, the gate reports kept
-  local keyed="" keyed_manifest=$FW/keyed/files/$STEM.manifest.json
+  local keyed="" keyed_manifest=$FW/keyed/files/$STEM.manifest.json keyed_kept=1 admit='.budgets.work_bytes' LEDGERS=$LEDGERS
   if keyed_family "$prefix"; then
     [ -f "$keyed_manifest" ] || die "$name publishes the keyed layout, and $RELEASE_TAG has none"
-    keyed=1
+    keyed=1; LEDGERS=$KEYED_LEDGERS
+    admit='.budgets.work_bytes + .budgets.state_bytes'   # its ledger too, before anything is public
   fi
+  publication_budget "$capsule"
+  capacity publication "$(jq -r "$admit" "$FW/capacity-publication-forecast.json")"
 
   # ─── 7 publish the base, persist and back up the ledger, then the delta ──
   group "7 publish $RELEASE_TAG"
@@ -1394,11 +1437,20 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
       || die "existing published base differs from the rebuilt segment; preserved both identities, refusing to replace it"
     STEM=$(jq -r '.manifest | sub("\\.manifest\\.json$"; "")' "$existing")
     MANIFEST_SHA=$(jq -r .manifest_sha256 "$existing")
+    if [ -n "$keyed" ] && [ "$(sha256sum < "$keyed_manifest" | cut -d' ' -f1)" != "$MANIFEST_SHA" ]; then
+      # The segment is the published one, the index around it is not: devices hold another quantizer
+      keyed_kept=""; DELTA=""
+      echo "::warning::$RELEASE_TAG is published with another build of its keyed layout; no delta is published or made from this one: the family's next release is a base alone"
+    fi
   fi
   notes="$FW/notes.md"
   {
     echo "Semantic vectors for library release $TAG (base)."
     echo
+    if [ -n "$keyed" ]; then
+      echo "The keyed layout (an IVF index beside a key file, no segment), for the application versions that read it. Earlier versions do not look for this release and cannot install it."
+      echo
+    fi
     if [ "$name" != "$anchor" ]; then
       echo "Family: \`$name\`, chunking identity \`$(jq -r .chunking_identity "$FAMILY")\`."
       echo
@@ -1423,7 +1475,7 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     echo "published base matches exactly; repair local state without another upload"
   elif [ -n "$keyed" ]; then
     keyed_upload base "$STEM" "$FW/release"
-    publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${KEYED_UPLOAD[@]}"
+    publish "$RELEASE_TAG" "Library vectors $TAG (keyed layout)" "$notes" "$PRERELEASE" "${KEYED_UPLOAD[@]}"
   else
     publish "$RELEASE_TAG" "Library vectors $TAG" "$notes" "$PRERELEASE" "${DATA[@]}" "$FW/release/gates.json" \
       "$FW/release/validation.json" "$FW/files/$STEM.manifest.json"   # data first, the manifest last
@@ -1490,22 +1542,26 @@ publish_family() {  # <typed JSON handoff>, runs in its own child under STATE/.l
     echo "rotation: kept in $ROTATION_KEPT, epoch $(sha256sum < "$ROTATION_KEPT" | cut -d' ' -f1)"
   fi
   echo "published $RELEASE_TAG; ledger v$VERSION persisted in $LEDGER"
-  if [ -n "$keyed" ]; then
+  if [ -n "$keyed" ] && [ -n "$keyed_kept" ]; then
     # What the family's next keyed delta is made from: this base's key file and quantizer
     mkdir -p "$KEYS" "$IVF_KEPT/$name"
     for f in "$FW/keyed/files/keys.olk:$KEYS/v$VERSION.olk" "$FW/keyed/files/keys.oka:$KEYS/v$VERSION.oka" \
              "$FW/keyed/base/segment.ivf.faiss:$IVF_KEPT/$name/v$VERSION.ivf.faiss" "$FW/keyed/base/segment.ivf.json:$IVF_KEPT/$name/v$VERSION.ivf.json"; do
-      cp "${f%%:*}" "${f#*:}.next"; mv "${f#*:}.next" "${f#*:}"
+      keep_file "${f%%:*}" "${f#*:}"
     done
     for f in "$FW/keyed/retrain"/*.quantizer.ivf.faiss; do   # a retrain's: the chain's quantizer from here on
       [ -f "$f" ] || continue
-      for q in "$f" "${f%.faiss}.json"; do cp "$q" "$IVF_KEPT/$name/${q##*/}.next"; mv "$IVF_KEPT/$name/${q##*/}.next" "$IVF_KEPT/$name/${q##*/}"; done
+      for q in "$f" "${f%.faiss}.json"; do keep_file "$q" "$IVF_KEPT/$name/${q##*/}"; done
     done
     echo "keyed: kept the key file and quantizer of v$VERSION in $STATE"
   fi
   endgroup
 
-  if [[ " ${DELTA_PREFIXES:-} " == *" $prefix "* ]]; then
+  if [ -n "$keyed" ]; then
+    # A delta also needs the key file and quantizer kept here, which no backup holds; without them the family
+    # publishes a base alone, so the shared ledger release is left as it is
+    echo "keyed: the ledger of $RELEASE_TAG stays on this machine, not in $LEDGER_BACKUPS-$TAG"
+  elif [[ " ${DELTA_PREFIXES:-} " == *" $prefix "* ]]; then
     group "back the ledger of $TAG ($name) up in $LEDGER_BACKUPS-$TAG"
     # Not an application's asset: named outside otzaria-vectors-*, in a prerelease of its own.
     LEDGER_BYTES=$(find "$LEDGER" -maxdepth 1 -type f -printf '%s\n' | awk '{s += $1} END {print s+0}')
