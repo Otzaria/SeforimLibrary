@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 import zstandard
 
@@ -156,6 +157,64 @@ class AdoptionTest(unittest.TestCase):
         self.assertNotEqual(self.active()[GENESIS]["releaseAsset"]["sha256"], published)
         # A retry after the adoption was pushed changes nothing.
         self.assertEqual(bridge.plan_adoption(self.root, directory, request), {"write": {}, "delete": []})
+
+    def manual_import(self, login=None, tag_sha=None, digest=None, repo=None, run=None, uploaded=None, **result):
+        """Approve a candidate that ran in the approver's copy, against a faked GitHub."""
+        copy = f"{bridge.APPROVER}/engine-copy"
+        directory, request = self.candidate([self.active()[GENESIS]])
+        built = bridge.canonical({"status": "candidate-ready", "requestId": request["requestId"], "requiresApproval": True,
+                                  "books": [{"qaStatus": bridge.CHECKED_LAYOUT}]} | result)
+        files = {p.relative_to(directory).as_posix(): p.read_bytes() for p in directory.rglob("*")
+                 if p.is_file() and p.name != "approved-receipt.json"}
+        receipt = {"protocolVersion": 1, "requestId": request["requestId"], "engineCommit": request["engine"]["sha"],
+                   "libraryCommit": request["libraryCommit"], "inputHashes": request["inputHashes"],
+                   "privateBuildRunId": 7, "privateBuildRunAttempt": 1, "buildResultSha256": sha(built),
+                   "files": {name: sha(data) for name, data in files.items()}}
+        artifact = self.base / f"artifact-{self.counter}.zip"
+        with zipfile.ZipFile(artifact, "w") as archive:
+            for name, data in files.items():
+                archive.writestr("candidate/" + name, data)
+            archive.writestr("request.json", bridge.canonical(request))
+            archive.writestr("build-result.json", built)
+            archive.writestr("candidate-receipt.json", bridge.canonical(receipt))
+        answers = {
+            "user": {"login": login or bridge.APPROVER},
+            f"repos/{bridge.PRIVATE_REPO}/commits/engine-v1": {"sha": tag_sha or "a" * 40},
+            f"repos/{copy}/actions/runs/7/attempts/1": {
+                "path": f".github/workflows/{bridge.WORKFLOW}", "event": "workflow_dispatch", "status": "completed",
+                "conclusion": "success", "head_sha": "a" * 40, "head_branch": "engine-v1",
+                "head_repository": {"full_name": copy}} | (run or {}),
+            f"repos/{copy}/actions/runs/7/artifacts?per_page=100": {"artifacts": [
+                {"name": "candidate-fixed-pages-x-1", "digest": "sha256:" + (uploaded or bridge.file_hash(artifact))}]}}
+        output = self.base / f"import-{self.counter}"
+        with patch.object(bridge, "api", side_effect=answers.__getitem__):
+            bridge.approve_import(artifact, repo or copy, digest or sha(bridge.canonical(receipt)), self.root, output)
+        return output, request
+
+    def test_layout_approved_from_the_approvers_copy_is_adopted_like_any_other(self):
+        self.persist(list(self.active().values()))
+        output, request = self.manual_import()
+        self.assertEqual(json.loads((output / "request.json").read_text("utf-8")), request)
+        bridge.stage_release(self.root, output / "candidate", request, self.base / "release")
+        bridge.persist(self.root, output / "candidate", request)
+        self.assertEqual(self.active()[GENESIS]["releaseAsset"]["tag"], bridge.release_tag(request))
+        approval = json.loads((self.root / f"mikraot-gedolot/reviews/{request['requestId']}/approved-receipt.json")
+                              .read_text("utf-8"))["approval"]
+        self.assertEqual(approval, {"kind": "manual-import", "actor": bridge.APPROVER, "buildRunId": 7,
+                                    "buildRunAttempt": 1, "buildRepo": f"{bridge.APPROVER}/engine-copy"})
+
+    def test_manual_import_needs_the_approver_the_pinned_engine_and_the_uploaded_bytes(self):
+        before = self.snapshot()
+        for reason, change in {
+                "Only palmoni5": {"login": "someone"}, "tag moved": {"tag_sha": "f" * 40},
+                "approver's own copy": {"repo": "someone/engine-copy"}, "digest is not": {"digest": "0" * 64},
+                "successful pinned engine": {"run": {"head_sha": "f" * 40}},
+                "one that this build uploaded": {"uploaded": "0" * 64},
+                "automatic checks": {"books": [{"qaStatus": "failed"}]}}.items():
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.manual_import(**change)
+            self.assertFalse((self.base / f"import-{self.counter}").exists())
+        self.assertEqual(before, self.snapshot())
 
     def _request_of(self, directory):
         # Rebuild the request the candidate was made for, from its own receipt and manifest.
