@@ -21,6 +21,8 @@ APPROVER = "palmoni5"
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
 PENDING = 75
+# The most pages of one edition that may change without a person; the engine uses the same number.
+SMALL_CHANGE_PAGES = 10
 
 
 def canonical(value):
@@ -287,6 +289,20 @@ def validate_approval(receipt, request, run, build_run):
         trusted_run(run, request, WORKFLOW)
         if receipt["layoutChanged"] is not False or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
             raise ValueError("A changed layout requires explicit manual approval")
+    elif approval.get("kind") == "small-change":
+        # Sealed by its own build: few pages changed since the edition the library publishes. No person saw them.
+        trusted_run(run, request, WORKFLOW)
+        if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
+            raise ValueError("Only the build that compared a small change may approve it")
+        editions = approval.get("editions")
+        if not isinstance(editions, dict) or set(editions) != set(request["editions"]):
+            raise ValueError("A small change must be compared in every requested edition")
+        for entry in editions.values():
+            pages = entry.get("changedPages")
+            if (not HASH.fullmatch(entry.get("previousSha256") or "") or not isinstance(pages, list)
+                    or len(pages) > SMALL_CHANGE_PAGES or any(type(page) is not int or page < 1 for page in pages)
+                    or pages != sorted(set(pages))):
+                raise ValueError("Too many pages changed for an automatic approval")
     else:
         raise ValueError("Unsupported approval method")
 
@@ -762,6 +778,18 @@ def _complete_family(root, write, delete, family, new_family, new_index, new_act
     _put(root, write, f"{FAMILY}/bundle-manifest.json", canonical(manifest) + b"\n")
 
 
+def check_small_change(receipt, active, pins):
+    """A small change was measured from one published edition, so it may replace only that edition."""
+    approval = receipt.get("approval", {})
+    if approval.get("kind") != "small-change":
+        return
+    for edition, entry in approval["editions"].items():
+        published = active.get(edition, {}).get("releaseAsset")
+        # An edition that already pins this candidate was adopted by an earlier run.
+        if published != pins[edition] and (published is None or published["sha256"] != entry["previousSha256"]):
+            raise ValueError(f"The small change of {edition} was compared with another edition than the published one")
+
+
 def _adoption(root, candidate, request):
     """The exact fixed-pages/ changes that adopt a reviewed candidate, and its release assets."""
     import fixed_pages as fp
@@ -790,6 +818,7 @@ def _adoption(root, candidate, request):
         if registered is not None and (build_spec(registered, request["engine"]["sha"])["recipe"] != spec["recipe"]
                                        or registered.get("books") != spec["books"]):
             raise ValueError(f"Registry entry of {edition} changed after its build was requested")
+    check_small_change(receipt, active, pins)
     if set(index) != set(family):
         raise ValueError("The adopted bundle manifest does not index every adopted edition")
     retired = set(family) - set(active) - set(updates)

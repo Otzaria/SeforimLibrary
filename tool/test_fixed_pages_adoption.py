@@ -136,6 +136,27 @@ class AdoptionTest(unittest.TestCase):
         self.assertEqual(bridge.plan_adoption(self.root, directory, request), {"write": {}, "delete": []})
         self.assertEqual(before, self.snapshot())
 
+    def test_small_change_replaces_only_the_edition_it_was_compared_with(self):
+        self.persist(list(self.active().values()))
+        published = self.active()[GENESIS]["releaseAsset"]["sha256"]
+
+        def compared_with(previous):
+            directory, request = self.candidate([self.active()[GENESIS]])
+            path = directory / "approved-receipt.json"
+            receipt = json.loads(path.read_text("utf-8")) | {"approval": {"kind": "small-change", "editions": {
+                GENESIS: {"previousSha256": previous, "changedPages": [1]}}}}
+            path.write_bytes(bridge.canonical(receipt) + b"\n")
+            return directory, request
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "another edition than the published one"):
+            bridge.persist(self.root, *compared_with("f" * 64))
+        self.assertEqual(before, self.snapshot())
+        directory, request = compared_with(published)
+        bridge.persist(self.root, directory, request)
+        self.assertNotEqual(self.active()[GENESIS]["releaseAsset"]["sha256"], published)
+        # A retry after the adoption was pushed changes nothing.
+        self.assertEqual(bridge.plan_adoption(self.root, directory, request), {"write": {}, "delete": []})
+
     def _request_of(self, directory):
         # Rebuild the request the candidate was made for, from its own receipt and manifest.
         manifest = json.loads((directory / "bundle-manifest.json").read_text("utf-8"))
