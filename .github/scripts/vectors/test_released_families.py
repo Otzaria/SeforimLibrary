@@ -6,82 +6,72 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from released_families import engine_of, select
+from released_families import check_engine, select
 import model_package
 import plan_identity
 
 ROOT = Path(__file__).resolve().parent
-LEGACY = 'config/models/meivin-qa491-onnx:vectors-qa491'
-DAAS = 'models/daas-p256-e4l8-v2:vectors-daas-p256-windows:rot192-i8i4:0.99'
-KEYED = 'daas-p256-e4l8-v2=vectors-daas-p256-keyed'
+DAAS = 'models/daas-p256-e4l8-v2:vectors-daas-p256-keyed:rot192-i8i4:0.99'
+OTHER = 'models/other:vectors-other-keyed:rot192-i8i4:0.99'
 
 
-def new_engine(**changes):
+def index(**changes):
     return {'channel': 'released', 'indexFormat': 'otzaria_search', 'requiredSemanticModels': ['daas-p256-e4l8-v2'],
             'semanticModels': {'daas-p256-e4l8-v2': {'releasePrefix': 'vectors-daas-p256-keyed-'}}, **changes}
 
 
 class ReleasedFamilies(unittest.TestCase):
-    def test_old_provenance_preserves_the_legacy_producer(self):
-        self.assertEqual(select({}, LEGACY + ' ' + DAAS), LEGACY)
-
-    def test_released_catalog_selects_its_own_producer(self):
-        provenance = {'channel': 'released', 'requiredSemanticModels': ['daas-p256-e4l8-v2'],
-                      'semanticModels': {'daas-p256-e4l8-v2': {'releasePrefix': 'vectors-daas-p256-windows-'}}}
-        self.assertEqual(select(provenance, LEGACY + ' ' + DAAS), DAAS)
+    def test_a_released_index_selects_the_producers_it_requires(self):
+        self.assertEqual(select(index(), OTHER + ' ' + DAAS), DAAS)
 
     def test_an_unsupported_released_model_is_never_silently_omitted(self):
-        with self.assertRaisesRegex(ValueError, 'no reviewed producer'):
-            select({'requiredSemanticModels': ['future']}, LEGACY)
+        with self.assertRaisesRegex(ValueError, 'no reviewed producer for released families: future'):
+            select(index(requiredSemanticModels=['daas-p256-e4l8-v2', 'future']), DAAS)
+        for required in (None, [], ['daas-p256-e4l8-v2'] * 2):
+            with self.assertRaisesRegex(ValueError, 'no unique required families'):
+                select(index(requiredSemanticModels=required), DAAS)
 
     def test_the_prefix_must_be_the_one_the_client_reads(self):
-        with self.assertRaisesRegex(ValueError, 'prefix differs'):
-            select({'requiredSemanticModels': ['meivin-qa491-onnx'],
-                    'semanticModels': {'meivin-qa491-onnx': {'releasePrefix': 'wrong-'}}}, LEGACY)
+        for prefix in ('vectors-daas-p256-windows-', 'vectors-daas-p256-keyed', None):
+            with self.assertRaisesRegex(ValueError, 'daas-p256-e4l8-v2: .* prefix differs'):
+                select(index(semanticModels={'daas-p256-e4l8-v2': {'releasePrefix': prefix}}), DAAS)
 
     def test_candidates_are_never_embedded(self):
         with self.assertRaisesRegex(ValueError, 'released index'):
-            select({'channel': 'candidate'}, LEGACY)
+            select(index(channel='candidate'), DAAS)
 
-    def test_the_index_names_its_engine(self):
-        self.assertEqual([engine_of(p) for p in ({}, {'indexFormat': None}, {'indexFormat': 'otzaria-search-index'},
-                                                 {'indexFormat': 'otzaria_search'})], ['old', 'old', 'old', 'new'])
+    def test_an_index_of_the_old_engine_or_an_unknown_one_is_refused(self):
+        check_engine(index())
+        old = index()
+        del old['indexFormat']
+        for provenance in (old, index(indexFormat=None), index(indexFormat='otzaria-search-index')):
+            for refused in (check_engine, lambda p: select(p, DAAS)):
+                with self.assertRaisesRegex(ValueError, 'an application with the old search engine, for which no vectors are built'):
+                    refused(provenance)
         with self.assertRaisesRegex(ValueError, "unknown format: 'tantivy'"):
-            engine_of({'indexFormat': 'tantivy'})
-
-    def test_the_new_engine_reads_the_keyed_layout_alone(self):
-        configurations = LEGACY + ' ' + DAAS
-        self.assertEqual(select(new_engine(), configurations, KEYED), DAAS)
-        both = new_engine(requiredSemanticModels=['daas-p256-e4l8-v2', 'meivin-qa491-onnx'])
-        with self.assertRaisesRegex(ValueError, 'no KEYED_RELEASE_PREFIXES entry for released families: meivin-qa491-onnx'):
-            select(both, configurations, KEYED)
-        for prefix in ('vectors-daas-p256-windows-', 'vectors-daas-p256-keyed', None):
-            wrong = new_engine(semanticModels={'daas-p256-e4l8-v2': {'releasePrefix': prefix}})
-            with self.assertRaisesRegex(ValueError, 'daas-p256-e4l8-v2: .* prefix differs'):
-                select(wrong, configurations, KEYED)
-        # The legacy default belongs to an old application's provenance
-        with self.assertRaisesRegex(ValueError, 'no unique required families'):
-            select(new_engine(requiredSemanticModels=None), configurations, KEYED)
+            check_engine(index(indexFormat='tantivy'))
 
     def test_an_index_dry_run_is_read_only_when_asked_for(self):
         with self.assertRaisesRegex(ValueError, 'released index'):
-            select(new_engine(channel='dry-run'), DAAS, KEYED)
-        self.assertEqual(select(new_engine(channel='dry-run'), DAAS, KEYED, dry_run_index=True), DAAS)
+            select(index(channel='dry-run'), DAAS)
+        self.assertEqual(select(index(channel='dry-run'), DAAS, dry_run_index=True), DAAS)
         for channel in ('released', 'candidate', None):
             with self.assertRaisesRegex(ValueError, 'dry run'):
-                select(new_engine(channel=channel), DAAS, KEYED, dry_run_index=True)
+                select(index(channel=channel), DAAS, dry_run_index=True)
 
-    def test_only_a_new_engine_adds_to_what_the_workflow_reads(self):
+    def test_what_the_workflow_and_the_driver_read(self):
         with tempfile.TemporaryDirectory() as work:
-            for name, provenance, more in (('old', {}, ''), ('new', new_engine(), 'OTZARIA_INDEX_ENGINE=new\n')):
-                path = Path(work, name)
-                path.write_text(json.dumps(provenance))
-                script = [sys.executable, str(ROOT / 'released_families.py'), str(path)]
-                out = subprocess.run([*script, LEGACY + ' ' + DAAS, '--keyed-prefixes', KEYED],
-                                     capture_output=True, text=True, check=True).stdout
-                self.assertEqual(out, f"OTZARIA_RELEASED_FAMILY_CONFIGS={LEGACY if name == 'old' else DAAS}\n{more}")
-                out = subprocess.run([*script, '--engine'], capture_output=True, text=True, check=True).stdout
-                self.assertEqual(out, name + '\n')
+            path = Path(work, 'provenance.json')
+            script = [sys.executable, str(ROOT / 'released_families.py'), str(path)]
+            path.write_text(json.dumps(index()))
+            for arguments, output in (([DAAS], f'OTZARIA_RELEASED_FAMILY_CONFIGS={DAAS}\n'), ([], '')):
+                p = subprocess.run([*script, *arguments], capture_output=True, text=True, check=True)
+                self.assertEqual(p.stdout, output)
+            path.write_text(json.dumps(index(indexFormat='otzaria-search-index')))
+            for arguments in ([DAAS], []):
+                p = subprocess.run([*script, *arguments], capture_output=True, text=True)
+                self.assertEqual((p.returncode, p.stdout), (1, ''))
+                self.assertIn('::error::the index is of an application with the old search engine', p.stderr)
 
     def test_the_identity_from_the_model_alone_is_the_published_one(self):
         # identity and identityDigest of vectors-daas-p256-windows-v43-20261212161059

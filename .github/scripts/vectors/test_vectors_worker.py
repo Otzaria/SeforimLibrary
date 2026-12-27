@@ -36,8 +36,6 @@ except ImportError:
     torch = None
 
 DIM = 4
-PINS = dict(line.split("=", 1) for line in (HERE / "pins.env").read_text().splitlines()
-            if line and not line.startswith("#") and "=" in line)
 
 
 def family(dim=DIM, fp32="f" * 64):
@@ -232,9 +230,9 @@ class ParitySample(unittest.TestCase):
 
 
 class WorkerPackageDefaults(unittest.TestCase):
-    def test_direct_worker_fetches_qa491_and_reuses_its_verified_cache(self):
+    def test_direct_worker_fetches_the_named_package_and_reuses_its_verified_cache(self):
         import embed_worker
-        graph, tokenizer = b"QA491 graph", b"{}"
+        graph, tokenizer = b"the graph", b"{}"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             seed = root / "seed"
@@ -242,8 +240,9 @@ class WorkerPackageDefaults(unittest.TestCase):
             (seed / "document.fp32.onnx").write_bytes(graph)
             (seed / "tokenizer.json").write_bytes(tokenizer)
             plan = {"passage_package": {"checksum": mp.package_checksum(seed, "document.fp32.onnx")}}
-            args = embed_worker.parse_args(["--plan", "plan", "--out", "out", "--cache", str(root / "cache")])
-            base = f"{mp.HUB}/{PINS['MODEL_REPO']}/resolve/{PINS['MODEL_REVISION']}/"
+            args = embed_worker.parse_args(["--plan", "plan", "--out", "out", "--cache", str(root / "cache"),
+                                            "--repo", "org/model", "--revision", "abc1234", "--remote-graph", "onnx/document.fp32.onnx"])
+            base = f"{mp.HUB}/org/model/resolve/abc1234/"
             files = {base + "onnx/document.fp32.onnx": graph, base + "tokenizer.json": tokenizer}
 
             def download(url, dest, token):
@@ -471,16 +470,11 @@ class Fetch(unittest.TestCase):
         self.fetch()
         self.assertEqual(Hub.seen, [])
 
-    def test_by_default_the_package_is_fetched_at_the_pinned_mirror_revision(self):
-        self.assertRegex(PINS["MODEL_REVISION"], r"^[0-9a-f]{7,40}$")
-        self.assertEqual(mp.DEFAULT_REPO, PINS["MODEL_REPO"])
-        self.assertEqual(mp.DEFAULT_REVISION, PINS["MODEL_REVISION"])
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            mp.fetch_package(Path(self.tmp.name), self.checksum, "g.onnx", repo="org/model", token_env="TEST_HF_TOKEN",
-                             hub=f"http://127.0.0.1:{self.port}")
-        rev = PINS["MODEL_REVISION"]
-        self.assertEqual([s[1] for s in Hub.seen], [f"/org/model/resolve/{rev}/g.onnx", f"/org/model/resolve/{rev}/tokenizer.json"])
+    def test_no_package_is_fetched_without_a_repository_and_a_revision(self):
+        for source in ({"repo": "org/model"}, {"revision": "abc1234"}, {}):
+            with self.subTest(source=source), self.assertRaisesRegex(mp.PackageError, "no repository and revision"):
+                mp.fetch_package(Path(self.tmp.name), self.checksum, "g.onnx", hub=f"http://127.0.0.1:{self.port}", **source)
+        self.assertEqual(Hub.seen, [])
 
     def run_cli(self, *extra):
         out, err = io.StringIO(), io.StringIO()
@@ -499,7 +493,7 @@ class Fetch(unittest.TestCase):
 
     def test_the_command_line_fetch_fails_with_status_2_and_says_why(self):
         del Hub.files["tokenizer.json"]
-        rc, out, err = self.run_cli()
+        rc, out, err = self.run_cli("--revision", "abc1234")
         self.assertEqual((rc, out), (2, ""))
         self.assertIn("HTTP 404", err)
 

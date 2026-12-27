@@ -55,7 +55,6 @@ class RecoveryContracts(SessionFixture):
         before = {p: p.read_bytes() for directory in (first, last) for p in directory.iterdir()}
         result, jobs = self.build(400)
         self.assertEqual(result["completed_records"], 475)
-        self.assertEqual(result["retained_pilot_shard"], str(first))
         self.assertEqual([(j.skip, j.take) for j in jobs], [(0, 200), (475, 400), (875, 125)])
         self.assertEqual({j.out.name for j in jobs}, {"s001", "s002", "s003"})
         self.assertEqual(before, {p: p.read_bytes() for p in before})
@@ -70,7 +69,6 @@ class RecoveryContracts(SessionFixture):
         result = shard_jobs.build_jobs(self.plan, self.shards, 500, self.output, pilot_records=100)
         jobs, completed, _ = worker_session.read_jobs(self.output, self.manifest)
         self.assertEqual((completed, result["pilot_records"]), (0, 100))
-        self.assertIsNone(result["retained_pilot_shard"])
         self.assertEqual([(j.skip, j.take) for j in jobs], [(0, 100), (100, 500), (600, 500), (1100, 500)])
         capped = shard_jobs.build_jobs(self.plan, self.shards, 500, self.output, pilot_records=1024)
         self.assertEqual(capped["jobs"][0]["take"], 500)
@@ -93,7 +91,6 @@ class RecoveryContracts(SessionFixture):
         before = {p: (p.read_bytes(), p.stat().st_mtime_ns) for root in (first, tail) for p in root.iterdir()}
         result, jobs = self.build(300)
         self.assertEqual((result["completed_records"], result["verified_shards"]), (700, 2))
-        self.assertEqual(result["retained_pilot_shard"], str(first))
         self.assertEqual([(j.skip, j.take) for j in jobs], [(500, 300), (800, 200)])
         archive = Path(result["preserved_partial_directories"][0])
         self.assertEqual(archive.parts[-2:], ("cpu", "shard-001"))

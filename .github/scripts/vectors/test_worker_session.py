@@ -175,7 +175,7 @@ class PersistentWorker(SessionFixture):
         values = np.asarray(ids, dtype=np.float32) + 1
         return values / np.linalg.norm(values, axis=1, keepdims=True)
 
-    def run_worker(self, pilot=None):
+    def run_worker(self):
         def load(path):
             self.loads += 1
             return {}
@@ -209,45 +209,14 @@ class PersistentWorker(SessionFixture):
         self.write_queue()
         stdout, stderr = io.StringIO(), io.StringIO()
         modules = {"torch": torch, "torch_bert": bert, "reference": reference}
-        extra = []
-        if pilot is not None:
-            config = self.root / "pilot.json"
-            if not config.exists():
-                config.write_text('{"fixture":"injected pilot"}')
-            modules["retrieval_pilot"] = types.SimpleNamespace(run=pilot, __file__=__file__)
-            extra = ["--retrieval-pilot-config", str(config)]
         with mock.patch.dict(sys.modules, modules), \
                 mock.patch.object(embed_worker.model_package, "check_family"), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             result = embed_worker.main(["--plan", str(self.plan), "--shard-jobs", str(self.queue),
-                "--model-dir", str(self.root), "--device", "cpu", "--chunk", "200", *extra])
+                "--model-dir", str(self.root), "--device", "cpu", "--chunk", "200"])
         return result, [json.loads(line) for line in stdout.getvalue().splitlines()], stderr.getvalue()
 
-    def test_retrieval_pilot_runs_after_first_verified_commit_before_second_window(self):
-        calls = []
-        def pilot(config, shard):
-            calls.append((config, shard))
-            self.assertTrue((shard / vs.SHARD_MANIFEST_FILE).is_file())
-            self.assertFalse((self.root / "s001").exists())
-            self.assertEqual((self.loads, self.cpu_calls, self.parities), (1, 1, 2))
-            return {"passed": True}
-        result, reports, _ = self.run_worker(pilot)
-        self.assertEqual(result, 0)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][1], self.root / "s000")
-        self.assertEqual((self.loads, self.cpu_calls, self.parities), (1, 1, 4))
-        self.assertEqual(len(reports), 3)
-
-    def test_failed_retrieval_pilot_keeps_first_commit_and_stops_later_inference(self):
-        def pilot(config, shard):
-            raise vs.ContractError("pilot G6 failed")
-        with self.assertRaisesRegex(vs.ContractError, "pilot G6 failed"):
-            self.run_worker(pilot)
-        self.assertTrue((self.root / "s000" / vs.SHARD_MANIFEST_FILE).is_file())
-        self.assertFalse((self.root / "s001").exists())
-        self.assertEqual((self.loads, self.cpu_calls, self.parities), (1, 1, 2))
-
-    def test_resume_qualifies_verified_paid_shard_before_loading_model(self):
+    def test_a_resume_embeds_only_what_is_missing_and_keeps_the_verified_shard(self):
         self.fail_parity = 3
         with self.assertRaises(vs.ContractError):
             self.run_worker()
@@ -257,51 +226,11 @@ class PersistentWorker(SessionFixture):
         # generator. Select another empty name here to keep this boundary test
         # independent of recovery's separately tested archive mechanism.
         self.job_doc["jobs"] = [dict(self.jobs[1], out=str(self.root / "retry")), self.jobs[2]]
-        self.job_doc.update(completed_records=500, retained_pilot_shard=str(retained))
+        self.job_doc.update(completed_records=500)
         self.fail_parity = None
-        calls = []
-        def pilot(config, shard):
-            self.assertEqual(self.loads, 1)  # only the failed prior process
-            self.assertFalse((self.root / "retry").exists())
-            calls.append(shard)
-            return {"passed": True}
-        self.run_worker(pilot)
-        self.assertEqual(calls, [retained])
+        self.run_worker()
         self.assertEqual(self.loads, 2)
         self.assertEqual(before, {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in retained.iterdir()})
-
-    def test_all_retained_can_qualify_without_loading_another_embedding_model(self):
-        self.run_worker()
-        self.job_doc.update(jobs=[], completed_records=1200, retained_pilot_shard=str(self.root / "s000"))
-        self.graph.unlink()
-        (self.root / embed_worker.model_package.TOKENIZER_FILE).unlink()
-        calls = []
-        with mock.patch.object(embed_worker, "resolve_package", side_effect=AssertionError("passage package must not be fetched")):
-            self.run_worker(lambda config, shard: calls.append(shard) or {"passed": True})
-        self.assertEqual((calls, self.loads), ([self.root / "s000"], 1))
-
-    def test_retained_corruption_or_missing_selection_is_refused_before_pilot_and_model(self):
-        self.run_worker()
-        self.job_doc.update(jobs=[], completed_records=1200)
-        pilot = mock.Mock(return_value={"passed": True})
-        with self.assertRaisesRegex(vs.ContractError, "retained_pilot_shard"):
-            self.run_worker(pilot)
-        self.job_doc["retained_pilot_shard"] = str(self.root / "s000")
-        vectors = self.root / "s000" / vs.VECTORS_FILE
-        vectors.write_bytes(vectors.read_bytes()[:-4])
-        with self.assertRaisesRegex(vs.ContractError, "size or digest"):
-            self.run_worker(pilot)
-        self.assertEqual(self.loads, 1)
-        pilot.assert_not_called()
-
-    def test_pilot_configuration_mutation_preserves_first_shard_and_stops_next_window(self):
-        def pilot(config, shard):
-            config.write_text('{"changed":true}')
-            return {"passed": True}
-        with self.assertRaisesRegex(vs.ContractError, "immutable worker input changed"):
-            self.run_worker(pilot)
-        self.assertTrue((self.root / "s000" / vs.SHARD_MANIFEST_FILE).exists())
-        self.assertFalse((self.root / "s001").exists())
 
     def test_one_model_one_cpu_reference_fresh_gpu_parity_for_every_atomic_shard(self):
         result, reports, logs = self.run_worker()
