@@ -48,9 +48,7 @@ RELEASE = WORKFLOWS / "manual-generate-release.yml"
 SPLIT = SCRIPTS / "split_release_asset.sh"
 BOUNDED = SCRIPTS / "bounded_docker_run.sh"
 EXTRACT = SCRIPTS / "extract_app_build_steps.py"
-NOTE_ENGINE = SCRIPTS / "check_note_body_engine.py"
 SLOTS = SCRIPTS / "library_index_slots.py"
-APP_IDENTITY = SCRIPTS / "app_index_identity.py"
 ORT_NUGET = SCRIPTS / "onnxruntime_from_nuget.py"
 
 # manual-generate-release.yml composes the tag as v<dbVersion>-<utcTimestamp>
@@ -153,8 +151,12 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         self.assertEqual(self.index["if"], "needs.gate.outputs.action == 'build'")
         self.assertEqual(self.gate["runs-on"], "ubuntu-latest")
         self.assertNotIn("promote", self.doc["jobs"])
-        for step in steps_of(self.gate)[1:]:
-            self.assertEqual(step["if"], "steps.classify.outputs.proceed == 'true'", step.get("name"))
+        conditions = {step["name"]: step["if"] for step in steps_of(self.gate)[1:]}
+        self.assertEqual(conditions.pop("Check the search engine of the application"),
+                         "steps.classify.outputs.proceed == 'true' && steps.stored.outputs.action == 'build'")
+        self.assertEqual(conditions.pop("Refuse a requested build for an application with the old search engine"),
+                         "steps.engine.outputs.refused != ''")
+        self.assertEqual(set(conditions.values()), {"steps.classify.outputs.proceed == 'true'"})
 
     def test_a_mistyped_manual_tag_fails_instead_of_skipping(self):
         # A dispatch that silently decided "not a database release" would
@@ -299,38 +301,18 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
             tool("gh", "exit 1\n")
             self.assertEqual(lay_down(), (1, 2))
 
-    def test_optional_vector_catalog_is_produced_before_provenance_and_uploaded_with_inputs(self):
-        steps = steps_of(self.index)
-        names = [step.get("name") for step in steps]
-        catalog = names.index("Prepare an authenticated vector source catalog when available")
-        package = names.index("Pack, describe and split the index")
-        upload = names.index("Attach the index to the library release")
-        self.assertLess(catalog, package)
-        self.assertLess(package, upload)
-        self.assertEqual(steps[catalog]["run"], 'bash .github/scripts/vectors/index_handoff.sh catalog "$WORK" "$RELEASE_TAG"')
-        pack = steps[package]["run"]
-        self.assertIn('--slurpfile sourceCatalog "$WORK/vector-catalog-metadata.json"', pack)
-        self.assertIn('} + $sourceCatalog[0]', pack)
+    def test_the_provenance_states_the_uncompressed_database_and_travels_with_the_index(self):
+        steps = {step.get("name"): step for step in steps_of(self.index)}
+        pack = steps["Pack, describe and split the index"]["run"]
         self.assertIn('seforimDbUncompressedBytes: $seforimDbUncompressedBytes', pack)
         self.assertIn('$(stat -c %s "$WORK/books/seforim.db")', pack)
         self.assertIn('schemaVersion: 1', pack)
-        self.assertIn('"$WORK/parts"/*', steps[upload]["run"])
+        self.assertIn('"$WORK/parts"/*', steps["Attach the index to the library release"]["run"])
 
-    def test_verified_local_vector_handoff_runs_after_upload_before_cleanup(self):
-        steps = steps_of(self.index)
-        names = [step.get("name") for step in steps]
-        uploaded = names.index("Attach the index to the library release")
-        retained = names.index("Retain verified local inputs for the vector build")
-        cleaned = names.index("Release the work directory")
-        self.assertLess(uploaded, retained)
-        self.assertLess(retained, cleaned)
-        self.assertEqual(steps[retained]["run"], 'bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"')
-        # A hosted runner is discarded with whatever it would retain.
-        self.assertEqual(steps[retained]["if"], "env.CHANNEL == 'released' && runner.environment == 'self-hosted'")
-        self.assertEqual(steps[cleaned]["if"], "always()")
-        # The producer may be absent; the helper owns optional local acceleration.
-        # An index runner does not bootstrap a separate Rust/GPU environment.
-        self.assertNotIn("bootstrap_runner.sh", body(self.index))
+    def test_the_index_run_leaves_nothing_for_the_vectors_but_the_release(self):
+        self.assertEqual(steps_of(self.index)[-1]["name"], "Release the work directory")
+        self.assertEqual(steps_of(self.index)[-1]["if"], "always()")
+        self.assertNotIn("scripts/vectors", body(self.index))
 
     def test_the_display_is_brought_up_on_an_observable_condition(self):
         # Comments are stripped: this asserts on what runs, and the step's
@@ -390,23 +372,10 @@ class LibraryIndexWorkflowTest(unittest.TestCase):
         self.assertIn("timeout --kill-after=60 180m bash -c", run)
 
     def test_a_degraded_index_is_reported_but_never_refused(self):
-        # It used to be a hard bound at 8. Runs 34977132429 (67 -> 10) and
-        # 34978573727 (194 -> 8) came out differently on byte-identical
-        # inputs — multi-threaded indexing decides the shape optimize is
-        # handed — so the bound failed builds at random over a difference in
-        # search speed, not in correctness. Owner's decision: report it.
+        # Multi-threaded indexing decides the shape, over identical inputs too.
         run = executed(self.index)
-        self.assertIn("segments in", run)
         self.assertNotIn('exit 1', run.split("SEGMENTS=")[1].split("INDEX_SEGMENTS")[0])
         self.assertIn('::warning::the index came out in $SEGMENTS segments', run)
-        # An absent optimize line must still say so, and must still leave the
-        # provenance with something jq can serialise rather than an empty
-        # --argjson, which would take the run down two steps later.
-        self.assertIn('SEGMENTS=null', run)
-        self.assertIn('::warning::the build printed no optimize line', run)
-        # grep would exit 1 on no match and, under pipefail, kill the step
-        # before either message could be printed.
-        self.assertNotIn("SEGMENTS=$(grep", run)
         # The count is the only durable record left, so it has to ship.
         self.assertIn("indexSegments: $indexSegments", body(self.index))
 
@@ -1121,51 +1090,6 @@ exit 0
         self.assertIn('-p "$DB_ASSET" -O "$WORK/seforim.db.zst"', run)
         self.assertIn("seforimDbZstSha256: $seforimDbZstSha256", run)
 
-    def note_engine_check(self, version, body=None, table=True):
-        """The gate script on a DB with one line_note row of [body] (None: the table is empty)."""
-        import sqlite3
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Path(tmp) / "seforim.db"
-            conn = sqlite3.connect(db)
-            if table:
-                conn.execute("CREATE TABLE line_note (lineId INTEGER, noteIndex INTEGER, body TEXT NOT NULL)")
-                if body is not None:
-                    conn.execute("INSERT INTO line_note VALUES (1, 0, ?)", (body,))
-            conn.commit()
-            conn.close()
-            run = subprocess.run(
-                [sys.executable, "-I", str(NOTE_ENGINE), str(db), version],
-                capture_output=True, text=True,
-            )
-            return run.returncode, run.stdout + run.stderr
-
-    def test_compressed_note_bodies_are_never_indexed_by_an_engine_that_skips_them(self):
-        frame = b"\x28\xb5\x2f\xfd" + b"frame"
-        for version, body, table, expected in [
-            ("5.0.0", None, False, 0),
-            ("5.0.0", None, True, 0),
-            ("5.0.0", "plain", True, 0),
-            ("5.0.0", frame, True, 1),
-            ("4.9.9", frame, True, 1),
-            ("5.0.1-dev", frame, True, 1),
-            ("", frame, True, 1),
-            ("5.0.1", frame, True, 0),
-            ("5.1.0", frame, True, 0),
-            ("6.0.0", frame, True, 0),
-        ]:
-            rc, out = self.note_engine_check(version, body, table)
-            self.assertEqual(rc, expected, (version, body, table, out))
-            if expected:
-                self.assertIn("::error::", out)
-        step = [s for s in steps_of(self.index) if s.get("name") == "Download the released database"][0]
-        self.assertEqual(step["env"]["SEARCH_ENGINE_VERSION"], "${{ steps.engine.outputs.version }}")
-        run = step["run"]
-        expand = run.index('zstd -d -c --long=31 --memory=2048MB "$WORK/seforim.db.zst" > "$WORK/books/seforim.db"')
-        check = run.index(
-            'python3 -I .github/scripts/check_note_body_engine.py "$WORK/books/seforim.db" "$SEARCH_ENGINE_VERSION"'
-        )
-        self.assertLess(expand, check)
-
     def test_the_provenance_binds_actual_binary_and_confirmed_engine(self):
         run = executed(self.index)
         self.assertIn('VERSION=$(jq -er .searchEngineVersion "$WORK/app-identity.json")', run)
@@ -1295,9 +1219,6 @@ exit 0
                     if s.get("name") == "Read the search engine version the index will be built with")
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "otzaria-src").mkdir()
-            (tmp / "otzaria-src/pubspec.lock").write_text(
-                "packages:\n  otzaria_search_engine:\n    source: hosted\n    version: \"7.0.1\"\n")
             (tmp / "app-identity.json").write_text(json.dumps(identity))
             env_file, out = tmp / "env", tmp / "out"
             env_file.write_text(""); out.write_text("")
@@ -1307,8 +1228,8 @@ exit 0
                 done.stdout + done.stderr
 
     def test_unpublished_candidate_channels_are_rejected(self):
-        identity = {"indexFormat": "otzaria-search-index", "indexSchemaVersion": 10,
-                    "appVersion": "0.9.98+99803", "searchEngineVersion": "7.0.1"}
+        identity = {"searchEngine": "otzaria_search", "indexFormat": "otzaria_search", "indexSchemaVersion": "tantivy23",
+                    "appVersion": "0.9.99+99900", "searchEngineVersion": "0.3.1"}
         rc, env, log = self.engine_step("released", identity)
         self.assertEqual(rc, 0, log)
         self.assertEqual((env["INDEX_ARCHIVE"], env["PROVENANCE_ASSET"]),
@@ -1330,11 +1251,6 @@ exit 0
             self.assertIn(field, run)
         self.assertIn("python3 /scripts/released_app_identity.py inspect", run)
         self.assertIn("releasedApp: ($releasedApp[0] +", run)
-        # The vectors read only the released index: a candidate feeds them nothing.
-        for name in ("Prepare an authenticated vector source catalog when available",
-                     "Retain verified local inputs for the vector build"):
-            step = next(s for s in steps_of(self.index) if s.get("name") == name)
-            self.assertTrue(step["if"].startswith("env.CHANNEL == 'released'"), name)
 
     def test_the_gate_records_what_the_run_is_for(self):
         record = next(s for s in steps_of(self.gate) if s.get("name") == "Upload the record of this run")
@@ -1605,74 +1521,6 @@ class LibraryIndexSlotsTest(unittest.TestCase):
         done = self.slots("promote", "--slot", "s12", "--release-tag", "0.9.98.3+809", "--run-id", "1")
         self.assertEqual(done.returncode, 1)
         self.assertIn("another database", done.stderr)
-
-
-class AppIndexIdentityTest(unittest.TestCase):
-    """app_index_identity.py: the engine constants and semantic models of a built application tree."""
-
-    ENGINE = """const INDEX_FORMAT: &str = "otzaria-search-index";
-pub(crate) const INDEX_SCHEMA_VERSION: u32 = 10;
-const MIN_READABLE_SCHEMA_VERSION: u32 = 10;
-pub(crate) const LINE_TEXT_VERSION: u32 = 4;
-"""
-
-    def tree(self, root, uri):
-        engine = root / "pub-cache/otzaria_search_engine-7.0.1"
-        (engine / "rust/src/api").mkdir(parents=True)
-        (engine / "rust/src/api/search_engine.rs").write_text(self.ENGINE)
-        app = root / "app"
-        (app / ".dart_tool").mkdir(parents=True)
-        (app / ".dart_tool/package_config.json").write_text(json.dumps({"packages": [
-            {"name": "other", "rootUri": "../x"},
-            {"name": "otzaria_search_engine", "rootUri": uri(engine)}]}))
-        (app / "pubspec.yaml").write_text("name: otzaria\nversion: 0.9.98+99803\n")
-        model = app / "assets/semantic/meivin-qa491-windows-onnx"
-        model.mkdir(parents=True)
-        # A 64-bit chunking identity is kept exact, as a string.
-        (model / "model.json").write_text('{"family_id": "otzaria/Meivin", "chunking_identity": 13334152532150206612}')
-        return app
-
-    def identity(self, app):
-        done = subprocess.run([sys.executable, "-I", str(APP_IDENTITY), str(app)], capture_output=True, text=True)
-        return done.returncode, done.stdout, done.stderr
-
-    def test_it_reads_what_the_build_resolved(self):
-        for label, uri in (("file uri", lambda p: p.as_uri() + "/"),
-                           ("relative uri", lambda p: "../../pub-cache/" + p.name + "/")):
-            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
-                rc, out, err = self.identity(self.tree(Path(tmp), uri))
-                self.assertEqual(rc, 0, err)
-                self.assertEqual(json.loads(out), {
-                    "indexFormat": "otzaria-search-index", "indexSchemaVersion": 10,
-                    "minReadableSchemaVersion": 10, "lineTextVersion": 4, "appVersion": "0.9.98+99803",
-                    "requiredSemanticModels": ["meivin-qa491-windows-onnx"],
-                    "semanticModels": {"meivin-qa491-windows-onnx": {
-                        "familyId": "otzaria/Meivin", "chunkingIdentity": "13334152532150206612"}}})
-
-    def test_the_catalogue_profiles_are_required_even_without_a_bundled_model_directory(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app = self.tree(Path(tmp), lambda p: p.as_uri())
-            catalog = {"profiles": [{"id": "daas-p256-e4l8-v2",
-                "identityJson": json.dumps({"family_id": "otzaria/Daas-P256-v1", "chunking_identity": 5649720201833056504}),
-                "vectorReleasePrefix": "vectors-daas-p256-windows-"}]}
-            (app / "assets/semantic/catalog.json").write_text(json.dumps(catalog))
-            rc, out, err = self.identity(app)
-            self.assertEqual(rc, 0, err)
-            actual = json.loads(out)
-            self.assertIn("daas-p256-e4l8-v2", actual["requiredSemanticModels"])
-            self.assertEqual(actual["semanticModels"]["daas-p256-e4l8-v2"], {
-                "familyId": "otzaria/Daas-P256-v1", "chunkingIdentity": "5649720201833056504",
-                "releasePrefix": "vectors-daas-p256-windows-"})
-
-    def test_an_engine_without_its_schema_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            app = self.tree(Path(tmp), lambda p: p.as_uri())
-            engine = Path(tmp) / "pub-cache/otzaria_search_engine-7.0.1/rust/src/api/search_engine.rs"
-            engine.write_text(self.ENGINE.replace("INDEX_SCHEMA_VERSION", "OTHER"))
-            rc, _, err = self.identity(app)
-            self.assertEqual(rc, 1)
-            self.assertIn("INDEX_SCHEMA_VERSION", err)
-
 
 
 class OnnxRuntimeFromNugetTest(unittest.TestCase):
@@ -2289,7 +2137,9 @@ class ReleasedAppBundleTest(unittest.TestCase):
     def test_missing_ambiguous_or_non_executable_bundle_is_refused(self):
         not_executable = self.entries()
         not_executable[0][0].mode = 0o644
-        for entries in (self.entries()[:-1], self.entries() + self.entries(prefix="opt/another/"), not_executable):
+        no_engine = [e for e in self.entries() if not e[0].name.endswith("lib/libseforim_search_native.so")]
+        self.assertLess(len(no_engine), len(self.entries()))
+        for entries in (no_engine, self.entries()[:-1], self.entries() + self.entries(prefix="opt/another/"), not_executable):
             with self.subTest(entries=len(entries)), self.assertRaises(ValueError):
                 self.bundle.extract_application(self.archive(entries), self.tmp / "app", "x86_64")
             self.assertFalse((self.tmp / "app").exists())
@@ -2298,6 +2148,9 @@ class ReleasedAppBundleTest(unittest.TestCase):
 @unittest.skipUnless(yaml, "PyYAML is required to inspect the released lock")
 class ReleasedAppIdentityTest(unittest.TestCase):
     """A published executable is checked against metadata, never rebuilt from it."""
+
+    INDEX_FORMAT = "/// The library index's format.\nconst String indexFormat = 'otzaria_search';\n" \
+                   "const String indexSchemaVersion = 'tantivy23';\n"
 
     @classmethod
     def setUpClass(cls):
@@ -2317,15 +2170,6 @@ class ReleasedAppIdentityTest(unittest.TestCase):
         codec = self.source / "lib/migration/database/line_content_codec.dart"
         codec.parent.mkdir(parents=True)
         codec.write_text("class LineContentCodec {}\n")
-        self.sources = {"rust/Cargo.toml": '[package]\nname = "search_engine"\nversion = "7.0.1"\n',
-                        "rust/src/api/search_engine.rs": 'const INDEX_FORMAT: &str = "otzaria-search-index";\n'
-                        'const INDEX_SCHEMA_VERSION: u32 = 10;\nconst MIN_READABLE_SCHEMA_VERSION: u32 = 10;\n'
-                        'const LINE_TEXT_VERSION: u32 = 4;\n'}
-        self.archive = self.tmp / "engine.tar.gz"
-        self.make_archive()
-        self.lock = {"packages": {"otzaria_search_engine": {"source": "hosted", "version": "7.0.1", "description": {
-            "name": "otzaria_search_engine", "url": "https://pub.dev", "sha256": hashlib.sha256(self.archive.read_bytes()).hexdigest()}}}}
-        self.write_lock()
         self.bundle = self.tmp / "app"
         model = self.bundle / "data/flutter_assets/assets/semantic/meivin-qa491-onnx/model.json"
         model.parent.mkdir(parents=True)
@@ -2334,38 +2178,18 @@ class ReleasedAppIdentityTest(unittest.TestCase):
         self.runtime = {"topic": "app", "app": {"version": "0.9.98", "buildNumber": "99803",
                                                 "fullVersion": "0.9.98+99803", "platform": "linux"}}
         self.sha = "4" * 40
-
-    def make_archive(self, omit=None, duplicate=False):
-        with tarfile.open(self.archive, "w:gz") as archive:
-            for name, source in self.sources.items():
-                if name == omit:
-                    continue
-                data = source.encode()
-                member = tarfile.TarInfo(name)
-                member.size = len(data)
-                archive.addfile(member, io.BytesIO(data))
-                if duplicate:
-                    archive.addfile(member, io.BytesIO(data))
+        self.sources = {"lib/index_format.dart": self.INDEX_FORMAT,
+                        "pubspec.yaml": "name: otzaria_search\nversion: 0.3.1\npublish_to: none\n"}
+        self.engine = self.tmp / "engine-git"
+        for name, source in self.sources.items():
+            path = self.engine / "otzaria" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(source)
+        self.git("init", "-q")
+        self.commit()
 
     def write_lock(self):
         (self.source / "pubspec.lock").write_text(yaml.safe_dump(self.lock))
-
-    def actual_identity(self):
-        plan = self.released.source_plan(self.source)
-        sources = self.released.engine_sources(plan, archive=self.archive)
-        return self.released.identity(plan, sources, self.bundle, self.runtime, self.sha)
-
-    def test_actual_release_version_is_separate_from_tag_and_native_engine_is_verified(self):
-        identity = self.actual_identity()
-        self.assertEqual(identity["appVersion"], "0.9.98+99803")
-        self.assertEqual(identity["searchEngineVersion"], "7.0.1")
-        self.assertEqual(identity["indexSchemaVersion"], 10)
-        self.assertEqual(identity["lineTextVersion"], 4)
-        self.assertEqual(identity["readableDbSchemaVersion"], 7)
-        self.assertNotIn("buildCommit", identity["runtimeApp"])
-        self.assertEqual(identity["semanticModels"]["meivin-qa491-onnx"]["chunkingIdentity"], "2685558872390372738")
-        self.runtime["app"]["buildCommit"] = self.sha[:12]
-        self.assertEqual(self.actual_identity()["runtimeApp"]["buildCommit"], self.sha[:12])
 
     def test_runtime_wrong_version_platform_or_reported_commit_is_refused(self):
         changes = (("fullVersion", "0.9.98.3+809"), ("platform", "windows"), ("buildCommit", "5" * 12),
@@ -2375,56 +2199,6 @@ class ReleasedAppIdentityTest(unittest.TestCase):
             self.runtime["app"] = {**original, key: value}
             with self.subTest(field=key, value=value), self.assertRaises(ValueError):
                 self.actual_identity()
-
-    def test_locked_engine_archive_hash_and_required_source_shape_are_enforced(self):
-        plan = self.released.source_plan(self.source)
-        self.archive.write_bytes(self.archive.read_bytes() + b"drift")
-        with self.assertRaisesRegex(ValueError, "differs from the released source lock"):
-            self.released.engine_sources(plan, archive=self.archive)
-        for omit, duplicate in (("rust/Cargo.toml", False), (None, True)):
-            self.make_archive(omit=omit, duplicate=duplicate)
-            plan["engine"]["archiveSha256"] = hashlib.sha256(self.archive.read_bytes()).hexdigest()
-            with self.subTest(omit=omit, duplicate=duplicate), self.assertRaises(ValueError):
-                self.released.engine_sources(plan, archive=self.archive)
-
-    def test_unpinned_or_unsupported_engine_lock_is_refused(self):
-        original = json.loads(json.dumps(self.lock))
-        mutations = [lambda p: p.update(source="path"), lambda p: p["description"].pop("sha256"),
-                     lambda p: p["description"].update(sha256="branch"),
-                     lambda p: p["description"].update(url="https://another.example"),
-                     lambda p: p["description"].update(url=True), lambda p: p.update(version="../../other")]
-        for change in mutations:
-            self.lock = json.loads(json.dumps(original))
-            change(self.lock["packages"]["otzaria_search_engine"])
-            self.write_lock()
-            with self.assertRaises(ValueError):
-                self.released.source_plan(self.source)
-        (self.source / "pubspec.yaml").write_text("version: 0.9.98+99803\nversion: 0.9.98+99803\n")
-        with self.assertRaisesRegex(ValueError, "duplicate YAML"):
-            self.released.source_plan(self.source)
-
-    def test_git_engine_reads_exact_committed_objects_not_dirty_worktree(self):
-        engine = self.tmp / "engine"
-        engine.mkdir()
-        for name, source in self.sources.items():
-            path = engine / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(source)
-        def git(*args):
-            return subprocess.check_output(["git", "-C", str(engine), *args], text=True).strip()
-        git("init", "-q")
-        git("add", ".")
-        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "locked fixture")
-        sha = git("rev-parse", "HEAD")
-        self.lock["packages"]["otzaria_search_engine"].update(source="git", description={
-            "url": "https://github.com/Otzaria/otzaria_search_engine.git", "resolved-ref": sha, "path": "."})
-        self.write_lock()
-        plan = self.released.source_plan(self.source)
-        (engine / "rust/Cargo.toml").write_text("dirty worktree must not be read")
-        self.assertEqual(self.released.engine_sources(plan, git_root=engine), self.sources)
-        plan["engine"]["commit"] = "0" * 40
-        with self.assertRaisesRegex(ValueError, "checkout differs"):
-            self.released.engine_sources(plan, git_root=engine)
 
     def test_semantic_identity_is_from_binary_assets_and_catalog_conflicts_fail(self):
         semantic = self.bundle / "data/flutter_assets/assets/semantic"
@@ -2443,37 +2217,6 @@ class ReleasedAppIdentityTest(unittest.TestCase):
         shutil.rmtree(self.bundle / "data/flutter_assets/assets/semantic")
         with self.assertRaisesRegex(ValueError, "declares semantic assets"):
             self.actual_identity()
-
-    def test_emitted_index_metadata_must_confirm_exact_native_engine_and_schema(self):
-        identity = self.actual_identity()
-        actual = {"format": "otzaria-search-index", "schema_version": 10, "engine_version": "7.0.1", "line_text_version": 4}
-        self.released.verify_index(identity, actual)
-        for field, value in (("format", "other"), ("schema_version", 11), ("engine_version", "7.0.0"),
-                             ("line_text_version", 3), ("schema_version", True), ("line_text_version", None)):
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                self.released.verify_index(identity, {**actual, field: value})
-        with self.assertRaises(ValueError):
-            self.released.verify_index(identity, {})
-
-
-class SeforimEngineIdentityTest(ReleasedAppIdentityTest):
-    """The same application, built with otzaria_search: every check of the old engine's identity
-    that does not concern its sources runs here again through the inherited fixtures."""
-
-    INDEX_FORMAT = "/// The library index's format.\nconst String indexFormat = 'otzaria_search';\n" \
-                   "const String indexSchemaVersion = 'tantivy23';\n"
-
-    def setUp(self):
-        super().setUp()
-        self.sources = {"lib/index_format.dart": self.INDEX_FORMAT,
-                        "pubspec.yaml": "name: otzaria_search\nversion: 0.3.1\npublish_to: none\n"}
-        self.engine = self.tmp / "engine-git"
-        for name, source in self.sources.items():
-            path = self.engine / "otzaria" / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(source)
-        self.git("init", "-q")
-        self.commit()
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.engine), *args], text=True).strip()
@@ -2503,9 +2246,13 @@ class SeforimEngineIdentityTest(ReleasedAppIdentityTest):
         self.assertIsNone(identity["minReadableSchemaVersion"])
         self.assertEqual(identity["appVersion"], "0.9.98+99803")
         self.assertEqual(identity["readableDbSchemaVersion"], 7)
+        self.assertEqual(identity["semanticModels"]["meivin-qa491-onnx"]["chunkingIdentity"], "2685558872390372738")
+        self.assertNotIn("buildCommit", identity["runtimeApp"])
         self.assertEqual(identity["sourceExpectation"]["engine"], {
             "package": "otzaria_search", "source": "git", "packageVersion": "0.3.1", "path": "otzaria",
             "repository": "https://github.com/Otzaria/SeforimSearchEngine", "commit": self.git("rev-parse", "HEAD")})
+        self.runtime["app"]["buildCommit"] = self.sha[:12]
+        self.assertEqual(self.actual_identity()["runtimeApp"]["buildCommit"], self.sha[:12])
 
     def test_only_the_catalogue_families_are_required_of_the_vectors(self):
         catalog = {"profiles": [{"id": "daas-p256-e4l8-v2", "identityJson": json.dumps(self.model),
@@ -2543,6 +2290,16 @@ class SeforimEngineIdentityTest(ReleasedAppIdentityTest):
             self.write_lock()
             with self.subTest(number), self.assertRaises(ValueError):
                 self.released.source_plan(self.source)
+        (self.source / "pubspec.yaml").write_text("version: 0.9.98+99803\nversion: 0.9.98+99803\n")
+        with self.assertRaisesRegex(ValueError, "duplicate YAML"):
+            self.released.source_plan(self.source)
+
+    def test_an_application_with_the_old_engine_is_refused(self):
+        self.lock = {"packages": {"otzaria_search_engine": {"source": "hosted", "version": "7.0.1", "description": {
+            "name": "otzaria_search_engine", "url": "https://pub.dev", "sha256": "a" * 64}}}}
+        self.write_lock()
+        with self.assertRaisesRegex(ValueError, "does not resolve otzaria_search"):
+            self.released.source_plan(self.source)
 
     def test_git_engine_reads_exact_committed_objects_not_dirty_worktree(self):
         plan = self.released.source_plan(self.source)
@@ -2551,20 +2308,6 @@ class SeforimEngineIdentityTest(ReleasedAppIdentityTest):
         plan["engine"]["commit"] = "0" * 40
         with self.assertRaisesRegex(ValueError, "checkout differs"):
             self.released.engine_sources(plan, git_root=self.engine)
-
-    def test_a_lock_or_a_bundle_with_two_engines_is_refused(self):
-        self.lock["packages"]["otzaria_search_engine"] = {"source": "hosted", "version": "7.0.1", "description": {
-            "name": "otzaria_search_engine", "url": "https://pub.dev", "sha256": "a" * 64}}
-        self.write_lock()
-        with self.assertRaisesRegex(ValueError, "more than one search engine"):
-            self.actual_identity()
-        self.lock_engine()
-        (self.bundle / "lib").mkdir()
-        (self.bundle / "lib/libseforim_search_native.so").write_bytes(b"")
-        self.actual_identity()
-        (self.bundle / "lib/libsearch_engine.so").write_bytes(b"")
-        with self.assertRaisesRegex(ValueError, "libsearch_engine.so but its source locks otzaria_search"):
-            self.actual_identity()
 
     @staticmethod
     def write_index(index, payload='{"lines":12,"db":"5|x","notes":1,"note_layout":"otzaria"}', **meta):
@@ -2606,51 +2349,6 @@ class SeforimEngineIdentityTest(ReleasedAppIdentityTest):
         shutil.rmtree(index / "library")
         with self.assertRaises(OSError):
             self.released.confirm_index(identity, actual, index)
-
-
-class SeforimEngineBundleTest(ReleasedAppBundleTest):
-    """Every extraction check again, on a bundle that carries the new engine's library."""
-
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.bundle.REQUIRED = cls.bundle.required_files("otzaria_search")
-
-    def test_a_bundle_with_no_engine_or_with_both_is_refused(self):
-        library = "./opt/otzaria/lib/libseforim_search_native.so"
-        entries = self.entries()
-        engine = next(data for member, data in entries if member.name == library)
-        both = entries + [self.regular("./opt/otzaria/lib/libsearch_engine.so", engine)]
-        for case in ([e for e in entries if e[0].name != library], both):
-            with self.assertRaisesRegex(ValueError, "exactly one complete"):
-                self.bundle.extract_application(self.archive(case), self.tmp / "app", "x86_64")
-
-
-class SeforimAppIndexIdentityTest(unittest.TestCase):
-    def test_a_built_tree_with_the_new_engine_states_its_dart_constants(self):
-        for source, expected in ((SeforimEngineIdentityTest.INDEX_FORMAT, 0), ("const String indexFormat = 'x';\n", 1)):
-            with tempfile.TemporaryDirectory() as tmp:
-                app = Path(tmp) / "app"
-                (app / ".dart_tool").mkdir(parents=True)
-                engine = Path(tmp) / "SeforimSearchEngine/otzaria/lib"
-                engine.mkdir(parents=True)
-                (engine / "index_format.dart").write_text(source)
-                (app / ".dart_tool/package_config.json").write_text(json.dumps({"packages": [
-                    {"name": "otzaria_search", "rootUri": "../../SeforimSearchEngine/otzaria"}]}))
-                (app / "pubspec.yaml").write_text("version: 0.9.99+99900\n")
-                model = app / "assets/semantic/meivin-qa491-onnx/model.json"
-                model.parent.mkdir(parents=True)
-                model.write_text('{"family_id": "otzaria/Meivin", "chunking_identity": 1}')
-                (app / "assets/semantic/catalog.json").write_text(json.dumps({"profiles": [
-                    {"id": "daas-p256-e4l8-v2", "vectorReleasePrefix": "vectors-daas-p256-keyed-",
-                     "identityJson": '{"family_id": "otzaria/Daas-P256-v1", "chunking_identity": 2}'}]}))
-                done = subprocess.run([sys.executable, "-I", str(APP_IDENTITY), str(app)], capture_output=True, text=True)
-                self.assertEqual(done.returncode, expected, done.stderr)
-                if not expected:
-                    actual = json.loads(done.stdout)
-                    self.assertEqual((actual["indexFormat"], actual["indexSchemaVersion"], actual["lineTextVersion"]),
-                                     ("otzaria_search", "tantivy23", None))
-                    self.assertEqual(actual["requiredSemanticModels"], ["daas-p256-e4l8-v2"])
 
 
 def ci_run_fixture(payload=b"zip bytes", run=None, artifact=None):
@@ -2780,6 +2478,49 @@ esac
                                       CHANNEL="dry-run", OTZARIA_SHA="6" * 40, RELEASED_SHAS="")
         self.assertEqual((rc, out), (0, {"db_sha": "d" * 64, "action": "build", "slot": ""}), log)
 
+    def engine_gate(self, lock, automated):
+        step = self.step(self.gate, "engine")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "lock").write_text(lock)
+            (tmp / "gh").write_text(f"""#!/bin/bash
+[ "$2" = "repos/Otzaria/otzaria/contents/pubspec.lock?ref={'6' * 40}" ] && cat {tmp}/lock
+""")
+            (tmp / "gh").chmod(0o755)
+            (tmp / "out").write_text("")
+            done = subprocess.run(["bash", "-c", step["run"]], capture_output=True, text=True, env=dict(
+                os.environ, PATH=f"{tmp}:{os.environ['PATH']}", RUNNER_TEMP=str(tmp), GITHUB_OUTPUT=str(tmp / "out"),
+                OTZARIA_REPO="Otzaria/otzaria", OTZARIA_SHA="6" * 40, OTZARIA_REF="0.9.98.3+809",
+                RELEASE_TAG="v44-20261218123905", AUTOMATED=automated))
+            return done.returncode, dict(l.split("=", 1) for l in (tmp / "out").read_text().splitlines()), done.stdout + done.stderr
+
+    def test_an_application_with_the_old_engine_builds_nothing(self):
+        lock = "packages:\n  {}:\n    dependency: \"direct main\"\n"
+        rc, out, log = self.engine_gate(lock.format("otzaria_search"), "false")
+        self.assertEqual((rc, out), (0, {}), log)
+        # A triggered run is a green no-op; one a person asked for fails after its record is kept.
+        rc, out, log = self.engine_gate(lock.format("otzaria_search_engine"), "true")
+        self.assertEqual((rc, out), (0, {"action": "old-engine"}), log)
+        self.assertIn("::notice::application 0.9.98.3+809 still carries the old search engine", log)
+        rc, out, log = self.engine_gate(lock.format("otzaria_search_engine"), "false")
+        self.assertEqual((rc, out["action"]), (0, "old-engine"), log)
+        self.assertIn("until an application with otzaria_search is released", out["refused"])
+        self.assertNotEqual(self.engine_gate(lock.format("other"), "true")[0], 0)
+        names = [s.get("name") for s in steps_of(self.gate)]
+        self.assertEqual(names[-1], "Refuse a requested build for an application with the old search engine")
+        self.assertEqual(names[-2], "Upload the record of this run")
+        refuse = subprocess.run(["bash", "-c", steps_of(self.gate)[-1]["run"]], capture_output=True, text=True,
+                                env=dict(os.environ, MESSAGE=out["refused"]))
+        self.assertEqual((refuse.returncode, refuse.stdout), (1, f"::error::{out['refused']}\n"))
+        stated = "${{ steps.engine.outputs.action || steps.stored.outputs.action }}"
+        self.assertEqual(self.gate["outputs"]["action"], stated)
+        self.assertEqual(self.step(self.gate, "Record the release, revision and channel of this run")["env"]["ACTION"], stated)
+
+    def test_only_a_person_is_refused_and_every_trigger_ends_quietly(self):
+        self.assertEqual(self.step(self.gate, "engine")["env"]["AUTOMATED"],
+                         "${{ github.event_name == 'release' || github.triggering_actor == 'OtzariaBot' || "
+                         "endsWith(github.triggering_actor, '[bot]') }}")
+
     def test_the_vectors_are_handed_no_released_target(self):
         # build-library-vectors.yml embeds only channel released, and reads the tag from the run's title.
         self.assertIn("'dry-run '", self.doc["run-name"])
@@ -2793,7 +2534,7 @@ esac
 
     def test_only_a_released_channel_reaches_a_release_or_the_vectors(self):
         for step in steps_of(self.index):
-            if re.search(r"release upload|--method DELETE|delete-asset|index_handoff", step.get("run", "")):
+            if re.search(r"release upload|--method DELETE|delete-asset", step.get("run", "")):
                 self.assertTrue(step["if"].startswith("env.CHANNEL == 'released'"), step["name"])
         kept = [s for s in steps_of(self.index) if str(s.get("uses", "")).startswith("actions/upload-artifact")]
         self.assertEqual([(s["with"]["name"], s["if"]) for s in kept],
@@ -2812,7 +2553,7 @@ esac
 
 @unittest.skipIf(yaml is None, "PyYAML unavailable on this runner")
 class IndexBuildReplayTest(unittest.TestCase):
-    """Run the real build and pack steps of the workflow over a tiny application of each engine."""
+    """Run the real build and pack steps of the workflow over a tiny application."""
 
     # bounded_run without a container: the same paths, mapped onto the work directory.
     BOUNDED = """bounded_run() {
@@ -2824,8 +2565,6 @@ class IndexBuildReplayTest(unittest.TestCase):
   "${args[@]}"
 }
 """
-    OLD = {"searchEngine": "otzaria_search_engine", "indexFormat": "otzaria-search-index", "indexSchemaVersion": 10,
-           "searchEngineVersion": "7.0.1", "lineTextVersion": 4, "minReadableSchemaVersion": 10}
     NEW = {"searchEngine": "otzaria_search", "indexFormat": "otzaria_search", "indexSchemaVersion": "tantivy23",
            "searchEngineVersion": "0.3.1", "lineTextVersion": None, "minReadableSchemaVersion": None}
 
@@ -2863,11 +2602,10 @@ print({log!r})
         app.chmod(0o755)
         (fakes / "sudo").write_text("#!/bin/sh\nexit 0\n")
         (fakes / "sudo").chmod(0o755)
-        engine = identity["searchEngine"]
         variables = self.tmp / "env"
         variables.write_text("")
         env = dict(os.environ, PATH=f"{fakes}:{os.environ['PATH']}", WORK=str(work), SCRIPTS_DIR=str(SCRIPTS),
-                   BUILDER_IMAGE="image", GITHUB_WORKSPACE=str(cwd), GITHUB_ENV=str(variables), INDEX_ENGINE=engine)
+                   BUILDER_IMAGE="image", GITHUB_WORKSPACE=str(cwd), GITHUB_ENV=str(variables))
         built = subprocess.run(["bash", "-c", self.step("Build the index with the verified published application")],
                                cwd=cwd, env=env, capture_output=True, text=True)
         self.log = built.stdout + built.stderr
@@ -2904,15 +2642,6 @@ print({log!r})
         known = ownership.INDEX_PROVENANCE_KEYS | ownership.INDEX_CATALOG_KEYS | ownership.INDEX_ADDED_KEYS
         self.assertLessEqual(set(provenance), known)
         self.assertLessEqual(ownership.INDEX_PROVENANCE_KEYS, set(provenance))
-
-    def test_the_published_engine_builds_as_before(self):
-        provenance = self.replay(self.OLD, self.old_index(), self.COUNT + "\noptimize: 40 -> 6 segments in 3s")
-        self.assertIsNotNone(provenance, self.log)
-        self.owned(provenance)
-        self.assertEqual([provenance[k] for k in ("indexFormat", "indexSchemaVersion", "lineTextVersion",
-                                                  "searchEngineVersion", "catalogueBooks", "indexSegments", "channel")],
-                         ["otzaria-search-index", 10, 4, "7.0.1", 8410, 6, "released"])
-        self.assertIn(self.SEGMENT[:32], self.log)
 
     def test_the_new_engine_is_described_from_its_own_index(self):
         provenance = self.replay(self.NEW, self.new_index(line_text_version=4), self.COUNT)

@@ -64,9 +64,6 @@ SELF_HOSTED_JOBS = {
     ("delta-real-diff-test.yml", "real-diff"),
     ("build-library-index.yml", "index"),
     ("build-library-vectors.yml", "vectors"),
-    # Manual recovery's shell-only gate may use the local build runner. Its
-    # alternate hosted route has no actions whose Node major could be exempted.
-    ("build-library-vectors.yml", "gate"),
 }
 
 # Concrete GitHub-hosted images still run every action-major check below.
@@ -562,15 +559,14 @@ class CiWorkflowTest(unittest.TestCase):
         job = doc["jobs"]["rust"]
         self.assertEqual(job["env"]["CARGO_BUILD_JOBS"], "2")
         self.assertEqual(job["env"]["CARGO_INCREMENTAL"], "0")
-        step = named_step(doc, "Apply exact patches and test both dependency feature sets")["run"]
+        step = named_step(doc, "Apply the exact patch and test the feature sets")["run"]
         self.assertEqual(step.strip(), "bash .github/scripts/vectors/ci_dependencies.sh")
         script = (Path(__file__).parent / "vectors/ci_dependencies.sh").read_text()
-        self.assertLess(script.index('checkout -q "$revision"'), script.index('dependency_patches.py" apply'))
+        self.assertLess(script.index('checkout -q "$SIDECAR_REV"'), script.index('dependency_patches.py" apply'))
         self.assertLess(script.index('dependency_patches.py" apply'), script.index("cargo test"))
         self.assertIn("--locked --features mock-embedding", script)
         self.assertIn("--locked --features onnx-backend --bin otzaria-semantic-search", script)
-        self.assertIn("--no-default-features --features sqlite-bundled,semantic-mock", script)
-        self.assertIn("--features semantic --bin export_semantic_plan --bin validate_semantic_vectors", script)
+        self.assertIn("--locked -p build-plan -p key-delta --bin build-plan --bin key-delta", script)
         self.assertIn('refusing to replace existing dependency checkout', script)
 
     # ─── every workflow in the repository ──────────────────────────────────
@@ -917,8 +913,6 @@ class CiWorkflowTest(unittest.TestCase):
                     job.get("runs-on") not in HOSTED_RUNNERS,
                     f"{name}:{job_name} changed runner class",
                 )
-                if (name, job_name) == ("build-library-vectors.yml", "gate"):
-                    self.assertNotIn("uses", step, "mixed-runner gate must stay shell-only")
                 if self_hosted:
                     continue
                 action, major = action_major(step.get("uses"))

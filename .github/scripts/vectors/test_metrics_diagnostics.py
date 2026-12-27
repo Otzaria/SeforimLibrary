@@ -129,46 +129,23 @@ class DiagnosticSelection(unittest.TestCase):
         with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}), contextlib.redirect_stdout(io.StringIO()):
             metrics.main(["--work", str(self.work), "--metrics", str(self.root / "missing.jsonl"), "--out", str(self.out)])
 
-    def test_nested_release_delta_and_only_selected_pilot_attempts_are_preserved(self):
-        for name in ("release/validation.json", "release/gates.json", "delta/validation.json", "delta/validation-chain.json"):
+    def test_the_reports_of_the_release_and_the_delta_are_preserved_and_nothing_else_of_the_work(self):
+        reports = ("release/validation.json", "release/gates.json", "delta/validation.json", "delta/validation-chain.json")
+        for name in reports:
             self.write("family/" + name, {"passed": False, "fixture": name})
-        pilot = "family/retrieval-pilot/"
-        for index in range(5):
-            attempt = f"attempt-{index:032x}"
-            self.write(pilot + attempt + "/scope.json", {"publication_eligible": False})
-            self.write(pilot + attempt + "/retrieval.json", {"passed": index == 1})
-            self.write(pilot + attempt + "/release/gates.json", {"passed": True})
-            self.write(pilot + attempt + "/plan/books.json", ["do not copy plans"])
-            os.utime(self.work / pilot / attempt, ns=(index + 1, index + 1))
-        self.write(pilot + "capacity.json", {"passed": False})
-        self.write(pilot + "receipt.json", {"format": "otzaria-retrieval-pilot-v1", "passed": True,
-            "attempt": "attempt-" + f"{1:032x}", "binding": "a" * 64, "inputs": {"query_texts": ["private"]},
-            "outputs": {"plan": "private"}, "counts": {"keys": 64}, "publication_eligible": False})
-        self.write("family/retrieval-pilot-config.json", {"argv": ["private"]})
+        self.write("family/plan/books.json", ["do not copy plans"])
+        self.write("family/release/release.json", {"argv": ["private"]})
         self.collect()
-        retained = self.out / pilot
-        self.assertEqual({p.name for p in retained.iterdir() if p.is_dir()}, {f"attempt-{1:032x}", f"attempt-{4:032x}"})
-        self.assertTrue((self.out / "family/delta/validation-chain.json").is_file())
-        self.assertTrue((retained / "capacity.json").is_file())
-        summary = json.loads((retained / "receipt-summary.json").read_text())
-        self.assertNotIn("inputs", summary)
-        self.assertNotIn("outputs", summary)
-        self.assertFalse((self.out / "family/retrieval-pilot-config.json").exists())
-        self.assertFalse(any(path.name == "books.json" for path in self.out.rglob("*")))
+        self.assertEqual({p.relative_to(self.out / "family").as_posix() for p in (self.out / "family").rglob("*") if p.is_file()}, set(reports))
 
-    def test_latest_recovery_reports_and_stripped_pin_context_keep_layout_without_argv(self):
-        self.write("family/recovery-i8.old/release/validation.json", {"passed": False})
-        self.write("family/recovery-i8.new/release/validation.json", {"passed": True})
-        os.utime(self.family / "recovery-i8.old", ns=(1, 1))
-        os.utime(self.family / "recovery-i8.new", ns=(2, 2))
+    def test_reports_and_stripped_pin_context_keep_layout_without_argv(self):
         context = {"format": "otzaria-vector-context-v1", "values": {"passage": "a" * 64, "argv": "private arguments"},
                    "files": {"/private/checkout/pins.env": {"kind": "file", "sha256": "b" * 64, "size": 14}}}
         self.write("checkpoints/run-context.json", context)
-        self.write("family/profile-context.json", context)
+        self.write("family/context.json", context)
         self.write("family/worker-metrics.json", {"metrics": {"elapsed_s": 3}, "configuration": {"plan": "/private/plan"}})
         self.collect()
-        self.assertTrue((self.out / "family/recovery-i8.new/release/validation.json").is_file())
-        self.assertFalse((self.out / "family/recovery-i8.old").exists())
+        self.assertTrue((self.out / "family/context-digests.json").is_file())
         stripped = json.loads((self.out / "checkpoints/run-context-digests.json").read_text())
         self.assertEqual(stripped["files"][0]["name"], "pins.env")
         self.assertEqual(stripped["pin_digests"], {"passage": "a" * 64})

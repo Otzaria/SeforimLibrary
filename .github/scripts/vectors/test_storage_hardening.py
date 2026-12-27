@@ -20,7 +20,6 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import artifact_io
 import capacity
-import input_handoff
 import ledger_transaction as ledger
 import pipeline_state as state
 import process_control
@@ -209,90 +208,6 @@ class StreamingArtifacts(StorageFixture):
             with self.assertRaises(FileNotFoundError):
                 action()
             self.assertEqual(list(self.root.glob("*.partial-*")), [])
-
-
-class InputSnapshots(StorageFixture):
-    def fixture(self, tag="v1"):
-        self.index = self.root / "index"
-        self.index.mkdir(exist_ok=True)
-        (self.index / "meta.json").write_bytes(b"{}")
-        (self.index / "segment.bin").write_bytes(b"x" * 4096)
-        self.db = self.root / "source.db"
-        self.db.write_bytes(b"d" * 2048)
-        self.cache = self.root / "cache"
-        self.provenance = self.json(self.root / "provenance.json", {
-            "schemaVersion": 1, "libraryReleaseTag": tag,
-            "indexArchiveSha256": "a" * 64, "seforimDbZstSha256": "b" * 64})
-
-    def publish(self, tag="v1", max_bytes=10000):
-        return input_handoff.publish(self.cache, tag, self.index, self.db, self.provenance, max_bytes)
-
-    def test_cached_snapshot_restores_exact_index_and_db(self):
-        self.fixture()
-        self.publish()
-        out = self.root / "handoff"
-        self.assertTrue(input_handoff.restore(self.cache, "v1", self.provenance, out))
-        self.assertEqual(state.fingerprint(self.index), state.fingerprint(out / "index/index"))
-        self.assertEqual(self.db.read_bytes(), (out / "seforim.db").read_bytes())
-        with self.assertRaisesRegex(ValueError, "already exists"):
-            input_handoff.restore(self.cache, "v1", self.provenance, out)
-
-    def test_corrupt_destination_copy_is_never_accepted_and_is_cleaned(self):
-        self.fixture()
-        self.publish()
-        original = input_handoff.copy
-        def corrupt(source, target):
-            original(source, target)
-            if source.name == "seforim.db":
-                target.write_bytes(b"wrong copied data")
-        out = self.root / "handoff"
-        with mock.patch.object(input_handoff, "copy", side_effect=corrupt):
-            with self.assertRaisesRegex(ValueError, "destination digests"):
-                input_handoff.restore(self.cache, "v1", self.provenance, out)
-        self.assertFalse((out / "index/index").exists())
-        self.assertFalse((out / "seforim.db").exists())
-
-    def test_corrupt_cache_is_refused_before_copy(self):
-        self.fixture()
-        cached = self.publish()
-        (cached / "seforim.db").write_bytes(b"corrupt")
-        with mock.patch.object(input_handoff, "copy") as copying:
-            with self.assertRaisesRegex(ValueError, "digest mismatch"):
-                input_handoff.restore(self.cache, "v1", self.provenance, self.root / "handoff")
-        copying.assert_not_called()
-
-    def test_gc_removes_abandoned_partials_and_budgets_real_bytes_not_stale_receipts(self):
-        self.fixture()
-        first = self.publish()
-        receipt_path = first / "receipt.json"
-        receipt = json.loads(receipt_path.read_text())
-        receipt["bytes"] = 0
-        self.json(receipt_path, receipt)
-        partial = self.cache / ".partial-dead-owner"
-        partial.mkdir()
-        (partial / "half-copy").write_bytes(b"p" * 20000)
-        provenance = json.loads(self.provenance.read_text())
-        provenance["libraryReleaseTag"] = "v2"
-        self.json(self.provenance, provenance)
-        second = self.publish("v2")
-        self.assertTrue(second.exists())
-        self.assertFalse(first.exists())
-        self.assertFalse(partial.exists())
-        self.assertLessEqual(input_handoff.stored_bytes(self.cache), 10000)
-
-    def test_space_and_host_volume_are_checked_before_any_copy(self):
-        self.fixture()
-        with mock.patch.object(input_handoff.capacity, "check", return_value=[{"passed": False}]):
-            with mock.patch.object(input_handoff, "copy") as copying:
-                with self.assertRaisesRegex(ValueError, "space"):
-                    self.publish()
-                copying.assert_not_called()
-        self.publish()
-        with mock.patch.object(input_handoff.capacity, "check", return_value=[{"passed": False}]):
-            with mock.patch.object(input_handoff, "copy") as copying:
-                with self.assertRaisesRegex(ValueError, "space"):
-                    input_handoff.restore(self.cache, "v1", self.provenance, self.root / "handoff")
-                copying.assert_not_called()
 
 
 class LedgerRecovery(StorageFixture):
