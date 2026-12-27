@@ -8,16 +8,13 @@
 #                                          with onnx-backend, so its embed-shard embeds on the CPU
 #                                          (ONNX Runtime is the venv's libonnxruntime, loaded at run time)
 #   bin/build-plan, key-delta (+ .rev, .build)   the workspace's key file tools at SIDECAR_REV
-#   bin/bundled-families                   the engine's families the released application installs
-#                                          from the segment, one family_id a line, at SIDECAR_REV
-#   bin/export_semantic_plan (+ .rev, .build)   the plugin's planner at PLUGIN_REV
-#   bin/validate_semantic_vectors (+ .rev, .build)   the plugin's validator at PLUGIN_REV, with
-#                                          --features semantic: G6 runs the int8 query model
+#   bin/bundled-families                   the engine's families applications install from a
+#                                          segment, one family_id a line, at SIDECAR_REV
 #   bin/families/<name>/{model,chunking}.json   each family's identity and recipe at SIDECAR_REV
 #   bin/ivf/                               the sidecar's IVF tools (build_ivf.py, retrain_ivf.py) at SIDECAR_REV
 #   venv/                                  the worker's Python: PyTorch ROCm, ONNX Runtime, tokenizers
-#   model-cache/<checksum>/                seeded from --seed-model-dir (checksum-verified), or
-#                                          fetched by the worker on its first run
+#   model-cache/<checksum>/                the first pinned family's passage package, seeded from
+#                                          --seed-model-dir (checksum-verified), or fetched on first use
 #   warehouse/                             its package's warehouse is created by the first
 #                                          build, which plans and embeds every text
 # Sources are ephemeral; the bounded compiler cache is retained between pins.
@@ -31,7 +28,8 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=pins.env
 . "$HERE/pins.env"
-FAMILY_CONFIGS=${OTZARIA_RELEASED_FAMILY_CONFIGS:-$FAMILY_CONFIGS}
+# shellcheck source=model_profiles.sh
+. "$HERE/model_profiles.sh"
 STATE=/home/runner/otzaria-vectors
 SEED=""
 while [ $# -gt 0 ]; do
@@ -46,8 +44,7 @@ if [ -f "$SYSTEM_CA" ]; then export PIP_CERT=${PIP_CERT:-$SYSTEM_CA}; fi
 mkdir -p "$STATE/bin" "$STATE/model-cache" "$STATE/warehouse"
 exec 9>"$STATE/.lock"; flock -n 9 || { echo "another build or bootstrap holds $STATE/.lock" >&2; exit 75; }
 
-# One reviewed patchset extends both pinned dependencies. Its digest is part of
-# every binary receipt and the planner's implementation/cache identity.
+# A reviewed patchset extends the pinned sidecar. Its digest is part of every binary receipt.
 PATCHSET=$(python3 "$HERE/dependency_patches.py" identity)
 export OTZARIA_VECTOR_BUILD_ID=$PATCHSET
 export CARGO_BUILD_JOBS=${VECTORS_BUILD_JOBS:-2}
@@ -89,18 +86,8 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
          "(curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal), then run this again" >&2
     exit 69
   }
-  local dependency=sidecar config=()
-  prepare_source sidecar "$SIDECAR_REPO" "$SIDECAR_REV"
-  if [ "$repo" = "$PLUGIN_REPO" ]; then
-    dependency=plugin
-    prepare_source plugin "$PLUGIN_REPO" "$PLUGIN_REV"
-    # A Cargo config path override uses the exact same patched sidecar, with a
-    # reviewed path-source Cargo.lock. Never resolve a moving upstream branch.
-    local cargo_path
-    cargo_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$STATE/build/sidecar/$SIDECAR_CRATE")
-    config=(--config "patch.\"$SIDECAR_PLUGIN_SOURCE\".otzaria-semantic-search.path=$cargo_path")
-  fi
-  (cd "$STATE/build/$dependency/$sub" && CARGO_TARGET_DIR="$STATE/compiler-cache" cargo build --release --locked "${config[@]}" "$@")
+  prepare_source sidecar "$repo" "$rev"
+  (cd "$STATE/build/sidecar/$sub" && CARGO_TARGET_DIR="$STATE/compiler-cache" cargo build --release --locked "$@")
   # Stage every executable before replacing any. Invalidate the group's commit
   # markers before renaming; a crash cannot leave a warm, partially installed pair.
   for binary in "${binaries[@]}"; do
@@ -110,7 +97,7 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
   for binary in "${binaries[@]}"; do mv "$STATE/bin/$binary.next" "$STATE/bin/$binary"; done
   if [ "$name" = otzaria-semantic-search ]; then
     rm -rf "$STATE/bin/families" "$STATE/bin/family-model.json" "$STATE/bin/chunking.json"
-    for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
+    for family in $FAMILY_CONFIGS; do
       config=${family%%:*}
       mkdir -p "$STATE/bin/families/${config##*/}"
       local source="$STATE/build/sidecar/$SIDECAR_CRATE/$config"
@@ -136,14 +123,6 @@ build_bin() {  # <primary name> <repo> <rev> <package dir> [cargo args with one 
 
 build_bin otzaria-semantic-search "$SIDECAR_REPO" "$SIDECAR_REV" . -p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search
 build_bin build-plan "$SIDECAR_REPO" "$SIDECAR_REV" . -p build-plan -p key-delta --bin build-plan --bin key-delta
-if [ "${OTZARIA_INDEX_ENGINE:-old}" = new ]; then
-  echo "export_semantic_plan, validate_semantic_vectors: not needed for an index of the new engine"
-elif [ -n "$PLUGIN_REV" ]; then
-  build_bin export_semantic_plan "$PLUGIN_REPO" "$PLUGIN_REV" rust --features semantic \
-    --bin export_semantic_plan --bin validate_semantic_vectors
-else
-  echo "export_semantic_plan, validate_semantic_vectors: PLUGIN_REV is not pinned — the build can neither plan nor validate"
-fi
 rm -rf "$STATE/build"
 # Bound retained compiler output. The active build is finished and installed;
 # clearing an oversized cache cannot affect running or installed executables.
@@ -152,7 +131,7 @@ cache_limit=${VECTORS_COMPILER_CACHE_GIB:-8}
 if [ "$(du -sk "$STATE/compiler-cache" | cut -f1)" -gt "$((cache_limit * 1024 * 1024))" ]; then
   rm -rf "$STATE/compiler-cache"
 fi
-for family in $FAMILY_CONFIGS ${OPT_IN_FAMILY_CONFIGS:-} ${CATALOG_FAMILY_CONFIGS:-}; do
+for family in $FAMILY_CONFIGS; do
   config=${family%%:*}
   [ -f "$STATE/bin/families/${config##*/}/chunking.json" ] \
     || { echo "bin/families/${config##*/}/chunking.json missing: rebuild the sidecar CLI (remove bin/otzaria-semantic-search.rev)" >&2; exit 1; }
@@ -203,6 +182,8 @@ if ! "$STATE/venv/bin/python" -c 'import sys, faiss; sys.exit(faiss.__version__ 
 fi
 
 if [ -n "$SEED" ]; then
+  seeded=${FAMILY_CONFIGS%% *}; seeded=${seeded%%:*}
+  select_model_profile "${seeded##*/}"
   dest="$STATE/model-cache/$PASSAGE_PACKAGE_CHECKSUM"
   mkdir -p "$dest"
   cp -f "$SEED/$MODEL_GRAPH" "$SEED/tokenizer.json" "$dest/"

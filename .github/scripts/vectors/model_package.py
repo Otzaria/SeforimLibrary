@@ -13,9 +13,9 @@ different checksum than this computes, so it is refused, never silently accepted
 
 The fetch reads the access token from an environment variable and never prints it: it goes
 only into the Authorization header of requests to the hub's own host, and is dropped when a
-download is redirected to another host (the hub's CDN, whose URLs are already signed). By
-default it reads the repository at the commit pins.env pins (MODEL_REPO, MODEL_REVISION),
-never at a branch; what it fetches is held to the package checksum either way.
+download is redirected to another host (the hub's CDN, whose URLs are already signed). The
+caller names the repository and the revision, a family's in model-pins/ (MODEL_REPO,
+MODEL_REVISION); what is fetched is held to the package checksum either way.
 
 Standard library only.
 """
@@ -32,32 +32,14 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from collections import OrderedDict
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Iterable, List, Optional, Tuple
 
 MANIFEST_VERSION = "otzaria-onnx-package-v1"
 TOKENIZER_FILE = "tokenizer.json"
 _FILE_DIGESTS = OrderedDict()
 _MAX_FILE_DIGESTS = 16
 DEFAULT_TOKEN_ENV = "OTZARIA_HF_TOKEN"
-
-
-def _pins() -> Dict[str, str]:
-    """pins.env beside this file, KEY=value lines."""
-    pins = {}
-    path = Path(__file__).resolve().parent / "pins.env"
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            pins[key] = value.strip().strip('"')
-    return pins
-
-
-_PINS = _pins()
-DEFAULT_REPO = _PINS["MODEL_REPO"]
-DEFAULT_REVISION = _PINS["MODEL_REVISION"]
-DEFAULT_GRAPH = _PINS["MODEL_GRAPH"]
-DEFAULT_REMOTE_GRAPH = _PINS.get("MODEL_REMOTE_GRAPH") or None
+DEFAULT_GRAPH = "document.fp32.onnx"
 HUB = "https://huggingface.co"
 
 
@@ -136,8 +118,8 @@ def _download(url: str, dest: Path, token: Optional[str], timeout: int = 120) ->
     os.replace(tmp, dest)
 
 
-def fetch_package(cache: Path, checksum: str, graph: str, repo: str = DEFAULT_REPO,
-                  revision: str = DEFAULT_REVISION, token_env: str = DEFAULT_TOKEN_ENV,
+def fetch_package(cache: Path, checksum: str, graph: str, repo: str = "",
+                  revision: str = "", token_env: str = DEFAULT_TOKEN_ENV,
                   hub: str = HUB, log=None, remote_graph: Optional[str] = None, cache_only: bool = False) -> Path:
     """The package with `checksum`, in `cache/<checksum>/`: verified if present, else fetched.
 
@@ -146,8 +128,6 @@ def fetch_package(cache: Path, checksum: str, graph: str, repo: str = DEFAULT_RE
     """
     if not (len(checksum) == 64 and all(c in "0123456789abcdef" for c in checksum)):
         raise PackageError("the package checksum must be 64 lowercase hex digits")
-    if not revision:
-        raise PackageError("no revision to fetch the package at")
     root = Path(cache) / checksum
     root.mkdir(parents=True, exist_ok=True)
     with open(Path(cache) / f".{checksum}.lock", "w") as lock:
@@ -159,6 +139,8 @@ def fetch_package(cache: Path, checksum: str, graph: str, repo: str = DEFAULT_RE
             return root
         if cache_only:
             raise PackageError(f"package {checksum} is missing or damaged in {root}; this family requires a verified cache seed")
+        if not repo or not revision:
+            raise PackageError("no repository and revision to fetch the package at")
         for f in files:
             (root / f).unlink(missing_ok=True)
         token = os.environ.get(token_env) or None
@@ -194,8 +176,8 @@ def main(argv=None) -> int:
     f.add_argument("--graph", required=True)
     f.add_argument("--remote-graph", help="graph path on the hub, when its local package filename differs")
     f.add_argument("--cache-only", action="store_true", help="refuse a missing or damaged cache package without downloading")
-    f.add_argument("--repo", default=DEFAULT_REPO)
-    f.add_argument("--revision", default=DEFAULT_REVISION)
+    f.add_argument("--repo", default="")
+    f.add_argument("--revision", default="")
     f.add_argument("--token-env", default=DEFAULT_TOKEN_ENV)
     f.add_argument("--hub", default=HUB, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)

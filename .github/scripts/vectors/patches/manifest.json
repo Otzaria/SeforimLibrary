@@ -1,11 +1,5 @@
 {
   "dependencies": {
-    "plugin": {
-      "patch": "plugin.patch",
-      "repository": "Otzaria/otzaria_search_engine",
-      "revision": "ee0555d14522fdf836cfd0aed52368aea6f6955c",
-      "sha256": "d815ef22ccdb3d46db9e75b53316715b72bcc547e04b3d0ca2cf291582b64303"
-    },
     "sidecar": {
       "patch": "sidecar.patch",
       "repository": "Otzaria/SeforimSemanticSearch",

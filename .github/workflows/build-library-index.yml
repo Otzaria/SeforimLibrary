@@ -55,9 +55,10 @@ run-name: library-index ${{ inputs.dry_run && 'dry-run ' || '' }}${{ github.even
 #
 # WITH WHICH SEARCH ENGINE
 # ------------------------
-# The one the application's pubspec.lock resolves: otzaria_search_engine, or
 # otzaria_search (its library index is in index/library, its schema a name such
-# as tantivy23). Everything else here is the same for both.
+# as tantivy23), at the commit the application's pubspec.lock resolves. While the
+# published application still carries the engine before it, nothing is built: a
+# triggered run ends as a no-op, and one a person asked for is refused.
 #
 # DRY RUN
 # -------
@@ -147,7 +148,7 @@ jobs:
       otzaria_release_id: ${{ steps.otzaria.outputs.release_id }}
       otzaria_app_run_id: ${{ steps.otzaria.outputs.app_run_id }}
       db_sha: ${{ steps.stored.outputs.db_sha }}
-      action: ${{ steps.stored.outputs.action }}
+      action: ${{ steps.engine.outputs.action || steps.stored.outputs.action }}
       slot: ${{ steps.stored.outputs.slot }}
     steps:
       - name: Classify the triggering tag and pick the runner
@@ -339,6 +340,35 @@ jobs:
             --app-release "$RUNNER_TEMP/app-release/release.json" --app-manifest "$RUNNER_TEMP/app-release/manifest.json" \
             | tee -a "$GITHUB_OUTPUT"
 
+      # An application with the engine before otzaria_search could not read an index built here.
+      - name: Check the search engine of the application
+        if: steps.classify.outputs.proceed == 'true' && steps.stored.outputs.action == 'build'
+        id: engine
+        env:
+          RELEASE_TAG: ${{ steps.classify.outputs.release_tag }}
+          OTZARIA_SHA: ${{ steps.otzaria.outputs.sha }}
+          OTZARIA_REF: ${{ steps.otzaria.outputs.ref }}
+          # The application's release sync dispatches as OtzariaBot, the library's release as github-actions[bot].
+          AUTOMATED: ${{ github.event_name == 'release' || github.triggering_actor == 'OtzariaBot' || endsWith(github.triggering_actor, '[bot]') }}
+        run: |
+          set -euo pipefail
+          LOCK="$RUNNER_TEMP/pubspec.lock"
+          timeout --kill-after=30 5m gh api "repos/$OTZARIA_REPO/contents/pubspec.lock?ref=$OTZARIA_SHA" \
+            -H 'Accept: application/vnd.github.raw' > "$LOCK"
+          if grep -q '^  otzaria_search:$' "$LOCK"; then
+            echo "application $OTZARIA_REF carries otzaria_search"
+            exit 0
+          fi
+          grep -q '^  otzaria_search_engine:$' "$LOCK" || {
+            echo "::error::pubspec.lock of application $OTZARIA_REF resolves no search engine"; exit 1; }
+          echo "action=old-engine" >> "$GITHUB_OUTPUT"
+          MESSAGE="application $OTZARIA_REF still carries the old search engine: no index is built for $RELEASE_TAG until an application with otzaria_search is released"
+          if [ "$AUTOMATED" = true ]; then
+            echo "::notice::$MESSAGE"
+          else
+            echo "refused=$MESSAGE" >> "$GITHUB_OUTPUT"
+          fi
+
       # What this run is for, for build-library-vectors.yml: it embeds only a released
       # index, and its run title cannot name a database release resolved here.
       - name: Record the release, revision and channel of this run
@@ -349,7 +379,7 @@ jobs:
           CHANNEL: ${{ steps.otzaria.outputs.channel }}
           OTZARIA_RELEASE_TAG: ${{ steps.otzaria.outputs.release_tag }}
           OTZARIA_RELEASE_ID: ${{ steps.otzaria.outputs.release_id }}
-          ACTION: ${{ steps.stored.outputs.action }}
+          ACTION: ${{ steps.engine.outputs.action || steps.stored.outputs.action }}
           SLOT: ${{ steps.stored.outputs.slot }}
         run: |
           set -euo pipefail
@@ -368,6 +398,14 @@ jobs:
           path: ${{ runner.temp }}/target/library-index-target.json
           retention-days: 30
           if-no-files-found: error
+
+      - name: Refuse a requested build for an application with the old search engine
+        if: steps.engine.outputs.refused != ''
+        env:
+          MESSAGE: ${{ steps.engine.outputs.refused }}
+        run: |
+          echo "::error::$MESSAGE"
+          exit 1
 
   index:
     name: Build the index and attach it to the release
@@ -597,20 +635,11 @@ jobs:
           bounded_run 120 metadata-plan --rm --network none \
             -v "$WORK":/work:ro -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
             python3 /scripts/released_app_identity.py plan --source /work/otzaria-src > "$WORK/app-source-plan.json"
-          case "$(jq -r .engine.source "$WORK/app-source-plan.json")" in
-            hosted)
-              timeout --kill-after=30 5m curl -fsSL --retry 3 --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
-                "$(jq -r .engine.archiveUrl "$WORK/app-source-plan.json")" -o "$WORK/engine.tar.gz"
-              ENGINE_ARGS=(--engine-archive /work/engine.tar.gz) ;;
-            git)
-              git init --bare -q "$WORK/engine-git"
-              timeout --kill-after=30 5m git -C "$WORK/engine-git" fetch --depth 1 --no-tags \
-                "$(jq -r .engine.repository "$WORK/app-source-plan.json")" \
-                "$(jq -r .engine.commit "$WORK/app-source-plan.json"):refs/heads/locked"
-              git -C "$WORK/engine-git" symbolic-ref HEAD refs/heads/locked
-              ENGINE_ARGS=(--engine-git /work/engine-git) ;;
-            *) echo "::error::no immutable engine source metadata"; exit 1 ;;
-          esac
+          git init --bare -q "$WORK/engine-git"
+          timeout --kill-after=30 5m git -C "$WORK/engine-git" fetch --depth 1 --no-tags \
+            "$(jq -er .engine.repository "$WORK/app-source-plan.json")" \
+            "$(jq -er .engine.commit "$WORK/app-source-plan.json"):refs/heads/locked"
+          git -C "$WORK/engine-git" symbolic-ref HEAD refs/heads/locked
           bounded_run 300 app-info --rm --network none -e HOME=/work/data \
             -v "$WORK":/work -v "$WORK/app":/work/app:ro \
             -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
@@ -622,7 +651,7 @@ jobs:
           bounded_run 120 app-identity --rm --network none \
             -v "$WORK":/work:ro -v "$GITHUB_WORKSPACE/.github/scripts":/scripts:ro "$BUILDER_IMAGE" \
             python3 /scripts/released_app_identity.py inspect --source /work/otzaria-src --source-sha "$OTZARIA_SHA" \
-              "${ENGINE_ARGS[@]}" --bundle /work/app --runtime-info /work/app-info.json > "$WORK/app-identity.json"
+              --engine-git /work/engine-git --bundle /work/app --runtime-info /work/app-info.json > "$WORK/app-identity.json"
           sudo chown -R "$(id -u):$(id -g)" "$WORK/data" "$WORK/app-info.json"
 
       - name: Read the search engine version the index will be built with
@@ -633,16 +662,12 @@ jobs:
           # confirmed against the actual generated index before publication.
           VERSION=$(jq -er .searchEngineVersion "$WORK/app-identity.json")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          ENGINE=$(jq -r '.searchEngine // "otzaria_search_engine"' "$WORK/app-identity.json")
-          echo "$ENGINE $VERSION"
+          echo "$(jq -er .searchEngine "$WORK/app-identity.json") $VERSION"
           # Exact format/schema from locked engine source; the output sidecar must agree.
           IDENTITY="$WORK/app-identity.json"
           FORMAT=$(jq -r '.indexFormat // empty' "$IDENTITY")
           SCHEMA=$(jq -r '.indexSchemaVersion // empty' "$IDENTITY")
-          # otzaria_search_engine counts its schemas; otzaria_search names them.
-          SCHEMA_PATTERN='^[1-9][0-9]*$'
-          [ "$ENGINE" != otzaria_search ] || SCHEMA_PATTERN='^[A-Za-z0-9][A-Za-z0-9._-]*$'
-          [[ "$SCHEMA" =~ $SCHEMA_PATTERN ]] && [ -n "$FORMAT" ] || {
+          [[ "$SCHEMA" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] && [ -n "$FORMAT" ] || {
             echo "::error::the application's search engine states no index format and schema"; exit 1; }
           echo "index $FORMAT $SCHEMA, application $(jq -r .appVersion "$IDENTITY")"
           case "$CHANNEL" in
@@ -654,14 +679,11 @@ jobs:
             echo "INDEX_ARCHIVE=$STEM.tar.zst"
             echo "PROVENANCE_ASSET=$STEM.provenance.json"
             echo "INDEX_SCHEMA=$SCHEMA"
-            echo "INDEX_ENGINE=$ENGINE"
           } >> "$GITHUB_ENV"
           echo "Stored as $STEM.* ($CHANNEL)"
 
       - name: Download the released database
         id: database
-        env:
-          SEARCH_ENGINE_VERSION: ${{ steps.engine.outputs.version }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" > "$WORK/release.json"
@@ -784,11 +806,6 @@ jobs:
           if [ "$DB_COMPRESSED" = 1 ] && [ "$(jq -r .lineContentCodec "$WORK/app-identity.json")" != true ]; then
             echo "::error::$DB_ASSET keeps line text compressed (zstd_dict) but the application ref has no LineContentCodec"
             exit 1
-          fi
-          # An engine that skips compressed line_note bodies would index every book without its notes.
-          # Only otzaria_search_engine had such versions; otzaria_search decodes them in every one.
-          if [ "$INDEX_ENGINE" = otzaria_search_engine ]; then
-            python3 -I .github/scripts/check_note_body_engine.py "$WORK/books/seforim.db" "$SEARCH_ENGINE_VERSION"
           fi
 
       # The bundled Talmud Bavli volumes are NEVER indexed — IndexingRepository
@@ -937,54 +954,19 @@ jobs:
             exit 1
           }
           echo "CATALOGUE_BOOKS=$CATALOGUE" >> "$GITHUB_ENV"
-          # A stalled optimize is a shape, not a number: whether the merges it
-          # declined were cheap or would have rewritten the whole index is
-          # decided by the sizes it left behind, and the count alone cannot
-          # say which. tantivy names every file of a segment after that
-          # segment's uuid, so the per-segment bytes are the sum per prefix.
-          # Run 34978573727 printed eleven rows for eight segments: the two
-          # sidecars this engine writes and the empty-named row the .tantivy
-          # lock files produce under this field separator. A segment id is
-          # thirty-two hex characters and nothing else here is. The length test
-          # avoids an interval expression, which mawk honours only by version.
-          SEGMENTS_DIR="$WORK/index"
-          [ "$INDEX_ENGINE" != otzaria_search ] || SEGMENTS_DIR="$WORK/index/library"
+          # Bytes per segment: tantivy names a segment's files after its uuid, thirty-two hex
+          # characters. The length test avoids an interval expression, which older mawk lacks.
+          SEGMENTS_DIR="$WORK/index/library"
           echo "segment sizes on disk, ascending (bytes, segment):"
           find "$SEGMENTS_DIR" -maxdepth 1 -type f -printf '%f %s\n' \
             | awk -F'[. ]' 'length($1) == 32 && $1 ~ /^[0-9a-f]+$/ { b[$1] += $NF } \
                             END { for (s in b) printf "%14d  %s\n", b[s], s }' \
             | sort -n
-          # A query consults every segment's term dictionary, so the segment
-          # count is part of the search speed this index ships with. The engine
-          # names its own target: MAX_SEGMENTS_AFTER_OPTIMIZE = 8. Run
-          # 34898795644 came out at 193 -> 188 — select_similarly_sized_segments
-          # measured its size ratio against the smallest segment in the whole
-          # index, so one short flush from the end of a bulk build vetoed the
-          # merging of every other segment with its own kind. That is fixed in
-          # the engine (0.8.5), and this is what would make the next such
-          # regression visible.
-          # The count is REPORTED, never enforced: owner's decision, after runs
-          # 34977132429 (67 -> 10, refused) and 34978573727 (194 -> 8, passed)
-          # came out differently on byte-identical inputs. Multi-threaded
-          # indexing decides how many segments optimize is handed, so the shape
-          # it can reach varies run to run and a hard bound here would fail
-          # roughly one build in five for a difference in search speed, not in
-          # correctness. The number still travels in the provenance, which is
-          # what makes a future regression visible.
-          # grep would exit 1 on no match and, under pipefail, take the step
-          # down before anything could say why. sed reports nothing.
-          # otzaria_search has no such line: its own meta.json lists the segments.
-          if [ "$INDEX_ENGINE" = otzaria_search ]; then
-            SEGMENTS=$(jq -er '.segments | length' "$SEGMENTS_DIR/meta.json")
-          else
-            SEGMENTS=$(sed -n 's/.*optimize: [0-9][0-9]* [^ ][^ ]* \([0-9][0-9]*\) segments in .*/\1/p' "$WORK/index-build.log" | tail -n1)
-          fi
-          if [ -z "$SEGMENTS" ]; then
-            echo "::warning::the build printed no optimize line — the engine no longer reports its segment count, so this index ships without one"
-            SEGMENTS=null
-          elif [ "$SEGMENTS" -gt 8 ]; then
-            echo "::warning::the index came out in $SEGMENTS segments against the engine's own target of 8 — a query reads every segment, so this index searches slower than one that compacted fully"
-            sed -n '/optimize:/p' "$WORK/index-build.log" | tail -5
+          # A query consults every segment's term dictionary. The count is reported and recorded,
+          # never enforced: it varies between runs over identical inputs.
+          SEGMENTS=$(jq -er '.segments | length' "$SEGMENTS_DIR/meta.json")
+          if [ "$SEGMENTS" -gt 8 ]; then
+            echo "::warning::the index came out in $SEGMENTS segments (more than 8): a query reads every segment, so this index searches slower than one that compacted fully"
           fi
           echo "INDEX_SEGMENTS=$SEGMENTS" >> "$GITHUB_ENV"
           # The one property that makes a stored index shippable to Windows,
@@ -1015,12 +997,6 @@ jobs:
           echo "INDEX_BYTES=$(du -sb "$WORK/index" | cut -f1)" >> "$GITHUB_ENV"
           echo "Catalogue of ${CATALOGUE:-an unreported number of} books indexed into $(du -sh "$WORK/index" | cut -f1)"
 
-      # The vectors embed only the released index; a candidate gets no source catalog.
-      # The producer reads the index of otzaria_search_engine only.
-      - name: Prepare an authenticated vector source catalog when available
-        if: env.CHANNEL == 'released' && env.INDEX_ENGINE == 'otzaria_search_engine'
-        run: bash .github/scripts/vectors/index_handoff.sh catalog "$WORK" "$RELEASE_TAG"
-
       - name: Pack, describe and split the index
         env:
           # Through the environment, never interpolated into the command line:
@@ -1033,8 +1009,6 @@ jobs:
           SEARCH_ENGINE_VERSION: ${{ steps.engine.outputs.version }}
         run: |
           set -euo pipefail
-          # A candidate has no vector source catalog.
-          [ -f "$WORK/vector-catalog-metadata.json" ] || echo '{}' > "$WORK/vector-catalog-metadata.json"
           # shellcheck source=/dev/null
           . .github/scripts/zstd_workers.sh
           export WORKERS
@@ -1057,7 +1031,6 @@ jobs:
             --arg indexArchiveSha256 "$ARCHIVE_SHA" \
             --argjson indexUncompressedBytes "$INDEX_BYTES" \
             --argjson seforimDbUncompressedBytes "$(stat -c %s "$WORK/books/seforim.db")" \
-            --slurpfile sourceCatalog "$WORK/vector-catalog-metadata.json" \
             --argjson catalogueBooks "$CATALOGUE_BOOKS" \
             --argjson indexSegments "$INDEX_SEGMENTS" \
             --arg talmudBavliSha256 "$TALMUD_BAVLI_SHA256" \
@@ -1107,7 +1080,7 @@ jobs:
               },
               builtBy: {repository: "Otzaria/SeforimLibrary", runId: $builderRunId},
               builtAt: $builtAt
-            } + $sourceCatalog[0]' > "$WORK/parts/$PROVENANCE_ASSET"
+            }' > "$WORK/parts/$PROVENANCE_ASSET"
 
           # Whole when it fits one asset, as the full DB is; parts and a manifest only above it.
           if [ "$(stat -c '%s' "$WORK/$INDEX_ARCHIVE")" -le "$PART_SIZE" ]; then
@@ -1153,9 +1126,8 @@ jobs:
           # The deadline covers reconciliation, backoff and stale-asset cleanup too.
           timeout --kill-after=60 120m bash <<'UPLOAD'
           set -euo pipefail
-          # Retried, because the finished index exists nowhere else: the local
-          # handoff runs only after this step, and the cleanup removes the work
-          # directory whatever happened. PENDING is what the release does not
+          # Retried, because the finished index exists nowhere else: the cleanup
+          # removes the work directory whatever happened. PENDING is what the release does not
           # hold yet, by GitHub's own size and SHA-256. An asset that a cut-off
           # upload left incomplete keeps its name, and GitHub refuses every later
           # upload of it; it is deleted by its ID. Runs of this workflow never
@@ -1210,10 +1182,6 @@ jobs:
           gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --json assets --jq '.assets[] | select(.name | startswith("otzaria-library-index")) | "\(.name)\t\(.size)"'
           UPLOAD
-
-      - name: Retain verified local inputs for the vector build
-        if: env.CHANNEL == 'released' && runner.environment == 'self-hosted'
-        run: bash .github/scripts/vectors/index_handoff.sh publish "$WORK" "$RELEASE_TAG"
 
       - name: Release the work directory
         if: always()

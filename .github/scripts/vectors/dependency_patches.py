@@ -1,7 +1,7 @@
-"""Apply the reviewed, digest-locked Rust dependency patches in this repository.
+"""Apply the reviewed, digest-locked Rust dependency patch in this repository.
 
-Both binaries use one sidecar tree. The upstream revisions remain explicit;
-bootstrap refuses a dirty/wrong checkout and never applies a fuzzy patch.
+The upstream revision remains explicit; bootstrap refuses a dirty/wrong
+checkout and never applies a fuzzy patch.
 """
 from __future__ import annotations
 
@@ -51,11 +51,10 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("identity")
     p = sub.add_parser("apply")
-    p.add_argument("--name", choices=["sidecar", "plugin"], required=True)
+    p.add_argument("--name", choices=["sidecar"], required=True)
     p.add_argument("--source", type=Path, required=True)
     p = sub.add_parser("check-installed")
     p.add_argument("--state", type=Path, required=True)
-    p.add_argument("--new-engine", action="store_true", help="the tools a build for the new engine runs")
     args = parser.parse_args(argv)
     load(args.manifest)
     identity = sha256(args.manifest)
@@ -64,8 +63,7 @@ def main(argv=None):
     elif args.action == "apply":
         apply(args.manifest, args.name, args.source)
     else:
-        tools = ("build-plan", "key-delta") if args.new_engine else ("export_semantic_plan", "validate_semantic_vectors")
-        for name in ("otzaria-semantic-search", *tools):
+        for name in ("otzaria-semantic-search", "build-plan", "key-delta"):
             receipt = args.state / "bin" / (name + ".patches")
             if not receipt.is_file() or receipt.read_text().strip() != identity:
                 raise ValueError(f"{name} does not match dependency patchset {identity}; run bootstrap")

@@ -3,8 +3,7 @@
     released_app_identity.py --provenance P --identity-file I --family NAME [--required]
 
 P is the release's stored index provenance (build-library-index.yml); I is the family's
-identity as `export_semantic_plan --identity-only` or plan_identity.py prints it. The index build records, from
-the application revision it built for, the semantic models that application bundles
+identity as plan_identity.py prints it. The index build records, from the application revision it built for, the semantic models that application bundles
 (assets/semantic/<family>/model.json: family_id, chunking_identity) and its engine's
 LINE_TEXT_VERSION. The application refuses a vector release whose identity differs, so these
 vectors are built, or found already published, only when they match: an application release
