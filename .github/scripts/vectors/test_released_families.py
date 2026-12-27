@@ -112,15 +112,17 @@ class ReleasedFamilies(unittest.TestCase):
 
     def test_github_model_download_never_receives_the_hub_token(self):
         import tempfile
+        self.assertIn('MODEL_REPO=github:Otzaria/SeforimSemanticSearch\nMODEL_REVISION=model-daas-p256-e4l8-v2\n',
+                      (ROOT / 'model-pins/daas_p256.env').read_text())
         with tempfile.TemporaryDirectory() as work:
             with patch.dict('os.environ', {'OTZARIA_HF_TOKEN': 'hub-secret'}), \
                  patch.object(model_package, '_download') as download, \
                  patch.object(model_package, 'package_checksum', return_value='a' * 64):
                 model_package.fetch_package(Path(work), 'a' * 64, 'model.onnx',
-                    repo='github:Otzaria/otzaria-semantic-search', revision='model-daas-p256-e4l8-v2')
+                    repo='github:Otzaria/SeforimSemanticSearch', revision='model-daas-p256-e4l8-v2')
                 self.assertEqual(len(download.call_args_list), 2)
                 for call in download.call_args_list:
-                    self.assertTrue(call.args[0].startswith('https://github.com/Otzaria/otzaria-semantic-search/releases/download/'))
+                    self.assertTrue(call.args[0].startswith('https://github.com/Otzaria/SeforimSemanticSearch/releases/download/'))
                     self.assertIsNone(call.args[2])
 
 
