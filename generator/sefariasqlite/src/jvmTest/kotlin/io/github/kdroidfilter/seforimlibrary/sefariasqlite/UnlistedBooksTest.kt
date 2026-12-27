@@ -94,7 +94,7 @@ class UnlistedBooksTest {
     fun `the released DB rejects an out-of-date row with the book's title and path`() {
         seed()
         connection().use { conn ->
-            for (row in listOf("ביאור,מדף ישן,1", "\"רש\"\"י\",מפרשים,0")) {
+            for (row in listOf("ביאור,מדף ישן,1", "רש״י,מדף ישן,0")) {
                 assertFailsWith<IllegalStateException>(row) { released(conn, row, files = setOf("מפרשים/אחר.txt")) }
             }
             val failure = assertFailsWith<IllegalStateException> { released(conn, "ביאור,מדף ישן,1", files = null) }.message.orEmpty()
@@ -113,6 +113,35 @@ class UnlistedBooksTest {
             assertFailsWith<IllegalStateException> { released(conn, "ביאור,הלכה,1", files = files) }
             // The library copy of a Sefaria book leaves, so its row already carries the Sefaria title.
             assertEquals(emptyMap(), released(conn, "\"רש\"\"י\",תנ״ך,1", files = files, departing = setOf("רש״י")))
+        }
+    }
+
+    @Test
+    fun `on the released DB a title that differs only in quote marks is another book`() {
+        seed()
+        connection().use { conn ->
+            conn.createStatement().use { it.execute("INSERT INTO book(id, categoryId, sourceId, title) VALUES (4, 2, 2, 'הגר״א')") }
+            // 'הגר"א' is a new Sefaria book; the library's 'הגר״א' neither rejects its shelf nor takes its row.
+            val files = setOf("מפרשים/הערות/הגרא.txt", "הלכה/רשי.txt")
+            for (shelf in listOf("הלכה", "מפרשים/הערות")) {
+                assertEquals(mapOf(4L to 1), released(conn, "\"הגר\"\"א\",$shelf,0", "הגר״א,מפרשים/הערות,1", files = files))
+            }
+            // A published Sefaria book is not excused by the folder of a library book with a similar title.
+            assertFailsWith<IllegalStateException> { released(conn, "רש״י,הלכה,1", files = files) }
+        }
+    }
+
+    @Test
+    fun `a former title fails on the released DB`() {
+        seed()
+        connection().use { conn ->
+            val failure = assertFailsWith<IllegalStateException> {
+                planUnlistedBooks(
+                    conn, parseUnlistedBooks(listOf(header, "ביאור ישן,מפרשים/הערות,1")),
+                    listOf(RetitledBook(2, "ביאור", "ביאור ישן")), logger, releasedDb = true,
+                )
+            }.message.orEmpty()
+            assertTrue("'ביאור' in 'מפרשים/הערות'" in failure, failure)
         }
     }
 

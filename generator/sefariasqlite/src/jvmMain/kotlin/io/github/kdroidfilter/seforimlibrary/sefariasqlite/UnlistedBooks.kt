@@ -41,7 +41,9 @@ internal class NextLibrary(
 }
 
 /** Resolves [rows] to `book.unlisted` by book id, before this stage writes anything; a row that hides nothing fails.
- * An out-of-date row naming one book fails only on the released DB: the build, an hour in, applies it and warns. */
+ * An out-of-date row naming one book fails only on the released DB: the build, an hour in, applies it and warns.
+ * There a row belongs to a book by exact title: a title differing only in quote marks may be another book, so
+ * otzaria-library's validate_fordb_book_names.py checks such a row against the library and Sefaria's live index. */
 internal fun planUnlistedBooks(
     conn: Connection,
     rows: List<BookPathFlag>,
@@ -56,16 +58,20 @@ internal fun planUnlistedBooks(
     val idsByBareTitle = tree.bookTitles.entries.groupBy({ CategoryLabels.stripQuoteMarks(it.value) }, { it.key })
     val idsByFormerTitle = retitledBooks.groupBy({ it.heRef }, { it.id })
 
+    val sefariaIds = if (releasedDb) sefariaBookIds(conn) else emptySet()
+
     val resolved = resolveBookPathFlags(tree, UNLISTED_BOOKS_FILE, "fordb-unlisted-unmatched", rows, logger) { row ->
-        val books = idsByTitle[row.name] ?: (
-            idsByFormerTitle[row.name].orEmpty() + idsByBareTitle[CategoryLabels.stripQuoteMarks(row.name)].orEmpty()
-            ).distinct()
+        val named = idsByTitle[row.name] ?: idsByFormerTitle[row.name].orEmpty()
+        val books = idsByTitle[row.name] ?: (named + idsByBareTitle[CategoryLabels.stripQuoteMarks(row.name)].orEmpty()).distinct()
         val where = books.joinToString { "'${tree.bookTitles[it]}' in '${tree.pathOf(it)}'" }
         when {
-            releasedDb && nextLibrary?.files(row) == true -> UnmatchedRow.Skip("ספר חדש או שהועבר בספרייה; ייבדק בבנייה")
-            releasedDb && books.isNotEmpty() && books.all { nextLibrary?.drops(tree.bookTitles.getValue(it)) == true } ->
+            releasedDb && named.isEmpty() -> UnmatchedRow.Skip(
+                "אין עדיין ספר בכותרת הזו במסד שפורסם; ייבדק בבנייה" + if (books.isEmpty()) "" else " (כותרת דומה: $where)",
+            )
+            releasedDb && named.none { it in sefariaIds } && nextLibrary?.files(row) == true ->
+                UnmatchedRow.Skip("הספר הועבר בספרייה; ייבדק בבנייה")
+            releasedDb && books.all { nextLibrary?.drops(tree.bookTitles.getValue(it)) == true } ->
                 UnmatchedRow.Skip("$where עוזב את הספרייה; ייבדק בבנייה")
-            releasedDb && books.isEmpty() -> UnmatchedRow.Skip("אין עדיין ספר כזה במסד שפורסם; ייבדק בבנייה")
             releasedDb -> UnmatchedRow.Fail("יש לעדכן את השורה, הספר נמצא במסד כ-$where")
             books.size == 1 -> UnmatchedRow.Apply(books.single(), "הוחל על $where; יש לעדכן את השורה")
             books.size > 1 -> UnmatchedRow.Fail("כמה ספרים מתאימים: $where")
@@ -75,6 +81,12 @@ internal fun planUnlistedBooks(
     }
     return resolved.flagByBook.mapValues { (_, search) -> if (search) BookUnlisted.SEARCHABLE else BookUnlisted.NOT_SEARCHABLE }
 }
+
+private fun sefariaBookIds(conn: Connection): Set<Long> =
+    conn.prepareStatement("SELECT b.id FROM book b JOIN source s ON s.id = b.sourceId WHERE s.name = ?").use { stmt ->
+        stmt.setString(1, SEFARIA_SOURCE_NAME)
+        stmt.executeQuery().use { rs -> buildSet { while (rs.next()) add(rs.getLong(1)) } }
+    }
 
 /** Every title, without quote marks, a book of this build can carry: Sefaria's plus the library's `.txt` files. */
 internal fun buildableBareTitles(
