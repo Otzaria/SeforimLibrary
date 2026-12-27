@@ -114,11 +114,13 @@ fun main(args: Array<String>) = runBlocking {
             allocator = allocator,
             buildVersion = buildVersion,
             logger = Logger.withTag("SefariaDirect"),
-            beforeWrites = { categoryPaths ->
+            beforeWrites = { categoryPaths, titles ->
                 if (otzariaSourceDir == null) {
                     logger.i { "No -PsourceDir: ForDB early check skipped" }
                 } else {
-                    ForDbEarlyCheck.run(categoryPaths, Paths.get(otzariaSourceDir).resolve("אוצריא"), Logger.withTag("ForDbEarlyCheck"))
+                    ForDbEarlyCheck.run(
+                        categoryPaths, titles, Paths.get(otzariaSourceDir).resolve("אוצריא"), Logger.withTag("ForDbEarlyCheck"),
+                    )
                 }
             },
         )

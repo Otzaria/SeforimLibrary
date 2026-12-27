@@ -39,52 +39,57 @@ internal fun parseBookPathFlags(file: String, flagColumn: String, lines: List<St
 
 internal data class ResolvedBookPathFlags(val flagByBook: Map<Long, Boolean>, val unmatched: List<String>)
 
-/**
- * Resolves each row by exact title and final category path. A row naming a book by its former
- * title fails (see [requireForDbUsesDisplayTitles]); any other unmatched row is skipped.
- */
+/** What becomes of a row that names no single book by exact title and path. */
+internal sealed interface UnmatchedRow {
+    /** The row does nothing in this DB. */
+    data class Skip(val note: String? = null) : UnmatchedRow
+
+    /** The row still means [bookId]. */
+    data class Apply(val bookId: Long, val note: String) : UnmatchedRow
+
+    data class Fail(val reason: String) : UnmatchedRow
+}
+
+/** Resolves each row by exact title and final category path, and any other row by [unmatched].
+ * Every [UnmatchedRow.Fail] is listed in one error; the rest are warned about and reported. */
 internal fun resolveBookPathFlags(
-    conn: Connection,
+    tree: LibraryTree,
     file: String,
     report: String,
     rows: List<BookPathFlag>,
-    retitledBooks: List<RetitledBook>,
     logger: Logger,
-    checkRestoredQuoteTitles: Boolean,
+    unmatched: (BookPathFlag) -> UnmatchedRow,
 ): ResolvedBookPathFlags {
-    if (rows.isEmpty()) return ResolvedBookPathFlags(emptyMap(), emptyList())
-    val tree = readLibraryTree(conn)
-    requireForDbUsesDisplayTitles(
-        file,
-        rows.map { it.name },
-        tree.bookTitles.values.toSet(),
-        retitledBooks,
-        checkRestoredQuoteTitles,
-    )
-    val booksByKey = tree.bookTitles.entries.groupBy(
-        { (id, title) -> title to tree.categoryPaths[tree.bookCategories.getValue(id)] },
-        { it.key },
-    )
+    val booksByKey = tree.bookTitles.entries.groupBy({ (id, title) -> title to tree.pathOf(id) }, { it.key })
     val flagByBook = LinkedHashMap<Long, Boolean>()
-    val unmatched = ArrayList<String>()
+    val others = ArrayList<Pair<BookPathFlag, String>>()
     for (row in rows) {
         val ids = booksByKey[row.name to row.categoryPath].orEmpty()
-        if (ids.size != 1) {
-            unmatched += "'${row.name}' in '${row.categoryPath}'" + if (ids.size > 1) " (${ids.size} books)" else ""
-            continue
-        }
-        flagByBook[ids.single()] = row.flag
+        if (ids.size == 1) flagByBook[ids.single()] = row.flag
+        else others += row to "'${row.name}' in '${row.categoryPath}'" + if (ids.size > 1) " (${ids.size} books)" else ""
     }
-    if (unmatched.isNotEmpty()) {
-        logger.w {
-            "$file: ${unmatched.size} row(s) matched no single book (skipped): " + unmatched.take(20).joinToString()
+    val failures = ArrayList<String>()
+    val noted = ArrayList<String>()
+    for ((row, label) in others) {
+        when (val outcome = unmatched(row)) {
+            is UnmatchedRow.Fail -> failures += "$label: ${outcome.reason}"
+            is UnmatchedRow.Skip -> noted += label + outcome.note?.let { ": $it" }.orEmpty()
+            is UnmatchedRow.Apply -> {
+                // A row with the current title and path wins over a stale one of the same book.
+                val taken = flagByBook.putIfAbsent(outcome.bookId, row.flag) != null
+                noted += "$label: ${outcome.note}" + if (taken) " (another row of the book wins)" else ""
+            }
         }
+    }
+    check(failures.isEmpty()) { "$file: ${failures.size} row(s) cannot be applied:\n" + failures.joinToString("\n") }
+    if (noted.isNotEmpty()) {
+        logger.w { "$file: ${noted.size} row(s) matched no single book: " + noted.take(20).joinToString() }
         GeneratorReport.write(report, logger) {
-            put("unmatched", unmatched.size.toLong())
-            putStrings("rows", unmatched)
+            put("unmatched", noted.size.toLong())
+            putStrings("rows", noted)
         }
     }
-    return ResolvedBookPathFlags(flagByBook, unmatched)
+    return ResolvedBookPathFlags(flagByBook, noted)
 }
 
 internal class LibraryTree(
@@ -92,7 +97,9 @@ internal class LibraryTree(
     val categoryPaths: Map<Long, String>,
     val bookCategories: Map<Long, Long>,
     val bookTitles: Map<Long, String>,
-)
+) {
+    fun pathOf(bookId: Long): String? = categoryPaths[bookCategories.getValue(bookId)]
+}
 
 internal fun readLibraryTree(conn: Connection): LibraryTree {
     val parents = LinkedHashMap<Long, Long?>()

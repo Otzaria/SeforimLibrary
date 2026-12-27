@@ -243,6 +243,8 @@ fun main(args: Array<String>) {
                 repository.close()
             }
         }
+        // The repository init silences the global logger; the rows below only warn.
+        Logger.setMinSeverity(Severity.Info)
         // An unmatched order row only warns, here as in the build; a former book title fails.
         DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
             applyBookCategoryOrder(conn, bookOrder, categoryOrder, retitledBooks, logger, checkRestoredQuoteTitles)
@@ -277,7 +279,10 @@ fun main(args: Array<String>) {
             applyShelfLeadingBooks(conn, overrides, logger)
         }
         val unlistedCount = DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
-            val unlisted = planUnlistedBooks(conn, unlistedRows, loadRetitledBooks(conn), logger, checkRestoredQuoteTitles)
+            val nextLibrary = libraryTrees?.let { (_, candidate) -> NextLibrary(candidate, departingTitles, categoryRenames, categoryMoves) }
+            val unlisted = planUnlistedBooks(
+                conn, unlistedRows, loadRetitledBooks(conn), logger, releasedDb = true, nextLibrary = nextLibrary,
+            )
             applyUnlistedBooks(conn, unlisted, logger)
         }
         // Fails like the build on a missing list or an unreadable row; unmatched refs only warn.

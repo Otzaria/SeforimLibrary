@@ -5,9 +5,9 @@ package io.github.kdroidfilter.seforimlibrary.common.db
  * while commentaries, links and fixed pages still use it.
  */
 object BookUnlisted : BookIntColumn("unlisted") {
-    /** Still in the full-text search. */
+    /** Still in the full-text search results. */
     const val SEARCHABLE: Int = 1
 
-    /** Out of the full-text search too. */
+    /** Out of the full-text search results too; the index still holds the book. */
     const val NOT_SEARCHABLE: Int = 2
 }

@@ -42,8 +42,8 @@ class SefariaDirectImporter(
     private val allocator: IdAllocator = InMemoryIdAllocator.load(path = null),
     private val buildVersion: Int = 0,
     private val logger: Logger = Logger.withTag("SefariaDirectImporter"),
-    // Runs after discovery, before the first write, with every imported book's category path.
-    private val beforeWrites: (List<List<String>>) -> Unit = {},
+    // Runs after discovery, before the first write, with every imported book's category path and heTitle.
+    private val beforeWrites: (categoryPaths: List<List<String>>, heTitles: List<String>) -> Unit = { _, _ -> },
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val bindings = IdAllocatorBindings(allocator, repository)
@@ -179,7 +179,7 @@ class SefariaDirectImporter(
                 }
             }
         }
-        beforeWrites(orderedDescriptors.map { it.categoriesHe })
+        beforeWrites(orderedDescriptors.map { it.categoriesHe }, orderedDescriptors.map { it.heTitle })
 
         // Disable synchronous writes during bulk import
         repository.executeRawQuery("PRAGMA synchronous = OFF")

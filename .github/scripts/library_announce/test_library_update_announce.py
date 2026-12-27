@@ -114,6 +114,20 @@ class FixedPageCatalogTest(unittest.TestCase):
                          names(lua.diff_catalogs(current, self.legacy)["fixed_page_removed"]))
         self.assertFalse(any(lua.diff_catalogs(current, current).values()))
 
+    def test_an_unlisted_book_is_not_announced_as_new_or_removed(self):
+        self.conn.execute("ALTER TABLE book ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0")
+        self.conn.commit()
+        listed = lua.build_catalog(self.path)
+        self.conn.execute("UPDATE book SET unlisted=1")
+        self.conn.execute("INSERT INTO book (id, categoryId, sourceId, title, unlisted) VALUES (2, 2, 1, 'הגהות', 2)")
+        self.conn.commit()
+        hidden = lua.build_catalog(self.path)
+        self.assertFalse(any(lua.diff_catalogs(listed, hidden).values()))
+        self.assertFalse(any(lua.diff_catalogs(hidden, listed).values()))
+        self.conn.execute("UPDATE book SET unlisted=0")
+        self.conn.commit()
+        self.assertEqual(["תנך/תורה/הגהות"], names(lua.diff_catalogs(listed, lua.build_catalog(self.path))["added"]))
+
     def test_layout_font_and_metadata_changes_with_unchanged_book_text(self):
         before = lua.build_catalog(self.path)
         for statement in (

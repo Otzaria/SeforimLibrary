@@ -45,10 +45,21 @@ private fun applyCategoryRenames(title: String, renames: List<CategoryRename>): 
         if (matches) rule.newName else current
     }
 
-private class LibraryBook(val folderKey: String, val folder: String, val title: String)
+private fun comparableSegments(path: String): List<String> =
+    path.split('/').filter { it.isNotBlank() }.map { CategoryLabels.comparable(it) }
+
+/** The comparable shelf path of a library folder, after the category renames and moves. */
+internal fun finalShelfPath(folder: List<String>, renames: List<CategoryRename>, moves: List<CategoryMove>): List<String> =
+    moves.fold(folderTitles(folder).map { CategoryLabels.comparable(applyCategoryRenames(it, renames)) }) { path, move ->
+        val source = comparableSegments(move.sourcePath)
+        if (path.size < source.size || path.subList(0, source.size) != source) return@fold path
+        comparableSegments(move.destParentPath) + source.last() + path.drop(source.size)
+    }
+
+internal class LibraryBook(val folderKey: String, val folder: String, val title: String)
 
 /** The `.txt` files Generator turns into books, titled as the build titles them. */
-private fun libraryBooks(files: Set<String>, bookRenames: List<Pair<String, String>>): List<LibraryBook> =
+internal fun libraryBooks(files: Set<String>, bookRenames: List<Pair<String, String>>): List<LibraryBook> =
     files.mapNotNull { file ->
         val parts = file.split('/')
         val name = parts.last()
@@ -121,21 +132,10 @@ internal fun findCategoriesLostWithLibraryFolders(
 
     // Full paths the next build can still produce: candidate folders after the category
     // renames and moves, plus every move destination (each may be created).
-    fun comparableSegments(path: String) = path.split('/').filter { it.isNotBlank() }.map { CategoryLabels.comparable(it) }
-    var candidatePaths = candidateFiles.flatMap { file ->
+    val survivingPaths = candidateFiles.flatMapTo(HashSet()) { file ->
         val folder = file.split('/').dropLast(1)
-        (1..folder.size).map { depth ->
-            folderTitles(folder.take(depth)).map { CategoryLabels.comparable(applyCategoryRenames(it, categoryRenames)) }
-        }
-    }.toSet()
-    for (move in categoryMoves) {
-        val source = comparableSegments(move.sourcePath)
-        val dest = comparableSegments(move.destParentPath) + source.last()
-        candidatePaths = candidatePaths.mapTo(HashSet()) { path ->
-            if (path.size >= source.size && path.subList(0, source.size) == source) dest + path.drop(source.size) else path
-        }
+        (1..folder.size).map { finalShelfPath(folder.take(it), categoryRenames, categoryMoves).joinToString("/") }
     }
-    val survivingPaths = candidatePaths.mapTo(HashSet()) { it.joinToString("/") }
     bookMoves.mapTo(survivingPaths) { comparableSegments(it.destPath).joinToString("/") }
     categoryMoves.mapTo(survivingPaths) { comparableSegments(it.destParentPath).joinToString("/") }
 

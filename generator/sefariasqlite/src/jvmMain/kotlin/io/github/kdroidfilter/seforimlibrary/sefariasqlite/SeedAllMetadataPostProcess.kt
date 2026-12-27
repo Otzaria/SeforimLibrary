@@ -87,12 +87,12 @@ fun main(args: Array<String>) = runBlocking {
     if (shelfLeading == null) logger.w { "$SHELF_LEADING_BOOKS_FILE is not in this ForDB archive; leadsShelf by rule only" }
     val unlistedRows = downloadOptionalForDbFile(UNLISTED_BOOKS_FILE, logger)?.let(::parseUnlistedBooks)
     if (unlistedRows == null) logger.w { "$UNLISTED_BOOKS_FILE is not in this ForDB archive; every book is listed" }
-    // Both title gates fail before any write of this stage; book ids and titles do not change here.
+    // Both plans fail before any write of this stage; book ids and titles do not change here.
     val shelfLeadingOverrides = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
         planShelfLeadingOverrides(conn, shelfLeading.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
     }
     val unlistedBooks = DriverManager.getConnection("jdbc:sqlite:$dbPath").use { conn ->
-        planUnlistedBooks(conn, unlistedRows.orEmpty(), retitledBooks, logger, checkRestoredQuoteTitles)
+        planUnlistedBooks(conn, unlistedRows.orEmpty(), retitledBooks, logger)
     }
     val baseTexts = downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts)
     if (baseTexts == null) logger.w { "$BOOK_BASE_TEXTS_FILE is not in this ForDB archive; no base texts to declare" }

@@ -91,7 +91,7 @@ internal data class ShelfLeadingResult(
     val unmatched: Int,
 )
 
-/** [resolveBookPathFlags] of [SHELF_LEADING_BOOKS_FILE]. */
+/** Resolves [rows]; a former title fails (see [requireForDbUsesDisplayTitles]), any other unmatched row is skipped. */
 internal fun planShelfLeadingOverrides(
     conn: Connection,
     rows: List<ShelfLeadingBookRow>,
@@ -99,10 +99,15 @@ internal fun planShelfLeadingOverrides(
     logger: Logger,
     checkRestoredQuoteTitles: Boolean = false,
 ): ShelfLeadingOverrides {
-    val resolved = resolveBookPathFlags(
-        conn, SHELF_LEADING_BOOKS_FILE, "fordb-shelf-leading-unmatched",
-        rows.map { BookPathFlag(it.name, it.categoryPath, it.leads) }, retitledBooks, logger, checkRestoredQuoteTitles,
+    if (rows.isEmpty()) return ShelfLeadingOverrides.NONE
+    val tree = readLibraryTree(conn)
+    requireForDbUsesDisplayTitles(
+        SHELF_LEADING_BOOKS_FILE, rows.map { it.name }, tree.bookTitles.values.toSet(), retitledBooks, checkRestoredQuoteTitles,
     )
+    val resolved = resolveBookPathFlags(
+        tree, SHELF_LEADING_BOOKS_FILE, "fordb-shelf-leading-unmatched",
+        rows.map { BookPathFlag(it.name, it.categoryPath, it.leads) }, logger,
+    ) { UnmatchedRow.Skip() }
     return ShelfLeadingOverrides(resolved.flagByBook, resolved.unmatched)
 }
 

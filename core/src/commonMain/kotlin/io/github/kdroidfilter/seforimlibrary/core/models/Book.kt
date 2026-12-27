@@ -30,7 +30,7 @@ import kotlinx.serialization.Serializable
  * @property leadsShelf Listed before the subcategories of its category (schema 8), e.g. the base
  *                     book of a commentary folder
  * @property unlisted 0 = a regular book; 1 = kept out of the library tree and the reference finder;
- *                     2 = also out of the full-text search (schema 8)
+ *                     2 = also out of the full-text search results (schema 8)
  */
 @Stable
 @Serializable

@@ -18,3 +18,7 @@ internal fun sefariaDisplayTitle(heTitle: String, collectiveTitleEn: String?): S
     val prefix = collectiveTitleEn?.let { authorPrefixesByCollectiveTitle[it] } ?: return heTitle
     return if (heTitle.startsWith(prefix)) heTitle else "$prefix - $heTitle"
 }
+
+/** Every display title [sefariaDisplayTitle] can give [heTitle], when its collection is not known. */
+internal fun sefariaDisplayTitles(heTitle: String): List<String> =
+    listOf(heTitle.trim()) + authorPrefixesByCollectiveTitle.keys.map { sefariaDisplayTitle(heTitle.trim(), it) }
