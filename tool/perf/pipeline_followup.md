@@ -14,7 +14,7 @@ The driver now maintains two contexts:
   alias, input and output identities. Only literal `G6_FLOORS` / `G6_QUERIES`
   assignments are excluded from their pin identity.
 * Validation and prepared-publication receipts retain the full pin/configuration
-  identity, including `VECTORS_QUERY_BATCH`. They must rerun after policy changes.
+  identity. They must rerun after policy changes.
 
 The pin normalizer accepts only a conservative literal assignment subset. Unknown
 shell syntax or indirect references fall back to hashing the full pin file.
@@ -29,7 +29,8 @@ not force those releases to be rebuilt or republished.
 
 ## Exact G6 reference reuse (#174)
 
-The multi-candidate validator can reuse exact top-k results within its one held,
+This was the validator of the engine before `otzaria_search`, which the pipeline no
+longer builds; `keyed_gates.py` runs G6 now. The multi-candidate validator could reuse exact top-k results within its one held,
 verified warehouse session. Each candidate still independently constructs and
 verifies its exact reference and runs G3, G4 and its own runtime retrieval scan.
 The cache requires the same complete sorted live-entry identity and the exact
@@ -38,7 +39,7 @@ insufficient. Admission is bounded, with normal exact computation on a miss or
 when the result would exceed the cache budget. No reference results persist
 between validator processes.
 
-The pinned dependency patches and their digest manifest change together. Bootstrap
+The pinned dependency patch and its digest manifest change together. Bootstrap
 therefore rebuilds the corresponding binaries; cached preparation is invalidated
 through the existing patchset identity. Model weights, query one-text inference,
 recall floors, sample counts and base/delta formats are unchanged.

@@ -5,35 +5,30 @@ The release asset is the application identity. Source metadata supplies compatib
 expectations which the running application's version and freshly emitted index must
 confirm; it is never substituted for the published executable.
 
-The search engine is the one the application's pubspec.lock resolves:
-  otzaria_search_engine  Tantivy files at the index root, a numeric schema, constants in Rust;
-  otzaria_search         the library index in <index>/library, a schema name, constants in Dart.
+The search engine is the otzaria_search package the application's pubspec.lock resolves: its
+library index is in <index>/library, and its Dart source names the index format and schema.
 """
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
-import tarfile
-import tomllib
 
 import yaml
 
-from app_index_identity import ENGINE, SEFORIM_ENGINE, engine_const, seforim_index_format
-from released_app_bundle import ENGINE_LIBRARIES, load_json, positive, safe_path
+from released_app_bundle import load_json, positive, safe_path
 
-# Per engine package: the source files that state its version and index format, and its repository.
-ENGINE_FILES = {ENGINE: ("rust/src/api/search_engine.rs", "rust/Cargo.toml"),
-                SEFORIM_ENGINE: ("lib/index_format.dart", "pubspec.yaml")}
-ENGINE_REPOSITORY = {ENGINE: "https://github.com/Otzaria/otzaria_search_engine",
-                     SEFORIM_ENGINE: "https://github.com/Otzaria/SeforimSearchEngine"}
+ENGINE = "otzaria_search"
+ENGINE_REPOSITORY = "https://github.com/Otzaria/SeforimSearchEngine"
+# The engine's source files that state its version and index format.
+ENGINE_FILES = ("lib/index_format.dart", "pubspec.yaml")
+# A schema name reaches logs, JSON and shell variables: one plain token.
+SCHEMA_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 INDEX_OPTIONS = ("positions", "keepMarks", "textParts")
 SHA = re.compile(r"[0-9a-f]{40}")
-SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?")
 
 
@@ -61,37 +56,23 @@ def source_plan(source):
     if not isinstance(version, str) or not VERSION.fullmatch(version):
         raise ValueError("released source pubspec.yaml has no exact application version")
     packages = lock.get("packages") if isinstance(lock, dict) else None
-    locked = [name for name in ENGINE_FILES if name in packages] if isinstance(packages, dict) else []
-    if len(locked) > 1:
-        raise ValueError(f"released source lock resolves more than one search engine: {', '.join(locked)}")
-    name = locked[0] if locked else None
-    package = packages[name] if locked else None
+    package = packages.get(ENGINE) if isinstance(packages, dict) else None
     if not isinstance(package, dict) or not isinstance(package.get("description"), dict):
-        raise ValueError("released source lock does not resolve the search engine")
+        raise ValueError(f"released source lock does not resolve {ENGINE}, the engine this index is built with")
     engine_version = package.get("version")
     if not isinstance(engine_version, str) or not VERSION.fullmatch(engine_version):
         raise ValueError("released source lock has no exact engine package version")
     desc = package["description"]
-    engine = {"package": name, "source": package.get("source"), "packageVersion": engine_version}
-    if engine["source"] == "hosted" and name == ENGINE:
-        digest = desc.get("sha256")
-        url = desc.get("url")
-        if (desc.get("name") != ENGINE or not isinstance(url, str) or url.rstrip("/") != "https://pub.dev"
-                or not isinstance(digest, str) or not SHA256.fullmatch(digest)):
-            raise ValueError("hosted engine must have an exact pub.dev archive SHA-256")
-        engine.update(archiveUrl=f"https://pub.dev/api/archives/{ENGINE}-{engine_version}.tar.gz",
-                      archiveSha256=digest)
-    elif engine["source"] == "git":
-        url = desc.get("url")
-        repository = url.removesuffix(".git").rstrip("/") if isinstance(url, str) else None
-        commit = desc.get("resolved-ref")
-        path = desc.get("path", ".")
-        if (repository != ENGINE_REPOSITORY[name]
-                or not isinstance(commit, str) or not SHA.fullmatch(commit)):
-            raise ValueError("git engine must pin an exact Otzaria search-engine commit")
-        engine.update(repository=repository, commit=commit, path="" if path == "." else safe_path(path))
-    else:
-        raise ValueError("released engine must have a hosted digest or a resolved git commit")
+    if package.get("source") != "git":
+        raise ValueError("released engine must have a resolved git commit")
+    url = desc.get("url")
+    repository = url.removesuffix(".git").rstrip("/") if isinstance(url, str) else None
+    commit = desc.get("resolved-ref")
+    path = desc.get("path", ".")
+    if repository != ENGINE_REPOSITORY or not isinstance(commit, str) or not SHA.fullmatch(commit):
+        raise ValueError("git engine must pin an exact Otzaria search-engine commit")
+    engine = {"package": ENGINE, "source": "git", "packageVersion": engine_version,
+              "repository": repository, "commit": commit, "path": "" if path == "." else safe_path(path)}
     constants = (source / "lib/data/constants/database_constants.dart").read_text()
     readable = re.search(r"static const int readableDbSchemaVersion = ([0-9]+);", constants)
     if not readable or int(readable.group(1)) < 1:
@@ -107,33 +88,8 @@ def source_plan(source):
             "engine": engine}
 
 
-def engine_sources(plan, archive=None, git_root=None):
+def engine_sources(plan, git_root):
     engine = plan["engine"]
-    files = ENGINE_FILES[engine["package"]]
-    if engine["source"] == "hosted":
-        if archive is None or git_root is not None:
-            raise ValueError("hosted engine requires its locked archive only")
-        digest = hashlib.sha256()
-        with archive.open("rb") as stream:
-            for block in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(block)
-        if digest.hexdigest() != engine["archiveSha256"]:
-            raise ValueError("engine archive differs from the released source lock")
-        with tarfile.open(archive, "r:gz") as stream:
-            members = {}
-            for member in stream:
-                if member.name in (".", "./") and member.isdir():
-                    continue
-                name = safe_path(member.name)
-                if name in files:
-                    if name in members or not member.isfile() or member.size > 8 * 1024 * 1024:
-                        raise ValueError("engine archive has an ambiguous or invalid source file")
-                    members[name] = member
-            if set(members) != set(files):
-                raise ValueError("engine archive lacks its schema source or Cargo manifest")
-            return {name: stream.extractfile(member).read().decode("utf-8") for name, member in members.items()}
-    if git_root is None or archive is not None:
-        raise ValueError("git engine requires its exact locked checkout only")
     actual = subprocess.run(["git", "-C", str(git_root), "rev-parse", "HEAD"],
                             check=True, capture_output=True, text=True, timeout=30).stdout.strip()
     if actual != engine["commit"]:
@@ -141,42 +97,36 @@ def engine_sources(plan, archive=None, git_root=None):
     prefix = engine["path"] + "/" if engine["path"] else ""
     return {name: subprocess.run(["git", "-C", str(git_root), "show", f"{actual}:{prefix}{name}"],
                                  check=True, capture_output=True, text=True, timeout=30).stdout
-            for name in files}
+            for name in ENGINE_FILES}
+
+
+def dart_const(source, name):
+    """A `const String <name> = '<value>';` of the engine package."""
+    match = re.search(rf"""^const String {name} = (['"])([^'"\\$]+)\1;""", source, re.M)
+    return match.group(2) if match else None
+
+
+def index_format(source):
+    """(format, schema) that the engine's lib/index_format.dart states, or None."""
+    stated = dart_const(source, "indexFormat"), dart_const(source, "indexSchemaVersion")
+    return stated if all(value and SCHEMA_NAME.fullmatch(value) for value in stated) else None
 
 
 def engine_identity(plan, sources):
     """The version and index format the locked engine source states."""
-    if plan["engine"]["package"] == SEFORIM_ENGINE:
-        package = yaml.load(sources["pubspec.yaml"], Loader=UniqueLoader)
-        version = package.get("version") if isinstance(package, dict) else None
-        if version != plan["engine"]["packageVersion"]:
-            raise ValueError("locked search engine package states another version than the released source lock")
-        stated = seforim_index_format(sources["lib/index_format.dart"])
-        if stated is None:
-            raise ValueError("locked engine declares no index format/schema")
-        # lineTextVersion: the engine states none; the application's own index metadata may (confirm_index).
-        return {"searchEngineVersion": version, "indexFormat": stated[0], "indexSchemaVersion": stated[1],
-                "minReadableSchemaVersion": None, "lineTextVersion": None}
-    native_version = tomllib.loads(sources["rust/Cargo.toml"]).get("package", {}).get("version")
-    if not isinstance(native_version, str) or not VERSION.fullmatch(native_version):
-        raise ValueError("locked native engine Cargo manifest has no exact version")
-    code = sources["rust/src/api/search_engine.rs"]
-    index_format = engine_const(code, "INDEX_FORMAT")
-    schema = engine_const(code, "INDEX_SCHEMA_VERSION")
-    if not index_format or not (schema or "").isdigit() or int(schema) < 1:
+    package = yaml.load(sources["pubspec.yaml"], Loader=UniqueLoader)
+    version = package.get("version") if isinstance(package, dict) else None
+    if version != plan["engine"]["packageVersion"]:
+        raise ValueError("locked search engine package states another version than the released source lock")
+    stated = index_format(sources["lib/index_format.dart"])
+    if stated is None:
         raise ValueError("locked engine declares no index format/schema")
-    optional = {}
-    for key, name in (("minReadableSchemaVersion", "MIN_READABLE_SCHEMA_VERSION"),
-                      ("lineTextVersion", "LINE_TEXT_VERSION")):
-        value = engine_const(code, name)
-        if value is not None and (not value.isdigit() or int(value) < 1):
-            raise ValueError(f"locked engine declares an invalid {name}")
-        optional[key] = int(value) if value is not None else None
-    return {"searchEngineVersion": native_version, "indexFormat": index_format,
-            "indexSchemaVersion": int(schema), **optional}
+    # lineTextVersion: the engine states none; the application's own index metadata may (confirm_index).
+    return {"searchEngineVersion": version, "indexFormat": stated[0], "indexSchemaVersion": stated[1],
+            "minReadableSchemaVersion": None, "lineTextVersion": None}
 
 
-def semantic_models(bundle, package):
+def semantic_models(bundle):
     semantic = bundle / "data/flutter_assets/assets/semantic"
     models = {}
 
@@ -188,9 +138,8 @@ def semantic_models(bundle, package):
 
     for model in sorted(semantic.glob("*/model.json")):
         models[model.parent.name] = model_identity(load_json(model.read_bytes()))
-    # The new engine installs only the catalog's families; the bundled QA491 models serve the old one.
-    required = [name for name in ("meivin-qa491-onnx", "meivin-qa491-windows-onnx")
-                if name in models and package != SEFORIM_ENGINE]
+    # The engine installs only the catalog's families; any other bundled model needs no vectors.
+    required = []
     catalog = semantic / "catalog.json"
     if catalog.exists():
         value = load_json(catalog.read_bytes())
@@ -222,15 +171,11 @@ def identity(plan, sources, bundle, info, source_sha):
     if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{7,40}", commit)
                                or not source_sha.startswith(commit)):
         raise ValueError("released application's reported build commit differs from its pinned source")
-    package = plan["engine"]["package"]
-    for other, library in ENGINE_LIBRARIES.items():
-        if other != package and (bundle / library).exists():
-            raise ValueError(f"released bundle carries {library} but its source locks {package}")
     engine = engine_identity(plan, sources)
-    models, required = semantic_models(bundle, package)
+    models, required = semantic_models(bundle)
     if plan.get("declaresSemanticAssets") and not models:
         raise ValueError("released application declares semantic assets but its bundle contains no model identities")
-    return {"searchEngine": package, **engine, "appVersion": runtime["fullVersion"],
+    return {"searchEngine": ENGINE, **engine, "appVersion": runtime["fullVersion"],
             "semanticModels": models, "requiredSemanticModels": required,
             "readableDbSchemaVersion": plan["readableDbSchemaVersion"], "lineContentCodec": plan["lineContentCodec"],
             "sourceExpectation": {"sha": source_sha, "engine": plan["engine"]},
@@ -252,7 +197,7 @@ def library_payload(index):
     """The payload of <index>/library, refused by the rule the application's needsBuild applies."""
     for name in ("meta.json", ".managed.json", "user"):
         if (index / name).exists():
-            raise ValueError(f"the index of {SEFORIM_ENGINE} must not hold {name} at its root")
+            raise ValueError(f"the index of {ENGINE} must not hold {name} at its root")
     meta = load_json((index / "library/meta.json").read_bytes())
     raw = meta.get("payload") if isinstance(meta, dict) else None
     payload = load_json(raw) if isinstance(raw, str) and raw else None
@@ -265,9 +210,8 @@ def library_payload(index):
 
 def confirm_index(expected, actual, index):
     """The identity the freshly built index confirms: what the provenance records."""
-    if expected.get("searchEngine", ENGINE) == ENGINE:
-        verify_index(expected, actual)
-        return expected
+    if expected.get("searchEngine") != ENGINE:
+        raise ValueError(f"the released engine expectation is not {ENGINE}'s")
     if not isinstance(actual, dict):
         raise ValueError("generated index has no metadata object")
     line_text = actual.get("line_text_version")
@@ -292,8 +236,7 @@ def main():
     inspect = sub.add_parser("inspect")
     inspect.add_argument("--source", type=Path, required=True)
     inspect.add_argument("--source-sha", required=True)
-    inspect.add_argument("--engine-archive", type=Path)
-    inspect.add_argument("--engine-git", type=Path)
+    inspect.add_argument("--engine-git", type=Path, required=True)
     inspect.add_argument("--bundle", type=Path, required=True)
     inspect.add_argument("--runtime-info", type=Path, required=True)
     verify = sub.add_parser("verify-index")
@@ -310,10 +253,10 @@ def main():
             return 0
         plan = source_plan(args.source)
         value = plan if args.action == "plan" else identity(
-            plan, engine_sources(plan, args.engine_archive, args.engine_git), args.bundle,
+            plan, engine_sources(plan, args.engine_git), args.bundle,
             load_json(args.runtime_info.read_bytes()), args.source_sha)
         print(json.dumps(value, sort_keys=True, indent=2))
-    except (ValueError, OSError, yaml.YAMLError, tarfile.TarError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, yaml.YAMLError, subprocess.SubprocessError) as error:
         print(f"::error::{error}", file=sys.stderr)
         return 1
     return 0

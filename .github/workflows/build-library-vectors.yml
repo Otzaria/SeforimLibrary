@@ -4,20 +4,19 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 
 # The semantic vectors of a library release, built on the machine that holds the warehouse
 # and the GPU, once the release's search index is stored (build-library-index.yml), and
-# published beside the release, one release per family (FAMILY_CONFIGS in pins.env):
-# vectors-qa491-<tag>, then vectors-qa491-windows-<tag>, and in mode auto
-# vectors-qa491-windows-delta-<tag> beside it when the chain it extends allows. Everything happens in
+# published beside the release in the keyed layout, one release per family (FAMILY_CONFIGS in
+# pins.env): vectors-daas-p256-keyed-<tag>, and in mode auto vectors-daas-p256-keyed-delta-<tag>
+# beside it when the chain it extends allows. Everything happens in
 # .github/scripts/vectors/build_library_vectors.sh, which runs by hand on that machine the
 # same way, after bootstrap_runner.sh; this file only decides when, where, and in which mode.
 #
-# Nothing is published, and a dry run fails too, unless the release passes two sets of gates:
-# the sidecar's assemble --verify, and the plugin's validate_semantic_vectors on the release
-# index (G3 coverage, G4 resolution, G6 retrieval with the int8 query model). Both reports,
-# gates.json and validation.json, are published with the release.
+# The vectors are made from the database alone. Nothing is published, and a dry run fails too,
+# unless the release passes two sets of gates: the sidecar's assemble --verify, and keyed_gates.py
+# on the keyed layout as a device installs it (G3 coverage, G4 resolution, G6 retrieval with the
+# int8 query model). Both reports, gates.json and validation.json, are published with the release.
 #
-# The released index names its search engine. For the new one the vectors are made from the
-# database alone, keyed_gates.py runs G3, G4 and G6 on the keyed layout as a device installs it,
-# and that layout is all that is published. Nothing else chooses it.
+# The index's provenance names the search engine of its application. For the engine before
+# otzaria_search nothing is built: a triggered run ends as a no-op, a manual one is refused.
 #
 # Only the released index is embedded: the one build-library-index.yml stores under the names
 # every application release reads, built for the application users get. An index run that built
@@ -25,12 +24,9 @@ run-name: library-vectors ${{ inputs.release_tag || github.event.workflow_run.di
 # that the models the released application bundles are the ones these vectors are built for.
 #
 # Publishing is opt-in: a run the index workflow triggers is a dry run unless the repository
-# variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`. What it
-# publishes is a prerelease unless the repository variable LIBRARY_VECTORS_PRERELEASE is
-# "false": a prerelease stays out of update-release-manifest.yml and the database history.
-# Every family publishes its segment, or for the new engine its keyed layout, always as a prerelease
-# under a prefix of its own (KEYED_RELEASE_PREFIXES in pins.env). A manual run with `keyed` publishes
-# one family's keyed layout for the old engine's index too; no variable and no triggered run does.
+# variable LIBRARY_VECTORS_PUBLISH is "true", and then mode auto; a manual run says so with `mode`.
+# What it publishes is always a prerelease, which stays out of update-release-manifest.yml and the
+# database history.
 
 on:
   workflow_run:
@@ -58,28 +54,7 @@ on:
         default: all
         options:
           - all
-          - meivin-qa491-onnx
-          - meivin-qa491-windows-onnx
-          - pardesqa491-windows-onnx
           - daas-p256-e4l8-v2
-      resume:
-        description: 'Verify and resume retained checkpoints (all families and stages)'
-        type: boolean
-        required: false
-        default: false
-      keyed:
-        description: 'Publish the keyed layout of the one family named above, under its own prefix (KEYED_RELEASE_PREFIXES), instead of its segment'
-        type: boolean
-        required: false
-        default: false
-      retrieval_pilot:
-        description: 'auto: the bounded G6 pilot before embedding an unqualified profile; false: skip it (full G3/G4/G6 still decide), when the first committed shard cannot form a pilot sample'
-        type: choice
-        required: false
-        default: auto
-        options:
-          - auto
-          - 'false'
       index_run:
         description: 'dry-run only: the id of a dry run of build-library-index.yml, whose index is not released yet, to build for'
         type: string
@@ -94,10 +69,7 @@ permissions:
 jobs:
   gate:
     name: Accept only a stored index of a database release
-    # Recovery already has its verified inputs on the local build machine. Do not
-    # make it wait for a GitHub-hosted slot before it can reach that idle machine.
-    # This step uses shell/gh only; it does not check out or run repository code.
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.resume && fromJSON('["self-hosted","otzaria-db","amd-gpu"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     # actions: the index run's record of what it was for (library-index-target).
     permissions:
@@ -118,8 +90,6 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_MODE: ${{ inputs.mode }}
-          INPUT_FAMILY: ${{ inputs.family }}
-          INPUT_KEYED: ${{ inputs.keyed }}
           INPUT_INDEX_RUN: ${{ inputs.index_run }}
           PUBLISH: ${{ vars.LIBRARY_VECTORS_PUBLISH }}
           GH_TOKEN: ${{ github.token }}
@@ -131,11 +101,6 @@ jobs:
               echo "::error::release_tag '$TAG' is not a database release tag (v<dbVersion>-<utcTimestamp>)"
               exit 1
             fi
-            # One family alone: the others would publish their segments in the same run
-            if [ "$INPUT_KEYED" = true ] && [ "${INPUT_FAMILY:-all}" = all ]; then
-              echo "::error::keyed publishes the keyed layout of one family: name it in 'family'"
-              exit 1
-            fi
             if [ -n "${INPUT_INDEX_RUN:-}" ] && [ "$MODE" != dry-run ]; then
               echo "::error::index_run is for mode dry-run alone: what is published is built for the released index"
               exit 1
@@ -144,6 +109,18 @@ jobs:
             # The index workflow titles a dry run so: it stores no index, and its failure leaves no release without vectors.
             if [[ "$RUN_TITLE " == "library-index dry-run "* ]]; then
               echo "::notice::The index run $RUN_URL was a dry run ($RUN_CONCLUSION) — nothing to embed."
+              echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            RECORD="${RUNNER_TEMP:-/tmp}/library-index-target-${RUN_ID:-0}"
+            rm -rf "$RECORD"
+            if [ -n "${RUN_ID:-}" ]; then
+              gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
+                --name library-index-target --dir "$RECORD" >/dev/null 2>&1 || true
+            fi
+            # Whether that run was refused (red) or a no-op: no index was built, and none is missing.
+            if [ -f "$RECORD/library-index-target.json" ] \
+                && [ "$(jq -r '.action // empty' "$RECORD/library-index-target.json")" = old-engine ]; then
+              echo "::notice::The index run $RUN_URL built nothing: its application still carries the old search engine — nothing to embed."
               echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
             fi
             if [ "$RUN_CONCLUSION" = failure ] || [ "$RUN_CONCLUSION" = timed_out ]; then
@@ -160,11 +137,7 @@ jobs:
             # title has none when the release was resolved from releases/latest), and whether
             # it built for the released application. Only that index is embedded: a candidate
             # (another revision, in its schema's -s<N> slot) leaves the released one in place.
-            RECORD="${RUNNER_TEMP:-/tmp}/library-index-target-${RUN_ID:-0}"
-            rm -rf "$RECORD"
-            if [ -n "${RUN_ID:-}" ] && gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-                --name library-index-target --dir "$RECORD" >/dev/null 2>&1 \
-                && [ -f "$RECORD/library-index-target.json" ]; then
+            if [ -f "$RECORD/library-index-target.json" ]; then
               TAG=$(jq -r '.libraryReleaseTag // empty' "$RECORD/library-index-target.json")
               CHANNEL=$(jq -r '.channel // empty' "$RECORD/library-index-target.json")
               if [ "$CHANNEL" != released ]; then
@@ -188,7 +161,7 @@ jobs:
                 -H "Accept: application/vnd.github.raw" | sed -n 's/^FAMILY_CONFIGS="\([^"]*\)".*/\1/p')
               [ -n "$FAMILIES" ] || { echo "::error::pins.env at $GITHUB_SHA names no FAMILY_CONFIGS"; exit 1; }
               # Every required family must be complete. A published anchor never
-              # hides a missing later family or an interrupted draft/backup.
+              # hides a missing later family or an interrupted draft.
               INCOMPLETE=""
               for family in $FAMILIES; do
                   family_prefix=${family#*:}
@@ -205,14 +178,24 @@ jobs:
                     INCOMPLETE="$INCOMPLETE $delta_tag (draft)"
                   fi
               done
-              if ! gh release view "vectors-ledger-$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-                INCOMPLETE="$INCOMPLETE vectors-ledger-$TAG (missing)"
-              fi
               if [ -z "$INCOMPLETE" ]; then
                 echo "::notice::Every required tag exists; the driver will verify exact identities, assets and gates before skipping."
               else
                 echo "::notice::Continue incomplete work:$INCOMPLETE. The driver rechecks under its state lock."
               fi
+            fi
+          fi
+          # The stored index names its application's engine; an index dry run's is read where the vectors are built.
+          if [ -z "${INPUT_INDEX_RUN:-}" ]; then
+            PROVENANCE="${RUNNER_TEMP:-/tmp}/released-index.json"
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              --pattern otzaria-library-index.provenance.json --output "$PROVENANCE" || {
+              echo "::error::$TAG holds no stored index provenance: no vectors without the released index"; exit 1; }
+            if [ "$(jq -r '.indexFormat // "otzaria-search-index"' "$PROVENANCE")" = otzaria-search-index ]; then
+              MESSAGE="The stored index of $TAG is of an application with the old search engine: no vectors are built until its index is built for an application with otzaria_search"
+              if [ "$EVENT" = workflow_dispatch ]; then echo "::error::$MESSAGE"; exit 1; fi
+              echo "::notice::$MESSAGE"
+              echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
             fi
           fi
           echo "Release $TAG, mode $MODE."
@@ -226,8 +209,6 @@ jobs:
     name: Embed, assemble, verify, validate and publish the vectors
     needs: gate
     if: needs.gate.outputs.proceed == 'true'
-    outputs:
-      index_engine: ${{ steps.families.outputs.index_engine }}
     # Cheap classification runs before this queue. Only a real state-mutating
     # vector job consumes its slot; active work is never cancelled by a trigger.
     concurrency:
@@ -239,21 +220,14 @@ jobs:
     # On a runner with no warehouse yet, the first build plans and embeds the whole library
     # on the GPU (~1 h), plus the index and the assembly, and its first add creates the
     # warehouse; a later release embeds only the texts the warehouse lacks, on the CPU when
-    # they are few (CPU_EMBED_MAX in pins.env). The windows family's first build embeds ~3.2M
-    # texts (about an hour more); if it ever outlasts this bound, a dry run of it alone fills the warehouse.
-    # Publishing each family runs ~1.5 h even with nothing to embed; v40 hit the old 6 h bound.
-    timeout-minutes: ${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'daas-p256-e4l8-v2' || inputs.family == '' || inputs.family == 'all') && 4320 || 720 }}
+    # they are few (CPU_EMBED_MAX in pins.env).
+    timeout-minutes: 4320
     env:
       GH_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
       OTZARIA_HF_TOKEN: ${{ secrets.OTZARIA_HF_TOKEN }}
       RELEASE_TAG: ${{ needs.gate.outputs.release_tag }}
       MODE: ${{ needs.gate.outputs.mode }}
       FAMILY: ${{ inputs.family }}
-      RESUME: ${{ inputs.resume }}
-      # PERFORMANCE.md: false is the explicit operational opt-out; the full gates still run.
-      VECTORS_RETRIEVAL_PILOT: ${{ inputs.retrieval_pilot || 'auto' }}
-      LIBRARY_VECTORS_KEYED: ${{ inputs.keyed && 'true' || 'false' }}
-      LIBRARY_VECTORS_PRERELEASE: ${{ inputs.keyed && 'true' || vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}
       OTZARIA_INDEX_RUN: ${{ inputs.index_run }}
     steps:
       # The build machine's other self-hosted jobs pin checkout@v4: its runner's Node 24
@@ -262,7 +236,6 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Select the families the released application requires
-        id: families
         run: |
           set -euo pipefail
           DRY_RUN_INDEX=()
@@ -276,12 +249,9 @@ jobs:
           fi
           . .github/scripts/vectors/pins.env
           python3 .github/scripts/vectors/released_families.py "$RUNNER_TEMP/released-index.json" \
-            "$FAMILY_CONFIGS $CATALOG_FAMILY_CONFIGS" --keyed-prefixes "$KEYED_RELEASE_PREFIXES" "${DRY_RUN_INDEX[@]}" \
-            > "$RUNNER_TEMP/released-families.env"
+            "$FAMILY_CONFIGS" "${DRY_RUN_INDEX[@]}" > "$RUNNER_TEMP/released-families.env"
           . "$RUNNER_TEMP/released-families.env"
           echo "OTZARIA_RELEASED_FAMILY_CONFIGS=$OTZARIA_RELEASED_FAMILY_CONFIGS" >> "$GITHUB_ENV"
-          echo "OTZARIA_INDEX_ENGINE=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_ENV"
-          echo "index_engine=${OTZARIA_INDEX_ENGINE:-old}" >> "$GITHUB_OUTPUT"
 
       # Brings the machine to pins.env: rebuilds only what a changed pin left stale, else a no-op.
       # The runner service does not source ~/.cargo/env, so cargo is put on PATH here.
@@ -300,15 +270,8 @@ jobs:
       - name: Build the vectors
         run: |
           set -euo pipefail
-          WORK_ARGS=()
           WORK_PATH="$HOME/otzaria-vectors/work/$RELEASE_TAG"
-          if [ "${FAMILY:-all}" = pardesqa491-windows-onnx ]; then
-            # A new model gets its own scratch tree; preserve the cancelled P107 shards.
-            WORK_ARGS=(--work "$HOME/otzaria-vectors/work/$RELEASE_TAG-pardesqa491-int8-v1")
-            WORK_PATH="$HOME/otzaria-vectors/work/$RELEASE_TAG-pardesqa491-int8-v1"
-          fi
           echo "VECTORS_WORK_PATH=$WORK_PATH" >> "$GITHUB_ENV"
-          if [ "${RESUME:-false}" = true ]; then WORK_ARGS+=(--resume); fi
           # Observe compute and publication descendants together as well as
           # their individual phases. Nested phase durations must not be summed
           # into this end-to-end wall time or aggregate sampled RSS.
@@ -325,7 +288,7 @@ jobs:
           PY
           )
           python3 .github/scripts/vectors/pipeline_state.py measure --name whole-run --report "$VECTORS_METRICS" \
-            -- bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" --family "${FAMILY:-all}" --repo "$GITHUB_REPOSITORY" "${WORK_ARGS[@]}"
+            -- bash .github/scripts/vectors/build_library_vectors.sh --tag "$RELEASE_TAG" --mode "$MODE" --family "${FAMILY:-all}" --repo "$GITHUB_REPOSITORY"
 
       - name: Summarize stage measurements
         if: always()
@@ -398,8 +361,7 @@ jobs:
   refresh_assistant:
     name: Notify the application that released vectors are ready
     needs: [gate, vectors]
-    # An application of the old engine does not read the keyed layout: its publication is no news to it.
-    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run' && (!inputs.keyed || needs.vectors.outputs.index_engine == 'new')
+    if: needs.vectors.result == 'success' && needs.gate.outputs.mode != 'dry-run'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

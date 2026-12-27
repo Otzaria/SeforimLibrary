@@ -113,7 +113,7 @@ def stripped_context(path):
         elif value.get("kind") == "directory" and isinstance(value.get("files"), dict):
             pending.extend(list(value["files"].items())[:max(0, 1024 - len(pending))])
     values = {key: value for key, value in document.get("values", {}).items()
-              if key in ("sidecar", "plugin", "passage", "query", "rotation")
+              if key in ("sidecar", "passage", "query")
               and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value)}
     with path.open("rb") as stream:
         raw = stream.read(MAX_METADATA_BYTES + 1)
@@ -122,28 +122,6 @@ def stripped_context(path):
     return {"format": "otzaria-stripped-context-v1", "context_sha256": hashlib.sha256(raw).hexdigest(),
             "pin_digests": values, "files": sorted(files, key=lambda row: (row["name"], row["sha256"])),
             "truncated": bool(pending)}
-
-
-def stripped_pilot_receipt(path):
-    document = bounded_json(path)
-    if not isinstance(document, dict) or document.get("format") != "otzaria-retrieval-pilot-v1":
-        raise ValueError("unsupported pilot receipt")
-    result = {"format": document["format"]}
-    for key in ("binding", "rotation_sha256"):
-        if isinstance(document.get(key), str) and re.fullmatch(r"[0-9a-f]{64}", document[key]):
-            result[key] = document[key]
-    for key in ("passed", "publication_eligible", "requires_full_validation", "rotation_is_final"):
-        if type(document.get(key)) is bool:
-            result[key] = document[key]
-    if isinstance(document.get("attempt"), str) and re.fullmatch(r"attempt-[0-9a-f]{32}", document["attempt"]):
-        result["attempt"] = document["attempt"]
-    if document.get("alias_policy") == "disabled-in-pilot":
-        result["alias_policy"] = document["alias_policy"]
-    if isinstance(document.get("counts"), dict):
-        result["counts"] = {key: value for key, value in document["counts"].items()
-                            if key in ("keys", "occurrences", "books", "source_shard_keys", "excluded_auxiliary_window_keys")
-                            and type(value) is int and value >= 0}
-    return result
 
 
 def children(path, limit=256):
@@ -161,38 +139,19 @@ def children(path, limit=256):
 
 
 def selected_reports(work):
-    """Fixed report names/depths; latest and successful pilot attempts only."""
+    """Fixed report names/depths."""
     candidates = [(work / "checkpoints/run-context.json", "context")]
-    patterns = ("*-metrics.json", "capacity-*.json", "estimate.json", "backend-policy.json", "backup-result.json",
-                "publisher-status.json", "validation-all.json", "completed.json", "publication-policy.json")
+    patterns = ("*-metrics.json", "capacity-*.json", "estimate.json", "backend-policy.json", "publisher-status.json",
+                "completed.json", "publication-policy.json")
     families = [p for p in children(work) if p.is_dir() and not p.name.startswith(("retained.", "."))][:64]
     for family in families:
-        recovery = sorted((p for p in children(family) if p.is_dir() and p.name.startswith("recovery-i8.")),
-                          key=lambda p: p.stat().st_mtime_ns, reverse=True)[:1]
-        for base in [family, *recovery]:
-            for release in ("release", "delta"):
-                for filename in ("gates.json", "validation.json", "validation-chain.json"):
-                    candidates.append((base / release / filename, None))
-            pilot = base / "retrieval-pilot"
-            candidates.extend(((pilot / "capacity.json", None), (pilot / "receipt.json", "pilot")))
-            attempts = [p for p in children(pilot) if p.is_dir() and re.fullmatch(r"attempt-[0-9a-f]{32}", p.name)]
-            selected = sorted(attempts, key=lambda p: p.stat().st_mtime_ns, reverse=True)[:1]
-            try:
-                receipt = bounded_json(pilot / "receipt.json")
-                name = receipt.get("attempt")
-                if receipt.get("passed") is True and isinstance(name, str) and re.fullmatch(r"attempt-[0-9a-f]{32}", name):
-                    successful = pilot / name
-                    if successful not in selected:
-                        selected.append(successful)
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
-            for attempt in selected[:2]:
-                for filename in ("scope.json", "retrieval.json", "release/gates.json"):
-                    candidates.append((attempt / filename, None))
-            for path in children(base, 1024):
-                if any(fnmatch.fnmatchcase(path.name, pattern) for pattern in patterns):
-                    candidates.append((path, "worker" if path.name == "worker-metrics.json" else None))
-            candidates.extend((base / name, "context") for name in ("context.json", "profile-context.json"))
+        for release in ("release", "delta"):
+            for filename in ("gates.json", "validation.json", "validation-chain.json"):
+                candidates.append((family / release / filename, None))
+        for path in children(family, 1024):
+            if any(fnmatch.fnmatchcase(path.name, pattern) for pattern in patterns):
+                candidates.append((path, "worker" if path.name == "worker-metrics.json" else None))
+        candidates.append((family / "context.json", "context"))
     return candidates[:2048]
 
 
@@ -212,9 +171,6 @@ def copy_reports(work, destination, budget):
             if transform == "context":
                 payload = json.dumps(stripped_context(source), sort_keys=True).encode()
                 relative = relative.with_name(relative.stem + "-digests.json")
-            elif transform == "pilot":
-                payload = json.dumps(stripped_pilot_receipt(source), sort_keys=True).encode()
-                relative = relative.with_name("receipt-summary.json")
             elif transform == "worker":
                 value = bounded_json(source)
                 if not isinstance(value, dict):

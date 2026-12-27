@@ -46,8 +46,8 @@ def parse_args(argv=None):
     src = ap.add_mutually_exclusive_group()
     src.add_argument("--model-dir", type=Path)
     src.add_argument("--cache", type=Path)
-    ap.add_argument("--repo", default=model_package.DEFAULT_REPO)
-    ap.add_argument("--revision", default=model_package.DEFAULT_REVISION)
+    ap.add_argument("--repo", default="")
+    ap.add_argument("--revision", default="")
     ap.add_argument("--token-env", default=model_package.DEFAULT_TOKEN_ENV)
     ap.add_argument("--graph", default=model_package.DEFAULT_GRAPH)
     ap.add_argument("--remote-graph")
@@ -81,12 +81,7 @@ def parse_args(argv=None):
     ap.add_argument("--try-sdpa", action="store_true",
                     help="with --autotune only: include separately qualified fused-attention candidates")
     ap.add_argument("--timings-json", type=Path, help="atomic session receipt, including failures")
-    ap.add_argument("--retrieval-pilot-config", type=Path,
-                    help="qualify a verified committed shard before further inference; failed pilot preserves paid work")
     a = ap.parse_args(argv)
-    if a.remote_graph is None and (a.repo, a.revision, a.graph) == (
-            model_package.DEFAULT_REPO, model_package.DEFAULT_REVISION, model_package.DEFAULT_GRAPH):
-        a.remote_graph = model_package.DEFAULT_REMOTE_GRAPH
     if a.skip < 0 or (a.take is not None and a.take < 0):
         ap.error("--skip and --take are counts")
     if a.shard_jobs and (a.skip or a.take is not None):
@@ -142,45 +137,6 @@ def _run(a, metrics):
         completed, checks, total = 0, [], vector_shard.owed(plan, a.skip, take)
     worker_session.refuse_finished_jobs(jobs)
     progress = worker_session.Progress(total, completed, started=started)
-    pilot, pilot_inputs, pilot_done = None, None, False
-    if a.retrieval_pilot_config is not None:
-        import retrieval_pilot
-        pilot = retrieval_pilot
-        pilot_inputs = worker_session.ImmutableInputs(
-            [a.retrieval_pilot_config, Path(pilot.__file__), HERE / "shard_jobs.py"]
-            + ([a.shard_jobs] if a.shard_jobs else []))
-
-    def qualify_pilot(shard, retained=False):
-        nonlocal pilot_done
-        if pilot is None or pilot_done:
-            return
-        import shard_jobs
-        pilot_inputs.check()
-        if not shard.is_dir() or shard.is_symlink():
-            raise vector_shard.ContractError("retrieval pilot requires a regular committed shard directory")
-        with metrics.phase("retrieval_pilot"):
-            manifest, retained_inputs = shard_jobs.verify_shard(shard, a.plan, plan)
-            if retained:
-                if manifest["records"] > completed:
-                    raise vector_shard.ContractError("retained pilot does not fit completed shard accounting")
-                lo, hi = manifest["skip"], manifest["skip"] + manifest["records"]
-                if any(lo < job.skip + vector_shard.owed(plan, job.skip, job.take) and job.skip < hi for job in jobs):
-                    raise vector_shard.ContractError("retained pilot overlaps a missing inference window")
-            pilot.run(a.retrieval_pilot_config, shard)
-            retained_inputs.check()
-            pilot_inputs.check()
-        pilot_done = True
-        metrics.add("retrieval_pilots_passed", 1)
-        log(f"retrieval pilot passed using {manifest['records']:,} committed records before further inference")
-
-    if pilot is not None and completed:
-        retained = json.loads(a.shard_jobs.read_text()).get("retained_pilot_shard")
-        if not isinstance(retained, str) or not retained:
-            raise vector_shard.ContractError("retrieval pilot resume requires a retained_pilot_shard; regenerate verified shard jobs")
-        selected = Path(retained)
-        # Reverify paid work before loading a model or allowing any remaining
-        # window. The jobs generator supplied this earliest committed range.
-        qualify_pilot(selected, retained=True)
     if not jobs:
         log(progress.message())
         return 0
@@ -214,8 +170,6 @@ def _run(a, metrics):
     inputs = worker_session.ImmutableInputs([a.plan / vector_shard.EMBED_PLAN_FILE,
                                             a.plan / vector_shard.EMBED_MANIFEST_FILE,
                                             GOLDEN_TEXTS, *[HERE / name for name in sources]])
-    if pilot_inputs is not None:
-        inputs.add(pilot_inputs.files)
     source_hashes = {name: vector_shard.sha256_file(HERE / name) for name in sources}
     with metrics.phase("package_verify"):
         root = resolve_package(a, plan)
@@ -429,7 +383,6 @@ def _run(a, metrics):
             if not exact_cpu and a.device.startswith("cuda"):
                 summary["peak_gpu_allocated_bytes"] = int(torch.cuda.max_memory_allocated(model.dev))
             print(json.dumps(summary), flush=True)
-            qualify_pilot(job.out)
     return 0
 
 
