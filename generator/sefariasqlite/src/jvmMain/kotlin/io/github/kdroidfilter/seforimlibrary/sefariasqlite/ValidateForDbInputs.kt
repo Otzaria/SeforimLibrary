@@ -164,6 +164,7 @@ fun main(args: Array<String>) {
         ?.let(::parseGemaraDafRules).orEmpty()
     val shelfLeadingRows = downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)
         ?.let(::parseShelfLeadingBooks).orEmpty()
+    val unlistedRows = downloadOptionalForDbFile(UNLISTED_BOOKS_FILE, logger)?.let(::parseUnlistedBooks).orEmpty()
     val bookOrder = downloadOptionalForDbFile(BOOK_ORDER_FILE, logger)?.let(::parseBookOrder).orEmpty()
     val categoryOrder =
         downloadOptionalForDbFile(CATEGORY_ORDER_FILE, logger)?.let(::parseCategoryOrder).orEmpty()
@@ -242,6 +243,8 @@ fun main(args: Array<String>) {
                 repository.close()
             }
         }
+        // The repository init silences the global logger; the rows below only warn.
+        Logger.setMinSeverity(Severity.Info)
         // An unmatched order row only warns, here as in the build; a former book title fails.
         DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
             applyBookCategoryOrder(conn, bookOrder, categoryOrder, retitledBooks, logger, checkRestoredQuoteTitles)
@@ -275,6 +278,13 @@ fun main(args: Array<String>) {
             )
             applyShelfLeadingBooks(conn, overrides, logger)
         }
+        val unlistedCount = DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
+            val nextLibrary = libraryTrees?.let { (_, candidate) -> NextLibrary(candidate, departingTitles, categoryRenames, categoryMoves) }
+            val unlisted = planUnlistedBooks(
+                conn, unlistedRows, loadRetitledBooks(conn), logger, releasedDb = true, nextLibrary = nextLibrary,
+            )
+            applyUnlistedBooks(conn, unlisted, logger)
+        }
         // Fails like the build on a missing list or an unreadable row; unmatched refs only warn.
         val divineNameOverrides = DriverManager.getConnection("jdbc:sqlite:$tempDb").use {
             validateDivineNameOverrides(it, logger)
@@ -290,6 +300,7 @@ fun main(args: Array<String>) {
                 "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
                 "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules, " +
                 "${shelfLeadingRows.size} shelf-leading overrides (${shelfLeading.leading} books lead), " +
+                "${unlistedRows.size} unlisted-book rows ($unlistedCount books), " +
                 "${bookOrder.size} book-order rows, ${categoryOrder.size} category-order rows. " +
                 "Original DB/buildstate untouched."
         }

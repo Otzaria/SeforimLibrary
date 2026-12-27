@@ -2,6 +2,7 @@ package io.github.kdroidfilter.seforimlibrary.common.patch
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import io.github.kdroidfilter.seforimlibrary.common.db.BookLeadsShelf
+import io.github.kdroidfilter.seforimlibrary.common.db.BookUnlisted
 import io.github.kdroidfilter.seforimlibrary.db.SeforimDb
 import java.nio.file.Files
 import java.sql.DriverManager
@@ -144,7 +145,7 @@ class StampSchemaVersionCliTest {
     }
 
     @Test
-    fun `an older stamp drops book leadsShelf`() {
+    fun `an older stamp drops book leadsShelf and unlisted`() {
         fun freshDb() = Files.createTempFile("stamp-leads", ".db").also { db ->
             JdbcSqliteDriver("jdbc:sqlite:$db").use { SeforimDb.Schema.create(it) }
             DriverManager.getConnection("jdbc:sqlite:$db").use { splitLineContent(it) }
@@ -153,8 +154,9 @@ class StampSchemaVersionCliTest {
         try {
             DriverManager.getConnection("jdbc:sqlite:$legacy").use { conn ->
                 assertTrue(BookLeadsShelf.hasColumn(conn))
+                assertTrue(BookUnlisted.hasColumn(conn))
                 stampSchemaVersion(conn, dbVersion = 71, dbSchemaVersion = 7)
-                assertTrue(PatchDbSchema.readTableInfo(conn, "main", "book").none { it.name == "leadsShelf" })
+                assertTrue(PatchDbSchema.readTableInfo(conn, "main", "book").none { it.name in setOf("leadsShelf", "unlisted") })
                 assertEquals("7", meta(conn, "db_schema_version"))
             }
         } finally {
@@ -163,9 +165,9 @@ class StampSchemaVersionCliTest {
     }
 
     @Test
-    fun `one DB stamped 7 then 8 needs leadsShelf back before the schema 8 stamp`() {
-        // As test_fixed_page_gradle.sh does: the 7 stamp drops the column, and 8 never invents
-        // it empty, since only seedAllMetadata knows its values.
+    fun `one DB stamped 7 then 8 needs both columns back before the schema 8 stamp`() {
+        // As test_fixed_page_gradle.sh does: the 7 stamp drops the columns, and 8 never invents
+        // them empty, since only seedAllMetadata knows their values.
         val db = Files.createTempFile("stamp-leads-7-8", ".db")
         try {
             JdbcSqliteDriver("jdbc:sqlite:$db").use { SeforimDb.Schema.create(it) }
@@ -176,6 +178,9 @@ class StampSchemaVersionCliTest {
                 assertTrue("book.leadsShelf" in error.message.orEmpty())
                 assertEquals("7", meta(conn, "db_schema_version"))
                 conn.createStatement().use { it.execute("ALTER TABLE book ADD COLUMN leadsShelf INTEGER NOT NULL DEFAULT 0") }
+                val missing = assertFailsWith<IllegalArgumentException> { stampSchemaVersion(conn, 81, 8) }
+                assertTrue("book.unlisted" in missing.message.orEmpty())
+                conn.createStatement().use { it.execute("ALTER TABLE book ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0") }
                 stampSchemaVersion(conn, dbVersion = 81, dbSchemaVersion = 8)
                 assertEquals("8", meta(conn, "db_schema_version"))
                 assertTrue(BookLeadsShelf.hasColumn(conn))

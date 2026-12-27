@@ -2,9 +2,6 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
 import io.github.kdroidfilter.seforimlibrary.common.db.BookLeadsShelf
-import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
-import io.github.kdroidfilter.seforimlibrary.core.text.normalizeCategoryPath
-import io.github.kdroidfilter.seforimlibrary.core.text.normalizeCategoryPathSegment
 import java.sql.Connection
 
 /**
@@ -13,38 +10,10 @@ import java.sql.Connection
  */
 internal const val SHELF_LEADING_BOOKS_FILE = "shelf_leading_books.csv"
 
-private val SHELF_LEADING_BOOKS_HEADER = listOf("name", "Category path", "leads")
-
 internal data class ShelfLeadingBookRow(val name: String, val categoryPath: String, val leads: Boolean)
 
-/** Parses [SHELF_LEADING_BOOKS_FILE] like book_order.csv; a bad header, width, empty field or segment, value
- * or repeated book (after `"` → `״` and trimming) fails the build. */
-internal fun parseShelfLeadingBooks(lines: List<String>): List<ShelfLeadingBookRow> {
-    val records = parseForDbCsvRecords(lines.joinToString("\n"))
-    require(records.firstOrNull() == SHELF_LEADING_BOOKS_HEADER) {
-        "$SHELF_LEADING_BOOKS_FILE must start with the header ${SHELF_LEADING_BOOKS_HEADER.joinToString(",")}"
-    }
-    val seen = HashMap<Pair<String, String>, Int>()
-    return records.drop(1).mapIndexed { index, record ->
-        val recordNumber = index + 2
-        val where = "$SHELF_LEADING_BOOKS_FILE record $recordNumber"
-        require(record.size == SHELF_LEADING_BOOKS_HEADER.size) { "$where must contain exactly three fields" }
-        val name = record[0].trim()
-        require(name.isNotEmpty()) { "$where has an empty name" }
-        // The canonical form getAllCategoryDescriptionRows gives a path, as BookCategoryOrder parses it.
-        val segments = record[1].trim().split('/').map(::normalizeCategoryPathSegment)
-        require(segments.none { it.isEmpty() }) { "$where has an empty category-path segment: '${record[1]}'" }
-        val path = normalizeCategoryPath(segments)
-        val leads = when (record[2].trim()) {
-            "1" -> true
-            "0" -> false
-            else -> throw IllegalArgumentException("$where has leads '${record[2]}'; expected 1 or 0")
-        }
-        val previous = seen.putIfAbsent(name to path, recordNumber)
-        require(previous == null) { "$SHELF_LEADING_BOOKS_FILE records $previous and $recordNumber repeat '$name' in '$path'" }
-        ShelfLeadingBookRow(name, path, leads)
-    }
-}
+internal fun parseShelfLeadingBooks(lines: List<String>): List<ShelfLeadingBookRow> =
+    parseBookPathFlags(SHELF_LEADING_BOOKS_FILE, "leads", lines).map { ShelfLeadingBookRow(it.name, it.categoryPath, it.flag) }
 
 /** Per direct subcategory S of C: if over half the books under S have a book of C among their transitive bases,
  * every book of C they point to leads, even one with a single commentary there (Otzaria/otzaria#7438). */
@@ -122,54 +91,7 @@ internal data class ShelfLeadingResult(
     val unmatched: Int,
 )
 
-private class LibraryTree(
-    val categoryParents: Map<Long, Long?>,
-    val categoryPaths: Map<Long, String>,
-    val bookCategories: Map<Long, Long>,
-    val bookTitles: Map<Long, String>,
-)
-
-private fun readLibraryTree(conn: Connection): LibraryTree {
-    val parents = LinkedHashMap<Long, Long?>()
-    val titles = HashMap<Long, String>()
-    conn.createStatement().use { st ->
-        st.executeQuery("SELECT id, parentId, title FROM category").use { rs ->
-            while (rs.next()) {
-                val id = rs.getLong(1)
-                parents[id] = rs.getLong(2).takeUnless { rs.wasNull() }
-                titles[id] = rs.getString(3)
-            }
-        }
-    }
-    val paths = HashMap<Long, String>()
-    for (id in parents.keys) {
-        val segments = ArrayList<String>()
-        val seen = HashSet<Long>()
-        var current: Long? = id
-        while (current != null) {
-            check(seen.add(current)) { "Cycle in category hierarchy at id=$id" }
-            segments += normalizeCategoryPathSegment(titles[current] ?: break)
-            current = parents[current]
-        }
-        paths[id] = segments.asReversed().joinToString("/")
-    }
-    val bookCategories = HashMap<Long, Long>()
-    val bookTitles = HashMap<Long, String>()
-    conn.createStatement().use { st ->
-        st.executeQuery("SELECT id, categoryId, title FROM book").use { rs ->
-            while (rs.next()) {
-                bookCategories[rs.getLong(1)] = rs.getLong(2)
-                bookTitles[rs.getLong(1)] = rs.getString(3).trim()
-            }
-        }
-    }
-    return LibraryTree(parents, paths, bookCategories, bookTitles)
-}
-
-/**
- * Resolves each row by exact title and final category path. A row naming a book by its former
- * title fails (see [requireForDbUsesDisplayTitles]); any other unmatched row is skipped.
- */
+/** Resolves [rows]; a former title fails (see [requireForDbUsesDisplayTitles]), any other unmatched row is skipped. */
 internal fun planShelfLeadingOverrides(
     conn: Connection,
     rows: List<ShelfLeadingBookRow>,
@@ -180,37 +102,13 @@ internal fun planShelfLeadingOverrides(
     if (rows.isEmpty()) return ShelfLeadingOverrides.NONE
     val tree = readLibraryTree(conn)
     requireForDbUsesDisplayTitles(
-        SHELF_LEADING_BOOKS_FILE,
-        rows.map { it.name },
-        tree.bookTitles.values.toSet(),
-        retitledBooks,
-        checkRestoredQuoteTitles,
+        SHELF_LEADING_BOOKS_FILE, rows.map { it.name }, tree.bookTitles.values.toSet(), retitledBooks, checkRestoredQuoteTitles,
     )
-    val booksByKey = tree.bookTitles.entries.groupBy(
-        { (id, title) -> title to tree.categoryPaths[tree.bookCategories.getValue(id)] },
-        { it.key },
-    )
-    val leadsByBook = LinkedHashMap<Long, Boolean>()
-    val unmatched = ArrayList<String>()
-    for (row in rows) {
-        val ids = booksByKey[row.name to row.categoryPath].orEmpty()
-        if (ids.size != 1) {
-            unmatched += "'${row.name}' in '${row.categoryPath}'" + if (ids.size > 1) " (${ids.size} books)" else ""
-            continue
-        }
-        leadsByBook[ids.single()] = row.leads
-    }
-    if (unmatched.isNotEmpty()) {
-        logger.w {
-            "$SHELF_LEADING_BOOKS_FILE: ${unmatched.size} row(s) matched no single book (skipped): " +
-                unmatched.take(20).joinToString()
-        }
-        GeneratorReport.write("fordb-shelf-leading-unmatched", logger) {
-            put("unmatched", unmatched.size.toLong())
-            putStrings("rows", unmatched)
-        }
-    }
-    return ShelfLeadingOverrides(leadsByBook, unmatched)
+    val resolved = resolveBookPathFlags(
+        tree, SHELF_LEADING_BOOKS_FILE, "fordb-shelf-leading-unmatched",
+        rows.map { BookPathFlag(it.name, it.categoryPath, it.leads) }, logger,
+    ) { UnmatchedRow.Skip() }
+    return ShelfLeadingOverrides(resolved.flagByBook, resolved.unmatched)
 }
 
 /**
