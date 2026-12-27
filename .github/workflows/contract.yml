@@ -51,7 +51,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: Otzaria/otzaria_library_updater
-          ref: 46db894de332efa87d879885649f3717e6b9da16
+          ref: e81763be15f0a515f5d5cca3ab15b0ae67760b0d
           path: seforim-library-updater
 
       - name: Checkout Otzaria/SefariaExport visibility contract
