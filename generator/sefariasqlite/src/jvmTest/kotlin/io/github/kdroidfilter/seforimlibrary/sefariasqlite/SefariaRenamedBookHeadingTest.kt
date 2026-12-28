@@ -36,7 +36,10 @@ class SefariaRenamedBookHeadingTest {
         val after = read(listOf(oldTitle to newTitle)).precomputeLineData()
 
         assertContentEquals(IdAllocatorBindings.lineNaturalKeyHash("<h1>$oldTitle</h1>"), after.lineKeyHashOverrides[0])
-        before.precomputed!!.lineKeyHashes.zip(after.precomputed!!.lineKeyHashes).forEach { (a, b) -> assertContentEquals(a, b) }
+        val keysBefore = requireNotNull(before.precomputed?.lineKeyHashes)
+        val keysAfter = requireNotNull(after.precomputed?.lineKeyHashes)
+        assertEquals(keysBefore.size, keysAfter.size)
+        keysBefore.indices.forEach { assertContentEquals(keysBefore[it], keysAfter[it]) }
         assertEquals(oldTitle, after.headings.single { it.level == 0 }.keyTitleOverride)
         assertEquals(before.headings.drop(1), after.headings.drop(1))
     }
