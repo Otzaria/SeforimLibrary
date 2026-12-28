@@ -24,12 +24,87 @@ class SefariaBaseTextCorrectionsTest {
         val corrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
 
         assertEquals(
-            listOf("Chidushei Agadot on Keritot", "Malbim on Leviticus", "Mechokekei Yehudah; Karnei Ohr",
-                "Mechokekei Yehudah; Yahel Ohr", "Pardes Yosef", "Turei Zahav on Shulchan Arukh, Choshen Mishpat"),
+            (listOf("Chidushei Agadot on Keritot", "Malbim on Leviticus", "Mechokekei Yehudah; Karnei Ohr",
+                "Mechokekei Yehudah; Yahel Ohr", "Pardes Yosef", "Turei Zahav on Shulchan Arukh, Choshen Mishpat") +
+                MAHARSHA_TRACTATES.map { "Chidushei Halachot on $it" }).sorted(),
             corrections.unusedBookTitles(),
         )
         val keritot = corrections.apply("Chidushei Agadot on Keritot", JsonArray(listOf(JsonPrimitive("Chullin"))), logger)
         assertEquals(listOf("Keritot"), titles(keritot))
+    }
+
+    // Otzaria/otzaria#8393: Sefaria types Maharsha's rows to the Tosafot of its tractate as commentary, but the
+    // index declares only the tractate; without the declaration they were oriented only where link density
+    // happened to chain Tosafot (9 of the 28 tractates) and fell to OTHER elsewhere.
+    @Test
+    fun maharshaDeclaresTheTosafotOfItsOwnTractate() {
+        val corrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
+
+        for (tractate in MAHARSHA_TRACTATES) {
+            val declared = JsonArray(listOf(JsonPrimitive(tractate)))
+            assertEquals(
+                listOf(tractate, "Tosafot on $tractate"),
+                titles(corrections.apply("Chidushei Halachot on $tractate", declared, logger)),
+            )
+        }
+        // Horayot and Nedarim have no Maharsha row to Tosafot; Chidushei Agadot is another work.
+        for (book in listOf("Chidushei Halachot on Horayot", "Chidushei Halachot on Nedarim", "Chidushei Agadot on Shabbat")) {
+            val declared = JsonArray(listOf(JsonPrimitive(book.substringAfter(" on "))))
+            assertSame(declared, corrections.apply(book, declared, logger), book)
+        }
+    }
+
+    @Test
+    fun aSecondCorrectedBaseKeepsTheTractatesOwnReferencesStripped() = runBlocking {
+        val tempDir = Files.createTempDirectory("seforim-base-corrections-maharsha")
+        val schemaDir = Files.createDirectories(tempDir.resolve("schemas"))
+        val jsonDir = Files.createDirectories(tempDir.resolve("json"))
+        val title = "Chidushei Halachot on Shabbat"
+        Files.writeString(
+            schemaDir.resolve("Shabbat.json"),
+            """{"title": "Shabbat", "heTitle": "שבת", "categories": ["Talmud", "Bavli"],
+               "schema": {"title": "Shabbat", "heTitle": "שבת"}}""",
+        )
+        Files.writeString(
+            schemaDir.resolve("Tosafot on Shabbat.json"),
+            """{"title": "Tosafot on Shabbat", "heTitle": "תוספות על שבת", "dependence": "Commentary",
+               "base_text_titles": ["Shabbat"], "categories": ["Talmud", "Bavli", "Rishonim on Talmud"],
+               "schema": {"title": "Tosafot on Shabbat", "heTitle": "תוספות על שבת"}}""",
+        )
+        Files.writeString(
+            schemaDir.resolve("$title.json"),
+            """{"title": "$title", "heTitle": "חידושי הלכות על שבת", "dependence": "Commentary",
+               "base_text_titles": ["Shabbat"], "categories": ["Talmud", "Bavli", "Acharonim on Talmud"],
+               "schema": {"title": "$title", "heTitle": "חידושי הלכות על שבת",
+                 "depth": 1, "addressTypes": ["Integer"], "sectionNames": ["Paragraph"], "heSectionNames": ["פסקה"]}}""",
+        )
+        val bookDir = Files.createDirectories(jsonDir.resolve(title))
+        Files.writeString(
+            bookDir.resolve("merged.json"),
+            """{"title": "$title", "heTitle": "חידושי הלכות על שבת", "text": ["בתוספות ועיין (שבת דף ה.)"]}""",
+        )
+
+        suspend fun read(corrections: SefariaBaseTextCorrections): BookPayload {
+            val reader = SefariaBookPayloadReader(
+                Json { ignoreUnknownKeys = true; coerceInputValues = true },
+                logger,
+                baseTextCorrections = corrections,
+            )
+            val lookup = reader.buildSchemaLookup(schemaDir)
+            return reader.readBooksInParallel(jsonDir, schemaDir, lookup).single { it.enTitle == title }
+        }
+
+        val asShipped = read(SefariaBaseTextCorrections.Empty)
+        val corrected = read(SefariaBaseTextCorrections.load(javaClass.classLoader))
+
+        assertEquals(listOf(normalizeTitleKey("Shabbat")), asShipped.declaredBaseTextTitleKeys)
+        assertEquals(
+            listOf(normalizeTitleKey("Shabbat"), normalizeTitleKey("Tosafot on Shabbat")),
+            corrected.declaredBaseTextTitleKeys,
+        )
+        for (payload in listOf(asShipped, corrected)) {
+            assertTrue(payload.lines.any { "(דף ה.)" in it && "שבת דף" !in it }, payload.lines.toString())
+        }
     }
 
     @Test
@@ -127,3 +202,10 @@ class SefariaBaseTextCorrectionsTest {
         assertTrue(corrected.lines.any { "(דף ה.) ושם (חולין דף ה.)" in it }, corrected.lines.toString())
     }
 }
+
+private val MAHARSHA_TRACTATES = listOf(
+    "Avodah Zarah", "Bava Batra", "Bava Kamma", "Bava Metzia", "Beitzah", "Bekhorot", "Berakhot", "Chagigah",
+    "Chullin", "Eruvin", "Gittin", "Ketubot", "Kiddushin", "Makkot", "Megillah", "Menachot", "Moed Katan",
+    "Niddah", "Pesachim", "Rosh Hashanah", "Sanhedrin", "Shabbat", "Shevuot", "Sotah", "Sukkah", "Taanit",
+    "Yevamot", "Yoma",
+)
