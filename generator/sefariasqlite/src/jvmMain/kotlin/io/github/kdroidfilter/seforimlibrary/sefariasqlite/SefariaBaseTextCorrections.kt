@@ -43,6 +43,9 @@ internal class SefariaBaseTextCorrections(
         return JsonArray(entries)
     }
 
+    /** Whether [bookTitle] has a reviewed correction. */
+    fun corrects(bookTitle: String): Boolean = bookTitle in byBookTitle
+
     /** Corrected books that no schema read so far carried: renamed or removed upstream. */
     fun unusedBookTitles(): List<String> = byBookTitle.keys.filterNot { it in appliedBookTitles }.sorted()
 

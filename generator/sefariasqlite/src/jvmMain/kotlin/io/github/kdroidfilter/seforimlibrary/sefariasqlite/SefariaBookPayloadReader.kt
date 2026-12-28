@@ -345,7 +345,9 @@ internal class SefariaBookPayloadReader(
             schemaJson["base_text_titles"]?.jsonArray ?: schemaObj["base_text_titles"]?.jsonArray,
             logger,
         )
-        val sameTractateHeTitle = sameTractateHeTitle(declaredBaseTextTitles, schemaDir, schemaLookup)
+        val sameTractateHeTitle = sameTractateHeTitle(
+            declaredBaseTextTitles, schemaDir, schemaLookup, baseTextCorrections.corrects(englishTitle),
+        )
         // merged.json "versions" is a list of [title, url] pairs. A single
         // entry means the merged text IS that version verbatim — the
         // precondition for exact charLevelData offsets.
@@ -591,14 +593,23 @@ internal class SefariaBookPayloadReader(
         declaredBaseTextTitles: JsonArray?,
         schemaDir: Path,
         schemaLookup: Map<String, Path>,
+        corrected: Boolean,
     ): String? {
-        val baseTitle = when (val el = declaredBaseTextTitles?.singleOrNull()) {
-            is JsonPrimitive -> el.contentOrNull
-            is JsonObject -> el["en"]?.stringOrNull()
-            else -> null
-        } ?: return null
-        val basePath = resolveSchemaPath(baseTitle, null, null, schemaDir, schemaLookup) ?: return null
-        val baseJson = json.parseToJsonElement(basePath.readText()).jsonObject
+        val bases = declaredBaseTextTitles.orEmpty().mapNotNull { el ->
+            val baseTitle = when (el) {
+                is JsonPrimitive -> el.contentOrNull
+                is JsonObject -> el["en"]?.stringOrNull()
+                else -> null
+            } ?: return@mapNotNull null
+            val basePath = resolveSchemaPath(baseTitle, null, null, schemaDir, schemaLookup) ?: return@mapNotNull null
+            json.parseToJsonElement(basePath.readText()).jsonObject
+        }
+        // A reviewed correction can add the tractate's commentary as a second base (Maharsha → Tosafot,
+        // Otzaria/otzaria#8393); the tractate is then the one base that is not itself a commentary.
+        // Sefaria's own multi-base declarations (HaMaor → Rif) keep their references as before.
+        val baseJson = bases.singleOrNull()
+            ?: bases.filter { it["dependence"]?.stringOrNull() == null }.singleOrNull()?.takeIf { corrected }
+            ?: return null
         val categories = (baseJson["categories"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
         if (categories.take(2) != listOf("Talmud", "Bavli")) return null
         return (baseJson["heTitle"]?.stringOrNull() ?: baseJson["schema"]?.jsonObject?.get("heTitle")?.stringOrNull())
