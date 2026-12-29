@@ -14,7 +14,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
  * The original payload remains the input to natural and legacy line keys.
  */
 internal object SefariaMekhiltaTextCorrection {
-    private const val BOOK = "Mekhilta DeRabbi Shimon Ben Yochai"
+    const val BOOK = "Mekhilta DeRabbi Shimon Ben Yochai"
     private const val EDITION = "Mechilta de-Rabbi Simon b. Jochai, Dr. D. Hoffman, Frankfurt 1905"
     private const val REF = "${BOOK} 14:23"
     private const val OLD_NAME = "ר' יהורה ביר' שמעון"
