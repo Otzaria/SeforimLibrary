@@ -163,6 +163,7 @@ def main():
             for comment, effective, kind, candidate, quote in candidates:
                 writer.writerow([comment, effective, kind, candidate, quote, comments[comment],
                                  bases.get(effective, ""), bases[candidate]])
+                print(f"Candidate: {comment} -> {effective} ({kind}); {candidate}: {quote}")
         print(f"Candidate pairs for review after known corrections: {len(candidates)}")
     if not args.rebuild:
         print(f"Checked {len(seen)} rules: {counts['redirected']} redirected, "
