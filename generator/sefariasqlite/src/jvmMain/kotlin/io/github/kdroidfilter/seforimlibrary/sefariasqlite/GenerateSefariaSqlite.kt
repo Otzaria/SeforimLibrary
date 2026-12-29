@@ -4,6 +4,8 @@ import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
 import io.github.kdroidfilter.seforimlibrary.common.buildstate.BuildStateVerifier
 import io.github.kdroidfilter.seforimlibrary.common.db.SEFORIM_DB_PAGE_SIZE_PRAGMA
+import io.github.kdroidfilter.seforimlibrary.common.fordb.BOOK_RENAMES_FILE
+import io.github.kdroidfilter.seforimlibrary.common.fordb.parseBookTitleRenames
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SeforimRepository
 import io.github.kdroidfilter.seforimlibrary.dao.repository.SingleConnectionSqliteDriver
@@ -123,6 +125,7 @@ fun main(args: Array<String>) = runBlocking {
                     )
                 }
             },
+            bookTitleRenames = parseBookTitleRenames(downloadRequiredForDbFile(BOOK_RENAMES_FILE, logger)),
         )
         importer.import()
 

@@ -42,6 +42,9 @@ internal class SefariaBookPayloadReader(
     private val canonicalAuthorName: (String) -> String? = { it },
     // Reviewed fixes to `base_text_titles`; empty, so each schema is read as Sefaria ships it.
     private val baseTextCorrections: SefariaBaseTextCorrections = SefariaBaseTextCorrections.Empty,
+    // ForDB/book_renames.csv, applied to the book's own heading. The `book` row is
+    // renamed after the import, by the same rules (see renameBookTitle).
+    private val bookTitleRenames: List<Pair<String, String>> = emptyList(),
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -438,7 +441,11 @@ internal class SefariaBookPayloadReader(
             header.sameTractateHeTitle,
         )
         val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
-        val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = completed
+        val titled = completed.withBookHeading(
+            hebrewTitle,
+            sefariaBookHeading(hebrewTitle, header.collectiveTitleEn, bookTitleRenames),
+        )
+        val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = titled
         val description = header.description.let {
             if (completed === normalized) it else SefariaKetubotSourceCompletion.withAttribution(it)
         }
@@ -711,7 +718,23 @@ internal class SefariaBookPayloadReader(
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
         val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
         val generatedInsertions: Map<Int, GeneratedTextInsertion> = emptyMap(),
-    )
+    ) {
+        /**
+         * Shows [heading] as the book's own title, in its first line and its TOC root.
+         * Both keep the natural keys of [sourceTitle], so no line or TOC id moves.
+         */
+        fun withBookHeading(sourceTitle: String, heading: String): BuiltBookContent {
+            if (heading == sourceTitle) return this
+            val sourceKey = lineKeyHashOverrides[0] ?: IdAllocatorBindings.lineNaturalKeyHash(lines.first())
+            return copy(
+                lines = listOf("<h1>$heading</h1>") + lines.drop(1),
+                headings = headings.map {
+                    if (it.level == 0) it.copy(title = heading, keyTitleOverride = it.keyTitleOverride ?: it.title) else it
+                },
+                lineKeyHashOverrides = lineKeyHashOverrides + (0 to sourceKey),
+            )
+        }
+    }
 
     /**
      * Walks an alternative version's text with the BOOK's schema — the exact
