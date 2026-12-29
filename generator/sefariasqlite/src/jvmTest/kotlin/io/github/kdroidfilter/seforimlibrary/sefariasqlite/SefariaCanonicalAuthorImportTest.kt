@@ -146,10 +146,13 @@ class SefariaCanonicalAuthorImportTest {
             assertEquals(listOf("1"), query(root, "SELECT COUNT(*) FROM book"))
             assertEquals(listOf("שם שני"), query(root, "SELECT name FROM author"))
             assertEquals(listOf("1"), query(root, "SELECT COUNT(*) FROM book_author"))
-            // The source author line stays in the body: removing it would shift
-            // every manual-link coordinate after it.
+            // The removed author's line is emptied, not deleted: deleting it would
+            // shift every manual-link coordinate after it.
             val lines = query(root, "SELECT content FROM line ORDER BY lineIndex")
-            assertEquals(original.lines, lines)
+            assertEquals(original.lines.size, lines.size)
+            assertEquals(listOf("", "שם שני"), lines.subList(1, 3))
+            assertEquals(original.lines.first(), lines.first())
+            assertEquals(original.lines.drop(3), lines.drop(3))
             assertEquals(1, index(root).getValue("accepted").jsonPrimitive.int)
             assertEquals(original.lines.size, index(root).getValue("lineCount").jsonPrimitive.int)
         }
@@ -161,7 +164,7 @@ class SefariaCanonicalAuthorImportTest {
         assertEquals(listOf("1"), query(root, "SELECT COUNT(*) FROM book"))
         assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM author"))
         assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM book_author"))
-        assertEquals(listOf("שם ראשון"), query(root, "SELECT content FROM line WHERE lineIndex=1"))
+        assertEquals(listOf(""), query(root, "SELECT content FROM line WHERE lineIndex=1"))
     }
 
     @Test

@@ -19,8 +19,8 @@ internal const val AUTHOR_CHANGES_FILE = "sefaria_author_changes.csv"
  *
  * A row whose second column is `-` removes the name: Sefaria lists an editor or
  * translator as the author (SeforimLibrary#146), and the book keeps no author
- * row for him. The source author line stays in the body, so line coordinates
- * do not move.
+ * row for him. His line in the body is emptied, not deleted, so line
+ * coordinates do not move.
  */
 internal class SefariaAuthorCanonicalNames private constructor(
     private val bySefariaName: Map<String, String>,

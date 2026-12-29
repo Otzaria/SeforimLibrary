@@ -323,7 +323,7 @@ internal class SefariaBookPayloadReader(
         }.orEmpty()
         // Keep one body line per source author, even when canonical names
         // coincide. Removing a line shifts every later manual-link coordinate.
-        // A removed name (null) keeps its source line; it only leaves the authors.
+        // A removed name (null) leaves an empty line, so no coordinate moves.
         val mappedAuthors = authorEntries.map { (he, slug) ->
             val displayName = authorTitles.displayName(slug, he)
             val canonical = try {
@@ -333,7 +333,7 @@ internal class SefariaBookPayloadReader(
             }
             displayName to canonical
         }
-        val authorLines = mappedAuthors.map { (displayName, canonical) -> canonical ?: displayName }
+        val authorLines = mappedAuthors.map { (_, canonical) -> canonical.orEmpty() }
         val authors = mappedAuthors.mapNotNull { it.second }.distinct()
         // Keep every form for blacklist matching — see BookPayload.authorMatchKeys.
         val authorMatchKeys = (authorEntries.flatMap { (he, slug) ->
