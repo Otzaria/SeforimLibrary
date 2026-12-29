@@ -25,16 +25,16 @@ class PrivateEngineTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.output = Path(self.directory.name) / "candidate"
         self.tag = f"fixed-page-input-{self.request['requestId']}"
-        self.build_run = self.workflow_run(1, bridge.WORKFLOW)
-        self.approval_run = self.workflow_run(2, bridge.APPROVAL_WORKFLOW)
+        self.build_run = self.workflow_run(1, bridge.RUNNER_WORKFLOW)
+        self.approval_run = self.workflow_run(2, bridge.RUNNER_APPROVAL)
 
     def workflow_run(self, run_id, workflow):
-        return {"id": run_id, "run_attempt": 1, "head_sha": "a" * 40, "head_branch": "engine-r031-v1",
-                "head_repository": {"full_name": bridge.PRIVATE_REPO}, "event": "workflow_dispatch",
+        return {"id": run_id, "run_attempt": 1, "head_sha": "9" * 40, "head_branch": "main",
+                "head_repository": {"full_name": bridge.RUNNER_REPO}, "event": "workflow_dispatch",
                 "path": f".github/workflows/{workflow}", "status": "completed", "conclusion": "success",
                 "actor": {"login": "palmoni5"}, "triggering_actor": {"login": "palmoni5"},
-                "html_url": "private-review", "display_title": ("approve " if workflow == bridge.APPROVAL_WORKFLOW else "") +
-                f"mikraot-gedolot {self.request['requestId']}"}
+                "html_url": "private-review", "display_title": ("approve " if workflow == bridge.RUNNER_APPROVAL else "build ") +
+                self.request["requestId"]}
 
     @staticmethod
     def resign(receipt, files):
@@ -95,9 +95,9 @@ class PrivateEngineTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "explicitly dispatched"):
                 self.unpack(self.bundle(), run=run)
 
-    def test_wrong_workflow_tag_engine_build_or_attempt_is_rejected(self):
-        changes = [{"path": ".github/workflows/other.yml"}, {"head_sha": "f" * 40},
-                   {"head_branch": "main"}, {"run_attempt": 2}, {"id": 99},
+    def test_wrong_workflow_repository_branch_build_or_attempt_is_rejected(self):
+        changes = [{"path": ".github/workflows/other.yml"}, {"head_branch": "other"},
+                   {"head_repository": {"full_name": bridge.PRIVATE_REPO}}, {"run_attempt": 2}, {"id": 99},
                    {"event": "push"}, {"conclusion": "failure"}]
         for change in changes:
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -200,14 +200,24 @@ class PrivateEngineTest(unittest.TestCase):
         with patch.object(bridge, "api", side_effect=replies):
             self.assertTrue(bridge.ensure(self.request, self.tag, self.output))
 
-    def test_new_request_dispatches_only_the_pinned_tag_with_exact_input_id(self):
+    def test_new_request_is_dispatched_to_the_runner_with_exact_input_id(self):
         with patch.object(bridge, "api", side_effect=[{"sha": "a" * 40}, {"workflow_runs": []}, {"workflow_runs": []}, None]) as api:
             self.assertFalse(bridge.ensure(self.request, self.tag, self.output))
         payload = api.call_args_list[-1].args[1]
-        self.assertEqual(payload["ref"], "engine-r031-v1")
+        self.assertEqual(payload["ref"], "main")
+        self.assertTrue(api.call_args_list[-1].args[0].startswith(f"repos/{bridge.RUNNER_REPO}/"))
         self.assertEqual(payload["inputs"]["input_release"], self.tag)
         self.assertNotIn("input_artifact_id", payload["inputs"])
         self.assertEqual(payload["inputs"]["request_id"], self.request["requestId"])
+
+    def test_only_calls_to_the_runner_use_its_token(self):
+        done = type("Done", (), {"returncode": 0, "stdout": b"{}"})
+        with patch.dict(bridge.os.environ, {"GH_TOKEN": "bot", "RUNNER_TOKEN": "runner"}), \
+                patch.object(bridge.subprocess, "run", return_value=done) as run:
+            bridge.api("repos/private")
+            self.assertIsNone(run.call_args.kwargs["env"])
+            bridge.runner_api("actions")
+            self.assertEqual(run.call_args.kwargs["env"]["GH_TOKEN"], "runner")
 
     def test_a_build_that_failed_before_a_rerun_is_requested_again_once(self):
         failed = self.build_run | {"conclusion": "failure"}
