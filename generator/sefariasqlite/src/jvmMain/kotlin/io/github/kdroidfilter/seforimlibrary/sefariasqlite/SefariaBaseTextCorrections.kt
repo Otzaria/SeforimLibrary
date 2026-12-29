@@ -43,6 +43,18 @@ internal class SefariaBaseTextCorrections(
         return JsonArray(entries)
     }
 
+    /**
+     * A secondary base added for links (e.g. Tosafot for Maharsha) must not change the
+     * tractate used to abbreviate references in the text. A replacement (Keritot) wins.
+     * Decide before any schema lookup, even when one of several schemas is missing.
+     */
+    fun referenceBaseTitle(bookTitle: String, corrected: JsonArray?): String? {
+        if (corrected.isNullOrEmpty()) return null
+        if (corrected.size == 1) return baseTitleOf(corrected.single())
+        val additions = byBookTitle[bookTitle]?.add ?: return null
+        return corrected.singleOrNull { baseTitleOf(it) !in additions }?.let(::baseTitleOf)
+    }
+
     /** Corrected books that no schema read so far carried: renamed or removed upstream. */
     fun unusedBookTitles(): List<String> = byBookTitle.keys.filterNot { it in appliedBookTitles }.sorted()
 

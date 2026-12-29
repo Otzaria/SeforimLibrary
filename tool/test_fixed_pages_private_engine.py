@@ -141,6 +141,34 @@ class PrivateEngineTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changed layout"):
             self.unpack(self.bundle(unchanged, automatic=True), run=self.build_run)
 
+    def small_change(self, **updates):
+        entry = {"previousSha256": "1" * 64, "changedPages": [3, 4]} | updates
+
+        def change(receipt, files):
+            receipt["layoutChanged"] = True
+            receipt["approval"].update(kind="small-change", editions={"mikra-genesis-complete": entry})
+        return self.bundle(change, automatic=True)
+
+    def test_small_change_is_accepted_only_from_the_build_that_compared_it(self):
+        self.unpack(self.small_change(), run=self.build_run)
+        self.assertTrue(self.output.is_dir())
+        for run in (self.approval_run, self.build_run | {"run_attempt": 2}):
+            with self.subTest(run=run["id"]), self.assertRaises(ValueError):
+                self.unpack(self.small_change(), run=run)
+
+    def test_small_change_states_what_it_compared_and_stays_small(self):
+        for updates in ({"changedPages": list(range(1, 12))}, {"changedPages": [4, 3]}, {"changedPages": [0]},
+                        {"changedPages": None}, {"previousSha256": None}):
+            with self.subTest(updates=updates), self.assertRaisesRegex(ValueError, "Too many pages"):
+                self.unpack(self.small_change(**updates), run=self.build_run)
+
+        def change(receipt, files):
+            receipt["layoutChanged"] = True
+            receipt["approval"].update(kind="small-change", editions={})
+        with self.assertRaisesRegex(ValueError, "every requested edition"):
+            self.unpack(self.bundle(change, automatic=True), run=self.build_run)
+        self.assertFalse(self.output.exists())
+
     def test_unreviewed_and_traversal_files_are_rejected(self):
         for name in ("unreviewed.json", "../outside", "C:/outside", "nested\\outside"):
             with self.subTest(name=name), self.assertRaises(ValueError):

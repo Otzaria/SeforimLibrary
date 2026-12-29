@@ -31,9 +31,11 @@ class SchemaEightPatchTest {
                 fixture.getValue("setupSql").jsonArray.forEach { st.execute(it.jsonPrimitive.content) }
                 if (schema == 8) {
                     createFixedPageSchema(conn)
-                    // Schema 8 adds book.leadsShelf (SCHEMA_8_COLUMNS) to the oracle's book table.
+                    // Schema 8 adds book.leadsShelf and book.unlisted (SCHEMA_8_COLUMNS) to the oracle's book table.
                     st.execute("ALTER TABLE book ADD COLUMN leadsShelf INTEGER NOT NULL DEFAULT 0")
                     st.execute("UPDATE book SET leadsShelf = 1 WHERE id = 10")
+                    st.execute("ALTER TABLE book ADD COLUMN unlisted INTEGER NOT NULL DEFAULT 0")
+                    st.execute("UPDATE book SET unlisted = 2 WHERE id = 10")
                 }
                 st.execute("UPDATE schema_meta SET value='$schema' WHERE key='db_version'")
             }
@@ -78,6 +80,7 @@ class SchemaEightPatchTest {
                 st.execute("UPDATE schema_meta SET value='9' WHERE key='db_version'")
                 // leadsShelf flips both ways: book 10 1 -> 0, book 3 0 -> 1.
                 st.execute("UPDATE book SET leadsShelf = CASE id WHEN 10 THEN 0 WHEN 3 THEN 1 ELSE leadsShelf END")
+                st.execute("UPDATE book SET unlisted = CASE id WHEN 10 THEN 0 WHEN 3 THEN 1 ELSE unlisted END")
             }
             // A realistic font must not expand into a migration longer than the
             // released SQLite driver's SQL limit. Export it for the Dart round trip too.
@@ -111,6 +114,8 @@ class SchemaEightPatchTest {
                 }
             }
             assertEquals(from < 8, addLeads in migrations, "leadsShelf migration in $name: $migrations")
+            val addUnlisted = "ALTER TABLE \"book\" ADD COLUMN \"unlisted\" INTEGER NOT NULL DEFAULT 0"
+            assertEquals(from < 8, addUnlisted in migrations, "unlisted migration in $name: $migrations")
             val upsertedBooks = connection(patch).use { conn ->
                 conn.createStatement().use { st ->
                     st.executeQuery("SELECT group_concat(id) FROM (SELECT id FROM upsert_book ORDER BY id)").use {
@@ -144,6 +149,10 @@ class SchemaEightPatchTest {
                     st.executeQuery("SELECT group_concat(id) FROM (SELECT id FROM book WHERE leadsShelf = 1 ORDER BY id)").use {
                         assertTrue(it.next())
                         assertEquals(if (name == "8to8") "3" else "10", it.getString(1), "leadsShelf after $name")
+                    }
+                    st.executeQuery("SELECT group_concat(id || ':' || unlisted) FROM book WHERE unlisted <> 0").use {
+                        assertTrue(it.next())
+                        assertEquals(if (name == "8to8") "3:1" else "10:2", it.getString(1), "unlisted after $name")
                     }
                 }
             }

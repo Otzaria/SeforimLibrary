@@ -39,9 +39,12 @@ internal class SefariaBookPayloadReader(
     private val preferredVersions: SefariaPreferredVersions = SefariaPreferredVersions.Empty,
     // ForDB/sefaria_author_changes.csv, applied to the author line in the body
     // so it reads exactly as the `author` table does. Identity by default.
-    private val canonicalAuthorName: (String) -> String = { it },
+    private val canonicalAuthorName: (String) -> String? = { it },
     // Reviewed fixes to `base_text_titles`; empty, so each schema is read as Sefaria ships it.
     private val baseTextCorrections: SefariaBaseTextCorrections = SefariaBaseTextCorrections.Empty,
+    // ForDB/book_renames.csv, applied to the book's own heading. The `book` row is
+    // renamed after the import, by the same rules (see renameBookTitle).
+    private val bookTitleRenames: List<Pair<String, String>> = emptyList(),
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -320,15 +323,18 @@ internal class SefariaBookPayloadReader(
         }.orEmpty()
         // Keep one body line per source author, even when canonical names
         // coincide. Removing a line shifts every later manual-link coordinate.
-        val authorLines = authorEntries.map { (he, slug) ->
+        // A removed name (null) leaves an empty line, so no coordinate moves.
+        val mappedAuthors = authorEntries.map { (he, slug) ->
             val displayName = authorTitles.displayName(slug, he)
-            try {
+            val canonical = try {
                 canonicalAuthorName(displayName)
             } catch (e: Exception) {
                 throw SefariaAuthorMappingException(e)
             }
+            displayName to canonical
         }
-        val authors = authorLines.distinct()
+        val authorLines = mappedAuthors.map { (_, canonical) -> canonical.orEmpty() }
+        val authors = mappedAuthors.mapNotNull { it.second }.distinct()
         // Keep every form for blacklist matching — see BookPayload.authorMatchKeys.
         val authorMatchKeys = (authorEntries.flatMap { (he, slug) ->
             listOf(he) + authorTitles.allNameForms(slug)
@@ -339,7 +345,9 @@ internal class SefariaBookPayloadReader(
             schemaJson["base_text_titles"]?.jsonArray ?: schemaObj["base_text_titles"]?.jsonArray,
             logger,
         )
-        val sameTractateHeTitle = sameTractateHeTitle(declaredBaseTextTitles, schemaDir, schemaLookup)
+        val sameTractateHeTitle = sameTractateHeTitle(
+            baseTextCorrections.referenceBaseTitle(englishTitle, declaredBaseTextTitles), schemaDir, schemaLookup,
+        )
         // merged.json "versions" is a list of [title, url] pairs. A single
         // entry means the merged text IS that version verbatim — the
         // precondition for exact charLevelData offsets.
@@ -435,7 +443,11 @@ internal class SefariaBookPayloadReader(
             header.sameTractateHeTitle,
         )
         val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
-        val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = completed
+        val titled = completed.withBookHeading(
+            hebrewTitle,
+            sefariaBookHeading(hebrewTitle, header.collectiveTitleEn, bookTitleRenames),
+        )
+        val (lines, refs, headings, cleanShifts, lineKeyHashOverrides, simanTopicLines, omittedLinesBefore, titleSegmentHeadingLines, _, paragraphLineIndexes, turCmSeifLineIndexes, generatedInsertions) = titled
         val description = header.description.let {
             if (completed === normalized) it else SefariaKetubotSourceCompletion.withAttribution(it)
         }
@@ -578,15 +590,11 @@ internal class SefariaBookPayloadReader(
 
     /** The Hebrew title of the single Bavli tractate this book comments on, or null. */
     private fun sameTractateHeTitle(
-        declaredBaseTextTitles: JsonArray?,
+        baseTitle: String?,
         schemaDir: Path,
         schemaLookup: Map<String, Path>,
     ): String? {
-        val baseTitle = when (val el = declaredBaseTextTitles?.singleOrNull()) {
-            is JsonPrimitive -> el.contentOrNull
-            is JsonObject -> el["en"]?.stringOrNull()
-            else -> null
-        } ?: return null
+        if (baseTitle == null) return null
         val basePath = resolveSchemaPath(baseTitle, null, null, schemaDir, schemaLookup) ?: return null
         val baseJson = json.parseToJsonElement(basePath.readText()).jsonObject
         val categories = (baseJson["categories"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
@@ -708,7 +716,23 @@ internal class SefariaBookPayloadReader(
         val paragraphLineIndexes: java.util.BitSet = java.util.BitSet(),
         val turCmSeifLineIndexes: java.util.BitSet = java.util.BitSet(),
         val generatedInsertions: Map<Int, GeneratedTextInsertion> = emptyMap(),
-    )
+    ) {
+        /**
+         * Shows [heading] as the book's own title, in its first line and its TOC root.
+         * Both keep the natural keys of [sourceTitle], so no line or TOC id moves.
+         */
+        fun withBookHeading(sourceTitle: String, heading: String): BuiltBookContent {
+            if (heading == sourceTitle) return this
+            val sourceKey = lineKeyHashOverrides[0] ?: IdAllocatorBindings.lineNaturalKeyHash(lines.first())
+            return copy(
+                lines = listOf("<h1>$heading</h1>") + lines.drop(1),
+                headings = headings.map {
+                    if (it.level == 0) it.copy(title = heading, keyTitleOverride = it.keyTitleOverride ?: it.title) else it
+                },
+                lineKeyHashOverrides = lineKeyHashOverrides + (0 to sourceKey),
+            )
+        }
+    }
 
     /**
      * Walks an alternative version's text with the BOOK's schema — the exact

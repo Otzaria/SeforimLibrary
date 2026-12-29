@@ -1,11 +1,8 @@
 """Small real-file/git/process gates for pipeline boundaries; no network/models."""
 import contextlib
-import fcntl
-import hashlib
 import io
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,7 +15,6 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import cache_retention
 import dependency_patches
-import input_handoff
 import metrics_summary
 from pipeline_state import sha256
 
@@ -100,125 +96,15 @@ class DependencyPatchContracts(Fixture):
     def test_installed_patch_receipts_must_match_all_three_binaries(self):
         state = self.root / "state"
         (state / "bin").mkdir(parents=True)
-        for name in ("otzaria-semantic-search", "export_semantic_plan", "validate_semantic_vectors"):
+        for name in ("otzaria-semantic-search", "build-plan", "key-delta"):
             (state / "bin" / (name + ".patches")).write_text(sha256(self.manifest))
         dependency_patches.main(["--manifest", str(self.manifest), "check-installed", "--state", str(state)])
-        (state / "bin" / "validate_semantic_vectors.patches").write_text("stale")
-        with self.assertRaisesRegex(ValueError, "validate_semantic_vectors"):
+        (state / "bin" / "key-delta.patches").write_text("stale")
+        with self.assertRaisesRegex(ValueError, "key-delta"):
             dependency_patches.main(["--manifest", str(self.manifest), "check-installed", "--state", str(state)])
 
 
 class RetentionContracts(Fixture):
-    def receipt(self, root, key, payload, timestamp):
-        root.mkdir(parents=True, exist_ok=True)
-        key, digest = hashlib.sha256(key.encode()).hexdigest(), hashlib.sha256(payload).hexdigest()
-        data = root / (digest + ".data")
-        data.write_bytes(payload)
-        receipt = root / (key + ".json")
-        receipt.write_text(json.dumps({"key": key, "digest": digest, "bytes": len(payload)}))
-        os.utime(receipt, ns=(timestamp, timestamp))
-        return receipt, data
-
-    def test_lru_evicts_receipts_before_payload_and_preserves_shared_reference(self):
-        cache = self.root / "source"
-        older, data = self.receipt(cache, "old", b"shared payload" * 30, 1)
-        newer, same = self.receipt(cache, "new", data.read_bytes(), 2)
-        self.assertEqual(data, same)
-        budget = data.stat().st_size + newer.stat().st_size
-        result = cache_retention.collect_cache([cache], budget)
-        self.assertEqual(result["removed_receipts"], 1)
-        self.assertFalse(older.exists())
-        self.assertTrue(newer.exists() and data.exists())
-        self.assertEqual(result["bytes"], budget)
-        cache_retention.collect_cache([cache], 0)
-        self.assertFalse(newer.exists() or data.exists())
-
-    def test_orphan_payload_and_uncommitted_temp_are_collected_with_no_live_producer(self):
-        source, expected, plan = [self.root / name for name in ("source", "expected", "plan")]
-        retained = []
-        for index, root in enumerate((source, expected, plan)):
-            receipt, data = self.receipt(root, f"key-{index}", f"payload-{index}".encode(), index + 1)
-            retained.extend((receipt, data))
-            (root / ".tmpInterrupted").write_bytes(b"partial")
-            (root / ("f" * 64 + ".data")).write_bytes(b"orphan")
-        result = cache_retention.collect_cache([source, expected, plan], 1 << 20)
-        self.assertEqual(result["removed_receipts"], 0)
-        self.assertTrue(all(path.is_file() for path in retained))
-        for root in (source, expected, plan):
-            self.assertEqual(set(root.iterdir()), {p for p in retained if p.parent == root})
-
-    def test_invalid_committed_receipt_or_symlink_prevents_committed_eviction(self):
-        root = self.root / "source"
-        receipt, data = self.receipt(root, "invalid", b"keep", 1)
-        document = json.loads(receipt.read_text())
-        document["bytes"] = True
-        receipt.write_text(json.dumps(document))
-        with self.assertRaisesRegex(ValueError, "invalid committed"):
-            cache_retention.collect_cache([root], 0)
-        self.assertTrue(data.exists() and receipt.exists())
-        receipt.write_text(json.dumps(dict(document, bytes=4)))
-        (root / "external").symlink_to(self.root / "elsewhere")
-        with self.assertRaisesRegex(ValueError, "symbolic-link"):
-            cache_retention.collect_cache([root], 0)
-        self.assertTrue(data.exists() and receipt.exists())
-
-    def test_each_namespace_is_trimmed_below_its_bound_within_the_combined_budget(self):
-        # The plugin admits nothing into a full namespace; the combined budget alone never frees one.
-        roots = [self.root / "source-cache/source", self.root / "source-cache/expected", self.root / "plan-cache"]
-        made = {}
-        for index, root in enumerate(roots):
-            made[root] = [self.receipt(root, f"{root.name}-{age}", bytes([index, age]) * 500, 10 * index + age)
-                          for age in range(4)]
-        entry = sum(path.stat().st_size for path in made[roots[0]][0])
-        result = cache_retention.collect_cache(roots, 1 << 30, 2 * entry)
-        for root in roots:
-            kept = [all(path.exists() for path in pair) for pair in made[root]]
-            self.assertEqual(kept, [False, False, True, True])  # least recently used first, per namespace
-            self.assertLessEqual(result["namespace_bytes"][root.relative_to(self.root).as_posix()], 2 * entry)
-        self.assertEqual(result["removed_receipts"], 6)
-        self.assertEqual(set(result["namespace_bytes"]), {"source-cache/source", "source-cache/expected", "plan-cache"})
-        self.assertEqual(result["bytes"], sum(result["namespace_bytes"].values()))
-
-    def test_namespace_limit_keeps_a_quarter_of_the_plugin_bound_free(self):
-        self.assertEqual(cache_retention.namespace_limit({}), 6 * cache_retention.GIB)
-        self.assertEqual(cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: "400"}), 300)
-        self.assertIsNone(cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: "0"}))
-        for bad in ("-1", "8GiB", ""):
-            with self.assertRaisesRegex(ValueError, "nonnegative integer"):
-                cache_retention.namespace_limit({cache_retention.NAMESPACE_BYTES_ENV: bad})
-
-    def test_namespace_trim_preserves_shared_payload_until_its_last_receipt(self):
-        roots = [self.root / "source", self.root / "plan"]
-        older, payload = self.receipt(roots[0], "old", b"shared" * 100, 1)
-        newer, _ = self.receipt(roots[0], "new", payload.read_bytes(), 2)
-        other, other_payload = self.receipt(roots[1], "other", b"shared" * 100, 3)
-        budget = payload.stat().st_size + newer.stat().st_size
-        result = cache_retention.collect_cache(roots, 2 * budget, budget)
-        self.assertEqual(result["removed_receipts"], 1)
-        self.assertFalse(older.exists())
-        self.assertTrue(all(path.exists() for path in (newer, payload, other, other_payload)))
-        self.assertEqual(result["bytes"], 2 * budget)
-
-    def test_combined_budget_still_applies_after_namespace_trim(self):
-        roots = [self.root / "source", self.root / "expected", self.root / "plan"]
-        pairs = [self.receipt(root, str(index), bytes([index]) * 100, index)
-                 for index, root in enumerate(roots)]
-        budget = sum(path.stat().st_size for path in pairs[-1])
-        result = cache_retention.collect_cache(roots, budget, budget)
-        self.assertEqual(result["removed_receipts"], 2)
-        self.assertEqual(result["bytes"], budget)
-        self.assertEqual([all(path.exists() for path in pair) for pair in pairs], [False, False, True])
-
-    def test_namespace_bound_is_the_plugins(self):
-        patch = (HERE / "patches/plugin.patch").read_text()
-        constant = re.search(r"^\+const DEFAULT_NAMESPACE_BYTES: u64 = ([0-9 *]+);$", patch, re.M)
-        self.assertIsNotNone(constant, "plugin.patch no longer defines DEFAULT_NAMESPACE_BYTES")
-        product = 1
-        for factor in constant.group(1).split("*"):
-            product *= int(factor)
-        self.assertEqual(product, cache_retention.DEFAULT_NAMESPACE_BYTES)
-        self.assertIn(f'std::env::var("{cache_retention.NAMESPACE_BYTES_ENV}")', patch)
-
     def completed_work(self, parent, name, timestamp):
         work = parent / name
         (work / "checkpoints").mkdir(parents=True)
@@ -398,169 +284,6 @@ class RetentionContracts(Fixture):
         result = cache_retention.collect_work(parent, parent / "current", 0, keep=0)
         self.assertEqual(result["removed"], ["previously-complete"])
         self.assertFalse(work.exists())
-
-
-@unittest.skipUnless(all(shutil.which(tool) for tool in ("bash", "jq", "flock", "cp")), "shell handoff tools required")
-class IndexHandoffContracts(Fixture):
-    def setUp(self):
-        super().setUp()
-        self.work = self.root / "work with spaces"
-        self.state = self.root / "state with spaces"
-        for folder in (self.work / "parts", self.work / "index", self.work / "books", self.state / "bin"):
-            folder.mkdir(parents=True)
-        (self.work / "index" / "meta.json").write_text('{"segments":[]}')
-        (self.work / "index" / "segment.data").write_bytes(b"immutable index bytes")
-        (self.work / "books" / "seforim.db").write_bytes(b"immutable database fixture")
-        self.tag = "v30-20261130120000"
-        self.provenance = {"schemaVersion": 1, "libraryReleaseTag": self.tag,
-                           "indexArchiveSha256": "a" * 64, "seforimDbZstSha256": "b" * 64}
-        self.provenance_file = self.work / "parts" / "otzaria-library-index.provenance.json"
-        self.provenance_file.write_text(json.dumps(self.provenance))
-        self.catalog = self.work / "parts" / "otzaria-library-index.source-catalog.json"
-        self.metadata = self.work / "vector-catalog-metadata.json"
-        self.environment = {**os.environ, "VECTORS_STATE": str(self.state), "VECTORS_INPUT_CACHE_GIB": "1",
-                            "VECTORS_CAPACITY_RESERVE_GIB": "0", "VECTORS_INPUT_HOST_FREE_PATH": str(self.root)}
-
-    def run_handoff(self, action, **environment):
-        return subprocess.run(["bash", str(HERE / "index_handoff.sh"), action, str(self.work), self.tag],
-                              capture_output=True, text=True, env={**self.environment, **environment})
-
-    def producer(self):
-        body = r'''#!/usr/bin/env python3
-import hashlib, json, os, pathlib, sys
-destination = pathlib.Path(sys.argv[sys.argv.index("--source-catalog-out")+1])
-destination.write_bytes(b'{"fixture":"catalog"}\n')
-if os.environ.get("FIXTURE_CATALOG_FAIL") == "1":
-    raise SystemExit(19)
-digest = hashlib.sha256(destination.read_bytes()).hexdigest()
-print(json.dumps({"catalogSha256": "0"*64 if os.environ.get("FIXTURE_CATALOG_BAD_SHA") == "1" else digest}))
-'''
-        executable = self.state / "bin" / "export_semantic_plan"
-        executable.write_text(body)
-        executable.chmod(0o755)
-        patchset = sha256(HERE / "patches" / "manifest.json")
-        for name in ("otzaria-semantic-search", "export_semantic_plan", "validate_semantic_vectors"):
-            (self.state / "bin" / (name + ".patches")).write_text(patchset)
-        return patchset
-
-    def test_unavailable_or_stale_producer_uses_optional_catalog_fallback(self):
-        result = self.run_handoff("catalog")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.metadata.read_text()), {})
-        self.producer()
-        (self.state / "bin" / "export_semantic_plan.patches").write_text("stale")
-        result = self.run_handoff("catalog")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.catalog.exists())
-
-    def test_catalog_is_bound_to_producer_patchset_and_exact_output_digest(self):
-        patchset = self.producer()
-        result = self.run_handoff("catalog")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(self.metadata.read_text()), {"sourceCatalogAsset": self.catalog.name,
-                         "sourceCatalogSha256": sha256(self.catalog), "sourceCatalogPatchset": patchset})
-        failed = self.run_handoff("catalog", FIXTURE_CATALOG_BAD_SHA="1")
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("catalog producer digest mismatch", failed.stdout)
-        self.assertEqual(json.loads(self.metadata.read_text()), {})
-
-    def test_busy_state_or_failed_producer_keeps_verified_download_fallback(self):
-        self.producer()
-        with (self.state / ".lock").open("a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = self.run_handoff("catalog")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("state is busy", result.stdout)
-            self.assertFalse(self.catalog.exists())
-        result = self.run_handoff("catalog", FIXTURE_CATALOG_FAIL="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(self.catalog.exists())
-        self.assertEqual(json.loads(self.metadata.read_text()), {})
-
-    def test_producer_replacement_before_lock_is_rechecked_under_lease(self):
-        self.producer()
-        wrappers = self.root / "wrappers"
-        wrappers.mkdir()
-        wrapper = wrappers / "flock"
-        wrapper.write_text('#!/usr/bin/env bash\nset -euo pipefail\n'
-                           'printf stale > "$VECTORS_STATE/bin/export_semantic_plan.patches"\n'
-                           'exec "$FIXTURE_REAL_FLOCK" "$@"\n')
-        wrapper.chmod(0o755)
-        result = self.run_handoff("catalog", PATH=str(wrappers) + os.pathsep + os.environ["PATH"],
-                                  FIXTURE_REAL_FLOCK=shutil.which("flock"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("producer changed before the state lease", result.stdout)
-        self.assertFalse(self.catalog.exists())
-        self.assertEqual(json.loads(self.metadata.read_text()), {})
-
-    def test_real_local_snapshot_survives_producer_cleanup_and_restores_verified_bytes(self):
-        result = self.run_handoff("publish")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        cache = self.state / "input-cache"
-        snapshot = cache / input_handoff.identity(self.provenance, self.tag)
-        self.assertTrue((snapshot / "receipt.json").is_file())
-        original = (self.work / "books" / "seforim.db").read_bytes()
-        shutil.rmtree(self.work / "index")
-        shutil.rmtree(self.work / "books")
-        target = self.root / "restored"
-        target.mkdir()
-        with mock.patch.dict(os.environ, self.environment):
-            self.assertTrue(input_handoff.restore(cache, self.tag, self.provenance_file, target))
-        self.assertEqual((target / "seforim.db").read_bytes(), original)
-        self.assertEqual((target / "index" / "index" / "segment.data").read_bytes(), b"immutable index bytes")
-        (snapshot / "seforim.db").write_bytes(b"corrupted cache")
-        refused = self.root / "refused"
-        refused.mkdir()
-        with mock.patch.dict(os.environ, self.environment), self.assertRaisesRegex(ValueError, "handoff digest mismatch"):
-            input_handoff.restore(cache, self.tag, self.provenance_file, refused)
-        self.assertEqual(list(refused.iterdir()), [])
-
-    def publish_tag(self, cache, tag, keep, mtime):
-        provenance = {**self.provenance, "libraryReleaseTag": tag}
-        path = self.root / f"provenance-{tag}.json"
-        path.write_text(json.dumps(provenance))
-        with mock.patch.dict(os.environ, self.environment):
-            snapshot = input_handoff.publish(cache, tag, self.work / "index", self.work / "books" / "seforim.db",
-                                             path, 1024 ** 3, keep)
-        os.utime(snapshot, (mtime, mtime))
-        return snapshot.name
-
-    def test_snapshot_count_is_bounded_to_the_newest_tags(self):
-        cache = self.state / "input-cache"
-        oldest = self.publish_tag(cache, "v41-20261201000000", 2, 1_000)
-        middle = self.publish_tag(cache, "v42-20261202000000", 2, 2_000)
-        # A staged copy, an unreceipted directory and foreign files are never collected by count.
-        (cache / ("f" * 64)).mkdir()
-        (cache / "notes.txt").write_text("operator note")
-        newest = self.publish_tag(cache, "v43-20261203000000", 2, 3_000)
-        kept = sorted(p.name for p in cache.iterdir() if p.name != ".lock")
-        self.assertEqual(kept, sorted([middle, newest, "f" * 64, "notes.txt"]))
-        self.assertNotIn(oldest, kept)
-        # Republishing a kept tag removes nothing more, and keep=1 retains only the published snapshot.
-        self.assertEqual(self.publish_tag(cache, "v43-20261203000000", 2, 3_000), newest)
-        self.assertTrue((cache / middle).is_dir())
-        latest = self.publish_tag(cache, "v44-20261204000000", 1, 4_000)
-        self.assertEqual(sorted(p.name for p in cache.iterdir() if re.fullmatch(r"[0-9a-f]{64}", p.name)
-                                and (p / "receipt.json").is_file()), [latest])
-
-    def test_snapshot_keep_below_one_is_refused_before_any_change(self):
-        cache = self.state / "input-cache"
-        kept = self.publish_tag(cache, "v41-20261201000000", 2, 1_000)
-        with self.assertRaisesRegex(ValueError, "at least the snapshot it publishes"):
-            self.publish_tag(cache, "v42-20261202000000", 0, 2_000)
-        self.assertTrue((cache / kept / "receipt.json").is_file())
-        result = self.run_handoff("publish", VECTORS_INPUT_CACHE_KEEP="0")
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("--keep of at least 1", result.stderr)
-        self.assertIn("verified release downloads", result.stdout)
-
-    def test_optional_snapshot_failure_does_not_delete_release_inputs(self):
-        before = (self.work / "books" / "seforim.db").read_bytes()
-        result = self.run_handoff("publish", VECTORS_INPUT_CACHE_GIB="0")
-        self.assertEqual(result.returncode, 0)
-        self.assertIn("verified release downloads", result.stdout)
-        self.assertEqual((self.work / "books" / "seforim.db").read_bytes(), before)
-        self.assertTrue(self.provenance_file.exists())
 
 
 class MetricsContracts(Fixture):

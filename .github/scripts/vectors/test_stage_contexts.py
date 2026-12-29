@@ -17,7 +17,7 @@ HERE = Path(__file__).resolve().parent
 class PinIdentity(unittest.TestCase):
     def test_real_pin_file_ignores_only_literal_validation_settings(self):
         original = (HERE / "pins.env").read_bytes()
-        changed = original.replace(b"=2000", b"=4000").replace(b"=0.97,0.97", b"=0.98,0.98")
+        changed = original.replace(b'G6_QUERIES=""', b'G6_QUERIES="family=4000"').replace(b'G6_FLOORS=""', b'G6_FLOORS="family=0.98,0.98"')
         self.assertNotEqual(original, changed)
         self.assertEqual(build_pin_identity.build_identity(original), build_pin_identity.build_identity(changed))
         self.assertNotEqual(build_pin_identity.build_identity(original),
@@ -55,7 +55,7 @@ class StageContexts(unittest.TestCase):
         (self.work / "input").write_text("source content")
         (self.work / "output").write_text("verified output")
         driver = (HERE / "build_library_vectors.sh").read_text()
-        run_context = driver[driver.index('mkdir -p "$JOURNAL"'):driver.index('# The released application\'s semantic identity')]
+        run_context = driver[driver.index('mkdir -p "$WORK/dl" "$JOURNAL"'):driver.index('# The released application\'s semantic identity')]
         family_start = driver.index('  local CONTEXT=$FW/context.json')
         family_context = driver[family_start:driver.index('  PREV=""; PV="";', family_start)]
         family_context = family_context.replace("  local CONTEXT=", "  CONTEXT=", 1)
@@ -67,10 +67,9 @@ WORK=$STATE/work/tag
 TAG=v42-20261206004418
 REPO=fixture/repository
 SIDECAR_REV=sidecar
-PLUGIN_REV=plugin
 CLI=$STATE/bin/cli
-EXPORT=$STATE/bin/export
-VALIDATE=$STATE/bin/validator
+BUILD_PLAN=$STATE/bin/build-plan
+KEY_DELTA=$STATE/bin/key-delta
 VECTORS_CONTROL_PYTHON=$FIXTURE_PYTHON
 VECTORS_RESOURCE_PATHS='{}'
 . "$FIXTURE_RUNTIME"
@@ -105,105 +104,84 @@ fi
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_validation_policy_change_reuses_build_receipts_but_not_validation_or_publication(self):
-        stages = ("previous", "plan", "rotation", "assemble-base", "assemble-delta", "validation", "prepared")
+        stages = ("plan", "rotation", "assemble-base", "assemble-delta", "keyed", "prepared")
         for stage in stages:
             self.assert_passes(self.run_stage(stage, "seal"))
         self.pins.write_text(self.pins.read_text().replace("=2000", "=4000").replace("=0.97,0.97", "=0.98,0.98"))
         for stage in stages:
             with self.subTest(stage=stage):
                 result = self.run_stage(stage)
-                if stage in {"validation", "prepared"}:
+                if stage in {"keyed", "prepared"}:
                     self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 else:
                     self.assert_passes(result)
 
-    def test_input_expansion_and_source_catalog_survive_sample_change(self):
-        for stage in ("inputs", "source-catalog"):
-            self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+    def test_the_expanded_database_survives_a_sample_change(self):
+        self.assert_passes(self.run_stage("inputs", "seal", scope="input"))
         self.pins.write_text(self.pins.read_text().replace("=2000", "=4000"))
-        for stage in ("inputs", "source-catalog"):
-            self.assert_passes(self.run_stage(stage, scope="input"))
+        self.assert_passes(self.run_stage("inputs", scope="input"))
 
     def copy_sources(self):
-        """The real scripts, and an exporter with the receipts bootstrap leaves beside it."""
+        """The real scripts, and a planner with the receipts bootstrap leaves beside it."""
         for path in [*HERE.glob("*.py"), *HERE.glob("*.sh")]:
             shutil.copyfile(path, self.source / path.name)
         shutil.copytree(HERE / "patches", self.source / "patches")
         (self.state / "bin").mkdir()
         for suffix in ("", ".rev", ".build", ".patches"):
-            (self.state / "bin" / ("export" + suffix)).write_text("fixture exporter" + suffix)
+            (self.state / "bin" / ("build-plan" + suffix)).write_text("fixture planner" + suffix)
 
-    # What decides the bytes of the released index and database on disk, and of their catalog.
-    # capacity.py only admits a copy; it is bound because input_handoff.py loads it.
-    INPUT_FILES = ("artifact_io.py", "input_handoff.py", "capacity.py", "pipeline_state.py")
-    CATALOG_FILES = ("performance_runtime.sh", "dependency_patches.py", "patches/manifest.json")
+    # What decides the bytes of the released database on disk.
+    INPUT_FILES = ("artifact_io.py", "pipeline_state.py")
 
-    def test_input_stages_survive_code_that_cannot_change_their_output(self):
+    def test_the_input_stage_survives_code_that_cannot_change_its_output(self):
         self.copy_sources()
-        for stage in ("inputs", "source-catalog", "plan"):
+        for stage in ("inputs", "plan"):
             self.assert_passes(self.run_stage(stage, "seal", scope="input"))
-        deciding = {*self.INPUT_FILES, *self.CATALOG_FILES}
         for path in [*self.source.glob("*.py"), *self.source.glob("*.sh")]:
-            if path.name not in deciding:
+            if path.name not in self.INPUT_FILES:
                 path.write_text(path.read_text() + "\n# another commit\n")
         self.pins.write_text(self.pins.read_text().replace("CPU_THREADS=2", "CPU_THREADS=3"))
-        for stage in ("inputs", "source-catalog"):
-            with self.subTest(stage=stage):
-                self.assert_passes(self.run_stage(stage, scope="input"))
+        self.assert_passes(self.run_stage("inputs", scope="input"))
         self.assertEqual(self.run_stage("plan", scope="input").returncode, 1)
 
-    def test_input_stages_are_rebuilt_when_anything_that_decides_their_output_changes(self):
+    def test_the_input_stage_is_rebuilt_when_anything_that_decides_its_output_changes(self):
         self.copy_sources()
-        export = self.state / "bin/export"
         driver = self.source / "build_library_vectors.sh"
-        catalog_only = [self.source / name for name in self.CATALOG_FILES] + [
-            export, *(export.with_name("export" + suffix) for suffix in (".rev", ".build", ".patches"))]
-        for path in [self.source / name for name in self.INPUT_FILES] + [driver] + catalog_only:
+        for path in [self.source / name for name in self.INPUT_FILES] + [driver]:
             with self.subTest(path=path.name):
                 original = path.read_bytes()
-                for stage in ("inputs", "source-catalog"):
-                    self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+                self.assert_passes(self.run_stage("inputs", "seal", scope="input"))
                 # The driver counts through the section that prepares the inputs.
-                path.write_bytes(original.replace(b"ARCHIVE=otzaria-library-index.tar.zst\n", b"ARCHIVE=another.tar.zst\n")
-                                 if path == driver else original + b"\n")
+                path.write_bytes(original.replace(b"DB=$WORK/seforim.db\n", b"DB=$WORK/another.db\n") if path == driver else original + b"\n")
                 self.assertNotEqual(path.read_bytes(), original)
-                self.assertEqual(self.run_stage("source-catalog", scope="input").returncode, 1)
-                self.assertEqual(self.run_stage("inputs", scope="input").returncode, 0 if path in catalog_only else 1)
+                self.assertEqual(self.run_stage("inputs", scope="input").returncode, 1)
                 path.write_bytes(original)
-        for stage in ("inputs", "source-catalog"):
-            self.assert_passes(self.run_stage(stage, "seal", scope="input"))
+        self.assert_passes(self.run_stage("inputs", "seal", scope="input"))
         (self.work / "output").write_text("damaged output")
-        for stage in ("inputs", "source-catalog"):
-            self.assertEqual(self.run_stage(stage, scope="input").returncode, 1)
+        self.assertEqual(self.run_stage("inputs", scope="input").returncode, 1)
 
-    def test_input_stages_whose_inputs_cannot_be_named_keep_the_full_context(self):
-        for why in ("no input section in the driver", "an exporter that cannot be hashed"):
-            with self.subTest(why):
+    def test_an_input_stage_whose_section_cannot_be_named_keeps_the_full_context(self):
+        for heading in ("# ─── 1 database ", "# ─── end of 1 database "):
+            with self.subTest(heading):
                 shutil.rmtree(self.source); self.source.mkdir()
                 shutil.rmtree(self.state / "bin", ignore_errors=True)
                 self.pins.write_text("CPU_THREADS=2\n")
                 self.copy_sources()
                 driver = self.source / "build_library_vectors.sh"
-                stage = "source-catalog"
-                if why.startswith("no input"):
-                    driver.write_text(driver.read_text().replace("# ─── 1 index ", "# ─── index "))
-                    stage = "inputs"
-                else:
-                    (self.state / "bin/export").rename(self.state / "bin/real")
-                    (self.state / "bin/export").symlink_to(self.state / "bin/real")
-                self.assert_passes(self.run_stage(stage, "seal", scope="input"))
-                self.assert_passes(self.run_stage(stage, scope="input"))
+                self.assertIn(heading, driver.read_text())
+                driver.write_text(driver.read_text().replace(heading, "# ─── another heading "))
+                self.assert_passes(self.run_stage("inputs", "seal", scope="input"))
+                self.assert_passes(self.run_stage("inputs", scope="input"))
                 path = self.source / "embed_worker.py"
                 path.write_text(path.read_text() + "\n# another commit\n")
-                self.assertEqual(self.run_stage(stage, scope="input").returncode, 1)
+                self.assertEqual(self.run_stage("inputs", scope="input").returncode, 1)
 
-    def test_every_module_the_input_stages_load_is_bound(self):
-        # resource_sampler.py only measures the commands, and cannot reach their output.
-        script = ("import sys; sys.path.insert(0, sys.argv[1]); import artifact_io, input_handoff, dependency_patches; "
+    def test_every_module_the_input_stage_loads_is_bound(self):
+        script = ("import sys; sys.path.insert(0, sys.argv[1]); import artifact_io; "
                   "print(*(m.__file__.rsplit('/', 1)[1] for m in list(sys.modules.values()) "
                   "if (getattr(m, '__file__', None) or '').startswith(sys.argv[1])))")
         loaded = subprocess.run([sys.executable, "-B", "-c", script, str(HERE)], check=True, text=True, capture_output=True)
-        self.assertEqual(set(loaded.stdout.split()), {*self.INPUT_FILES, "dependency_patches.py"})
+        self.assertEqual(set(loaded.stdout.split()), set(self.INPUT_FILES))
 
     def test_nonvalidation_pin_model_input_output_or_implementation_change_invalidates_build(self):
         for target, replacement in ((self.pins, "CPU_THREADS=3\n"),
@@ -217,13 +195,6 @@ fi
                 target.write_bytes(original + replacement.encode())
                 self.assertEqual(self.run_stage("assemble-base").returncode, 1)
                 target.write_bytes(original)
-
-    def test_query_batch_change_reruns_validation_and_keeps_assembly(self):
-        for stage in ("assemble-base", "validation"):
-            self.assert_passes(self.run_stage(stage, "seal"))
-        self.assert_passes(self.run_stage("assemble-base", VECTORS_QUERY_BATCH="16"))
-        self.assertEqual(self.run_stage("validation", VECTORS_QUERY_BATCH="16").returncode, 1)
-
 
 if __name__ == "__main__":
     unittest.main()

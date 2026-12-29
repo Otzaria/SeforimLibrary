@@ -10,28 +10,28 @@ the work, the same way by hand. Load-bearing properties, pinned here:
   * a warehouse is verified before the plan reads it: bad data stops the build, and a bad
     index is rebuilt;
   * the DB the index provenance names is downloaded, held to that digest, and given to the
-    planner and the validator, which read official books' line text from it (index schema 5);
+    planner and the gates: the vectors are made from it, and of the index only its provenance is read;
+  * an index of an application with the old search engine, or of an unknown one, stops the run
+    before any work: a triggered run ends as a no-op, a manual one is refused;
   * a plan of fewer than CPU_EMBED_MAX texts is embedded on the CPU by the sidecar's embed-shard
     (the reference), so the GPU worker never gets a plan its parity certificate cannot cover;
-  * a gate failure, an existing vectors release or a damaged index stops it before anything
-    is published;
+  * a gate failure or an existing vectors release that is incomplete stops it before anything is
+    published;
   * it publishes through a draft at the commit of the library release's tag: data first, the
     manifest last, and the draft is published only once it holds exactly the files built;
-  * what it publishes is a prerelease unless the repository says otherwise, which keeps it out
-    of update-release-manifest.yml and the database history;
-  * nothing is published unless the plugin's validate_semantic_vectors passes the release on its
-    index (G3 coverage, G4 resolution, G6 retrieval), and its report is published with the gates;
+  * what it publishes is a prerelease, which keeps it out of update-release-manifest.yml and the
+    database history;
+  * nothing is published unless keyed_gates.py passes the release as a device installs it (G3
+    coverage, G4 resolution, G6 retrieval), and its report is published with the gates;
   * it persists the ledger only after a publish, one ledger per family;
-  * in mode auto a family of DELTA_PREFIXES also publishes a delta from the release it published
-    last, as the prerelease <prefix>-delta-<tag>, split against that release's ledger, gated, and
-    validated installed after that release's base, with the base kept in the chain's codec epoch;
-    any doubt about the chain (no ledger, another release's, another package, codec, alias
-    threshold or identity) publishes a base in a new epoch, and a delta past G7 a base in the
-    chain's epoch; such a family keeps its base beside its ledger and backs the ledger up in the
-    prerelease vectors-ledger-<tag>, which a runner that lost its own restores;
+  * in mode auto a family also publishes a delta from the release it published last, as the
+    prerelease <prefix>-delta-<tag>, split against that release's ledger and validated installed
+    after that release's base, with the base kept in the chain's codec epoch; any doubt about the
+    chain (no ledger, another release's, another package, codec, alias threshold or identity)
+    publishes a base in a new epoch, and a delta past G7 a base in the chain's epoch;
   * a new rot192-i8i4 epoch takes the rotation pins.env pins, else the one the runner fitted
-    before, else fits one, kept and backed up after a publish; every validation reports G6's recall;
-  * it builds every family of FAMILY_CONFIGS from one index, sharing warehouses only within a
+    before, else fits one, kept after a publish; every validation reports G6's recall;
+  * it builds every family the released application requires from one database, sharing warehouses only within a
     passage package, in its order, each published as its own <prefix>-<tag>: the first family is
     published before a later family runs, and a later family's failure leaves it published.
 
@@ -42,7 +42,7 @@ driver that depends on state the runner lacks fails here too.
 """
 
 import hashlib
-import io
+import itertools
 import json
 import os
 import re
@@ -52,13 +52,15 @@ import signal
 import stat
 import subprocess
 import sys
-import tarfile
 import tempfile
 import textwrap
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+import pipeline_state
+import plan_identity
 
 try:
     import yaml
@@ -78,33 +80,28 @@ BOOTSTRAP = HERE / "bootstrap_runner.sh"
 PIN = dict(line.split("=", 1) for line in PINS.read_text().splitlines() if line and not line.startswith("#") and "=" in line)
 TAG = "v30-20260930165019"
 TAG_COMMIT = "c66256253b25c0aa0b13d04e399647496f3b0bee"   # the commit TAG names (the stub gh's answer)
-# (name, release prefix) of each family, in build order
+DAAS = "daas-p256-e4l8-v2"
+DAAS_PIN = dict(line.split("=", 1) for line in (HERE / "model-pins/daas_p256.env").read_text().splitlines()
+                if line and not line.startswith("#") and "=" in line)
+# (name, release prefix) of each family, in build order: those pins.env pins, and two of the tests'
+# (driver_with_rotation pins them in a copy), the first in the sidecar's codec and the second in rot192-i8i4
 CONFIGURED_FAMILIES = [(c.split(":")[0].rsplit("/", 1)[-1], c.split(":")[1]) for c in PIN["FAMILY_CONFIGS"].strip('"').split()]
-# Historical codecs and recovery remain covered with explicit test-only pins.
 FAMILIES = [("meivin-round2-onnx", "vectors"), ("meivin-round2-windows-onnx", "vectors-windows")]
-RECOVERY_FAMILY = ("meivin-qa491-complete-notes-onnx", "vectors-qa491-complete-notes")
-FIXTURE_FAMILIES = FAMILIES + CONFIGURED_FAMILIES
-LEGACY_PIN = {
+FIRST, WINDOWS = FAMILIES[0][0], FAMILIES[1][0]
+TEST_PIN = {   # the profile of both, so they share one warehouse
+    "PASSAGE_QUANTIZATION": "fp32",
     "PASSAGE_PACKAGE_CHECKSUM": "4a4a2ae88a86f15ffe6069bfcefc3abd13c207cec5d7aaef52c0c59d752ade46",
     "QUERY_PACKAGE_CHECKSUM": "9e408407922b4aab26dd148cbe4b9a0e573c65591cfc799ba28e991d77d9d065",
-    "QUERY_GRAPH": "seforim-embed-round2-int8.onnx", "MODEL_REPO": "otzaria/judaic-semantic-round2-onnx-zayit",
-    "MODEL_REVISION": "99b8a61", "MODEL_GRAPH": "seforim-embed-round2-fp32.onnx",
+    "QUERY_GRAPH": "query.onnx", "MODEL_REPO": "test/round2", "MODEL_REVISION": "99b8a61", "MODEL_GRAPH": "passage.onnx",
 }
-OPT_IN_FAMILIES = [(c.split(":")[0].rsplit("/", 1)[-1], c.split(":")[1]) for c in PIN.get("OPT_IN_FAMILY_CONFIGS", "").strip('"').split()]
-CATALOG_FAMILIES = [(c.split(":")[0].rsplit("/", 1)[-1], c.split(":")[1]) for c in PIN["CATALOG_FAMILY_CONFIGS"].strip('"').split()]
-LEGACY, WINDOWS = FAMILIES[0][0], FAMILIES[1][0]
-# family -> (recall@10, recall@50) floors pins.env sets below the validator's own
-G6_FLOORS = dict((e.split("=")[0], tuple(e.split("=")[1].split(","))) for e in PIN.get("G6_FLOORS", "").strip('"').split())
-G6_FLOORS["meivin-round2-windows-onnx"] = ("0.97", "0.97")
-# family -> the G6 sample size pins.env sets above the validator's 200
-G6_QUERIES = dict(e.split("=") for e in PIN.get("G6_QUERIES", "").strip('"').split())
-G6_QUERIES["meivin-round2-windows-onnx"] = "2000"
-ROTATION_KEY = f"{FAMILIES[1][0]}.fp32-4a4a2ae8"   # the windows family's rotation, fitted on the stub warehouse
-CHUNKING_IDENTITY = {"meivin-round2-onnx": 2685558872390372738, "meivin-round2-windows-onnx": 320260894818558297}
-CHUNKING_IDENTITY.update({"meivin-qa491-onnx": 2685558872390372738, "meivin-qa491-windows-onnx": 320260894818558297})
-CHUNKING_IDENTITY["pardesqa491-windows-onnx"] = 13334152532150206612
-CHUNKING_IDENTITY["daas-p256-e4l8-v2"] = 320260894818558297
-CHUNKING_IDENTITY["meivin-qa491-complete-notes-onnx"] = 12470596585207933847
+ROTATION_KEY = f"{WINDOWS}.fp32-4a4a2ae8"   # the windows family's rotation, fitted on the stub warehouse
+CODECS = {FIRST: "i8-sym-vec"}   # the others': rot192-i8i4
+# each family's model.json, as plan_identity.py reads it
+MODELS = {name: {"family_id": family_id, "chunking_identity": chunking,
+                 "query_packages": [{"checksum": pin["PASSAGE_PACKAGE_CHECKSUM"], "quantization": "fp32"}]}
+          for name, family_id, chunking, pin in ((FIRST, "test/first", 2685558872390372738, TEST_PIN),
+                                                 (WINDOWS, "test/windows", 320260894818558297, TEST_PIN))}
+MODELS[DAAS] = json.loads((HERE / "models" / DAAS / "model.json").read_text())
 
 
 # The one download a published family's skip check makes: the stored index's ~1 KB provenance,
@@ -116,8 +113,46 @@ def input_download(call):
     return "release download" in call and not call.rstrip().endswith(PROVENANCE_PEEK)
 
 
+def planned(call):
+    return call.startswith("build-plan --seforim-db ")
+
+
 def run_text(job):
     return "\n".join(step["run"] for step in job.get("steps") or [] if "run" in step)
+
+
+# Verbatim from Otzaria/otzaria@838c48d8 tool/release/sync_library_release.py: what a release needs before
+# the application's manifest names it.
+LIBRARY = "Otzaria/SeforimLibrary"
+
+
+def vectors_ready(gh, tag, provenance):
+    models = provenance.get("semanticModels", {})
+    required = provenance.get("requiredSemanticModels", ["meivin-qa491-onnx", "meivin-qa491-windows-onnx"])
+    legacy = {"meivin-qa491-onnx": "vectors-qa491-",
+              "meivin-qa491-windows-onnx": "vectors-qa491-windows-"}
+    for family in required:
+        prefix = models.get(family, {}).get("releasePrefix") or legacy.get(family)
+        if not prefix:
+            raise ValueError(f"no vector prefix recorded for {family}")
+        release = gh.get(f"repos/{LIBRARY}/releases/tags/{prefix}{tag}", missing=True)
+        if not release or release["draft"]:
+            return False
+        if not {"gates.json", "validation.json"} <= {a["name"] for a in release["assets"]}:
+            return False
+        manifests = [a["name"] for a in release["assets"] if a["name"].endswith('.manifest.json') and '.oxv.' not in a["name"]]
+        if len(manifests) != 1:
+            return False
+        manifest = gh.asset(prefix + tag, manifests[0], LIBRARY)
+        identity = manifest.get('identity', {})
+        model = identity.get('model', {})
+        expected = models.get(family, {})
+        if (manifest.get('libraryReleaseTag') != tag
+                or (expected.get('familyId') and model.get('family_id') != expected['familyId'])
+                or (expected.get('chunkingIdentity') and str(model.get('chunking_identity')) != str(expected['chunkingIdentity']))
+                or (provenance.get('lineTextVersion') and identity.get('text', {}).get('line_text_version') != provenance['lineTextVersion'])):
+            return False
+    return True
 
 
 def linux_tools():
@@ -135,17 +170,48 @@ class Workflow(unittest.TestCase):
         cls.gate = cls.doc["jobs"]["gate"]
         cls.job = cls.doc["jobs"]["vectors"]
 
+    def run_gate(self, provenance="otzaria_search", record=None, releases=(), **env):
+        """The gate's script with a gh that holds the index run's record, the release's stored provenance (its
+        indexFormat, or a whole one; None for none) and the releases named: (exit, log, outputs)."""
+        if provenance is not None and not isinstance(provenance, dict):
+            provenance = {"schemaVersion": 1, "libraryReleaseTag": TAG, "indexFormat": provenance}
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "releases").write_text("".join(f"{n}={s}\n" for n, s in dict(releases).items()))
+            for name, content in (("record", record), ("provenance", provenance)):
+                if content is not None:
+                    (root / name).write_text(json.dumps(content))
+            (root / "gh").write_text(textwrap.dedent("""\
+                #!/usr/bin/env bash
+                arg() { local wanted=$1; shift; while [ $# -gt 0 ]; do [ "$1" != "$wanted" ] || { echo "$2"; return; }; shift; done; }
+                case "$1 $2" in
+                  "api "*) cat "$PINS" ;;
+                  "run download") [ -f "$ROOT/record" ] || exit 1
+                    dir=$(arg --dir "$@"); mkdir -p "$dir"; cp "$ROOT/record" "$dir/library-index-target.json" ;;
+                  "release download") [ "$3" = "$TAG_EXPECTED" ] && [ "$(arg --pattern "$@")" = otzaria-library-index.provenance.json ] || exit 2
+                    [ -f "$ROOT/provenance" ] || exit 1; cp "$ROOT/provenance" "$(arg --output "$@")" ;;
+                  "release view") state=$(sed -n "s/^$3=//p" "$ROOT/releases")
+                    [ -n "$state" ] || exit 1; [ "$state" = draft ] && echo true || echo false ;;
+                esac
+                """))
+            (root / "gh").chmod(0o755)
+            run = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "ROOT": str(root), "PINS": str(PINS), "TAG_EXPECTED": TAG,
+                   "GITHUB_OUTPUT": str(root / "out"), "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "0" * 40, "RUNNER_TEMP": str(root),
+                   "EVENT": "workflow_run", "RUN_ID": "77", "RUN_URL": "https://example/run/77", "RUN_CONCLUSION": "success",
+                   "RUN_TITLE": f"library-index {TAG}", "PUBLISH": "true", **env}
+            p = subprocess.run(["bash", "-c", run_text(self.gate)], env=run, capture_output=True, text=True)
+            return p.returncode, p.stdout + p.stderr, (root / "out").read_text() if (root / "out").exists() else ""
+
+    def run_manual_gate(self, mode="base", index_run="", provenance="otzaria_search", tag=TAG):
+        return self.run_gate(provenance, EVENT="workflow_dispatch", INPUT_TAG=tag, INPUT_MODE=mode, INPUT_INDEX_RUN=index_run)
+
     def test_it_runs_after_the_index_workflow_or_by_hand_and_on_nothing_else(self):
         on = self.doc[True]
         self.assertEqual(set(on), {"workflow_run", "workflow_dispatch"})
         self.assertEqual(on["workflow_run"]["workflows"], [self.index["name"]])
         self.assertEqual(on["workflow_run"]["types"], ["completed"])
         inputs = on["workflow_dispatch"]["inputs"]
-        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "resume", "retrieval_pilot"})
-        self.assertEqual(inputs["retrieval_pilot"]["options"], ["auto", "false"])
-        self.assertEqual(inputs["retrieval_pilot"]["default"], "auto")
-        # A run after the index workflow has no inputs: the pilot stays automatic.
-        self.assertEqual(self.job["env"]["VECTORS_RETRIEVAL_PILOT"], "${{ inputs.retrieval_pilot || 'auto' }}")
+        self.assertEqual(set(inputs), {"release_tag", "mode", "family", "index_run"})
         self.assertTrue(inputs["release_tag"]["required"])
         self.assertEqual(inputs["mode"]["options"], ["dry-run", "auto", "base"])
         self.assertEqual(inputs["mode"]["default"], "dry-run")
@@ -166,18 +232,12 @@ class Workflow(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_a_failed_index_build_fails_the_gate_and_a_cancelled_one_skips_it(self):
         def gate(conclusion):
-            with tempfile.TemporaryDirectory() as d:
-                out = Path(d) / "out"
-                env = {**os.environ, "GITHUB_OUTPUT": str(out), "EVENT": "workflow_run",
-                       "RUN_CONCLUSION": conclusion, "RUN_TITLE": f"library-index {TAG}",
-                       "RUN_URL": "https://example/run/1", "PUBLISH": "true"}
-                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=env, capture_output=True, text=True)
-                return p.returncode, p.stdout, out.read_text() if out.exists() else ""
+            return self.run_gate(RUN_CONCLUSION=conclusion)
 
         for conclusion in ("failure", "timed_out"):
             code, log, _ = gate(conclusion)
             self.assertEqual(code, 1, conclusion)
-            self.assertIn(f"::error::The index build https://example/run/1 concluded '{conclusion}'", log)
+            self.assertIn(f"::error::The index build https://example/run/77 concluded '{conclusion}'", log)
         for conclusion in ("cancelled", "skipped"):
             code, _, output = gate(conclusion)
             self.assertEqual(code, 0, conclusion)
@@ -185,29 +245,26 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.gate["steps"][0]["env"]["RUN_URL"], "${{ github.event.workflow_run.html_url }}")
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_an_index_dry_run_ends_the_gate_quietly_whatever_its_conclusion(self):
+        def gate(title, conclusion):
+            return self.run_gate(RUN_TITLE=title, RUN_CONCLUSION=conclusion)
+
+        for title, conclusion in itertools.product((f"library-index dry-run {TAG}", "library-index dry-run"),
+                                                   ("failure", "timed_out", "success")):   # without a tag GitHub may trim the title
+            with self.subTest(title=title, conclusion=conclusion):
+                code, log, output = gate(title, conclusion)
+                self.assertEqual((code, output), (0, "proceed=false\n"), log)   # the alert job reads a failed gate
+                self.assertNotIn("::error::", log)
+        # a real build that failed still fails the gate, a title of its own kind or an empty tag alike
+        for title in (f"library-index {TAG}", "library-index ", "library-index dry-run-like"):
+            for conclusion in ("failure", "timed_out"):
+                with self.subTest(title=title, conclusion=conclusion):
+                    self.assertEqual(gate(title, conclusion)[0], 1)
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_only_an_index_run_for_the_released_application_is_embedded(self):
         def gate(record, title=f"library-index {TAG}"):
-            with tempfile.TemporaryDirectory() as d:
-                root = Path(d)
-                gh = root / "gh"
-                payload = "" if record is None else json.dumps(record)
-                gh.write_text(textwrap.dedent(f"""\
-                    #!/usr/bin/env bash
-                    if [ "$1" = run ] && [ "$2" = download ]; then
-                      [ -n {shlex.quote(payload)} ] || exit 1
-                      while [ $# -gt 0 ]; do [ "$1" = --dir ] && dir=$2; shift; done
-                      mkdir -p "$dir"; printf '%s' {shlex.quote(payload)} > "$dir/library-index-target.json"; exit 0
-                    fi
-                    exit 1
-                    """))
-                gh.chmod(0o755)
-                out = root / "out"
-                env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out),
-                       "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "0" * 40, "EVENT": "workflow_run",
-                       "RUNNER_TEMP": str(root), "RUN_ID": "77", "RUN_URL": "https://example/run/77",
-                       "RUN_CONCLUSION": "success", "RUN_TITLE": title, "PUBLISH": ""}
-                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=env, capture_output=True, text=True)
-                return p.returncode, p.stdout, out.read_text() if out.exists() else ""
+            return self.run_gate(record=record, RUN_TITLE=title, PUBLISH="")
 
         released = {"schemaVersion": 1, "libraryReleaseTag": TAG, "channel": "released", "action": "build",
                     "otzaria": {"sha": "4" * 40, "releaseTag": "0.9.98.3+809"}}
@@ -233,6 +290,33 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.gate["permissions"], {"contents": "read", "actions": "read"})
         self.assertEqual(self.gate["steps"][0]["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
 
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("jq"), "needs a Linux bash and jq")
+    def test_an_application_with_the_old_engine_is_a_no_op_after_the_index_run_and_refused_by_hand(self):
+        # the index run built nothing for it, red (refused) or green (a no-op)
+        record = {"schemaVersion": 1, "libraryReleaseTag": TAG, "channel": "released", "action": "old-engine"}
+        for conclusion in ("success", "failure"):
+            with self.subTest(conclusion=conclusion):
+                code, log, output = self.run_gate(record=record, RUN_CONCLUSION=conclusion)
+                self.assertEqual((code, output), (0, "proceed=false\n"), log)
+                self.assertIn("still carries the old search engine", log)
+                self.assertNotIn("::error::", log)
+        # the index stored for the release is that application's
+        for index_format in ("otzaria-search-index", {"schemaVersion": 1, "libraryReleaseTag": TAG}):
+            with self.subTest(index_format=index_format):
+                code, log, output = self.run_gate(index_format)
+                self.assertEqual((code, output), (0, "proceed=false\n"), log)
+                self.assertIn(f"::notice::The stored index of {TAG} is of an application with the old search engine", log)
+                for mode in ("dry-run", "auto", "base"):
+                    code, log, output = self.run_manual_gate(mode, provenance=index_format)
+                    self.assertEqual((code, output), (1, ""), log)
+                    self.assertIn(f"::error::The stored index of {TAG} is of an application with the old search engine", log)
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("jq"), "needs a Linux bash and jq")
+    def test_a_release_with_no_stored_index_fails_the_gate(self):
+        for code, log, output in (self.run_gate(None), self.run_manual_gate(provenance=None)):
+            self.assertEqual((code, output), (1, ""), log)
+            self.assertIn(f"::error::{TAG} holds no stored index provenance", log)
+
     def test_publishing_is_opt_in(self):
         gate = run_text(self.gate)
         self.assertIn("MODE=dry-run", gate)
@@ -241,40 +325,17 @@ class Workflow(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
     def test_release_names_never_replace_authoritative_driver_verification(self):
-        first, second = CONFIGURED_FAMILIES[0][1], CONFIGURED_FAMILIES[1][1]
-
-        def gate(releases):
-            with tempfile.TemporaryDirectory() as d:
-                root = Path(d)
-                (root / "releases").write_text("".join(f"{n}={s}\n" for n, s in releases.items()))
-                gh = root / "gh"
-                gh.write_text(textwrap.dedent(f"""\
-                    #!/usr/bin/env bash
-                    if [ "$1" = api ]; then cat {shlex.quote(str(PINS))}; exit; fi
-                    state=$(sed -n "s/^$3=//p" {root / "releases"})
-                    [ -n "$state" ] || exit 1
-                    case " $* " in *" --json "*) [ "$state" = draft ] && echo true || echo false ;; esac
-                    """))
-                gh.chmod(0o755)
-                out = root / "out"
-                env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(out),
-                       "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "0" * 40, "EVENT": "workflow_run",
-                       "RUN_CONCLUSION": "success", "RUN_TITLE": f"library-index {TAG}", "PUBLISH": "true"}
-                p = subprocess.run(["bash", "-c", run_text(self.gate)], env=env, capture_output=True, text=True)
-                self.assertEqual(p.returncode, 0, p.stderr)
-                return out.read_text(), p.stdout
-
         # Metadata classification cannot authenticate full identities or data assets.
         # Every valid trigger reaches the driver's authoritative pre-input inspection;
         # a complete driver-level no-op is covered by a stateful integration test.
-        cases=({}, {f"{first}-{TAG}":"published"},
-               {f"{first}-{TAG}":"published",f"{second}-{TAG}":"draft"},
-               {f"{first}-{TAG}":"published",f"{second}-{TAG}":"published",f"{second}-delta-{TAG}":"draft"},
-               {**{f"{prefix}-{TAG}":"published" for _,prefix in CONFIGURED_FAMILIES},
-                f"vectors-ledger-{TAG}":"published"})
-        for releases in cases:
+        (_, prefix), = CONFIGURED_FAMILIES
+        for releases, said in (({}, f"{prefix}-{TAG} (missing)"), ({f"{prefix}-{TAG}": "draft"}, f"{prefix}-{TAG} (draft)"),
+                               ({f"{prefix}-{TAG}": "published"}, "Every required tag exists"),
+                               ({f"{prefix}-{TAG}": "published", f"{prefix}-delta-{TAG}": "draft"}, f"{prefix}-delta-{TAG} (draft)")):
             with self.subTest(releases=releases):
-                output,log=gate(releases)
+                code, log, output = self.run_gate(releases=releases)
+                self.assertEqual(code, 0, log)
+                self.assertIn(said, log)
                 self.assertIn("proceed=true",output)
                 self.assertIn("mode=auto",output)
                 self.assertNotIn("delete any draft",log)
@@ -332,17 +393,15 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("closed", body("success", "v1-20260101000000"))
         self.assertIn("Ignoring vectors alert", body("failure", "v1-20260101000000"))
 
-    def test_only_manual_recovery_can_run_the_gate_on_the_local_runner(self):
-        self.assertEqual(self.gate["runs-on"],
-                         "${{ github.event_name == 'workflow_dispatch' && inputs.resume && "
-                         "fromJSON('[\"self-hosted\",\"otzaria-db\",\"amd-gpu\"]') || 'ubuntu-latest' }}")
+    def test_the_gate_never_runs_on_the_local_runner(self):
+        self.assertEqual(self.gate["runs-on"], "ubuntu-latest")
         self.assertFalse(any("uses" in step for step in self.gate["steps"]))
         self.assertEqual(self.gate["timeout-minutes"], 5)
         self.assertIn("set -euo pipefail", run_text(self.gate))
 
     def test_a_manual_run_builds_every_family_or_one_alone(self):
         family = self.doc[True]["workflow_dispatch"]["inputs"]["family"]
-        self.assertEqual(family["options"], ["all"] + [name for name, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES])
+        self.assertEqual(family["options"], ["all"] + [name for name, _ in CONFIGURED_FAMILIES])
         self.assertEqual(family["default"], "all")
         # a run the index workflow triggers has no inputs: every family
         self.assertEqual(self.job["env"]["FAMILY"], "${{ inputs.family }}")
@@ -365,11 +424,7 @@ class Workflow(unittest.TestCase):
 
     def test_every_job_is_bounded(self):
         for name, job in self.doc["jobs"].items():
-            if name == "vectors":
-                self.assertEqual(job.get("timeout-minutes"),
-                                 "${{ (inputs.family == 'pardesqa491-windows-onnx' || inputs.family == 'daas-p256-e4l8-v2' || inputs.family == '' || inputs.family == 'all') && 4320 || 720 }}")
-            else:
-                self.assertIsInstance(job.get("timeout-minutes"), int, name)
+            self.assertIsInstance(job.get("timeout-minutes"), int, name)
 
     def test_the_workflow_is_thin_and_the_driver_does_the_work(self):
         runs = [s for s in self.job["steps"] if "run" in s]
@@ -393,11 +448,40 @@ class Workflow(unittest.TestCase):
         self.assertEqual(env["GH_TOKEN"], "${{ secrets.PIPELINE_TOKEN }}")
         self.assertEqual(env["OTZARIA_HF_TOKEN"], "${{ secrets.OTZARIA_HF_TOKEN }}")
 
-    def test_a_publish_is_a_prerelease_unless_the_repository_says_otherwise(self):
-        self.assertEqual(self.job["env"]["LIBRARY_VECTORS_PRERELEASE"], "${{ vars.LIBRARY_VECTORS_PRERELEASE || 'true' }}")
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("bash"), "needs a Linux bash")
+    def test_the_families_built_are_those_the_released_index_requires(self):
+        step = next(s for s in self.job["steps"] if s.get("name") == "Select the families the released application requires")
+        (family, prefix), = CONFIGURED_FAMILIES
+        for index_format, built in (("otzaria_search", True), ("otzaria-search-index", False)):
+            with self.subTest(index_format), tempfile.TemporaryDirectory() as d:
+                release = Path(d) / "assets" / TAG
+                release.mkdir(parents=True)
+                (release / "otzaria-library-index.provenance.json").write_text(json.dumps({
+                    "channel": "released", "indexFormat": index_format, "requiredSemanticModels": [family],
+                    "semanticModels": {family: {"releasePrefix": prefix + "-"}}}))
+                (Path(d) / "gh").write_text(STUB_GH)
+                (Path(d) / "gh").chmod(0o755)
+                env = {**os.environ, "PATH": d + os.pathsep + os.environ["PATH"], "CALLS": f"{d}/calls", "UPLOADED": f"{d}/uploaded",
+                       "ASSETS": f"{d}/assets", "GITHUB_ENV": f"{d}/env", "RUNNER_TEMP": d, "RELEASE_TAG": TAG, "GITHUB_REPOSITORY": "o/r"}
+                p = subprocess.run(["bash", "-c", step["run"]], cwd=SCRIPTS.parent.parent, env=env, capture_output=True, text=True)
+                self.assertEqual(p.returncode == 0, built, p.stdout + p.stderr)
+                if built:
+                    self.assertEqual(Path(d, "env").read_text(), f"OTZARIA_RELEASED_FAMILY_CONFIGS={PIN['FAMILY_CONFIGS'].strip(chr(34))}\n")
+                else:
+                    self.assertIn("old search engine", p.stdout + p.stderr)
+                    self.assertFalse(Path(d, "env").exists())
+
+    def test_an_index_dry_run_is_named_by_a_dry_run_alone(self):
+        self.assertEqual(self.gate["steps"][0]["env"]["INPUT_INDEX_RUN"], "${{ inputs.index_run }}")
+        self.assertEqual(self.job["env"]["OTZARIA_INDEX_RUN"], "${{ inputs.index_run }}")
+        for mode, index_run, code in (("dry-run", "123", 0), ("auto", "123", 1), ("base", "123", 1), ("base", "", 0)):
+            with self.subTest(mode=mode, index_run=index_run):
+                # the stored index is not read: the dry run's is, where the vectors are built
+                got, log, output = self.run_manual_gate(mode, index_run, None if index_run else "otzaria_search")
+                self.assertEqual((got, bool(output)), (code, code == 0), log)
 
     def test_a_prerelease_stays_out_of_the_release_manifest_and_the_history(self):
-        # Why the default is a prerelease: every published release that is not one starts
+        # Why vectors are prereleases: every published release that is not one starts
         # update-release-manifest.yml, which lists it in the database history it commits.
         doc = yaml.safe_load(RELEASE_MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(doc[True]["release"]["types"], ["published"])
@@ -411,58 +495,47 @@ class Workflow(unittest.TestCase):
                     for tag, draft, prerelease in [(TAG, False, False),
                                                   ("v31-20261001120000", True, False),
                                                   ("v32-20261002120000", False, True),
-                                                  ("vectors-qa491-" + TAG, False, False),
-                                                  ("vectors-qa491-windows-" + TAG, False, False)]]
+                                                  ("vectors-daas-p256-keyed-" + TAG, False, True)]]
         result = subprocess.run(["jq", "-r", query], input=json.dumps(releases),
                                 text=True, capture_output=True, check=True)
         self.assertEqual([json.loads(line)["tagName"] for line in result.stdout.splitlines()], [TAG])
 
 
 class Pins(unittest.TestCase):
-    def test_qa491_uses_its_immutable_profile_and_restores_default_packages(self):
-        profile = dict(line.split("=", 1) for line in (HERE / "model-pins/qa491.env").read_text().splitlines()
-                       if line and not line.startswith("#") and "=" in line)
-        self.assertRegex(profile["MODEL_REVISION"], r"^[0-9a-f]{40}$")
-        self.assertEqual(profile["MODEL_REQUIRE_CACHE"], "true")
-        self.assertEqual(profile["MODEL_REQUIRE_PRERELEASE"], "false")
-        self.assertEqual(profile["MODEL_GRAPH"], "document.fp32.onnx")
-        self.assertEqual(profile["QUERY_GRAPH"], "query.int8.onnx")
+    def test_a_family_never_takes_a_prefix_applications_read_segments_under(self):
+        segments = ("vectors-qa491", "vectors-qa491-windows", "vectors-pardesqa491-windows", "vectors-daas-p256-windows")
+        for _, prefix in CONFIGURED_FAMILIES:
+            self.assertRegex(prefix, r"^vectors-[a-z0-9][a-z0-9-]*$")
+            self.assertFalse([s for s in segments if f"{prefix}-{TAG}".startswith(f"{s}-")
+                              or f"{s}-{TAG}".startswith(f"{prefix}-")])
+
+    def test_each_family_has_a_whole_profile_of_its_own(self):
         script = '''HERE=$1; . "$HERE/pins.env"; . "$HERE/model_profiles.sh"
-MIN_FREE_GB=7
-select_model_profile meivin-qa491-onnx
-printf '%s %s %s %s %s\\n' "$PASSAGE_PACKAGE_CHECKSUM" "$QUERY_GRAPH" "$MODEL_REQUIRE_CACHE" "$MODEL_REQUIRE_PRERELEASE" "$MIN_FREE_GB"
-select_model_profile meivin-round2-onnx
-printf '%s %s %s %s %s\\n' "$PASSAGE_PACKAGE_CHECKSUM" "$QUERY_GRAPH" "$MODEL_REQUIRE_CACHE" "$MODEL_REQUIRE_PRERELEASE" "$MIN_FREE_GB"
+select_model_profile daas-p256-e4l8-v2 || exit 1
+for key in "${MODEL_PIN_KEYS[@]}"; do echo "$key=${!key}"; done
+select_model_profile meivin-qa491-onnx; echo "none: $? ${PASSAGE_PACKAGE_CHECKSUM:-}"
 '''
         p = subprocess.run(["bash", "-c", script, "profiles", str(HERE)], capture_output=True, text=True, check=True)
-        self.assertEqual(p.stdout.splitlines(), [profile["PASSAGE_PACKAGE_CHECKSUM"] + " query.int8.onnx true false 7",
-                                                PIN["PASSAGE_PACKAGE_CHECKSUM"] + " " + PIN["QUERY_GRAPH"] + " false false 7"])
+        *values, none = p.stdout.splitlines()
+        self.assertEqual(dict(v.split("=", 1) for v in values).items() - DAAS_PIN.items(), set())
+        self.assertEqual(none, "none: 64 ")   # and the last family's pins are not left behind
+        self.assertIn("for meivin-qa491-onnx", p.stderr)
 
-    def test_the_sidecar_and_the_planner_are_pinned_to_full_commits(self):
-        pins = dict(line.split("=", 1) for line in PINS.read_text().splitlines()
-                    if line and not line.startswith("#") and "=" in line)
-        self.assertRegex(pins["SIDECAR_REV"], r"^[0-9a-f]{40}$")
-        self.assertRegex(pins["PLUGIN_REV"], r"^[0-9a-f]{40}$")
-        self.assertRegex(pins["PASSAGE_PACKAGE_CHECKSUM"], r"^[0-9a-f]{64}$")
-        self.assertRegex(pins["MODEL_REVISION"], r"^[0-9a-f]{7,40}$")   # the mirror at a commit, never a branch
-        self.assertEqual(pins["PASSAGE_QUANTIZATION"], "fp32")
-        self.assertRegex(pins["QUERY_PACKAGE_CHECKSUM"], r"^[0-9a-f]{64}$")      # G6 measures the int8 query model
-        self.assertEqual(pins["QUERY_GRAPH"], "query.int8.onnx")
+    def test_the_sidecar_and_the_models_are_pinned(self):
+        self.assertEqual(PIN["SIDECAR_REPO"], "Otzaria/SeforimSemanticSearch")
+        self.assertRegex(PIN["SIDECAR_REV"], r"^[0-9a-f]{40}$")
+        for key in ("PASSAGE_PACKAGE_CHECKSUM", "QUERY_PACKAGE_CHECKSUM"):
+            self.assertRegex(DAAS_PIN[key], r"^[0-9a-f]{64}$")
+        self.assertEqual((DAAS_PIN["MODEL_REPO"], DAAS_PIN["MODEL_REVISION"]), ("github:Otzaria/SeforimSemanticSearch", "model-daas-p256-e4l8-v2"))
+        self.assertEqual((DAAS_PIN["PASSAGE_QUANTIZATION"], DAAS_PIN["MODEL_GRAPH"], DAAS_PIN["QUERY_GRAPH"]), ("fp32", "document.fp32.onnx", "model.onnx"))
 
     def test_every_pinned_rotation_is_committed_at_its_digest(self):
         for entry in PIN["ROTATIONS"].strip('"').split():
             family, digest = entry.split("=")
             self.assertEqual(hashlib.sha256((HERE / "rotation" / f"{family}.bin").read_bytes()).hexdigest(), digest)
 
-    def test_the_family_released_applications_install_is_built_first_under_its_own_tag(self):
-        self.assertEqual(CONFIGURED_FAMILIES, [("meivin-qa491-onnx", "vectors-qa491"),
-                                    ("meivin-qa491-windows-onnx", "vectors-qa491-windows")])
-        self.assertEqual(OPT_IN_FAMILIES, [("pardesqa491-windows-onnx", "vectors-pardesqa491-windows")])
-        self.assertEqual(len({name for name, _ in CONFIGURED_FAMILIES}), len(CONFIGURED_FAMILIES))
-        for _, prefix in CONFIGURED_FAMILIES[1:]:
-            self.assertIsNone(re.match(r"^v(\d+)-", f"{prefix}-{TAG}"))
-            self.assertNotEqual(f"{prefix}-{TAG}", f"vectors-{TAG}")
-        self.assertNotIn("FAMILY_CONFIG", PIN)
+    def test_the_pinned_families(self):
+        self.assertEqual(CONFIGURED_FAMILIES, [("daas-p256-e4l8-v2", "vectors-daas-p256-keyed")])
 
     def test_a_plan_the_gpu_worker_gets_can_always_be_certified(self):
         # the GPU worker's parity certificate needs 1,000 samples, 41 of them golden: a plan of fewer
@@ -517,61 +590,77 @@ case "$url" in
 esac
 """
 
-STUB_EXPORT = r"""#!/usr/bin/env bash
-echo "export $*" >> "$CALLS"
+# The engine's build-plan: the driver's probe of the recipe, the key file, and the plan under the
+# identity plan_identity.py computes.
+STUB_BUILD_PLAN = r"""#!/usr/bin/env bash
 arg() { local wanted=$1; shift; while [ $# -gt 0 ]; do [ "$1" != "$wanted" ] || { echo "$2"; return; }; shift; done; }
-if [[ " $* " = *" --identity-only "* ]]; then
-  model=$(arg --model "$@"); [ -f "$model" ] || exit 1
-  digest=$(sha256sum < "$model" | cut -d' ' -f1); family=${digest:0:16}
-  jq -n --arg family "$family" --arg digest "$digest" --arg text "${PLAN_IDENTITY:-stub}" --arg codec "$(arg --codec "$@")" \
-    '{identity:{family:$family,text:$text},identityDigest:$digest}'
-  exit
+if [ "$1" = --keys-only ]; then
+  echo "build-plan $*" >> "$CALLS"
+  [ -z "${FAIL_KEYS:-}" ] || exit 7
+  echo keys > "$(arg --keys "$@")"; exit
 fi
-catalog=$(arg --source-catalog-out "$@")
-if [ -n "$catalog" ]; then
-  index=$(arg --index "$@"); db=$(arg --seforim-db "$@")
-  [ -f "$index/meta.json" ] && [ -s "$db" ] || exit 1
-  mkdir -p "$(dirname "$catalog")"
-  jq -n --arg source "$(sha256sum < "$db" | cut -d' ' -f1)" '{version:1,sourceIdentity:$source,books:{}}' > "$catalog"
-  result=$(jq -n --arg sha "$(sha256sum < "$catalog" | cut -d' ' -f1)" '{version:1,catalogSha256:$sha,books:0,elapsedMs:0}')
-  metrics=$(arg --metrics "$@"); [ -z "$metrics" ] || echo "$result" > "$metrics"
-  echo "$result"; exit
-fi
-metrics=$(arg --metrics "$@"); [ -z "$metrics" ] || echo '{"elapsedMs":0}' > "$metrics"
-out_arg=$(arg --out "$@")
-echo "export-work $(cd "${out_arg%/*}/.." && ls -A | tr '\n' ' ')" >> "$CALLS"
-out=""; warehouse=""; db=""; model=""; previous=""
-while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift 2;; --warehouse) warehouse=$2; shift 2;; --seforim-db) db=$2; shift 2;;
-  --model) model=$2; shift 2;; --previous-ledger) previous=$2; shift 2;; *) shift;; esac; done
-# as export_semantic_plan does: the previous ledger is opened, the only one in its directory
-prev_version=null
+out=$(arg --out "$@"); model=$(arg --model "$@"); warehouse=$(arg --warehouse "$@"); db=$(arg --seforim-db "$@")
+# the recipe is checked before anything is opened: past it, the probe has no warehouse
+[ -z "${UNKNOWN_RECIPE:-}" ] || { echo "Error: the model's chunking_identity is 1" >&2; exit 1; }
+[[ "$out" != */.none ]] || { echo "Error: could not open the warehouse: $warehouse" >&2; exit 1; }
+echo "build-plan $*" >> "$CALLS"
+echo "plan-work $(cd "${out%/*}/.." && ls -A | tr '\n' ' ')" >> "$CALLS"
+[ -s "$db" ] || { echo "Error: could not open the library database: $db" >&2; exit 1; }
+if [ -n "$warehouse" ] && [ ! -f "$warehouse/warehouse.json" ]; then echo "Error: could not open the warehouse: $warehouse" >&2; exit 1; fi
+previous=$(arg --previous-ledger "$@"); prev_version=null   # the only ledger in its directory
 if [ -n "$previous" ]; then
-  prev_version=$(jq -e .library_version "$previous"/ledger-v*.manifest.json) || { echo "Could not open the previous ledger: $previous" >&2; exit 1; }
+  prev_version=$(jq -e .library_version "$previous"/ledger-v*.manifest.json) || { echo "Error: could not open the previous ledger: $previous" >&2; exit 1; }
 fi
-[ -z "$model" ] || [ -f "$model" ] || { echo "Could not read the model identity $model" >&2; exit 1; }
-# as export_semantic_plan does on a schema 5 index, which keeps official books' line text in the DB
-[ -n "$db" ] || { echo "Planning failed: the document at DocAddress { segment_ord: 3, doc_id: 38119 } keeps its text in the library database, which cannot be read (pass --seforim-db)" >&2; exit 1; }
-[ -s "$db" ] || { echo "Could not use the library database: $db" >&2; exit 1; }
-# as export_semantic_plan does: a --warehouse is opened, and a directory without warehouse.json is none
-if [ -n "$warehouse" ] && [ ! -f "$warehouse/warehouse.json" ]; then
-  echo "Could not open the warehouse: $warehouse/warehouse.json: No such file or directory" >&2; exit 1
-fi
-# and trusts its index unverified: a bad one (index.fault) hides about half the library's vectors
+# it trusts the warehouse's index unverified: a bad one (index.fault) hides about half the library's vectors
 [ -z "$warehouse" ] || [ ! -f "$warehouse/index.fault" ] || TO_EMBED=3173793
 mkdir -p "$out"
 : > "$out/embed.jsonl"
-[ -z "$model" ] || cp "$model" "$out/model.json"   # what the stub assemble derives the identity digest from
-package=$(jq -r '.passage_package_checksum // "4a4a2ae88a86f15ffe6069bfcefc3abd13c207cec5d7aaef52c0c59d752ade46"' "$model")
-quantization=$(jq -r '.passage_quantization // "fp32"' "$model")
-jq -n --arg checksum "$package" --arg quantization "$quantization" --argjson n "${TO_EMBED:-0}" '{format:"otzaria-embed-plan",version:2,records:$n,plan_sha256:("a"*64),passage_package:{checksum:$checksum,quantization:$quantization}}' > "$out/embed-manifest.json"
-family=""; [ -z "$model" ] || family=$(sha256sum < "$model" | cut -c1-16)
-jq -n --arg tag "${PLAN_TAG:-v30-20260930165019}" --arg family "$family" --arg text "${PLAN_IDENTITY:-stub}" --argjson prev "$prev_version" \
-  '{format:"otzaria-vector-plan",version:1,identity:{family:$family,text:$text},library_release_tag:$tag,
-    previous:(if $prev == null then null else {library_version:$prev} end),parity:{checked:9,mismatches:0},counts:{records:9}}' > "$out/plan-manifest.json"
+cp "$model" "$out/model.json"   # what the stub assemble computes the identity from
+jq --argjson n "${TO_EMBED:-0}" '{format:"otzaria-embed-plan",version:2,records:$n,plan_sha256:("a"*64),passage_package:(.query_packages[] | select(.quantization == "fp32"))}' \
+  "$model" > "$out/embed-manifest.json"
+"$REAL_PYTHON" "$SCRIPTS/plan_identity.py" --model "$model" --passage-quantization "$(arg --passage-quantization "$@")" \
+  | jq --arg tag "${PLAN_TAG:-v30-20260930165019}" --argjson prev "$prev_version" --arg other "${ANOTHER_IDENTITY:-}" \
+  '{format:"otzaria-vector-plan",version:1,identity:.identity,library_release_tag:$tag,
+    previous:(if $prev == null then null else {library_version:$prev} end),parity:{checked:0,mismatches:0},counts:{records:9}}
+    | if $other == "" then . else .identity.text.line_text_version = 5 end' > "$out/plan-manifest.json"
 printf 'records\n' > "$out/records.bin"
 printf '[]\n' > "$out/books.json"
 : > "$out/tombstones.bin"
 """
+
+STUB_KEY_DELTA = r"""#!/usr/bin/env bash
+echo "key-delta $*" >> "$CALLS"
+case "$1" in
+  simulate-device) set=$2; [ ! -e "$set" ] || exit 9; shift 2
+    for r in "$@"; do [ -f "$r/release.json" ] && [ -f "$r/segment.oxv" ] || exit 8; done; mkdir "$set" ;;
+  extras) out=""; set=""
+    while [ $# -gt 0 ]; do [ "$1" != --out ] || out=$2; [ "$1" != --set ] || set=$2; shift; done
+    [ -d "$set" ] || exit 6; echo extras > "$out" ;;
+  extras-delta) echo delta > "$4" ;;
+  delta|apply) cp "$3" "$4" ;;
+esac
+"""
+
+# The sidecar's IVF tools, by the file they are installed as.
+STUB_IVF_TOOLS = {"build_ivf.py": """
+import sys, uuid
+from pathlib import Path
+a = sys.argv[1:]
+assert '--warehouse' in a and ('--no-residual' in a) != ('--base-index' in a), a
+seg = Path(a[a.index('--segment') + 1])
+for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{"build": "%s"}' % uuid.uuid4())
+""", "retrain_ivf.py": """
+import os, sys
+from pathlib import Path
+a = sys.argv[1:]
+if a[0] == 'release':
+    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a
+    out = Path(a[a.index('--out-dir') + 1]); out.mkdir()
+    v = int(Path(a[a.index('--keys') + 1]).stem[1:]); rid = 'ab' * 16
+    for ext in ('retrain.json', 'centroids.f32', 'assign.u16', 'quantizer.ivf.faiss'): (out / f'{rid}.{ext}').write_text(ext)
+    (out / f'{rid}.quantizer.ivf.json').write_text('{"segment": {"to_library_version": %d}}' % v)
+print('{"retrain": %s}' % ('true' if os.environ.get('RETRAIN') else 'false'))
+"""}
 
 STUB_CLI = r"""#!/usr/bin/env bash
 echo "cli $*" >> "$CALLS"
@@ -582,8 +671,8 @@ while [ $# -gt 0 ]; do case "$1" in
   --codec) codec=$2; shift 2;; --rotation) rotation=$2; shift 2;; --alias-threshold) threshold=$2; shift 2;;
   --kind) kind=$2; shift 2;; --previous) previous=$2; shift 2;; --previous-version) prevver=$2; shift 2;; --keep-epoch) keep=1; shift;;
   --out) out=$2; shift 2;; --plan) plan=$2; shift 2;; --files) files+=("$2"); shift 2;; --verify) verify=1; shift;;
-  --report) report=$2; shift 2;; --out-dir) outdir=$2; shift 2;;
-  --release) release=$2; shift 2;;
+  --report) report=$2; shift 2;;
+  --release) release=$2; shift 2;; --index) index=$2; shift 2;;
   --warehouse) warehouse=$2; shift 2;; --create) create=1; shift;; --model) model=$2; shift 2;;
   --shards) shards+=("$2"); shift 2;; --processes) processes=$2; shift 2;; --repair) repair=1; shift;; *) shift;; esac; done
 # as the sidecar does: --create makes a missing warehouse for --model; everything else needs one
@@ -696,12 +785,14 @@ PY
       echo "Assembly failed: a short line shares a neighbour's vector only in segment format 3 (rot192-i8i4)" >&2; exit 1
     fi
     mkdir -p "$out"; head -c 3000 /dev/urandom > "$out/segment.oxv"
-    # the identity is the family's: its digest, the hash of the model the plan was made with
-    jq -n --arg d "$(sha256sum < "$plan/model.json" | cut -d' ' -f1)" --arg kind "${kind:-base}" --argjson from "${prevver:-0}" \
-      --argjson identity "$(jq .identity "$plan/plan-manifest.json")" --arg params "$(echo "$epoch" | jq -r .params_sha256)" \
+    # the family's identity in the epoch's codec
+    identity=$("$REAL_PYTHON" "$SCRIPTS/plan_identity.py" --model "$plan/model.json" --passage-quantization fp32 --codec "$(echo "$epoch" | jq -r .name)")
+    [ -z "${RELEASE_IDENTITY:-}" ] || identity=$RELEASE_IDENTITY
+    jq -n --arg kind "${kind:-base}" --argjson from "${prevver:-0}" \
+      --argjson identity "$identity" --arg params "$(echo "$epoch" | jq -r .params_sha256)" \
       --arg package "$(jq -r .passage_package.checksum "$plan/embed-manifest.json")" \
       --arg segment "$(sha256sum < "$out/segment.oxv" | cut -d' ' -f1)" --argjson keep "${keep:-false}" \
-      '{format:"otzaria-vectors-release",formatVersion:1,identity:$identity,identityDigest:$d,kind:$kind,
+      '{format:"otzaria-vectors-release",formatVersion:1,identity:$identity.identity,identityDigest:$identity.identityDigest,kind:$kind,
         fromLibraryVersion:(if $kind == "delta" then $from else 0 end),toLibraryVersion:30,libraryReleaseTag:"v30-20260930165019",
         segmentId:($segment[0:32]),packageDigest:$package,codecParamsSha256:(if ($params|length)==64 then $params else ("c"*64) end),
         provenance:{passage_package:{checksum:$package}},segment:{sha256:$segment,size:3000},counts:{slots:9,tombstones:0,foreign:0}}
@@ -731,14 +822,15 @@ import hashlib,json,sys
 from pathlib import Path
 release,out,*files=sys.argv[1:]
 document=json.loads(Path(release).read_text())
+data=document['ivf']['index'] if 'ivf' in document else document['segment']   # as release-files names the packed file
 document['files']=[{'file':Path(p).name,'compression':'zstd','size':Path(p).stat().st_size,
     'sha256':hashlib.sha256(Path(p).read_bytes()).hexdigest(),
-    'uncompressedSha256':document['segment']['sha256'],'uncompressedSize':document['segment']['size']} for p in files]
+    'uncompressedSha256':data['sha256'],'uncompressedSize':data['size']} for p in files]
 Path(out).write_text(json.dumps(document,sort_keys=True))
 PY
     echo "=== stem ==="; echo "Manifest SHA-256 $(sha256sum < "$out" | cut -d' ' -f1)" ;;
-  release-ivf) cp "$release" "$out" ;;
-  strip-vectors) [ -d "$outdir" ] || exit 91; printf 'vectorless' > "$outdir/stripped.oxv" ;;
+  release-ivf) jq --arg sha "$(sha256sum < "$index" | cut -d' ' -f1)" --argjson size "$(stat -c %s "$index")" \
+      '. + {ivf: {index: {size: $size, sha256: $sha}, nlist: 8}}' "$release" > "$out" ;;
   *) echo "stub cli: $sub" >&2; exit 90 ;;
 esac
 """
@@ -746,8 +838,28 @@ esac
 STUB_PY = r"""#!/usr/bin/env bash
 echo "py $*" >> "$CALLS"
 script=$1; shift
-case "$script" in */resume_compact.py|*/resume_complete_notes.py|*/build_ivf.py|*/retrain_ivf.py) exec "${REAL_PYTHON:-python3}" "$script" "$@";; esac
+case "$script" in */build_ivf.py|*/retrain_ivf.py) exec "${REAL_PYTHON:-python3}" "$script" "$@";; esac
 case "$script" in */ivf_check.py) echo '{"self_hit_rate": 1.0}'; exit 0;; esac
+# keyed_gates.py exits 1 for a gate that failed, and 2 for inputs that do not read. A set of GATES_FAIL_FROM
+# releases or more fails, as every set of GATES_FAIL_FOR's family does; one of GATES_ERROR releases ends with GATES_EXIT.
+if [[ "$script" = */keyed_gates.py ]]; then
+  report=""; releases=0; last=""; work=""; family=""
+  for ((i=1; i<=$#; i++)); do j=$((i+1)); k=$((i+2))
+    case "${!i}" in --report) report=${!j};; --work) work=${!j};; --model-identity) family=${!j};;
+      --release) releases=$((releases+1)); last=${!j}; [ -f "${!k}" ] || exit 2;;
+      --keys|--extras|--extras-delta|--retrain|--query-model|--seforim-db) [ -f "${!j}" ] || exit 2;; esac
+  done
+  echo "gates-env TMPDIR=${TMPDIR:-}" >> "$CALLS"
+  [ "$releases" != "${GATES_ERROR:-}" ] || exit "${GATES_EXIT:-2}"
+  mkdir -p "$work"
+  passed=true; [ "$releases" -lt "${GATES_FAIL_FROM:-99}" ] || passed=false
+  [[ "$family" != */"${GATES_FAIL_FOR:-none}"/* ]] || passed=false
+  jq -n --argjson passed $passed --argjson segments $releases --slurpfile m "$last" '{tool: "keyed_gates", reportVersion: 1, passed: $passed, skipped: [],
+    set: {identityDigest: $m[0].identityDigest, libraryVersion: 30, libraryReleaseTag: $m[0].libraryReleaseTag, segments: $segments, slotsDead: 0, slotsLive: 9},
+    gates: [{gate: "G3", status: "passed"}, {gate: "G4", status: "passed"}, {gate: "G6", status: (if $passed then "passed" else "failed" end),
+      metrics: {queries: 2000, recallAt10: 0.991, recallAt50: 0.987, minRecallAt10: 0.98, minRecallAt50: 0.98}}]}' > "$report"
+  [ $passed = true ]; exit
+fi
 case "$script" in */worker_policy.py|*/shard_jobs.py|*/embed_worker.py)
   # Logical large-corpus orchestration only. Real cryptographic shard/job and
   # interruption recovery is covered with actual small records in worker tests.
@@ -760,18 +872,17 @@ def flag(name,default=None):
 plan=Path(flag('--plan'))
 manifest=json.loads((plan/'embed-manifest.json').read_text())
 if script.endswith('worker_policy.py'):
-    backend='cpu' if flag('--model-kind')=='pardesqa491' or manifest['records']<int(flag('--cpu-limit','50000')) else 'gpu'
+    backend='cpu' if manifest['records']<int(flag('--cpu-limit','50000')) else 'gpu'
     print(json.dumps({'backend':backend,'measured':False,'reason':'test fixture threshold'}))
 elif script.endswith('shard_jobs.py'):
     root=Path(flag('--shards')); root.mkdir(parents=True,exist_ok=True)
-    window=int(flag('--window')); pilot=int(flag('--pilot-records','0')); jobs=[]; completed=0; intervals=[]; retained=[]
+    window=int(flag('--window')); pilot=int(flag('--pilot-records','0')); jobs=[]; completed=0; intervals=[]
     for path in sorted(root.glob('*/shard-manifest.json')):
         value=json.loads(path.read_text())
         if value.get('plan_sha256')!=manifest['plan_sha256']: raise SystemExit('fixture shard belongs to another plan')
         for filename in ('vectors.f32','keys.bin'):
             if not (path.parent/filename).is_file(): raise SystemExit('fixture committed shard file missing')
         start=value['skip']; end=start+value['records']; intervals.append((start,end)); completed+=value['records']
-        retained.append((start,str(path.parent)))
     at=0; number=0
     for start,end in sorted(intervals)+[(manifest['records'],manifest['records'])]:
         if start<at: raise SystemExit('overlapping fixture shard intervals')
@@ -784,32 +895,18 @@ elif script.endswith('shard_jobs.py'):
         at=end
     result={'format':'otzaria-embed-jobs','version':1,'plan_sha256':manifest['plan_sha256'],
             'completed_records':completed,'jobs':jobs,'space_checks':[],'verified_shards':len(intervals),
-            'preserved_partial_directories':[],'retained_pilot_shard':min(retained)[1] if retained else None}
+            'preserved_partial_directories':[]}
     Path(flag('--out')).write_text(json.dumps(result)); print(json.dumps(result))
 else:
     jobs_file=flag('--shard-jobs')
     queue=json.loads(Path(jobs_file).read_text()) if jobs_file else None
     jobs=queue['jobs'] if queue else [{'out':flag('--out'),'skip':int(flag('--skip','0')),'take':int(flag('--take',str(manifest['records'])))}]
-    pilot_config=flag('--retrieval-pilot-config'); pilot_done=False
-    def qualify(path):
-        # This fake checks the driver's hook/barrier only. The real helper's
-        # cryptographic subsets and binary G6 interface have a separate suite.
-        config=json.loads(Path(pilot_config).read_text())
-        assert config['version']==1 and config['plan']==str(plan) and config['max_keys']==1024
-        with open(os.environ['CALLS'],'a') as log: log.write(f'retrieval-pilot {pilot_config} {path}\n')
-        if os.environ.get('PILOT_FAIL')=='1': raise SystemExit(74)
-        output=Path(config['out']); output.mkdir(parents=True,exist_ok=True)
-        (output/'fixture-pilot-passed.json').write_text(json.dumps({'passed':True,'publication_eligible':False}))
-    if pilot_config and queue and queue.get('retained_pilot_shard'):
-        qualify(queue['retained_pilot_shard']); pilot_done=True
     for number,job in enumerate(jobs):
         with open(os.environ['CALLS'],'a') as log: log.write(f"fixture-inference {job['skip']} {job['take']}\n")
         path=Path(job['out']); path.mkdir(parents=True,exist_ok=True)
         for name in ('vectors.f32','keys.bin'): (path/name).write_bytes(b'fixture')
         value={**job,'records':min(job['take'],manifest['records']-job['skip']),'plan_sha256':manifest['plan_sha256']}
         (path/'shard-manifest.json').write_text(json.dumps(value))
-        if pilot_config and not pilot_done:
-            qualify(path); pilot_done=True
         if os.environ.get('WORKER_FAIL_AFTER_SHARD')==str(number+1): raise SystemExit(73)
     metrics=flag('--timings-json')
     if metrics: Path(metrics).write_text(json.dumps({'completed_shards':len(jobs)}))
@@ -820,129 +917,17 @@ out=""; cache=""; checksum=""; graph=""
 while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift 2;; --cache) cache=$2; shift 2;;
   --checksum) checksum=$2; shift 2;; --graph) graph=$2; shift 2;; *) shift;; esac; done
 case "$script" in
-  */retrieval_pilot.py)
-    printf '{"applicable":%s}\n' "${PILOT_APPLICABLE:-true}" ;;
   */model_package.py)   # fetch: the verified package's directory on stdout
-    if [ "${QA491_CACHE_MISSING:-}" = 1 ] && [ "$graph" = document.fp32.onnx ]; then exit 1; fi
     mkdir -p "$cache/$checksum"; : > "$cache/$checksum/$graph"; echo "$cache/$checksum" ;;
   *)                    # the GPU worker: a shard in --out
     mkdir -p "$out"; for f in vectors.f32 keys.bin shard-manifest.json; do : > "$out/$f"; done ;;
 esac
 """
 
-# As validate_semantic_vectors does: arguments that are wrong, or inputs that do not read, exit 2;
-# a gate that failed or did not run (its inputs not given, and not skipped) exits 1, with the
-# report written; every gate passed or skipped exits 0. VALIDATE_FAILS names gates that fail and
-# VALIDATE_UNREADABLE makes the index unreadable, for the driver's tests.
-STUB_VALIDATE = r"""#!/usr/bin/env bash
-if [[ " $* " = *" --candidates "* ]]; then echo "validate-session $*" >> "$CALLS"
-else echo "validate $*" >> "$CALLS"; fi
-echo "validate-env TMPDIR=${TMPDIR:-}" >> "$CALLS"
-if [[ " $* " = *" --candidates "* ]]; then
-  exec "${REAL_PYTHON:-python3}" - "$0" "$@" <<'PY'
-import json,subprocess,sys
-from pathlib import Path
-binary,*args=sys.argv[1:]
-common=[]; owned={}; i=0
-while i<len(args):
-    if args[i] in ('--candidates','--report','--metrics'):
-        owned[args[i]]=args[i+1]; i+=2
-    else: common.append(args[i]); i+=1
-document=json.loads(Path(owned['--candidates']).read_text())
-if document.get('version')!=1 or not document.get('candidates'): raise SystemExit(2)
-results=[]; code=0
-for candidate in document['candidates']:
-    # Preserve the legacy log's argument order for the independent gate checks;
-    # validate-session above proves these checks share one production invocation.
-    index_at=common.index('--index'); corpus=common[index_at:index_at+2]
-    rest=common[:index_at]+common[index_at+2:]
-    selected=[]
-    for release in candidate.get('releases',[]): selected+=['--release',release]
-    if candidate.get('vectors'): selected+=['--vectors',candidate['vectors']]
-    if candidate.get('plan'):
-        at=rest.index('--plan'); rest[at+1]=candidate['plan']
-    current=subprocess.run([binary,*corpus,*selected,*rest,'--report',candidate['report']]).returncode
-    path=Path(candidate['report']); path.parent.mkdir(parents=True,exist_ok=True)
-    if current==2 or not path.exists(): path.write_text(json.dumps({'passed':False,'gates':[],'error':'unreadable candidate'}))
-    passed=json.loads(path.read_text()).get('passed') is True
-    results.append({'name':candidate['name'],'passed':passed,'report':candidate['report']})
-    code=max(code,current)
-aggregate={'version':1,'passed':all(r['passed'] for r in results),'candidates':results}
-if '--report' in owned: Path(owned['--report']).write_text(json.dumps(aggregate))
-if '--metrics' in owned: Path(owned['--metrics']).write_text(json.dumps({'passed':aggregate['passed'],'elapsedMs':0}))
-raise SystemExit(code)
-PY
-fi
-wrong() { echo "$1" >&2; exit 2; }
-given=" "; releases=0; skips=""
-index=""; db=""; vectors=""; plan=""; warehouse=""; model=""; identity=""; ort=""; report=""; threads=""; last_release=""
-while [ $# -gt 0 ]; do
-  flag=$1
-  case "$flag" in
-    --release) [ $# -ge 2 ] || wrong "--release needs a value"
-      { [ -f "$2/segment.oxv" ] && [ -f "$2/release.json" ]; } || wrong "the releases do not install as a device installs them: $2"
-      last_release=$2; releases=$((releases + 1)); shift 2; continue ;;
-    --skip) case "${2:-}" in G3|G4|G6) skips="$skips $2"; shift 2; continue ;; *) wrong "--skip needs a gate" ;; esac ;;
-    --index|--seforim-db|--vectors|--plan|--max-stale-hints|--warehouse|--model|--model-identity|--onnx-runtime|--queries|\
-    --sample-queries|--min-recall-10|--min-recall-50|--threads|--report|--source-cache|--source-catalog|--source-catalog-sha256|--query-batch) ;;
-    *) wrong "unknown argument $flag" ;;
-  esac
-  [ $# -ge 2 ] || wrong "$flag needs a value"
-  case "$given" in *" $flag "*) wrong "$flag is given twice" ;; esac
-  given="$given$flag "
-  case "$flag" in
-    --index) index=$2 ;; --seforim-db) db=$2 ;; --vectors) vectors=$2 ;; --plan) plan=$2 ;; --warehouse) warehouse=$2 ;; --model) model=$2 ;;
-    --model-identity) identity=$2 ;; --onnx-runtime) ort=$2 ;; --report) report=$2 ;; --threads) threads=$2 ;;
-  esac
-  shift 2
-done
-n=0; for g in G3 G4 G6; do case "$skips" in *$g*) n=$((n + 1)) ;; esac; done
-[ "$n" -lt 3 ] || wrong "--skip names every gate, which leaves nothing to validate"
-[ -n "$index" ] || wrong "--index is required"
-if [ -n "$vectors" ] && [ "$releases" -gt 0 ]; then wrong "give --vectors, or one --release or more, and not both"; fi
-if [ -z "$vectors" ] && [ "$releases" -eq 0 ]; then wrong "give --vectors, or one --release or more, and not both"; fi
-[ "$threads" != 0 ] || wrong "--threads is 0, and a scan needs one"
-g6=""; [ -z "$warehouse" ] || g6=${g6}w; [ -z "$model" ] || g6=${g6}m; [ -z "$identity" ] || g6=${g6}i
-case "$g6" in ""|wmi) ;; *) wrong "G6 needs --warehouse, --model and --model-identity together" ;; esac
-{ [ -d "$index" ] && [ -z "${VALIDATE_UNREADABLE:-}" ]; } || wrong "could not validate against the index $index"
-# a schema 5 index keeps official books' line text in the DB
-[ -n "$db" ] || wrong "the index keeps line text in the library database: --seforim-db is required"
-[ -s "$db" ] || wrong "could not use the library database $db"
-[ -z "$plan" ] || [ -f "$plan/plan-manifest.json" ] || wrong "could not read the plan $plan"
-if [ "$g6" = wmi ]; then
-  [ -f "$warehouse/warehouse.json" ] || wrong "could not open the warehouse $warehouse"
-  [ -f "$model" ] || wrong "loading the query model $model"
-  [ -f "$identity" ] || wrong "could not read the model identity $identity"
-  [ -z "$ort" ] || [ -f "$ort" ] || wrong "could not load ONNX Runtime from $ort"
-fi
-verdict() {
-  case "$skips" in *$1*) echo skipped; return ;; esac
-  case "${VALIDATE_FAILS:-}" in *$1*) echo failed; return ;; esac
-  # VALIDATE_FAILS_FOR: the family (a part of its --model-identity path) whose G4 fails
-  if [ "$1" = G4 ] && [ -n "${VALIDATE_FAILS_FOR:-}" ]; then case "$identity" in *"/${VALIDATE_FAILS_FOR}/"*) echo failed; return ;; esac; fi
-  if [ "$1" = G6 ] && [ "$g6" != wmi ]; then echo notRun; return; fi
-  echo passed
-}
-g3=$(verdict G3); g4=$(verdict G4); g6v=$(verdict G6); passed=true
-for v in $g3 $g4 $g6v; do case "$v" in passed|skipped) ;; *) passed=false ;; esac; done
-# VALIDATE_FAILS_FROM: a set of that many releases or more fails (a delta, or a delta's chain)
-if [ -n "${VALIDATE_FAILS_FROM:-}" ] && [ "$releases" -ge "$VALIDATE_FAILS_FROM" ]; then passed=false; fi
-release_identity=$(jq -r .identityDigest "$last_release/release.json" 2>/dev/null) || release_identity=""
-[ -z "$report" ] || jq -n --argjson passed "$passed" --arg g3 "$g3" --arg g4 "$g4" --arg g6 "$g6v" \
-  --arg digest "$release_identity" --argjson segments "$releases" --arg skipped "$skips" \
-  '{tool: "validate_semantic_vectors", reportVersion: 1, passed: $passed, skipped:($skipped|split(" ")|map(select(length>0))),
-    set:{identityDigest:$digest,libraryVersion:30,libraryReleaseTag:"v30-20260930165019",segments:$segments,slotsDead:0,slotsLive:9},
-    gates: [{gate: "G3", status: $g3, metrics: {standaloneTextChars: 10000, windowedStandaloneChars: 8700,
-      unwindowedStandaloneChars: 1300, partiallyWindowedStandaloneLines: 2, unwindowedStandaloneLines: 0, borrowedContextLines: 3}},
-      {gate: "G4", status: $g4}, ({gate: "G6", status: $g6} + (if $g6 == "notRun" or $g6 == "skipped" then {} else
-        {metrics: {queries: 2000, recallAt10: 0.991, recallAt50: 0.987, minRecallAt10: 0.98, minRecallAt50: 0.98}} end))]}' > "$report"
-[ "$passed" = true ]
-"""
-
 STUB_ZSTD = r"""#!/usr/bin/env bash
 echo "zstd $*" >> "$CALLS"
-# ZSTD_FAIL fails the second streaming decode (the database), after the index.
-if [ "$1" = "-dc" ]; then case " $* " in *" --memory=2048MB "*) [ -z "${ZSTD_FAIL:-}" ] || [ "$(awk '/^zstd -dc / {n++} END {print n+0}' "$CALLS")" != 2 ] || exit 1 ;; esac; cat; exit 0; fi
+# ZSTD_FAIL fails the database's streaming decode.
+if [ "$1" = "-dc" ]; then case " $* " in *" --memory=2048MB "*) [ -z "${ZSTD_FAIL:-}" ] || exit 1 ;; esac; cat; exit 0; fi
 in=""; out=""; while [ $# -gt 0 ]; do case "$1" in -o) out=$2; shift 2;; -*) shift;; *) in=$1; shift;; esac; done
 if [ -n "$out" ]; then cp "$in" "$out"
 elif [ -n "$in" ]; then cat "$in"
@@ -970,31 +955,19 @@ class Driver(unittest.TestCase):
         self.root, self.calls = r, r / "calls.log"
         (r / "bin").mkdir()
         (r / "net").mkdir()   # on PATH, so no test reaches the network
-        for path, body in ((r / "bin" / "gh", STUB_GH), (r / "bin" / "export", STUB_EXPORT), (r / "bin" / "cli", STUB_CLI),
-                           (r / "bin" / "py", STUB_PY), (r / "bin" / "zstd", STUB_ZSTD), (r / "bin" / "validate", STUB_VALIDATE),
+        for path, body in ((r / "bin" / "gh", STUB_GH), (r / "bin" / "build-plan", STUB_BUILD_PLAN), (r / "bin" / "cli", STUB_CLI),
+                           (r / "bin" / "key-delta", STUB_KEY_DELTA), (r / "bin" / "py", STUB_PY), (r / "bin" / "zstd", STUB_ZSTD),
                            (r / "net" / "curl", STUB_CURL)):
             path.write_text(body)
             path.chmod(path.stat().st_mode | stat.S_IEXEC)
-        # a release whose index archive is two parts of a tar (the zstd stub passes it through)
+        self.ivf_tools = r / "ivf"
+        self.ivf_tools.mkdir()
+        for name, body in STUB_IVF_TOOLS.items():
+            (self.ivf_tools / name).write_text(body)
+        (r / "bundled").write_text("stub\n")
+        # a release: its full DB, and the provenance of its index, which is held to the DB's digest
         assets = r / "assets" / TAG
         assets.mkdir(parents=True)
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tar:
-            data = b'{"segments": []}'
-            self.fixture_index_bytes = len(data)
-            info = tarfile.TarInfo("index/meta.json"); info.size = len(data)
-            tar.addfile(info, io.BytesIO(data))
-        archive = buf.getvalue()
-        half = len(archive) // 2
-        parts = {"otzaria-library-index.tar.zst.part-000": archive[:half], "otzaria-library-index.tar.zst.part-001": archive[half:]}
-        for name, b in parts.items():
-            (assets / name).write_bytes(b)
-        self.archive_sha = hashlib.sha256(archive).hexdigest()
-        self.manifest = assets / "otzaria-library-index.tar.zst.manifest.json"
-        self.manifest.write_text(json.dumps({
-            "schemaVersion": 1, "archive": "otzaria-library-index.tar.zst", "size": len(archive), "sha256": self.archive_sha,
-            "parts": [{"name": n, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in parts.items()]}))
-        # the full DB the index was built from: the provenance is held to its digest, and so is its download
         db = b"a stand-in for the release's full database"
         self.db_bytes = db
         (assets / "seforim-schema6.db.zst").write_bytes(db)
@@ -1003,28 +976,18 @@ class Driver(unittest.TestCase):
         self.write_provenance()
         self.state = r / "state"
         (self.state / "bin").mkdir(parents=True)
-        for name, _ in FIXTURE_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES + [RECOVERY_FAMILY]:
+        for name, model in MODELS.items():
             family = self.state / "bin" / "families" / name
             family.mkdir(parents=True)
-            model = {"family_id": "stub", "chunking_identity": CHUNKING_IDENTITY[name]}
-            if name.startswith("meivin-qa491"):
-                model["passage_package_checksum"] = "5f80c47d3310a21fcc0c2f541fbb5732ba254555ef45afc2712cab63c8a33059"
-            if name == "daas-p256-e4l8-v2":
-                model["passage_package_checksum"] = "42ef8fd6b4c75d5fae2831c7b685113809f660d33aba8be1326e0ed674864842"
-            if name == "pardesqa491-windows-onnx":
-                model["passage_package_checksum"] = "edb0b74909ef0ae63ddaa1f47e909c18dc1584908a926471636f759e2de43365"
-                model["passage_quantization"] = "int8"
             (family / "model.json").write_text(json.dumps(model))
-            (family / "chunking.json").write_text(json.dumps({"chunking_version": 2 if "windows" in name else 1}))
-        # a runner that has built before: its warehouse (the driver's path for the fp32 package)
+            (family / "chunking.json").write_text(json.dumps({"chunking_version": 2}))
+        # a runner that has built before: the warehouse of each passage package
         self.warehouse = self.state / "warehouse" / "fp32-4a4a2ae8"
-        self.warehouse.mkdir(parents=True)
         self.warehouse_manifest = json.dumps({"format": "otzaria-vector-warehouse", "version": 1,
                                                "identity": {}, "records": 0, "batches": []})
-        (self.warehouse / "warehouse.json").write_text(self.warehouse_manifest)
-        qa491_warehouse = self.state / "warehouse/fp32-5f80c47d"
-        qa491_warehouse.mkdir(parents=True)
-        (qa491_warehouse / "warehouse.json").write_text(self.warehouse_manifest)
+        for warehouse in (self.warehouse, self.state / "warehouse" / "fp32-42ef8fd6"):
+            warehouse.mkdir(parents=True)
+            (warehouse / "warehouse.json").write_text(self.warehouse_manifest)
         self.ort = self.state / "venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.28.0"
         self.ort.parent.mkdir(parents=True)
         self.ort.write_bytes(b"")
@@ -1033,13 +996,16 @@ class Driver(unittest.TestCase):
         self.tmp.cleanup()
 
     def write_provenance(self, **changes):
-        """The index provenance, shaped as v30's (build-library-index.yml); a change to None drops the field."""
-        prov = {"schemaVersion": 1, "libraryReleaseTag": TAG, "seforimDbZstSha256": self.db_sha,
-                "indexArchive": "otzaria-library-index.tar.zst", "indexArchiveSha256": self.archive_sha,
-                "indexUncompressedBytes": self.fixture_index_bytes, "seforimDbUncompressedBytes": len(self.db_bytes),
-                "catalogueBooks": 7803, "indexSegments": 11,
-                "talmudBavliSha256": "c" * 64, "talmudVolumesDigest": "e" * 64, "talmudVolumes": 39,
-                "includesPdfBooks": False, "searchEngineVersion": "0.8.7",
+        """The index provenance (build-library-index.yml), of an application that requires every family; a change to None drops the field."""
+        prefixes = dict(FAMILIES + CONFIGURED_FAMILIES)
+        prov = {"schemaVersion": 1, "libraryReleaseTag": TAG, "channel": "released", "seforimDbZstSha256": self.db_sha,
+                "indexFormat": "otzaria_search", "indexSchemaVersion": "tantivy23", "lineTextVersion": 4,
+                "indexArchive": "otzaria-library-index.tar.zst", "indexArchiveSha256": "9" * 64,
+                "indexUncompressedBytes": 1, "seforimDbUncompressedBytes": len(self.db_bytes),
+                "catalogueBooks": 7803, "indexSegments": 11, "searchEngineVersion": "0.3.4",
+                "requiredSemanticModels": list(MODELS),
+                "semanticModels": {name: {"familyId": model["family_id"], "chunkingIdentity": str(model["chunking_identity"]),
+                                          "releasePrefix": prefixes[name] + "-"} for name, model in MODELS.items()},
                 "otzaria": {"repository": "Otzaria/otzaria", "ref": "dev", "sha": "d" * 40, "runId": None},
                 "builtBy": {"repository": "Otzaria/SeforimLibrary", "runId": "36780724734"},
                 "builtAt": "2026-09-30T22:37:59Z"}
@@ -1053,16 +1019,15 @@ class Driver(unittest.TestCase):
     def run_driver(self, mode="dry-run", tag=TAG, args=(), driver=None, all_families=False, **env):
         driver = driver or self.unpinned_driver()
         if "--family" not in args and not all_families:
-            args = (*args, "--family", LEGACY, "--family", WINDOWS)
+            args = (*args, "--family", FIRST, "--family", WINDOWS)
         e = dict(os.environ, CALLS=str(self.calls), ASSETS=str(self.root / "assets"), UPLOADED=str(self.root / "uploaded.tsv"),
                  RELEASE_FILE_ARGS=str(self.root / "release-file-args.json"),
-                 OTZARIA_SEMANTIC_CLI=str(self.root / "bin" / "cli"), EXPORT_SEMANTIC_PLAN=str(self.root / "bin" / "export"),
+                 OTZARIA_SEMANTIC_CLI=str(self.root / "bin" / "cli"), BUILD_PLAN=str(self.root / "bin" / "build-plan"),
                  VECTOR_PYTHON=str(self.root / "bin" / "py"), GH=str(self.root / "bin" / "gh"), ZSTD=str(self.root / "bin" / "zstd"),
-                 VALIDATE_SEMANTIC_VECTORS=str(self.root / "bin" / "validate"),
+                 KEY_DELTA=str(self.root / "bin" / "key-delta"), IVF_TOOLS=str(self.ivf_tools),
+                 BUNDLED_FAMILIES=str(self.root / "bundled"), REAL_PYTHON=sys.executable, SCRIPTS=str(HERE),
                  VECTORS_CAPACITY_RESERVE_GIB="0", VECTORS_OVERLAP_UPLOADS="false",
-                 # Existing orchestration cases isolate their own behavior. The
-                 # explicit auto/true pilot cases below exercise the new default.
-                 VECTORS_RETRIEVAL_PILOT="false", VECTORS_PILOT_RECORDS="0",
+                 VECTORS_PILOT_RECORDS="0",
                  OTZARIA_HF_TOKEN="hf_s3cr3t", GITHUB_ACTIONS="", INPUT_CACHE_DIR=str(self.root / "input-cache"),
                  PATH=str(self.root / "net") + os.pathsep + os.environ["PATH"])
         e.update({k: str(v) for k, v in env.items()})
@@ -1080,7 +1045,8 @@ class Driver(unittest.TestCase):
         shutil.rmtree(self.state / "work", ignore_errors=True)
         shutil.rmtree(self.root / "uploaded.tsv.d", ignore_errors=True)
         if ledger:
-            shutil.rmtree(self.state / "ledger", ignore_errors=True)
+            for kept in ("ledger", "ledger-keyed", "keys", "ivf"):
+                shutil.rmtree(self.state / kept, ignore_errors=True)
         for path in [self.calls, self.root / "uploaded.tsv", self.root / "release-file-args.json",
                      *self.root.glob("uploaded.tsv.notes.*")]:
             path.unlink(missing_ok=True)
@@ -1093,80 +1059,21 @@ class Driver(unittest.TestCase):
         df.write_text(STUB_DF); df.chmod(0o755)
         return {"DF_COUNT": str(self.root / "df-count"), "DF_FREE_KB": " ".join(["999999999"] * 20)}
 
-    def candidate_builder(self):
-        builder = self.root / "bin/build_semantic_index"
-        builder.write_text('''#!/usr/bin/env bash
-set -eu
-echo "build_semantic_index $*" >> "$CALLS"
-out=""; while [ $# -gt 0 ]; do case "$1" in --out) out=$2; shift 2;; *) shift;; esac; done
-mkdir -p "$out"
-echo '{"segments":[]}' > "$out/meta.json"
-echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otzaria_index_meta.json"
-''')
-        builder.chmod(0o755)
-        return {"BUILD_SEMANTIC_INDEX": str(builder)}
-
-    def test_complete_notes_rebuilds_private_index_and_keeps_gpu_token_audits(self):
-        name = "meivin-qa491-complete-notes-onnx"
-        p, calls = self.run_driver(TO_EMBED=100000, args=("--family", name), **self.candidate_builder())
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        work = self.state / "work" / (TAG + "-complete-notes-v1")
-        builder = next(c for c in calls if c.startswith("build_semantic_index "))
-        self.assertIn("--source-index " + str(work / "index/index"), builder)
-        self.assertIn("--seforim-db " + str(work / "seforim.db"), builder)
-        export = next(c for c in calls if c.startswith("export "))
-        self.assertIn("--index " + str(work / "complete-notes-index"), export)
-        gpu = next(c for c in calls if "embed_worker.py" in c)
-        self.assertIn("--audit-tokens", gpu)
-        base = next(c for c in calls if "cli assemble --kind base" in c)
-        self.assertIn("--codec i8-sym-vec", base)
-        self.assertNotIn("--alias-threshold", base)
-        self.assertFalse(any("cli fit-rotation" in c for c in calls))
-        self.assertTrue((work / name / "shards").is_dir())
-        self.assertFalse(any("release upload" in c or "release create" in c for c in calls))
-
-    def test_complete_notes_refuses_rebuild_without_semantic_provenance(self):
-        p, calls = self.run_driver(TO_EMBED=100000,
-            args=("--family", "meivin-qa491-complete-notes-onnx"),
-            REBUILT_PROJECTION=0, **self.candidate_builder())
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("lacks semantic note provenance", p.stdout)
-        self.assertFalse(any(c.startswith("export ") for c in calls))
-
-    def test_complete_notes_retry_preserves_completed_shards_before_any_download(self):
-        name = "meivin-qa491-complete-notes-onnx"
-        work = self.state / "work" / (TAG + "-complete-notes-v1")
-        kept = work / name / "shards/s000/vectors.f32"
-        kept.parent.mkdir(parents=True)
-        kept.write_bytes(b"paid-for completed vectors")
-        p, calls = self.run_driver(args=("--family", name), **self.candidate_builder())
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("retained complete-notes work exists", p.stdout)
-        self.assertEqual(kept.read_bytes(), b"paid-for completed vectors")
-        self.assertFalse(any("release download" in c for c in calls))
-
-    def test_complete_notes_requires_an_isolated_run(self):
-        p, calls = self.run_driver(args=("--family", LEGACY,
-            "--family", "meivin-qa491-complete-notes-onnx"))
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("requires its own fresh-index run", p.stdout)
-        self.assertFalse(calls)
-
     def test_low_windows_host_space_preserves_retained_work_before_any_download(self):
         df_env = self.install_host_df_stub()
         work = self.state / "work" / TAG
-        kept = work / "pardesqa491-windows-onnx/shards/s000/vectors.f32"
+        kept = work / WINDOWS / "shards/s000/vectors.f32"
         kept.parent.mkdir(parents=True); kept.write_bytes(b"retained completed work")
-        p, calls = self.run_driver(mode="base", args=("--family", "pardesqa491-windows-onnx", "--resume"),
+        p, calls = self.run_driver(mode="base", args=("--family", WINDOWS),
                                    VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=1, HOST_FREE_KB=0, **df_env)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("Windows host", p.stdout)
         self.assertEqual(kept.read_bytes(), b"retained completed work")
-        self.assertFalse(any("release download" in c or "embed_worker.py" in c or "resume_compact.py" in c for c in calls))
+        self.assertFalse(any("release download" in c or "embed_worker.py" in c for c in calls))
 
-    def test_compact_build_accepts_sufficient_physical_host_space(self):
+    def test_a_build_accepts_sufficient_physical_host_space(self):
         df_env = self.install_host_df_stub()
-        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", "pardesqa491-windows-onnx"),
+        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", WINDOWS),
                                    VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=1, HOST_FREE_KB=999999999, **df_env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len([c for c in calls if "embed_worker.py" in c]), 1)
@@ -1175,7 +1082,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         # Inputs, family and each shard need their computed bytes plus a 2 GiB reserve, not a fixed 40 GiB.
         df_env = self.install_host_df_stub()
         df_env["DF_FREE_KB"] = " ".join([str(25 * 1024 * 1024)] * 20)
-        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", "pardesqa491-windows-onnx"),
+        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", WINDOWS),
                                    VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=2,
                                    HOST_FREE_KB=25 * 1024 * 1024, **df_env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -1199,8 +1106,8 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.write_provenance(seforimDbUncompressedBytes=None)
         p, calls = self.run_driver()
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("states no indexUncompressedBytes/seforimDbUncompressedBytes", p.stdout)
-        self.assertFalse([c for c in calls if "part-000" in c])
+        self.assertIn("states no seforimDbUncompressedBytes", p.stdout)
+        self.assertFalse([c for c in calls if "--pattern seforim-schema6.db.zst " in c + " "])
 
     def test_the_retired_absolute_floor_is_refused(self):
         p, calls = self.run_driver(VECTORS_MIN_FREE_GB=40)
@@ -1208,118 +1115,30 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertIn("VECTORS_MIN_FREE_GB is retired", p.stdout)
         self.assertFalse([c for c in calls if "release download" in c])
 
-    def test_compact_pardes_uses_one_exact_cpu_session_and_small_atomic_windows(self):
-        name = "pardesqa491-windows-onnx"
-        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", name))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        workers = [c for c in calls if "embed_worker.py" in c]
-        self.assertEqual(len(workers), 1)
-        for arg in ("--device cpu", "--model-kind pardesqa491", "--cpu-threads 2", "--chunk 4096", "--graph model.onnx", "--shard-jobs "):
-            self.assertIn(arg, workers[0])
-        jobs=json.loads((self.state / "work" / TAG / name / "shard-jobs.json").read_text())
-        self.assertEqual([(j["skip"],j["take"]) for j in jobs["jobs"]], [(0,65536),(65536,65536)])
-        self.assertTrue((self.state / "warehouse/int8-edb0b749/warehouse.json").exists())
-        self.assertTrue((self.warehouse / "warehouse.json").exists())
-        self.assertFalse(any("pardes107" in c for c in calls))
-
-    def test_compact_retry_preserves_unimported_atomic_shards(self):
-        shard = self.state / "work" / TAG / "pardesqa491-windows-onnx/shards/s000/vectors.f32"
-        shard.parent.mkdir(parents=True)
-        shard.write_bytes(b"completed expensive shard")
-        p, calls = self.run_driver(TO_EMBED=65537, args=("--family", "pardesqa491-windows-onnx"))
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("refusing to erase it", p.stdout)
-        self.assertEqual(shard.read_bytes(), b"completed expensive shard")
-        self.assertFalse(any("release download" in c for c in calls))
-
-    def test_compact_resume_skips_complete_windows_and_retains_them_after_publish(self):
-        from test_resume_compact import fixture
-        work = self.state / "work" / TAG
-        model = self.model("pardesqa491-windows-onnx")
-        package = "edb0b74909ef0ae63ddaa1f47e909c18dc1584908a926471636f759e2de43365"
-        add = fixture(work, model, tag=TAG, package=package)
-        completed = [add(0), add(2)]
-        (work/"index/index/meta.json").write_text("{}")
-        # Stub assembly reads this additional diagnostic model file.
-        shutil.copy(model, work / "pardesqa491-windows-onnx/plan/model.json")
-        partial = work / "pardesqa491-windows-onnx/shards/s001"
-        partial.mkdir(); (partial / "vectors.f32.partial").write_bytes(b"preserve partial")
-        before = {str(f): (f.read_bytes(), f.stat().st_mtime_ns) for d in completed for f in d.iterdir()}
-        driver = self.unpinned_driver()
-        pins = driver.parent / "pins.env"
-        pins.write_text(re.sub(r"^CPU_EMBED_MAX=.*$", "CPU_EMBED_MAX=0", pins.read_text(), flags=re.M))
-        profile = driver.parent / "model-pins/pardesqa491.env"
-        profile.write_text(profile.read_text().replace("MODEL_EMBED_WINDOW=65536", "MODEL_EMBED_WINDOW=2"))
-        p, calls = self.run_driver(mode="base", driver=driver, REAL_PYTHON=sys.executable,
-                                   args=("--family", "pardesqa491-windows-onnx", "--resume"))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        workers = [c for c in calls if "embed_worker.py" in c]
-        self.assertEqual(len(workers), 1)
-        self.assertIn("--shard-jobs ", workers[0])
-        jobs=json.loads((work/"pardesqa491-windows-onnx/shard-jobs.json").read_text())["jobs"]
-        self.assertEqual([(j["skip"],j["take"]) for j in jobs],[(2,2)])
-        self.assertFalse(any((c.startswith("export ") and " --out " in c) or input_download(c) for c in calls))
-        self.assertEqual({str(f): (f.read_bytes(), f.stat().st_mtime_ns) for d in completed for f in d.iterdir()}, before)
-        self.assertEqual(next((work / "recovery-partials").rglob("vectors.f32.partial")).read_bytes(), b"preserve partial")
-        self.assertTrue(any("gh release edit vectors-pardesqa491-windows-" in c for c in calls))
-
-    def test_complete_notes_imported_recovery_never_embeds_or_imports_and_validates_all_gates(self):
-        from test_resume_complete_notes import fixture
-        name = "meivin-qa491-complete-notes-onnx"
-        work = self.state / "work" / (TAG + "-complete-notes-v1")
-        warehouse = self.state / "warehouse/fp32-5f80c47d"
-        fw = fixture(work, self.model(name), warehouse, tag=TAG, window=1048576)
-        shutil.copy(self.model(name), fw / "plan/model.json")  # stub assembler diagnostic
-        # Preserve diagnostics from the earlier compact recovery as well.
-        compact = fw / "recovery-full256-224i8-32i4.previous/release"
-        compact.mkdir(parents=True)
-        (compact / "validation.json").write_text('{"passed":false,"gate":"G6"}')
-        before = {str(f): (f.read_bytes(), f.stat().st_mtime_ns) for f in work.rglob("*") if f.is_file()}
-        kept = self.state / "ledger/rotations" / (name + ".fp32-5f80c47d.bin")
-        kept.parent.mkdir(parents=True); kept.write_bytes(b"wrong legacy rotation")
-        p, calls = self.run_driver(REAL_PYTHON=sys.executable, args=("--family", name, "--resume"), **self.candidate_builder())
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse(any("embed_worker.py" in c or "cli embed-shard" in c or "cli warehouse-add" in c
-                             or (c.startswith("export ") and " --out " in c) or "release download" in c or "build_semantic_index" in c for c in calls))
-        self.assertNotIn("--repair", next(c for c in calls if "cli warehouse-verify" in c))
-        self.assertFalse(any("cli fit-rotation" in c for c in calls))
-        base = next(c for c in calls if "cli assemble --kind base" in c)
-        self.assertIn("--codec i8-sym-vec", base); self.assertNotIn("--alias-threshold", base)
-        self.assertNotIn("--rotation", base)
-        self.assertIn("recovery-i8.", base)
-        validate = next(c for c in calls if c.startswith("validate "))
-        self.assertIn("--index " + str(work / "complete-notes-index"), validate)
-        self.assertIn("--min-recall-10 0.98 --min-recall-50 0.99", validate)
-        self.assertFalse(any("gh release create" in c or "gh release upload" in c for c in calls))
-        after = {str(f): (f.read_bytes(), f.stat().st_mtime_ns) for f in work.rglob("*") if f.is_file()}
-        self.assertEqual(before, {k: v for k, v in after.items() if k in before})
-        self.assertEqual(kept.read_bytes(), b"wrong legacy rotation")
-        self.assertEqual(len(list(fw.glob("recovery-i8.*/release/validation.json"))), 1)
-
-    def test_resume_supports_every_family_with_verified_stage_reuse(self):
-        args=("--family", LEGACY, "--resume")
+    def test_a_rerun_reuses_every_verified_stage(self):
+        args = ("--family", FIRST)
         p, _ = self.run_driver(TO_EMBED=0, args=args)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        manifest = self.state / "work" / TAG / LEGACY / "plan/plan-manifest.json"
+        manifest = self.state / "work" / TAG / FIRST / "plan/plan-manifest.json"
         before = manifest.read_bytes(), manifest.stat().st_mtime_ns
         self.calls.unlink()
         p, calls = self.run_driver(TO_EMBED=0, args=args)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual((manifest.read_bytes(), manifest.stat().st_mtime_ns), before)
-        self.assertIn("checkpoint: " + LEGACY + ":plan verified; reuse", p.stdout)
-        self.assertFalse(any((c.startswith("export ") and " --out " in c)
+        self.assertIn("checkpoint: " + FIRST + ":plan verified; reuse", p.stdout)
+        self.assertFalse(any((planned(c))
                              or "embed_worker.py" in c or "cli assemble" in c
-                             or c.startswith("validate-session ") for c in calls))
+                             or "keyed_gates.py" in c for c in calls))
 
     def test_interrupted_atomic_shard_resumes_only_missing_ranges_with_a_different_window(self):
         driver=self.unpinned_driver()
         pins=driver.parent/"pins.env"
         pins.write_text(re.sub(r"^CPU_EMBED_MAX=.*$","CPU_EMBED_MAX=0",pins.read_text(),flags=re.M))
-        args=("--family",LEGACY)
+        args=("--family",FIRST)
         p,calls=self.run_driver(driver=driver,TO_EMBED=10,args=args,
                                 VECTORS_SHARD_RECORDS=4,WORKER_FAIL_AFTER_SHARD=1)
         self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
-        fw=self.state/"work"/TAG/LEGACY
+        fw=self.state/"work"/TAG/FIRST
         committed=fw/"shards/s000"
         before={f.name:(f.read_bytes(),f.stat().st_mtime_ns) for f in committed.iterdir()}
         plan=(fw/"plan/plan-manifest.json").read_bytes()
@@ -1333,7 +1152,7 @@ echo "{\\"semantic_projection_version\\":${REBUILT_PROJECTION:-1}}" > "$out/otza
         self.assertEqual(jobs["completed_records"],4)
         self.assertEqual([(j["skip"],j["take"]) for j in jobs["jobs"]],[(4,3),(7,3)])
         self.assertEqual(len([c for c in calls if "embed_worker.py" in c]),1)
-        self.assertFalse(any(c.startswith("export ") and " --out " in c for c in calls))
+        self.assertFalse(any(planned(c) for c in calls))
         self.assertEqual(len([c for c in calls if "cli warehouse-add" in c]),1)
         self.assertTrue(json.loads((fw/"release/validation.json").read_text())["passed"])
 
@@ -1359,10 +1178,10 @@ else:
         for free_bytes, passed in ((1024*1024, False), (64*1024*1024, True)):
             with self.subTest(free_bytes=free_bytes):
                 self.reset_execution(ledger=True)
-                p,calls=self.run_driver(mode="base",TO_EMBED=5,args=("--family",LEGACY),
+                p,calls=self.run_driver(mode="base",TO_EMBED=5,args=("--family",FIRST),
                                         VECTORS_CONTROL_PYTHON=control,PREFLIGHT_FREE_BYTES=free_bytes)
                 self.assertEqual(p.returncode==0,passed,p.stdout+p.stderr)
-                fw=self.state/"work"/TAG/LEGACY
+                fw=self.state/"work"/TAG/FIRST
                 estimate=json.loads((fw/"estimate.json").read_text())
                 self.assertEqual((estimate["schema_version"],estimate["vectors_to_embed"],estimate["dimension"]),(1,5,2))
                 report=json.loads((fw/"capacity-preflight.json").read_text())
@@ -1384,112 +1203,28 @@ else:
                                          or "cli assemble" in c or "gh release create" in c for c in calls))
                     self.assertFalse(list((fw/"shards").iterdir()))
 
-    def test_unqualified_profile_pilots_after_a_bounded_commit_before_remaining_inference(self):
-        p,calls=self.run_driver(TO_EMBED=1100,args=("--family",LEGACY),VECTORS_RETRIEVAL_PILOT="auto")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        fw=self.state/"work"/TAG/LEGACY
-        config=json.loads((fw/"retrieval-pilot-config.json").read_text())
-        self.assertEqual((config["version"],config["max_keys"],config["sample_queries"]),(1,1024,32))
-        self.assertEqual(config["codec"],"i8-sym-vec")
-        self.assertNotIn("rotation",config)
-        self.assertNotIn("allow_sample_rotation",config)
-        jobs=json.loads((fw/"shard-jobs.json").read_text())["jobs"]
-        self.assertEqual(jobs[0]["take"],1024)
-        first=self.index_of(calls,"fixture-inference 0 1024")
-        barrier=self.index_of(calls,"retrieval-pilot ")
-        remainder=self.index_of(calls,"fixture-inference 1024 ")
-        self.assertLess(first,barrier)
-        self.assertLess(barrier,remainder)
-        self.assertLess(remainder,self.index_of(calls,"cli warehouse-add"))
-        worker=next(c for c in calls if "embed_worker.py" in c)
-        self.assertIn("--exact-cpu",worker)
-        self.assertIn("--retrieval-pilot-config "+str(fw/"retrieval-pilot-config.json"),worker)
-        self.assertFalse(any("cli embed-shard" in c for c in calls))
-        qualified=json.loads((self.state/"qualifications/evidence"/(LEGACY+".json")).read_text())
-        self.assertTrue(qualified["passed"])
-        self.assertEqual({g["gate"] for g in qualified["gates"] if g["status"]=="passed"},{"G3","G4","G6"})
-
-    def test_full_validation_qualification_skips_auto_pilot_on_later_work(self):
-        p,_=self.run_driver(TO_EMBED=1100,args=("--family",LEGACY),VECTORS_RETRIEVAL_PILOT="auto")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.calls.unlink()
-        later=self.root/"later-work"
-        p,calls=self.run_driver(TO_EMBED=5,args=("--family",LEGACY,"--work",str(later)),
-                                VECTORS_RETRIEVAL_PILOT="auto")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertIn("qualified-profile verified; reuse",p.stdout)
-        self.assertFalse(any(c.startswith("retrieval-pilot ") or "--retrieval-pilot-config" in c for c in calls))
-        self.assertTrue(any("cli embed-shard" in c for c in calls))
-        self.assertFalse((later/LEGACY/"retrieval-pilot-config.json").exists())
-
-    def test_explicit_pilot_rechecks_an_already_qualified_profile(self):
-        p,_=self.run_driver(TO_EMBED=0,args=("--family",LEGACY),VECTORS_RETRIEVAL_PILOT="auto")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.calls.unlink()
-        p,calls=self.run_driver(TO_EMBED=5,args=("--family",LEGACY,"--work",str(self.root/"explicit-work")),
-                                VECTORS_RETRIEVAL_PILOT="true")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertEqual(len([c for c in calls if c.startswith("retrieval-pilot ")]),1)
-        self.assertTrue(any("--retrieval-pilot-config" in c for c in calls))
-        self.assertFalse(any("cli embed-shard" in c for c in calls))
-
-    def test_failed_retrieval_pilot_preserves_first_shard_and_blocks_remaining_paid_work(self):
-        args=("--family",LEGACY)
-        p,calls=self.run_driver(mode="base",TO_EMBED=1100,args=args,
-                                VECTORS_RETRIEVAL_PILOT="auto",PILOT_FAIL=1)
-        self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
-        fw=self.state/"work"/TAG/LEGACY
-        sample=fw/"shards/s000"
-        before={p.name:(p.read_bytes(),p.stat().st_mtime_ns) for p in sample.iterdir()}
-        self.assertEqual(json.loads((sample/"shard-manifest.json").read_text())["records"],1024)
-        self.assertFalse(any("fixture-inference 1024 " in c or "cli warehouse-add" in c
-                             or "cli assemble" in c or "gh release create" in c for c in calls))
-        self.assertFalse((self.state/"qualifications/evidence"/(LEGACY+".json")).exists())
-        self.calls.unlink()
-        p,calls=self.run_driver(mode="base",TO_EMBED=1100,args=args,VECTORS_RETRIEVAL_PILOT="auto")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertEqual(before,{p.name:(p.read_bytes(),p.stat().st_mtime_ns) for p in sample.iterdir()})
-        self.assertLess(self.index_of(calls,"retrieval-pilot "),self.index_of(calls,"fixture-inference 1024 "))
-        self.assertFalse(any("fixture-inference 0 " in c or (c.startswith("export ") and " --out " in c) for c in calls))
-
-    def test_auxiliary_only_plan_runs_full_validation_without_a_pilot(self):
-        p,calls=self.run_driver(TO_EMBED=1100,args=("--family",LEGACY),
-                                VECTORS_RETRIEVAL_PILOT="auto",PILOT_APPLICABLE="false")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertIn("not applicable", p.stdout)
-        self.assertFalse(any(c.startswith("retrieval-pilot ") for c in calls))
-        self.assertTrue(any(c.startswith("validate-session ") for c in calls))
-        self.assertTrue((self.state/"qualifications/evidence"/(LEGACY+".json")).is_file())
-
-    def test_no_inference_run_keeps_full_validation_without_a_retrieval_pilot(self):
-        p,calls=self.run_driver(TO_EMBED=0,args=("--family",LEGACY),VECTORS_RETRIEVAL_PILOT="auto")
-        self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        self.assertFalse(any(c.startswith("retrieval-pilot ") or "embed_worker.py" in c for c in calls))
-        self.assertTrue(any(c.startswith("validate-session ") for c in calls))
-        self.assertTrue((self.state/"qualifications/evidence"/(LEGACY+".json")).is_file())
-
     def test_interrupted_draft_publication_reuses_verified_work_and_matching_assets(self):
-        args=("--family",LEGACY)
+        args=("--family",FIRST)
         p,calls=self.run_driver(mode="base",TO_EMBED=0,args=args,FAIL_UPLOAD="validation.json")
         self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
         remote=self.root/"uploaded.tsv.d"/("vectors-"+TAG)
         self.assertTrue(json.loads((remote/".release.json").read_text())["draft"])
-        data=remote/(self.stem(LEGACY)+".oxv.zst")
+        data=remote/(self.stem(FIRST)+".ivf.faiss.zst")
         before=data.read_bytes(),data.stat().st_mtime_ns
-        self.assertFalse((self.state/"ledger"/self.id8(LEGACY)).exists())
+        self.assertFalse((self.state/"ledger-keyed"/self.id8(FIRST)).exists())
         self.calls.unlink()
         p,calls=self.run_driver(mode="base",TO_EMBED=0,args=args)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         self.assertEqual((data.read_bytes(),data.stat().st_mtime_ns),before)
         self.assertFalse(json.loads((remote/".release.json").read_text())["draft"])
-        self.assertFalse(any("cli assemble" in c or c.startswith("validate-session ") or
-                             (c.startswith("export ") and " --out " in c) for c in calls))
+        self.assertFalse(any("cli assemble" in c or "keyed_gates.py" in c or
+                             (planned(c)) for c in calls))
         uploads=[Path(c.split()[4]).name for c in calls if c.startswith("gh release upload ")]
-        self.assertEqual(uploads,["validation.json",self.stem(LEGACY)+".manifest.json"])
-        self.assertTrue((self.state/"ledger"/self.id8(LEGACY)/"published.json").is_file())
+        self.assertEqual(uploads,["validation.json",self.stem(FIRST)+".manifest.json"])
+        self.assertTrue((self.state/"ledger-keyed"/self.id8(FIRST)/"published.json").is_file())
 
     def test_a_completed_release_is_verified_before_any_input_download_or_compute(self):
-        args=("--family",LEGACY)
+        args=("--family",FIRST)
         p,_=self.run_driver(mode="base",TO_EMBED=0,args=args)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         self.calls.unlink()
@@ -1497,7 +1232,7 @@ else:
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         self.assertIn("all requested families already verified and published",p.stdout)
         self.assertFalse(any("cli " in c or "model_package.py" in c or "embed_worker.py" in c or
-                             c.startswith("validate-session ") or (c.startswith("export ") and " --out " in c)
+                             "keyed_gates.py" in c or (planned(c))
                              or (f"gh release download {TAG} " in c and input_download(c)) or "gh release upload" in c for c in calls))
         # The skip key read the released application's identity, and nothing else.
         self.assertEqual([c for c in calls if f"gh release download {TAG} " in c],
@@ -1508,7 +1243,7 @@ else:
         p,calls=self.run_driver(mode="base",TO_EMBED=0,VECTORS_THREADS=8,VECTORS_OVERLAP_UPLOADS="true",
             UPLOAD_WAIT_TAG="vectors-"+TAG,UPLOAD_WAIT_FOR=next_plan)
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-        plan=next(i for i,c in enumerate(calls) if c.startswith("export ") and " --out " in c and str(next_plan.parent) in c)
+        plan=next(i for i,c in enumerate(calls) if planned(c) and str(next_plan.parent) in c)
         first=self.index_of(calls,"gh release edit vectors-"+TAG+" ")
         second=self.index_of(calls,"gh release create vectors-windows-"+TAG+" ")
         self.assertLess(plan,first)
@@ -1519,7 +1254,7 @@ else:
     def failing_later_family(self, **env):
         """The first family's upload is held until the later one's validation has failed."""
         report = self.state / "work" / TAG / WINDOWS / "release" / "validation.json"
-        return {**dict(mode="base", TO_EMBED=0, VECTORS_THREADS=8, VECTORS_OVERLAP_UPLOADS="true", VALIDATE_FAILS_FOR=WINDOWS,
+        return {**dict(mode="base", TO_EMBED=0, VECTORS_THREADS=8, VECTORS_OVERLAP_UPLOADS="true", GATES_FAIL_FOR=WINDOWS,
                        UPLOAD_WAIT_TAG="vectors-" + TAG, UPLOAD_WAIT_FOR=report, UPLOAD_WAIT_SECONDS=120), **env}
 
     def test_a_later_family_that_fails_lets_the_running_upload_of_the_first_finish(self):
@@ -1527,8 +1262,8 @@ else:
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         release = self.root / "uploaded.tsv.d" / ("vectors-" + TAG) / ".release.json"
         self.assertFalse(json.loads(release.read_text())["draft"], p.stdout + p.stderr)
-        self.assertTrue((self.state / "ledger" / self.id8(LEGACY) / "published.json").is_file())
-        self.assertTrue((self.state / "work" / TAG / LEGACY / "completed.json").is_file())
+        self.assertTrue((self.state / "ledger-keyed" / self.id8(FIRST) / "published.json").is_file())
+        self.assertTrue((self.state / "work" / TAG / FIRST / "completed.json").is_file())
         self.assertIn(f"the family {WINDOWS} failed; vectors-{TAG} stay published", p.stdout)
         self.assertFalse([c for c in calls if f"release create vectors-windows-{TAG}" in c])
 
@@ -1537,7 +1272,7 @@ else:
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertIn(f"::error::publisher for vectors-{TAG} stopped (exit 1)", p.stdout)
         self.assertNotIn("stay published", p.stdout)
-        self.assertFalse((self.state / "ledger" / self.id8(LEGACY)).exists())
+        self.assertFalse((self.state / "ledger-keyed" / self.id8(FIRST)).exists())
 
     def test_a_cancellation_still_stops_the_upload_a_failed_later_family_waits_for(self):
         output = self.root / "output.log"
@@ -1566,7 +1301,7 @@ else:
         self.assertFalse([c for c in calls if c.startswith("gh release edit ")])
 
     def test_a_failed_later_family_cannot_be_collected_using_an_earlier_completion_marker(self):
-        p,_=self.run_driver(mode="base",TO_EMBED=0,args=("--family",LEGACY))
+        p,_=self.run_driver(mode="base",TO_EMBED=0,args=("--family",FIRST))
         self.assertEqual(p.returncode,0,p.stdout+p.stderr)
         work=self.state/"work"/TAG
         self.assertTrue((work/"run-completed.json").is_file())
@@ -1594,104 +1329,51 @@ else:
         self.assertFalse((work/WINDOWS/"completed.json").exists())
         self.assertFalse((work/"run-completed.json").exists())
         from cache_retention import mark_complete,collect_work
-        result=mark_complete(work,TAG,[LEGACY])
+        result=mark_complete(work,TAG,[FIRST])
         self.assertEqual(result,{"complete":False,"retained_pending_families":[WINDOWS]})
         collected=collect_work(self.state/"work",self.state/"work/next-tag",0,keep=0)
         self.assertEqual(collected["removed"],[])
         self.assertTrue((work/WINDOWS/"shards/s000/vectors.f32").is_file())
 
-    def test_qa491_uses_a_fresh_package_warehouse_and_cache_only(self):
-        shutil.rmtree(self.state / "warehouse/fp32-5f80c47d")
-        p, calls = self.run_driver(TO_EMBED=4000, args=("--family", "meivin-qa491-onnx"))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        warehouse = self.state / "warehouse/fp32-5f80c47d"
-        self.assertTrue((warehouse / "warehouse.json").exists())
-        self.assertTrue((self.warehouse / "warehouse.json").exists())
-        self.assertEqual((self.warehouse / "warehouse.json").read_text(), self.warehouse_manifest)
-        self.assertIn("no warehouse yet at " + str(warehouse), p.stdout)
-        self.assertTrue(all("--cache-only" in c for c in calls if "model_package.py fetch" in c))
-        self.assertTrue(any("--graph document.fp32.onnx" in c for c in calls))
-        self.assertTrue(any("--graph query.int8.onnx" in c for c in calls))
-        self.assertFalse(any("export --index" in c and "/meivin-round2-" in c for c in calls))
-        self.assertLess(self.index_of(calls, "--cache-only"), self.index_of(calls, "release download"))
-
-    def test_qa491_accepts_stable_publication_with_cache_only_packages(self):
-        for name, prefix in [("meivin-qa491-onnx", "vectors-qa491"),
-                             ("meivin-qa491-windows-onnx", "vectors-qa491-windows")]:
-            with self.subTest(family=name):
-                p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_PRERELEASE="false",
-                                           args=("--family", name))
+    def test_a_family_no_released_application_requires_is_built_only_by_name(self):
+        required = next(c for c in PIN["FAMILY_CONFIGS"].strip('"').split() if DAAS in c)
+        for args, all_families, built in (((), True, [DAAS]), (("--family", "all"), False, [DAAS]), (("--family", FIRST), False, [FIRST])):
+            with self.subTest(args=args):
+                self.reset_execution(ledger=True)
+                p, calls = self.run_driver(mode="base", TO_EMBED=0, args=args, all_families=all_families,
+                                           OTZARIA_RELEASED_FAMILY_CONFIGS=required)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                created = calls[self.index_of(calls, f"gh release create {prefix}-{TAG} ")]
-                self.assertIn("--prerelease=false", created)
-                self.assertTrue(any("model_package.py fetch" in c and "--cache-only" in c for c in calls))
-
-    def assert_every_family_is_built_in_order(self, p, calls):
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        expected = ["meivin-qa491-onnx", "meivin-qa491-windows-onnx"]
-        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
-        self.assertEqual(len(exports), len(expected))
-        for call, name in zip(exports, expected):
-            self.assertIn(f"--model {self.model(name)} ", call)
-        for name, prefix in [("meivin-qa491-onnx", "vectors-qa491"),
-                             ("meivin-qa491-windows-onnx", "vectors-qa491-windows")]:
-            self.assertTrue(any(c.startswith(f"gh release edit {prefix}-{TAG} ") for c in calls), name)
-        for name in [LEGACY, WINDOWS, RECOVERY_FAMILY[0], "pardesqa491-windows-onnx"]:
-            self.assertFalse(any(str(self.model(name)) in c for c in calls), name)
-        self.assertFalse(any("seforim-embed-round2" in c or "pardesqa491" in c for c in calls))
-        self.assertTrue((self.warehouse / "warehouse.json").exists())
-        self.assertTrue((self.state / "warehouse/fp32-5f80c47d/warehouse.json").exists())
-
-    def test_automatic_builds_only_current_qa491_families(self):
-        p, calls = self.run_driver(mode="auto", TO_EMBED=5, all_families=True, driver=DRIVER)
-        self.assert_every_family_is_built_in_order(p, calls)
-
-    def test_all_builds_only_current_qa491_families(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=5, args=("--family", "all"), driver=DRIVER)
-        self.assert_every_family_is_built_in_order(p, calls)
-
-    def test_a_catalog_family_no_released_application_requires_is_built_only_by_name(self):
-        name, prefix = CATALOG_FAMILIES[0]
-        for mode, args, all_families in [("auto", (), True), ("base", ("--family", "all"), False)]:
-            with self.subTest(mode=mode):
-                self.calls.unlink(missing_ok=True)
-                p, calls = self.run_driver(mode=mode, TO_EMBED=5, args=args, all_families=all_families, driver=DRIVER)
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                self.assertFalse(any(str(self.model(name)) in c or prefix in c for c in calls))
-        self.calls.unlink(missing_ok=True)
-        p, calls = self.run_driver(mode="base", TO_EMBED=5, args=("--family", name), driver=DRIVER)
-        self.assertNotIn("is not a family of FAMILY_CONFIGS", p.stdout)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
-        self.assertEqual(len(exports), 1)
-        self.assertIn(f"--model {self.model(name)} ", exports[0])
-        self.assertTrue(any(c.startswith(f"gh release edit {prefix}-{TAG} ") for c in calls))
-        worker = next(c for c in calls if "--model-kind daasp256" in c and "--shard-jobs" in c)
-        self.assertIn("--exact-cpu", worker)
-        self.assertNotIn("--autotune", worker)
+                plans = [c for c in calls if planned(c)]
+                self.assertEqual([f"--model {self.model(name)} " in c for name, c in zip(built, plans)], [True], plans)
 
     def test_daas_large_plan_qualifies_gpu_against_the_document_graph(self):
-        name, _ = CATALOG_FAMILIES[0]
-        p, calls = self.run_driver(mode="base", TO_EMBED=100000, args=("--family", name), driver=DRIVER)
+        p, calls = self.run_driver(mode="base", TO_EMBED=100000, args=("--family", DAAS), driver=DRIVER)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         worker = next(c for c in calls if "--model-kind daasp256" in c and "--shard-jobs" in c)
         for arg in ("--device cuda", "--mode fp32", "--autotune", "--graph document.fp32.onnx",
                     "--token-budget 8192", "--max-batch 64"):
             self.assertIn(arg, worker)
         self.assertNotIn("--device cpu", worker)
+        jobs = json.loads((self.state / "work" / TAG / DAAS / "shard-jobs.json").read_text())["jobs"]
+        self.assertEqual([(j["skip"], j["take"]) for j in jobs], [(0, 65536), (65536, 65536)])
 
-    def test_a_catalog_family_the_released_application_requires_is_built_automatically_once(self):
-        name, prefix = CATALOG_FAMILIES[0]
-        released = " ".join(PIN[key].strip('"') for key in ("FAMILY_CONFIGS", "CATALOG_FAMILY_CONFIGS"))
-        p, calls = self.run_driver(mode="auto", TO_EMBED=5, all_families=True, driver=DRIVER,
-                                   OTZARIA_RELEASED_FAMILY_CONFIGS=released)
+    def test_the_pinned_family_is_built_automatically_in_its_committed_rotation(self):
+        (name, prefix), = CONFIGURED_FAMILIES
+        p, calls = self.run_driver(mode="auto", TO_EMBED=5, all_families=True, driver=DRIVER)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
-        self.assertEqual(sum(f"--model {self.model(name)} " in c for c in exports), 1)
+        plan, = [c for c in calls if planned(c)]
+        self.assertIn(f"--model {self.model(name)} ", plan)
+        self.assertIn(f"--warehouse {self.state / 'warehouse/fp32-42ef8fd6'} ", plan)
+        worker = next(c for c in calls if "--model-kind daasp256" in c and "--shard-jobs" in c)
+        self.assertIn("--exact-cpu", worker)
+        self.assertNotIn("--autotune", worker)
+        self.assertFalse([c for c in calls if "fit-rotation" in c])
+        self.assertIn(f"--rotation {HERE / 'rotation' / (name + '.bin')} ", calls[self.index_of(calls, "cli assemble --kind base")])
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit {prefix}-{TAG} ")])
 
-    def test_removed_families_are_refused_before_export_embedding_or_download(self):
-        for name in [LEGACY, WINDOWS, RECOVERY_FAMILY[0]]:
-            for extra in [(), ("--family", "meivin-qa491-onnx"), ("--resume",)]:
+    def test_a_family_with_no_pin_is_refused_before_planning_embedding_or_download(self):
+        for name in ("meivin-qa491-windows-onnx", "pardesqa491-windows-onnx"):
+            for extra in ((), ("--family", DAAS)):
                 with self.subTest(family=name, extra=extra):
                     self.calls.unlink(missing_ok=True)
                     p, calls = self.run_driver(driver=DRIVER, args=("--family", name, *extra))
@@ -1699,55 +1381,12 @@ else:
                     self.assertIn("is not a family of FAMILY_CONFIGS", p.stdout)
                     self.assertEqual(calls, [])
 
-    def test_legacy_selection_needs_no_qa491_cache_and_keeps_its_own_packages(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, QA491_CACHE_MISSING=1,
-                                   args=("--family", LEGACY, "--family", WINDOWS))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
-        self.assertEqual(len(exports), 2)
-        for call, name in zip(exports, [LEGACY, WINDOWS]):
-            self.assertIn(f"--model {self.model(name)} ", call)
-            self.assertIn(f"--warehouse {self.warehouse} ", call)
-        self.assertFalse(any("document.fp32.onnx" in c or "query.int8.onnx" in c for c in calls))
-
-    def test_automatic_requires_verified_qa491_cache_before_building(self):
-        p, calls = self.run_driver(mode="auto", TO_EMBED=0, QA491_CACHE_MISSING=1, all_families=True, driver=DRIVER)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn("needs a verified cache seed", p.stdout)
-        self.assertFalse(any(c.startswith("export ") or "release download" in c or "embed_worker.py" in c for c in calls))
-
-    def test_qa491_uses_the_frozen_published_rotation_without_fitting(self):
-        name = "meivin-qa491-windows-onnx"
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, driver=DRIVER, args=("--family", name))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse([c for c in calls if "fit-rotation" in c])
-        self.assertIn(f"--rotation {HERE / 'rotation' / (name + '.bin')} ",
-                      calls[self.index_of(calls, "cli assemble --kind base")])
-
-    def test_qa491_windows_fits_a_new_rotation_and_preserves_old_family_ledgers(self):
-        old = self.state / "ledger/abcdef01"
-        old.mkdir(parents=True)
-        old_bytes = json.dumps({"published": "vectors-windows-v29-20260927072953"})
-        (old / "published.json").write_text(old_bytes)
-        name = "meivin-qa491-windows-onnx"
-        p, calls = self.run_driver(mode="base", TO_EMBED=50001, args=("--family", name))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual((old / "published.json").read_text(), old_bytes)
-        fit = [c for c in calls if c.startswith("cli fit-rotation")]
-        self.assertEqual(len(fit), 1)
-        self.assertIn("warehouse/fp32-5f80c47d", fit[0])
-        gpu = calls[self.index_of(calls, "embed_worker.py")]
-        self.assertIn("--graph document.fp32.onnx", gpu)
-        self.assertIn("--cache-only", gpu)
-        rotation = self.state / "ledger/rotations" / (name + ".fp32-5f80c47d.bin")
-        self.assertTrue(rotation.exists())
-        self.assertTrue(any(c.startswith(f"gh release edit vectors-qa491-windows-{TAG} ") for c in calls))
-        self.assertFalse(any(c.startswith("gh release create vectors-windows-") for c in calls))
-        self.assertTrue(any("vectors-qa491-windows.rotation-" in c for c in calls if "gh release upload" in c))
+    def digest(self, name):
+        """The identity digest of the family's releases."""
+        return plan_identity.digest_of(plan_identity.identity_of(json.loads(self.model(name).read_text()), CODECS.get(name, "rot192-i8i4")))
 
     def id8(self, name):
-        """The first 8 of the identity digest the stub assemble gives the family."""
-        return hashlib.sha256(self.model(name).read_bytes()).hexdigest()[:8]
+        return self.digest(name)[:8]
 
     def stem(self, name):
         return f"otzaria-vectors-{self.id8(name)}-v30-base"
@@ -1755,63 +1394,24 @@ else:
     def test_a_dry_run_builds_and_verifies_and_publishes_and_persists_nothing(self):
         p, calls = self.run_driver(TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        order = [self.index_of(calls, n) for n in ("--pattern otzaria-library-index.tar.zst.manifest.json", "export --index",
-                                                   "cli assemble --kind base", "cli assemble --kind base --verify", "validate --index",
-                                                   "cli release-files")]
+        order = [self.index_of(calls, n) for n in ("--pattern otzaria-library-index.provenance.json", "build-plan --seforim-db",
+                                                   "cli assemble --kind base --verify", "cli release-files", "build_ivf.py", "keyed_gates.py")]
         self.assertEqual(order, sorted(order))                 # a dry run validates too
         self.assertFalse([c for c in calls if "embed_worker.py" in c or "embed-shard" in c or "warehouse-add" in c])
         self.assertFalse([c for c in calls if "release create" in c or "release upload" in c or "release edit" in c])
-        self.assertFalse((self.state / "ledger").exists())
+        for kept in ("ledger", "ledger-keyed", "keys", "ivf"):
+            self.assertFalse((self.state / kept).exists(), kept)
 
-    def keyed_tools(self, keyed=WINDOWS):
-        """The engine's tools as stubs: build-plan takes the recipe of `keyed`'s family alone."""
-        model = self.model(keyed)
-        model.write_text(json.dumps({**json.loads(model.read_text()), "family_id": "test/keyed"}))
-        (self.root / "bundled").write_text("stub\n")
-        tools = self.root / "ivf"
-        tools.mkdir(exist_ok=True)
-        (tools / "build_ivf.py").write_text(
-            "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
-            "assert '--warehouse' in a and ('--no-residual' in a) != ('--base-index' in a), a\n"
-            "seg = Path(a[a.index('--segment') + 1])\n"
-            "for ext in ('.ivf.faiss', '.ivf.json'): seg.with_suffix(ext).write_text('{}')\n")
-        (tools / "retrain_ivf.py").write_text(
-            "import sys\nfrom pathlib import Path\na = sys.argv[1:]\n"
-            "if a[0] == 'release':\n    assert '--keys' in a and Path(a[a.index('--extras') + 1]).is_file(), a\n"
-            "    out = Path(a[a.index('--out-dir') + 1]); out.mkdir()\n"
-            "    v = int(Path(a[a.index('--keys') + 1]).stem[1:]); rid = 'ab' * 16\n"
-            "    for ext in ('retrain.json', 'centroids.f32', 'assign.u16', 'quantizer.ivf.faiss'): (out / f'{rid}.{ext}').write_text(ext)\n"
-            "    (out / f'{rid}.quantizer.ivf.json').write_text('{\"segment\": {\"to_library_version\": %d}}' % v)\n"
-            "import os\nprint('{\"retrain\": %s}' % ('true' if os.environ.get('RETRAIN') else 'false'))\n")
-        stubs = {"build-plan": 'case " $* " in *" --keys-only "*) k=""; while [ $# -gt 0 ]; do [ "$1" != --keys ] || k=$2; shift; done; '
-                               '[ -z "${FAIL_KEYS:-}" ] || exit 7; echo keys > "$k";; '
-                               '*) m=""; while [ $# -gt 0 ]; do [ "$1" != --model ] || m=$2; shift; done; '
-                               'if grep -q test/keyed "$m"; then echo "Error: could not open the warehouse: none" >&2; '
-                               'else echo "Error: the model\'s chunking_identity is 1" >&2; fi; exit 1;; esac',
-                 "key-delta": 'case "$1" in simulate-device) set=$2; [ ! -e "$set" ] || exit 9; shift 2; '
-                              'for r in "$@"; do [ -f "$r/release.json" ] && [ -f "$r/segment.oxv" ] || exit 8; done; mkdir "$set";; '
-                              'extras) [ -z "${FAIL_EXTRAS:-}" ] || exit 7; o=""; s=""; while [ $# -gt 0 ]; do '
-                              '[ "$1" != --out ] || o=$2; [ "$1" != --set ] || s=$2; shift; done; [ -d "$s" ] || exit 6; echo extras > "$o";; '
-                              'extras-delta) echo delta > "$4";; '
-                              'delta) cp "$3" "$4";; apply) cp "$3" "$4";; esac'}
-        env = {"IVF_TOOLS": tools, "BUNDLED_FAMILIES": self.root / "bundled"}
-        for name, body in stubs.items():
-            path = self.root / "bin" / name
-            path.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "$CALLS"\n{body}\n')
-            path.chmod(0o755)
-            env[name.upper().replace("-", "_")] = path
-        return env
-
-    def test_a_dry_run_builds_the_keyed_layout_of_a_family_the_engine_takes_and_publishes_nothing(self):
-        p, calls = self.run_driver(TO_EMBED=0, **self.keyed_tools())
+    def test_a_dry_run_builds_the_whole_keyed_layout_and_publishes_nothing(self):
+        p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(len([c for c in calls if c.startswith("build-plan --keys-only")]), 1)
         builds = [c for c in calls if "build_ivf.py" in c]
-        self.assertEqual(len(builds), 1, builds)                  # the keyed family's alone
+        self.assertEqual(len(builds), 1, builds)
         self.assertIn(f"/{WINDOWS}/keyed/base/segment.oxv", builds[0])
         order = [self.index_of(calls, n) for n in ("cli release-files", "build-plan --keys-only", "key-delta verify",
                                                    "build_ivf.py", "cli release-ivf", "ivf_check.py", "retrain_ivf.py check",
-                                                   "retrain_ivf.py release", "ivf_check.py --retrain")]
+                                                   "retrain_ivf.py release", "ivf_check.py --retrain", "keyed_gates.py")]
         self.assertEqual(order, sorted(order))
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         stem = self.stem(WINDOWS)
@@ -1824,71 +1424,27 @@ else:
         self.assertFalse((files.parent / "set").exists())
         self.assertTrue((files / f"{stem}.manifest.json").is_file())
         self.assertTrue(list(files.glob(f"{stem}.ivf.faiss.zst*")))
-        self.assertFalse((self.state / "work" / TAG / LEGACY / "keyed").exists())
-        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
         self.assertFalse([c for c in calls if "release create" in c or "release upload" in c])
 
     def test_a_family_whose_recipe_the_engine_lacks_is_refused_loudly(self):
-        env = self.keyed_tools()
-        (self.root / "bundled").write_text("someone else\n")
-        p, calls = self.run_driver(TO_EMBED=0, **env)
+        p, calls = self.run_driver(TO_EMBED=0, UNKNOWN_RECIPE=1)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("needs an engine update", p.stdout + p.stderr)
-        self.assertFalse([c for c in calls if "build_ivf.py" in c])
-
-    def test_a_publishing_run_keeps_the_legacy_release_and_publishes_nothing_keyed(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, **self.keyed_tools())
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        for name, prefix in FAMILIES:
-            uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {prefix}-{TAG} ")]
-            self.assertEqual(uploads, [self.stem(name) + ".oxv.zst", "gates.json", "validation.json",
-                                       self.stem(name) + ".manifest.json"], name)
-        self.assertFalse([c for c in calls if "build_ivf.py" in c or "build-plan --keys-only" in c])   # off: not built
-        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
+        self.assertEqual(calls, [])
 
     @staticmethod
-    def keyed_uploads(calls, tag):
+    def uploads(calls, tag):
         return [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {tag} ")]
 
-    def test_the_keyed_switch_off_keeps_every_upload_list_exactly_as_today(self):
-        for env in ({}, {"LIBRARY_VECTORS_KEYED": "false"}):
-            with self.subTest(env=env):
-                self.reset_execution(ledger=True)
-                shutil.rmtree(self.state / "keys", ignore_errors=True)
-                tools = self.keyed_tools()   # before the chain: the keyed family's identity is the ledger's
-                self.write_chain()
-                p, calls = self.run_auto(**{**tools, **env})
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                for name, prefix in FAMILIES:
-                    uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {prefix}-{TAG} ")]
-                    self.assertEqual(uploads, [self.stem(name) + ".oxv.zst", "gates.json", "validation.json",
-                                               self.stem(name) + ".manifest.json"], name)
-                stem = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30"
-                uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload vectors-windows-delta-{TAG} ")]
-                self.assertEqual(uploads, [stem + ".oxv.zst", "gates.json", "validation.json", stem + ".manifest.json"])
-                self.assertFalse([c for c in calls if "build_ivf.py" in c or "key-delta" in c])   # off: not even built
-                self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
-                self.assertNotIn("keys.", (self.root / f"uploaded.tsv.notes.vectors-windows-{TAG}").read_text())
-
-    def test_the_keyed_switch_takes_only_true_or_false(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_KEYED="yes", **self.keyed_tools())
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("LIBRARY_VECTORS_KEYED must be true or false", p.stdout + p.stderr)
-        self.assertFalse([c for c in calls if "release upload" in c])
-
-    def test_the_keyed_switch_publishes_a_keyed_familys_base_in_the_keyed_layout_and_keeps_its_delta_state(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, LIBRARY_VECTORS_KEYED="true", **self.keyed_tools())
+    def test_a_base_is_published_in_the_keyed_layout_and_its_delta_state_is_kept(self):
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        # the legacy family exactly as before
-        uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload vectors-{TAG} ")]
-        self.assertEqual(uploads, [self.stem(LEGACY) + ".oxv.zst", "gates.json", "validation.json", self.stem(LEGACY) + ".manifest.json"])
-        # the keyed family: the IVF parts and key files in place of the segment, the gate reports, the manifest last
+        # the IVF parts and key files in place of the segment, the gate reports, the manifest last
         stem, tag = self.stem(WINDOWS), f"vectors-windows-{TAG}"
         files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         parts = sorted(f.name for f in files.glob(f"{stem}.ivf.faiss.zst*"))
         self.assertTrue(parts)
-        uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {tag} ")]
-        self.assertEqual(uploads, parts + ["keys.olk", "keys.oka", "gates.json", "validation.json", f"{stem}.manifest.json"])
+        self.assertEqual(self.uploads(calls, tag), parts + ["keys.olk", "keys.oka", "gates.json", "validation.json", f"{stem}.manifest.json"])
         self.assertIn("--prerelease=true", calls[self.index_of(calls, f"gh release create {tag} ")])
         manifest = (self.root / "uploaded.tsv.d" / tag / f"{stem}.manifest.json").read_bytes()
         self.assertEqual(manifest, (files / f"{stem}.manifest.json").read_bytes())
@@ -1898,14 +1454,13 @@ else:
         for key in ("keys.olk", "keys.oka"):
             self.assertIn(f"`{key}`, SHA-256 `{hashlib.sha256((files / key).read_bytes()).hexdigest()}`", notes)
         # the ledger names the manifest the release carries; the key file and quantizer of v30 are kept
-        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
+        published = json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())
         self.assertEqual(published["manifest_sha256"], sha)
         self.assertEqual(sorted(f.name for f in (self.state / "keys").iterdir()), ["v30.oka", "v30.olk"])
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()), ["v30.ivf.faiss", "v30.ivf.json"])
-        self.assertFalse((self.state / "ivf" / LEGACY).exists())
 
-    def keyed_chain_state(self, version=29):
-        """What a keyed publish of `version` kept: its key files and quantizer."""
+    def keep_delta_state(self, version):
+        """What a publish of `version` keeps for the next delta: its key files and quantizer."""
         (self.state / "keys").mkdir(parents=True, exist_ok=True)
         for ext in ("olk", "oka"):
             (self.state / "keys" / f"v{version}.{ext}").write_text(f"keys v{version}")
@@ -1914,12 +1469,10 @@ else:
         for ext in ("faiss", "json"):
             (ivf / f"v{version}.ivf.{ext}").write_text("{}")
 
-    def test_the_keyed_switch_publishes_a_keyed_delta_on_the_quantizer_of_its_chains_base(self):
-        tools = self.keyed_tools()
+    def test_a_delta_is_published_on_the_quantizer_of_its_chains_base(self):
         ledger = self.write_chain()
-        self.keyed_chain_state(29)
-        self.keyed_chain_state(28)   # no later delta extends it
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+        self.keep_delta_state(28)   # no later delta extends it
+        p, calls = self.run_auto()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         # the delta and the new base on the chain base's quantizer: a device on either base takes the next delta
         quantizer = f"--base-index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} "
@@ -1930,11 +1483,9 @@ else:
         self.assertTrue([c for c in calls if c.startswith(f"key-delta extras-delta {self.state / 'keys' / 'v29.oka'} {files / 'keys.oka'} ")])
         self.assertTrue([c for c in calls if c.startswith(f"key-delta delta {self.state / 'keys' / 'v29.olk'} ")])
         stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"vectors-windows-delta-{TAG}"
-        files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
         parts = sorted(f.name for f in files.glob(f"{stem}.ivf.faiss.zst*"))
         self.assertTrue(parts)
-        uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {dtag} ")]
-        self.assertEqual(uploads, parts + ["keys.kdelta", "keys.okadelta", "gates.json", "validation.json", f"{stem}.manifest.json"])
+        self.assertEqual(self.uploads(calls, dtag), parts + ["keys.kdelta", "keys.okadelta", "gates.json", "validation.json", f"{stem}.manifest.json"])
         self.assertIn("--prerelease=true", calls[self.index_of(calls, f"gh release create {dtag} ")])
         manifest = (self.root / "uploaded.tsv.d" / dtag / f"{stem}.manifest.json").read_bytes()
         sha = hashlib.sha256(manifest).hexdigest()
@@ -1946,15 +1497,25 @@ else:
         self.assertEqual(sorted(f.name for f in (self.state / "ivf" / WINDOWS).iterdir()),
                          ["v29.ivf.faiss", "v29.ivf.json", "v30.ivf.faiss", "v30.ivf.json"])
 
+    def test_a_cut_off_delta_upload_is_completed_by_the_next_run(self):
+        self.write_chain()
+        manifest = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json"
+        self.run_auto(FAIL_UPLOAD=manifest)
+        self.assertTrue((self.state / "keys" / "v30.olk").is_file())   # already kept, and the delta still a draft
+        self.assertFalse((self.state / "work" / TAG / WINDOWS / "completed.json").exists())
+        self.calls.unlink()
+        p, calls = self.run_auto()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-windows-delta-{TAG} ")])
+        self.assertTrue((self.state / "work" / TAG / WINDOWS / "completed.json").is_file())
+
     def test_a_retrain_ships_in_the_delta_and_the_new_base_takes_its_quantizer(self):
-        tools = self.keyed_tools()
         ledger = self.write_chain()
-        self.keyed_chain_state(29)
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", RETRAIN="1", **tools)
+        p, calls = self.run_auto(RETRAIN="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         rid, work = "ab" * 16, self.state / "work" / TAG / WINDOWS / "keyed"
         # made over the v30 set on the chain's quantizer: the chain's segments, then this delta
-        made = calls[self.index_of(calls, "py " + str(tools["IVF_TOOLS"] / "retrain_ivf.py") + " release ")]
+        made = calls[self.index_of(calls, "py " + str(self.ivf_tools / "retrain_ivf.py") + " release ")]
         self.assertIn(f"--index {self.state / 'ivf' / WINDOWS / 'v29.ivf.faiss'} ", made)
         self.assertIn(f"/{WINDOWS}/delta/segment.oxv --keys ", made)
         # the delta on the chain's quantizer, the base on the retrain's
@@ -1964,12 +1525,12 @@ else:
         # the retrain's files before the delta's gate reports and manifest; each named in the notes
         stem, dtag = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30", f"vectors-windows-delta-{TAG}"
         retrain = [f"{rid}.retrain.json", f"{rid}.centroids.f32", f"{rid}.assign.u16"]
-        uploads = self.keyed_uploads(calls, dtag)
+        uploads = self.uploads(calls, dtag)
         self.assertEqual(uploads[-8:], ["keys.kdelta", "keys.okadelta", *retrain, "gates.json", "validation.json", f"{stem}.manifest.json"])
         notes = (self.root / f"uploaded.tsv.notes.{dtag}").read_text()
         for name in retrain:
             self.assertIn(f"`{name}`, SHA-256 `{hashlib.sha256((work / 'files' / name).read_bytes()).hexdigest()}`", notes)
-        self.assertFalse([n for n in self.keyed_uploads(calls, f"vectors-windows-{TAG}") if rid in n])   # not in the base
+        self.assertFalse([n for n in self.uploads(calls, f"vectors-windows-{TAG}") if rid in n])   # not in the base
         # counted in the delta's download
         size = sum((work / "files" / n).stat().st_size for n in retrain) + sum(
             r["size"] for r in json.loads((work / "files" / f"{stem}.manifest.json").read_text())["files"])
@@ -1981,36 +1542,451 @@ else:
         self.assertEqual(json.loads((ledger / "published.json").read_text())["kind"], "delta")
 
     def test_the_next_delta_extends_the_last_retrains_quantizer(self):
-        tools = self.keyed_tools()
         self.write_chain()
-        self.keyed_chain_state(29)
         ivf = self.state / "ivf" / WINDOWS
         (ivf / "cd.quantizer.ivf.faiss").write_text("q")
         (ivf / "cd.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 29}}))
         (ivf / "ef.quantizer.ivf.faiss").write_text("q")   # an older chain's
         (ivf / "ef.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 27}}))
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+        p, calls = self.run_auto()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         quantizer = f"--base-index {ivf / 'cd.quantizer.ivf.faiss'} "
         builds = [c for c in calls if "build_ivf.py" in c]
         self.assertEqual([quantizer in c + " " for c in builds], [True, True], builds)
         # the lists checked are v29's whole set, not the retrain's empty quantizer
-        balance = calls[self.index_of(calls, "py " + str(tools["IVF_TOOLS"] / "retrain_ivf.py") + " check ")]
+        balance = calls[self.index_of(calls, "py " + str(self.ivf_tools / "retrain_ivf.py") + " check ")]
         self.assertIn(f" check {ivf / 'v29.ivf.faiss'} ", balance)
         self.assertFalse((ivf / "ef.quantizer.ivf.faiss").exists())   # pruned: before the chain's base
         self.assertTrue((ivf / "cd.quantizer.ivf.faiss").exists())
 
-    def test_the_keyed_switch_publishes_a_base_alone_when_no_delta_state_is_kept(self):
-        tools = self.keyed_tools()
-        self.write_chain()
-        p, calls = self.run_auto(LIBRARY_VECTORS_KEYED="true", **tools)
+    def test_a_base_alone_is_published_when_no_delta_state_is_kept(self):
+        self.write_chain(kept=False)
+        p, calls = self.run_auto()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn(f"::warning::vectors-windows: no keyed delta from v29", p.stdout)
         self.assertFalse([c for c in calls if f"vectors-windows-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload"))])
-        self.assertEqual(self.keyed_uploads(calls, f"vectors-windows-{TAG}")[-3:], ["gates.json", "validation.json", self.stem(WINDOWS) + ".manifest.json"])
-        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
+        self.assertEqual(self.uploads(calls, f"vectors-windows-{TAG}")[-3:], ["gates.json", "validation.json", self.stem(WINDOWS) + ".manifest.json"])
+        published = json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())
         self.assertEqual((published["kind"], published["to"]), ("base", 30))
         self.assertTrue((self.state / "keys" / "v30.olk").is_file())
+
+    def test_what_the_segment_layout_left_on_the_machine_is_left_alone(self):
+        # The ledger of the family's last segment release, under the same identity, and its completed work of this tag.
+        segments = self.state / "ledger" / self.id8(WINDOWS)
+        segments.mkdir(parents=True)
+        (segments / "published.json").write_text(json.dumps({"published": f"vectors-segments-{self.PREV}"}))
+        work = self.state / "work" / TAG / WINDOWS
+        work.mkdir(parents=True)
+        completed = json.dumps({"values": {"tag": f"vectors-segments-{TAG}"}})
+        (work / "completed.json").write_text(completed)
+        p, calls = self.run_auto()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("no ledger of vectors-windows here", p.stdout)
+        changed = {c.split()[3] for c in calls if c.startswith(("gh release create ", "gh release upload ", "gh release edit "))}
+        self.assertEqual(changed, {f"vectors-windows-{TAG}"})
+        self.assertEqual([f.name for f in segments.iterdir()], ["published.json"])
+        self.assertEqual((work / f"completed-vectors-segments-{TAG}.json").read_text(), completed)
+        self.assertEqual(json.loads((work / "completed.json").read_text())["values"]["tag"], f"vectors-windows-{TAG}")
+        self.assertIn("The keyed layout", (self.root / f"uploaded.tsv.notes.vectors-windows-{TAG}").read_text())
+
+    def test_a_cut_off_upload_resumes_with_the_very_files_its_draft_holds(self):
+        run = dict(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
+        p, calls = self.run_driver(FAIL_UPLOAD="validation.json", **run)
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if c.startswith("gh release edit ")])   # still a draft
+        self.assertFalse((self.state / "ledger-keyed").exists() or (self.state / "keys").exists())
+        first = self.uploads(calls, f"vectors-windows-{TAG}")
+        files = self.state / "work" / TAG / WINDOWS / "keyed" / "files"
+        built = {f.name: f.read_bytes() for f in files.iterdir()}
+        self.calls.unlink()
+        p, calls = self.run_driver(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual({f.name: f.read_bytes() for f in files.iterdir()}, built)
+        self.assertFalse([c for c in calls if "build_ivf.py" in c])
+        again = self.uploads(calls, f"vectors-windows-{TAG}")
+        self.assertEqual(again, ["validation.json", self.stem(WINDOWS) + ".manifest.json"])
+        self.assertIn("keys.olk", first)
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-windows-{TAG} ")])
+
+    def test_a_published_release_rebuilt_differently_keeps_no_quantizer_for_a_delta(self):
+        run = dict(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
+        p, _ = self.run_driver(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # the machine lost the keyed layout it had built, and what it kept of it; the segment is still here
+        work = self.state / "work" / TAG / WINDOWS
+        for path in (self.state / "ledger-keyed", self.state / "keys", self.state / "ivf", work / "keyed"):
+            shutil.rmtree(path)
+        (work / "completed.json").unlink()
+        (work / f"publication-vectors-windows-{TAG}.json").unlink()
+        self.calls.unlink()
+        p, calls = self.run_driver(**run)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("is published with another build of its keyed layout", p.stdout)
+        self.assertFalse(self.uploads(calls, f"vectors-windows-{TAG}"))
+        self.assertFalse((self.state / "keys").exists() or (self.state / "ivf").exists())
+
+    def test_a_key_file_of_another_engine_is_not_reused(self):
+        stale = self.state / "work" / TAG / "keys" / "v30.olk"
+        stale.parent.mkdir(parents=True)
+        stale.write_text("another engine's")
+        p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual((self.state / "work" / TAG / WINDOWS / "keyed" / "files" / "keys.olk").read_text(), "keys\n")
+
+    def test_a_publication_without_room_for_its_ledger_is_refused_before_its_upload(self):
+        control = self.root / "bin/control-python"
+        control.write_text("#!" + sys.executable + "\n" + r'''
+import json,os,runpy,shutil,sys
+from pathlib import Path
+args=sys.argv[1:]
+if args and Path(args[0]).name=='capacity.py' and '--stage' in args and args[args.index('--stage')+1]=='publication':
+    sys.path.insert(0,str(Path(args[0]).parent))
+    report=Path(args[args.index('--report')+1]).with_name('capacity-publication-forecast.json')
+    free=json.loads(report.read_text())['budgets']['work_bytes']
+    original=shutil.disk_usage
+    shutil.disk_usage=lambda path: original(path)._replace(free=free)
+    sys.argv=args
+    runpy.run_path(args[0],run_name='__main__')
+else:
+    os.execv(sys.executable,[sys.executable,*args])
+''')
+        control.chmod(0o755)
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS),
+                                   VECTORS_CONTROL_PYTHON=control)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertFalse([c for c in calls if "release create" in c or "release upload" in c], calls)
+
+    def wrap_stubs(self, wrap):
+        """Each stub of `wrap` runs its body, and calls the one it replaces as "$0.probe"."""
+        for name, body in wrap.items():
+            path = self.root / "bin" / name
+            path.rename(self.root / "bin" / (name + ".probe"))
+            path.write_text("#!/usr/bin/env bash\n" + body)
+            path.chmod(0o755)
+
+    def published_kind(self):
+        return json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())["kind"]
+
+    def test_the_vectors_come_from_the_database_alone(self):
+        env = {"mode": "base", "TO_EMBED": 0, "args": ("--family", WINDOWS)}
+        p, calls = self.run_driver(**env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        # of the index, its provenance alone
+        self.assertFalse([c for c in calls if "otzaria-library-index.tar" in c])
+        self.assertFalse((self.state / "work" / TAG / "index").exists())
+        plan = calls[self.index_of(calls, "/plan")]
+        self.assertTrue(plan.startswith(f"build-plan --seforim-db {self.state / 'work' / TAG / 'seforim.db'} --library-version 30 --release-tag {TAG} "), plan)
+        self.assertNotIn("--index", plan)
+        self.assertIn("--threads ", plan)
+        # the published index is what the gates are given, before anything is uploaded
+        fw, stem, tag = self.state / "work" / TAG / WINDOWS, f"otzaria-vectors-{self.id8(WINDOWS)}-v30-base", f"vectors-windows-{TAG}"
+        gates = [c for c in calls if "keyed_gates.py" in c]
+        self.assertEqual(len(gates), 1, gates)
+        self.assertIn(f"--release {fw}/keyed/files/{stem}.manifest.json {fw}/keyed/base/segment.ivf.faiss ", gates[0])
+        self.assertIn(f"--plan {fw}/plan ", gates[0])
+        self.assertNotIn("--retrain", gates[0])
+        self.assertLess(calls.index(gates[0]), self.index_of(calls, f"gh release create {tag} "))
+        self.assertIn("(validation.json): recall@10 0.991, recall@50 0.987, 2000 queries", p.stdout)
+        self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {tag})
+        self.assertEqual(self.uploads(calls, tag)[-5:], ["keys.olk", "keys.oka", "gates.json", "validation.json", f"{stem}.manifest.json"])
+        self.assertIn("--prerelease=true", calls[self.index_of(calls, f"gh release create {tag} ")])
+        built_by = re.search(r"--built-by (\{.*?\})", calls[self.index_of(calls, "cli assemble --kind base")]).group(1)
+        self.assertEqual(json.loads(built_by)["sidecar"], PIN["SIDECAR_REV"])
+        self.assertIn("(keyed_gates.py on the installed index: G3, G4, G6)", (self.root / f"uploaded.tsv.notes.{tag}").read_text())
+        # and a second run finds the release verified
+        self.calls.unlink()
+        p, calls = self.run_driver(**env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("all requested families already verified and published", p.stdout)
+
+    def old_engines_release(self):
+        """A keyed base published for the released index, its report the old engine's tool's: (release, its files)."""
+        p, _ = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        release = self.root / f"uploaded.tsv.d/vectors-windows-{TAG}"
+        report = release / "validation.json"
+        report.write_text(json.dumps({**json.loads(report.read_text()), "tool": "validate_semantic_vectors"}))
+        with (self.root / "uploaded.tsv").open("a") as sizes:
+            sizes.write(f"{release.name}\t{report.name}\t{report.stat().st_size}\n")
+        self.calls.unlink()
+        return release, {f.name: f.read_bytes() for f in release.iterdir()}
+
+    def test_a_published_release_the_new_gates_have_not_seen_is_gated_as_it_is_published(self):
+        env = {"mode": "base", "TO_EMBED": 0, "args": ("--family", WINDOWS)}
+        release, files = self.old_engines_release()
+        work, stem = self.state / "work" / TAG, f"otzaria-vectors-{self.id8(WINDOWS)}-v30-base"
+        for label, before in (("where it was built", lambda: None), ("on a machine that kept nothing of it", lambda: shutil.rmtree(work))):
+            with self.subTest(label):
+                before()
+                p, calls = self.run_driver(**env, PUBLISHED_TAGS=f"vectors-windows-delta-{TAG}")
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(f"::warning::vectors-windows-delta-{TAG} was checked by the old engine's tool alone", p.stdout)
+                gates = [c for c in calls if "keyed_gates.py" in c]
+                published = work / WINDOWS / "published"
+                self.assertEqual(len(gates), 1, gates)
+                for argument in (f"--release {published}/files/{stem}.manifest.json {published}/segment.ivf.faiss ",
+                                 f"--keys {published}/files/keys.olk --extras {published}/files/keys.oka ", f"--plan {published}/plan "):
+                    self.assertIn(argument, gates[0])
+                # only the report is new, and nothing is built
+                self.assertEqual([c for c in calls if c.startswith("gh release upload ")],
+                                 [f"gh release upload {release.name} {published}/validation-keyed.json --repo o/r --clobber"])
+                self.assertEqual({f.name: f.read_bytes() for f in release.iterdir() if f.name != "validation-keyed.json"}, files)
+                self.assertEqual(json.loads((release / "validation-keyed.json").read_text())["tool"], "keyed_gates")
+                self.assertFalse([c for c in calls if "cli assemble" in c or "build_ivf.py" in c or c.startswith("gh release create ")])
+                self.assertFalse(published.exists())
+                # and the next run has nothing left to do
+                self.calls.unlink()
+                p, calls = self.run_driver(**env)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn("all requested families already verified and published", p.stdout)
+                self.assertFalse([c for c in calls if "keyed_gates.py" in c])
+                self.calls.unlink()
+                (release / "validation-keyed.json").unlink()
+
+    def test_a_published_release_that_fails_the_new_gates_stops_the_run_and_keeps_its_files(self):
+        release, files = self.old_engines_release()
+        self.wrap_stubs({"gh": """"$0.probe" "$@" || exit
+case " $* " in " release download "*"/published/files "*) [ -z "${SPOIL:-}" ] || echo more >> "$(echo "${*}" | sed 's/.*--dir \\([^ ]*\\) .*/\\1/')/$SPOIL";; esac
+"""})
+        for fault, why in (({"GATES_FAIL_FROM": 1}, "did not pass the gates of the new engine (exit 1)"), ({"GATES_ERROR": 1}, "(exit 2)"),
+                           ({"TO_EMBED": 5}, "the warehouse lacks 5 text(s)"), ({"SPOIL": "keys.olk"}, "are not the published ones")):
+            with self.subTest(fault):
+                p, calls = self.run_driver(mode="base", **{"TO_EMBED": 0, **fault}, args=("--family", WINDOWS))
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(why, p.stdout)
+                self.assertFalse([c for c in calls if c.startswith(("gh release upload", "gh release create", "gh release delete", "gh release edit"))])
+                self.assertEqual({f.name: f.read_bytes() for f in release.iterdir()}, files)
+                self.calls.unlink()
+
+    def test_an_unfinished_publication_of_the_old_engine_is_gated_and_then_finished(self):
+        release, _ = self.old_engines_release()
+        fw = self.state / "work" / TAG / WINDOWS
+        (fw / "completed.json").unlink()
+        shutil.rmtree(self.state / "ledger-keyed")
+        (fw.parent / "checkpoints" / pipeline_state.receipt_path(fw.parent / "checkpoints", f"{WINDOWS}:persist").name).unlink()
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.uploads(calls, release.name), ["validation-keyed.json"])
+        self.assertTrue((fw / "completed.json").is_file())
+        self.assertEqual(self.published_kind(), "base")
+
+    def test_the_applications_release_sync_finds_a_keyed_release_ready(self):
+        self.write_provenance(requiredSemanticModels=[WINDOWS])
+        driver = self.unpinned_driver()   # the index in two parts, as a real one of over 1.9 GB
+        driver.write_text(driver.read_text().replace("PART_SIZE=1992294400", "PART_SIZE=40"))
+        p, _ = self.run_driver(mode="base", TO_EMBED=0, driver=driver, args=("--family", WINDOWS))
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        remote = self.root / "uploaded.tsv.d"
+        stem = f"otzaria-vectors-{self.id8(WINDOWS)}-v30-base"
+        release = remote / f"vectors-windows-{TAG}"
+        self.assertEqual({f.name for f in release.iterdir() if not f.name.startswith(".")},
+                         {f"{stem}.ivf.faiss.zst.part-000", f"{stem}.ivf.faiss.zst.part-001", "keys.olk", "keys.oka", "gates.json",
+                          "validation.json", f"{stem}.manifest.json"})
+
+        class GitHub:
+            def get(self, path, missing=False):
+                tag = path.rsplit("/", 1)[1]
+                return {"draft": json.loads((remote / tag / ".release.json").read_text())["draft"],
+                        "assets": [{"name": f.name} for f in (remote / tag).iterdir()]} if (remote / tag).is_dir() else None
+
+            def asset(self, tag, name, repo):
+                return json.loads((remote / tag / name).read_text())
+        provenance = json.loads(self.provenance.read_text())
+        self.assertTrue(vectors_ready(GitHub(), TAG, provenance))
+        self.assertTrue(vectors_ready(GitHub(), TAG, {**provenance, "lineTextVersion": 4}))
+        self.assertFalse(vectors_ready(GitHub(), TAG, {**provenance, "lineTextVersion": 5}))
+        (release / "validation.json").unlink()
+        self.assertFalse(vectors_ready(GitHub(), TAG, provenance))
+
+    def test_a_delta_is_checked_after_the_previous_base_and_at_the_end_of_the_chain(self):
+        self.write_chain(chain=2)   # a device at the v27 base, with the v28 and v29 deltas
+        p, calls = self.run_auto(RETRAIN=1)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        fw, dtag = self.state / "work" / TAG / WINDOWS, f"vectors-windows-delta-{TAG}"
+        gates = [c for c in calls if "keyed_gates.py" in c]
+        self.assertEqual([c.count("--release ") for c in gates], [1, 2, 4])
+        extras = f"--extras-delta {self.state}/keys/v29.oka {fw}/keyed/files/keys.okadelta "
+        self.assertEqual([extras in c for c in gates], [False, True, True])
+        kept, retrain = self.state / "ivf" / WINDOWS, f"--retrain {fw}/keyed/files/{'ab' * 16}.retrain.json "
+        delta = f"--release {fw}/keyed/files/otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json {fw}/keyed/delta/segment.ivf.faiss "
+        self.assertIn(f"{retrain}--release {fw}/keyed/installed/previous/release.ivf.json {kept}/v29.ivf.faiss {delta}", gates[1])
+        # a chain's deltas keep no index, and are made again on its quantizer; its base's is kept
+        self.assertIn(f"{retrain}--release {fw}/keyed/installed/chain-0/release.ivf.json {kept}/v27.ivf.faiss "
+                      f"--release {fw}/keyed/installed/chain-1/release.ivf.json {fw}/keyed/installed/chain-1/segment.ivf.faiss "
+                      f"--release {fw}/keyed/installed/chain-2/release.ivf.json {fw}/keyed/installed/chain-2/segment.ivf.faiss {delta}", gates[2])
+        rebuilt = [c for c in calls if "build_ivf.py" in c and "/installed/" in c]
+        self.assertEqual([f"--base-index {kept}/v27.ivf.faiss " in c for c in rebuilt], [True, True], rebuilt)
+        self.assertFalse((fw / "keyed" / "installed").exists())
+        self.assertEqual(self.uploads(calls, dtag)[-4:], ["gates.json", "validation.json", "validation-chain.json",
+                                                                f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json"])
+        self.assertIn("(keyed_gates.py on the installed index, the delta installed after the base of", (self.root / f"uploaded.tsv.notes.{dtag}").read_text())
+        self.assertEqual(self.published_kind(), "delta")
+
+    def test_a_run_that_died_after_its_key_files_were_kept_is_finished_by_the_next(self):
+        self.write_chain(chain=1)
+        fw, dtag = self.state / "work" / TAG / WINDOWS, f"vectors-windows-delta-{TAG}"
+        manifest = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json"
+        build_ivf = self.ivf_tools / "build_ivf.py"   # the real one writes over no index
+        build_ivf.write_text(build_ivf.read_text().replace("for ext in", "assert not seg.with_suffix('.ivf.faiss').exists(), seg\nfor ext in"))
+        gates = []
+        for cut in (manifest, manifest, ""):
+            p, calls = self.run_auto(RETRAIN=1, FAIL_UPLOAD=cut)
+            self.assertEqual((fw / "completed.json").is_file(), not cut, p.stdout + p.stderr)
+            self.assertTrue((self.state / "keys/v30.olk").samefile(fw / "keyed/files/keys.olk"))
+            self.assertEqual("previous-keyed verified; reuse" in p.stdout, len(gates) > 0)
+            gates.append([c for c in calls if "keyed_gates.py" in c])
+            self.calls.unlink()
+            if len(gates) == 1:   # the second run gates the chain again, with this release's files among the kept ones
+                pipeline_state.receipt_path(fw.parent / "checkpoints", f"{WINDOWS}:validation").unlink()
+                (fw / "keyed/installed/chain-1").mkdir(parents=True)   # and with what a run killed at its gates left
+                (fw / "keyed/installed/chain-1/segment.ivf.faiss").write_text("half")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(([c.count("--release ") for c in gates[0]], gates[1], gates[2]), ([1, 2, 3], gates[0], []))
+        self.assertTrue([c for c in calls if c.startswith(f"gh release edit {dtag} ")])
+        self.assertEqual(self.published_kind(), "delta")
+
+    def test_a_chain_base_from_before_a_retrain_is_checked_on_the_retrains_quantizer(self):
+        self.write_chain(chain=1)
+        ivf = self.state / "ivf" / WINDOWS
+        (ivf / "cd.quantizer.ivf.faiss").write_text("q")
+        (ivf / "cd.quantizer.ivf.json").write_text(json.dumps({"segment": {"to_library_version": 29}}))
+        p, calls = self.run_auto()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        rebuilt = [c for c in calls if "build_ivf.py" in c and "/installed/" in c]
+        self.assertEqual([("/chain-0/" in c, f"--base-index {ivf}/cd.quantizer.ivf.faiss " in c) for c in rebuilt], [(True, True), (False, True)])
+        self.assertIn(f"/installed/previous/release.ivf.json {ivf}/v29.ivf.faiss ", next(c for c in calls if "keyed_gates.py" in c and "/previous/" in c))
+
+    def test_a_delta_that_fails_its_gates_leaves_the_base_alone(self):
+        for fault in ({"GATES_FAIL_FROM": 2}, {"GATES_FAIL_FROM": 3}):
+            with self.subTest(fault):
+                self.tearDown(); self.setUp()
+                self.write_chain(chain=1)
+                p, calls = self.run_auto(**fault)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(f"::warning::vectors-windows-{TAG} is published as a base alone, with no delta: the delta, installed as a device installs it", p.stdout)
+                self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {f"vectors-windows-{TAG}"})
+                self.assertEqual(self.published_kind(), "base")
+
+    def test_gates_of_a_delta_that_gave_no_verdict_stop_the_run_and_the_next_publishes_both(self):
+        for label, chain, fault, why in (("no space for a chain's index", 2, {}, "the index of v28, to check the chain"),
+                                         ("no space for a retrain", 1, {"RETRAIN": 1}, "the retrain of "),
+                                         ("a chain's index that fails", 2, {"NO_INDEX_FOR": "/installed/"}, "AssertionError: no index"),
+                                         ("a tool's error", 1, {"GATES_ERROR": 2}, "the gates of the delta ended without a verdict (exit 2)"),
+                                         ("a crash", 1, {"GATES_ERROR": 3, "GATES_EXIT": 1}, "the gates of the delta ended without a verdict (exit 1)")):
+            with self.subTest(label):
+                self.tearDown(); self.setUp()
+                self.write_chain(chain=chain)
+                build_ivf = self.ivf_tools / "build_ivf.py"
+                build_ivf.write_text("import os, sys\nassert os.environ.get('NO_INDEX_FOR', 'none') not in ' '.join(sys.argv), 'no index'\n" + build_ivf.read_text())
+                if label.startswith("no space"):   # none from the base's verdict on
+                    fault = {**fault, "GATED": self.state / "work" / TAG / WINDOWS / "release/validation.json"}
+                df = self.root / "net/df"
+                df.write_text('#!/usr/bin/env bash\nfree=999999999; [ ! -f "${GATED:-/none}" ] || free=0\n'
+                              'printf "Filesystem 1024-blocks Used Available Capacity Mounted on\\nstub 1 1 $free 1%% /\\n"\n')
+                df.chmod(0o755)
+                p, calls = self.run_auto(**fault)
+                self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertIn(why, p.stdout + p.stderr)
+                self.assertNotIn("is published as a base alone", p.stdout)
+                self.assertFalse([c for c in calls if c.startswith("gh release create ")])
+                self.calls.unlink()
+                p, calls = self.run_auto(**{k: v for k, v in fault.items() if k == "RETRAIN"})
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+                self.assertEqual({c.split()[3] for c in calls if c.startswith("gh release create ")}, {f"vectors-windows-{TAG}", f"vectors-windows-delta-{TAG}"})
+                self.assertFalse([c for c in calls if "cli assemble" in c])
+
+    def test_a_base_that_fails_its_gates_publishes_nothing(self):
+        self.write_chain()
+        for fault in ({"GATES_FAIL_FROM": 1}, {"GATES_ERROR": 1}):
+            with self.subTest(fault):
+                p, calls = self.run_auto(**fault)
+                self.assertNotEqual(p.returncode, 0)
+                self.assertIn("base validation failed; nothing is published", p.stdout)
+                self.assertFalse([c for c in calls if c.startswith(("gh release create", "gh release upload"))])
+
+    def test_another_build_of_the_index_is_gated_again(self):
+        keyed = self.state / "work" / TAG / WINDOWS / "keyed"
+        for gated, after in ((1, lambda: shutil.rmtree(keyed)), (1, lambda: None), (0, lambda: None)):
+            p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS))
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual(len([c for c in calls if "keyed_gates.py" in c]), gated)
+            self.calls.unlink()
+            after()
+
+    def test_the_identity_is_held_at_the_plan_and_in_the_release(self):
+        p, calls = self.run_driver(TO_EMBED=0, ANOTHER_IDENTITY=1)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("build-plan wrote another identity than plan_identity.py", p.stdout)
+        self.assertFalse([c for c in calls if "cli assemble" in c])
+        self.reset_execution()
+        p, _ = self.run_driver(TO_EMBED=0, RELEASE_IDENTITY=json.dumps({"identity": {}, "identityDigest": "0" * 64}))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("was assembled under another identity than plan_identity.py's", p.stdout)
+
+    def test_an_index_of_the_old_engine_or_an_unknown_one_stops_the_run_before_any_work(self):
+        old = "the index is of an application with the old search engine, for which no vectors are built"
+        for mode in ("dry-run", "base", "auto"):
+            for index_format, why in (("otzaria-search-index", old), (None, old), ("tantivy", "the index is of an unknown format")):
+                with self.subTest(mode=mode, index_format=index_format):
+                    self.reset_execution()
+                    self.write_provenance(indexFormat=index_format)
+                    p, calls = self.run_driver(mode=mode, TO_EMBED=0)
+                    self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                    self.assertIn(why, p.stdout + p.stderr)
+                    self.assertIn(f"no vectors are built for {TAG} (above)", p.stdout)
+                    self.assertFalse([c for c in calls if planned(c) or input_download(c) and "seforim-schema6.db.zst" in c
+                                      or c.startswith(("py ", "cli assemble", "gh release create", "gh release upload"))], calls)
+                    self.assertFalse((self.state / "ledger-keyed").exists())
+
+    def index_dry_run(self, artifact="library-index-dry-run-log", path=".github/workflows/build-library-index.yml", conclusion="success", **changes):
+        """The run of an index dry run, whose provenance no release holds."""
+        run = self.root / "index-runs/123"
+        shutil.rmtree(run, ignore_errors=True)
+        (run / artifact / "parts").mkdir(parents=True)
+        (run / "run.json").write_text(json.dumps({"path": path, "conclusion": conclusion}))
+        provenance = {**json.loads(self.provenance.read_text()), "channel": "dry-run", **changes}
+        (run / artifact / "parts/otzaria-library-index.provenance.json").write_text(json.dumps(provenance))
+        return {"INDEX_RUNS": run.parent, "OTZARIA_INDEX_RUN": "123"}
+
+    def test_a_dry_run_builds_for_an_index_dry_run_before_its_release(self):
+        env = {**self.index_dry_run(), "args": ("--family", WINDOWS)}
+        self.provenance.unlink()
+        p, calls = self.run_driver(TO_EMBED=0, **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("gh run download 123 --repo o/r --name library-index-dry-run-log ", "\n".join(calls))
+        self.assertEqual(len([c for c in calls if "keyed_gates.py" in c]), 1)
+        for mode in ("base", "auto"):   # a run that publishes refuses it before anything
+            with self.subTest(mode=mode):
+                self.calls.unlink(missing_ok=True)
+                p, calls = self.run_driver(mode=mode, TO_EMBED=0, **env)
+                self.assertEqual((p.returncode, calls), (64, []), p.stdout + p.stderr)
+                self.assertIn("a run that publishes reads the released index", p.stdout)
+
+    def test_only_this_repositorys_index_dry_run_of_the_same_release_is_read(self):
+        out = self.root / "provenance.json"
+        def read(run_id="123", **run):
+            env = {**os.environ, "CALLS": str(self.calls), "ASSETS": "none", "UPLOADED": "none", "INDEX_RUNS": str(self.index_dry_run(**run)["INDEX_RUNS"])}
+            p = subprocess.run([sys.executable, HERE / "dry_run_provenance.py", "--repo", "o/r", "--run-id", run_id, "--tag", TAG,
+                                "--out", out, "--gh", self.root / "bin/gh"], env=env, capture_output=True, text=True)
+            return p.returncode, p.stderr
+        self.assertEqual(read(), (0, ""))
+        self.assertEqual(json.loads(out.read_text())["channel"], "dry-run")
+        out.unlink()
+        for run, why in (({"path": ".github/workflows/build-library-vectors.yml"}, "not a successful one of .github/workflows/build-library-index.yml"),
+                         ({"conclusion": "failure"}, "is a failure run of"), ({"channel": "released"}, "is a released index, not a dry run's"),
+                         ({"libraryReleaseTag": "v31-20261001120000"}, f"is of v31-20261001120000, not of {TAG}"),
+                         ({"artifact": "library-index-dry-run"}, "library-index-dry-run-log"), ({"run_id": "../1"}, "is not the id of a workflow run")):
+            with self.subTest(run):
+                code, log = read(**run)
+                self.assertEqual((code, out.exists()), (1, False), log)
+                self.assertIn(why, log)
+
+    def test_a_family_installed_from_its_segment_is_not_built(self):
+        (self.root / "bundled").write_text("test/windows\n")
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("test/windows: applications install it from its segment, which is not built here", p.stderr)
+        self.assertEqual(calls, [])
 
     def host_without_room_for_the_keyed_layout(self):
         """Run 50734154492's host: room for the largest stage the early gates admit, none for the keyed layout.
@@ -2064,21 +2040,21 @@ else:
         self.assertIn(f"capacity: keyed needs {need} B", p.stdout + p.stderr)
 
     def test_a_keyed_layout_that_cannot_fit_beside_its_release_is_refused_before_inference(self):
-        env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
+        env = self.host_without_room_for_the_keyed_layout()
         p, calls = self.run_driver(TO_EMBED=5, args=("--family", WINDOWS), **env)
         self.assert_refused_before_work_for_the_keyed_layout(p, calls)
 
     def test_with_every_vector_in_the_warehouse_the_keyed_shortage_is_refused_before_assembly(self):
         # run 50734154492: "To embed: 0", so no cold preflight; it failed at step 6 after assembly and validation
-        env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
+        env = self.host_without_room_for_the_keyed_layout()
         p, calls = self.run_driver(TO_EMBED=0, args=("--family", WINDOWS), **env)
         self.assert_refused_before_work_for_the_keyed_layout(p, calls)
 
     def test_a_resume_is_not_charged_again_for_the_release_and_package_it_keeps(self):
         # Step 6 failed after the release and its package were built. The next run reuses both, so a
         # host with room for the keyed layout alone is enough: neither gate charges what is on disk.
-        tools, args = self.keyed_tools(), ("--family", WINDOWS, "--resume")
-        p, calls = self.run_driver(TO_EMBED=0, args=args, FAIL_KEYS=1, **tools)
+        args = ("--family", WINDOWS)
+        p, calls = self.run_driver(TO_EMBED=0, args=args, FAIL_KEYS=1)
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue([c for c in calls if "cli assemble --kind base" in c])
         fw = self.state / "work" / TAG / WINDOWS
@@ -2101,28 +2077,10 @@ else:
 ''')
         control.chmod(0o755)
         self.calls.unlink()
-        p, calls = self.run_driver(TO_EMBED=0, args=args, VECTORS_CONTROL_PYTHON=control, **tools)
+        p, calls = self.run_driver(TO_EMBED=0, args=args, VECTORS_CONTROL_PYTHON=control)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse([c for c in calls if "cli assemble" in c or "artifact_io.py pack" in c and "/release/segment.oxv" in c], calls)
         self.assertTrue([c for c in calls if "build_ivf.py" in c], calls)
-
-    def test_the_keyed_gate_admits_only_a_keyed_layout_that_step_6_builds(self):
-        # the bundled (legacy) family on the same host: no keyed layout, so no keyed gate refuses it
-        env = {**self.keyed_tools(), **self.host_without_room_for_the_keyed_layout()}
-        p, calls = self.run_driver(TO_EMBED=0, args=("--family", LEGACY), **env)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse((self.state / "work" / TAG / LEGACY / "capacity-keyed.json").exists())
-        # a publishing run builds the keyed layout only behind LIBRARY_VECTORS_KEYED, and admits it only then
-        tools, fw = self.keyed_tools(), self.state / "work" / TAG / WINDOWS
-        for switch, built in (({}, False), ({"LIBRARY_VECTORS_KEYED": "true"}, True)):
-            with self.subTest(switch=switch):
-                self.reset_execution(ledger=True)
-                p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS), **tools, **switch)
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                self.assertEqual((fw / "capacity-keyed.json").exists(), built)
-                self.assertEqual(bool([c for c in calls if "build_ivf.py" in c]), built)
-                if built:
-                    self.assertTrue(json.loads((fw / "capacity-keyed.json").read_text())["passed"])
 
     def test_a_large_update_uses_one_gpu_session_per_family_before_warehouse_import(self):
         n = int(PIN["CPU_EMBED_MAX"])
@@ -2149,14 +2107,14 @@ else:
                 p, calls = self.run_driver(TO_EMBED=n)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertFalse([c for c in calls if "embed_worker.py" in c])
-                package = self.state / "model-cache" / LEGACY_PIN["PASSAGE_PACKAGE_CHECKSUM"]
+                package = self.state / "model-cache" / TEST_PIN["PASSAGE_PACKAGE_CHECKSUM"]
                 fetch = calls[self.index_of(calls, "model_package.py fetch")]
-                for arg in ("--cache " + str(self.state / "model-cache"), "--checksum " + LEGACY_PIN["PASSAGE_PACKAGE_CHECKSUM"],
-                            "--graph " + LEGACY_PIN["MODEL_GRAPH"], "--repo " + LEGACY_PIN["MODEL_REPO"], "--revision " + LEGACY_PIN["MODEL_REVISION"]):
+                for arg in ("--cache " + str(self.state / "model-cache"), "--checksum " + TEST_PIN["PASSAGE_PACKAGE_CHECKSUM"],
+                            "--graph " + TEST_PIN["MODEL_GRAPH"], "--repo " + TEST_PIN["MODEL_REPO"], "--revision " + TEST_PIN["MODEL_REVISION"]):
                     self.assertIn(arg + " ", fetch + " ")
                 embed = self.index_of(calls, "cli embed-shard")
                 self.assertGreater(embed, self.index_of(calls, "model_package.py fetch"))
-                for arg in ("--plan ", "--model-file " + str(package / LEGACY_PIN["MODEL_GRAPH"]),
+                for arg in ("--plan ", "--model-file " + str(package / TEST_PIN["MODEL_GRAPH"]),
                             "--threads " + PIN["CPU_THREADS"], "--out "):
                     self.assertIn(arg, calls[embed])
                 self.assertEqual(calls[embed + 1], "cli-env OTZARIA_ONNX_RUNTIME=" + str(self.ort))
@@ -2174,16 +2132,14 @@ else:
         missing, env = self.root / "no-warehouse", dict(os.environ, CALLS=str(self.calls))
         db = self.root / "seforim.db"
         db.write_text("x")
-        def export(*args):
-            return subprocess.run([str(self.root / "bin" / "export"), *args, "--out", str(self.root / "p")],
-                                  env=env, capture_output=True, text=True)
-        self.assertNotEqual(export("--seforim-db", str(db), "--warehouse", str(missing)).returncode, 0)
-        # a schema 5 index cannot be planned without the DB, nor with one that does not read
-        no_db = export("--warehouse", str(self.warehouse))
-        self.assertNotEqual(no_db.returncode, 0)
-        self.assertIn("pass --seforim-db", no_db.stderr)
-        self.assertNotEqual(export("--seforim-db", str(self.root / "nowhere.db"), "--warehouse", str(self.warehouse)).returncode, 0)
-        self.assertEqual(export("--seforim-db", str(db), "--warehouse", str(self.warehouse)).returncode, 0)
+        def plan(*args):
+            return subprocess.run([str(self.root / "bin" / "build-plan"), *args, "--model", str(self.model(WINDOWS)),
+                                   "--passage-quantization", "fp32", "--out", str(self.root / "work" / "plan")],
+                                  env=dict(env, REAL_PYTHON=sys.executable, SCRIPTS=str(HERE)), capture_output=True, text=True).returncode
+        (self.root / "work").mkdir()
+        self.assertNotEqual(plan("--seforim-db", str(db), "--warehouse", str(missing)), 0)
+        self.assertNotEqual(plan("--seforim-db", str(self.root / "nowhere.db"), "--warehouse", str(self.warehouse)), 0)
+        self.assertEqual(plan("--seforim-db", str(db), "--warehouse", str(self.warehouse)), 0)
         shard = self.root / "shard"
         shard.mkdir()
         (shard / "shard-manifest.json").write_text("{}")
@@ -2205,15 +2161,15 @@ else:
         shutil.rmtree(self.warehouse)
         p, calls = self.run_driver(TO_EMBED=2_000_000)      # the whole library
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertNotIn("--warehouse", calls[self.index_of(calls, "--library-version ")])   # every text is planned
+        self.assertNotIn("--warehouse", next(c for c in calls if planned(c)))   # every text is planned
         add = self.index_of(calls, "cli warehouse-add")
-        for arg in ("--create", "--model " + str(self.model(LEGACY)), "--passage-quantization fp32",
+        for arg in ("--create", "--model " + str(self.model(FIRST)), "--passage-quantization fp32",
                     "--plan "):
             self.assertIn(arg, calls[add])
         self.assertLess(add, self.index_of(calls, "cli assemble --kind base"))
         self.assertTrue((self.warehouse / "warehouse.json").exists())
         # the next family plans against the warehouse the first one created, and adds to it
-        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
+        exports = [c for c in calls if planned(c)]
         self.assertEqual(len(exports), len(FAMILIES))
         for c in exports[1:]:
             self.assertIn("--warehouse " + str(self.warehouse) + " ", c)
@@ -2227,12 +2183,12 @@ else:
         workers = [c for c in calls if c.startswith("py ") and "embed_worker.py" in c]
         self.assertTrue(workers)
         for c in workers:
-            self.assertIn(f"--repo {LEGACY_PIN['MODEL_REPO']} --revision {LEGACY_PIN['MODEL_REVISION']} ", c + " ")
+            self.assertIn(f"--repo {TEST_PIN['MODEL_REPO']} --revision {TEST_PIN['MODEL_REVISION']} ", c + " ")
 
     def test_a_runner_with_a_warehouse_plans_against_it_and_adds_to_it(self):
         p, calls = self.run_driver(TO_EMBED=2_000_000)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("--warehouse " + str(self.warehouse), calls[self.index_of(calls, "--library-version ")])
+        self.assertIn("--warehouse " + str(self.warehouse), next(c for c in calls if planned(c)))
         self.assertNotIn("--create", calls[self.index_of(calls, "cli warehouse-add")])
 
     def test_a_warehouse_directory_without_its_manifest_is_refused_before_the_build(self):
@@ -2241,17 +2197,17 @@ else:
         p, calls = self.run_driver(mode="base")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("no warehouse.json", p.stdout)
-        self.assertFalse([c for c in calls if "release download" in c or c.startswith(("export ", "cli ", "py "))])
+        self.assertFalse([c for c in calls if "release download" in c or c.startswith(("build-plan ", "cli ", "py "))])
         self.assertEqual((self.warehouse / "vectors.f32").stat().st_size, 1024)   # never recreated over
 
-    def test_a_warehouse_is_verified_before_the_index_downloads_and_the_plan_reads_it(self):
+    def test_a_warehouse_is_verified_before_the_database_downloads_and_the_plan_reads_it(self):
         p, calls = self.run_driver(TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         checks = [c for c in calls if "warehouse-verify" in c]
         self.assertEqual(checks, [f"cli warehouse-verify --warehouse {self.warehouse} --repair"])
         check = calls.index(checks[0])
-        self.assertLess(check, self.index_of(calls, "--pattern otzaria-library-index.tar.zst.part-000"))
-        self.assertLess(check, self.index_of(calls, "--library-version "))
+        self.assertLess(check, self.index_of(calls, "--pattern seforim-schema6.db.zst "))
+        self.assertLess(check, self.index_of(calls, "build-plan --seforim-db "))
         self.assertIn("\nVerified:        9 record(s)", p.stdout)
 
     def test_a_runner_with_no_warehouse_yet_has_none_to_verify(self):
@@ -2268,7 +2224,7 @@ else:
         self.assertIn("::error::warehouse-verify --repair, before the plan: The warehouse failed its check: warehouse "
                       f"{self.warehouse}: batch 2: vectors.f32 does not hash to its digest; data that fails", p.stdout)
         self.assertTrue([c for c in calls if "warehouse-verify" in c])
-        self.assertFalse([c for c in calls if (c.startswith("export ") and "--identity-only" not in c) or c.startswith("py ") or ".part-" in c or "embed-shard" in c
+        self.assertFalse([c for c in calls if planned(c) or c.startswith("py ") or "seforim-schema6.db.zst" in c or "embed-shard" in c
                           or "warehouse-add" in c or "release create" in c])
 
     def test_a_warehouse_index_that_is_not_its_keys_is_rebuilt_before_the_plan_and_the_build_goes_on(self):
@@ -2277,7 +2233,7 @@ else:
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("\nIndex rebuilt:   ", p.stdout)
         self.assertFalse((self.warehouse / "index.fault").exists())
-        self.assertLess(self.index_of(calls, "cli warehouse-verify"), self.index_of(calls, "--library-version "))
+        self.assertLess(self.index_of(calls, "cli warehouse-verify"), self.index_of(calls, "build-plan --seforim-db "))
         # the split read a sound index: no text the warehouse holds went to be embedded
         self.assertFalse([c for c in calls if "embed_worker.py" in c or "embed-shard" in c or "warehouse-add" in c])
         self.assertIn("dry run: built and verified", p.stdout)
@@ -2289,98 +2245,65 @@ else:
         self.assertIn("no warehouse", p.stdout)
         self.assertFalse([c for c in calls if "cli assemble" in c])
 
-    def test_the_release_is_validated_on_its_index_with_every_gate_before_anything_is_published(self):
+    def test_the_release_is_validated_as_a_device_installs_it_before_anything_is_published(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         work, cache = self.state / "work" / TAG, self.state / "model-cache"
-        fetch = calls[self.index_of(calls, "--checksum " + LEGACY_PIN["QUERY_PACKAGE_CHECKSUM"])]
-        for arg in ("model_package.py fetch", "--cache " + str(cache), "--graph " + LEGACY_PIN["QUERY_GRAPH"],
-                    "--repo " + LEGACY_PIN["MODEL_REPO"], "--revision " + LEGACY_PIN["MODEL_REVISION"]):
+        fetch = calls[self.index_of(calls, "--checksum " + TEST_PIN["QUERY_PACKAGE_CHECKSUM"])]
+        for arg in ("model_package.py fetch", "--cache " + str(cache), "--graph " + TEST_PIN["QUERY_GRAPH"],
+                    "--repo " + TEST_PIN["MODEL_REPO"], "--revision " + TEST_PIN["MODEL_REVISION"]):
             self.assertIn(arg + " ", fetch + " ")
-        validations = [i for i,c in enumerate(calls) if c.startswith("validate --index")]
+        validations = [i for i, c in enumerate(calls) if "keyed_gates.py" in c]
         self.assertEqual(len(validations), len(FAMILIES))
-        self.assertEqual(len([c for c in calls if c.startswith("validate-session ")]),len(FAMILIES))
-        for (name,prefix),i in zip(FAMILIES,validations):
+        for (name, prefix), i in zip(FAMILIES, validations):
             with self.subTest(family=name):
-                fw=work/name
-                args=calls[i].split()[1:]
-                pairs=dict(zip(args[::2],args[1::2]))
-                expected={"--index":str(work/"index/index"),"--seforim-db":str(work/"seforim.db"),
-                    "--release":str(fw/"release"),"--plan":str(fw/"plan"),"--warehouse":str(self.warehouse),
-                    "--model":str(cache/LEGACY_PIN["QUERY_PACKAGE_CHECKSUM"]/LEGACY_PIN["QUERY_GRAPH"]),
-                    "--model-identity":str(self.model(name)),"--onnx-runtime":str(self.ort),
-                    "--threads":pairs["--threads"],"--query-batch":"8", "--source-cache":str(self.state/"source-cache"),
-                    "--source-catalog":str(work/"source-catalog.json"),
-                    "--source-catalog-sha256":hashlib.sha256((work/"source-catalog.json").read_bytes()).hexdigest(),
-                    "--report":str(fw/"release/validation.json")}
-                if name in G6_FLOORS:
-                    expected.update({"--min-recall-10":G6_FLOORS[name][0],"--min-recall-50":G6_FLOORS[name][1]})
-                if name in G6_QUERIES:
-                    expected["--sample-queries"]=G6_QUERIES[name]
-                self.assertEqual(pairs,expected)
-                self.assertGreater(int(pairs["--threads"]),0)
-                self.assertEqual(calls[i+1],"validate-env TMPDIR="+str(fw))
-                assemble=next(j for j,c in enumerate(calls) if c.startswith("cli assemble --kind base --verify") and str(fw/"plan") in c)
-                files=next(j for j,c in enumerate(calls) if c.startswith("cli release-files") and str(fw/"release") in c)
-                publish=self.index_of(calls,"gh release create "+prefix+"-"+TAG)
-                self.assertTrue(assemble<i<files<publish)
+                fw = work / name
+                keyed = fw / "keyed"
+                expected = [str(HERE / "keyed_gates.py"), "--release", str(keyed / "files" / (self.stem(name) + ".manifest.json")),
+                            str(keyed / "base/segment.ivf.faiss")]
+                if name == WINDOWS:   # G6_FLOORS, G6_QUERIES
+                    expected += ["--min-recall-10", "0.97", "--min-recall-50", "0.97", "--sample-queries", "2000"]
+                expected += ["--keys", str(keyed / "files/keys.olk"), "--extras", str(keyed / "files/keys.oka"), "--plan", str(fw / "plan"),
+                             "--seforim-db", str(work / "seforim.db"), "--warehouse", str(self.warehouse),
+                             "--query-model", str(cache / TEST_PIN["QUERY_PACKAGE_CHECKSUM"] / TEST_PIN["QUERY_GRAPH"]),
+                             "--model-identity", str(self.model(name)), "--ivf-tools", str(self.ivf_tools),
+                             "--key-delta", str(self.root / "bin/key-delta"), "--zstd", str(self.root / "bin/zstd")]
+                args = calls[i].split()[1:]
+                self.assertEqual([Path(args[0]).name, *args[1:len(expected)]], ["keyed_gates.py", *expected[1:]])
+                threads, tail = args[len(expected):len(expected) + 2], args[len(expected) + 2:]
+                self.assertEqual(threads[0], "--threads")
+                self.assertGreater(int(threads[1]), 0)
+                self.assertEqual(tail, ["--work", str(keyed / "gates"), "--report", str(fw / "release/validation.json")])
+                self.assertEqual(calls[i + 1], "gates-env TMPDIR=" + str(fw))
+                assemble = next(j for j, c in enumerate(calls) if c.startswith("cli assemble --kind base --verify") and str(fw / "plan") in c)
+                files = max(j for j, c in enumerate(calls) if c.startswith("cli release-files") and str(keyed) in c)
+                self.assertTrue(assemble < files < i < self.index_of(calls, f"gh release create {prefix}-{TAG} "))
 
-    def test_a_release_the_validator_does_not_pass_is_never_published(self):
-        for env, code in (({"VALIDATE_FAILS": "G6"}, 1), ({"VALIDATE_FAILS": "G3 G4"}, 1), ({"VALIDATE_UNREADABLE": "1"}, 2)):
+    def test_a_release_its_gates_do_not_pass_is_never_published(self):
+        for env in ({"GATES_FAIL_FROM": 1}, {"GATES_ERROR": 1}, {"GATES_ERROR": 1, "GATES_EXIT": 137}):
             with self.subTest(env=env):
                 self.reset_execution(ledger=True)
                 p, calls = self.run_driver(mode="base", TO_EMBED=0, **env)
+                self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+                self.assertIn("::error::base validation failed; nothing is published", p.stdout)
+                self.assertFalse([c for c in calls if c.startswith(("gh release create", "gh release upload", "gh release edit"))])
+                self.assertFalse((self.state / "ledger-keyed").exists())
+
+    def test_a_dry_run_its_gates_do_not_pass_fails_too(self):
+        p, _ = self.run_driver(TO_EMBED=0, GATES_FAIL_FROM=1)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("base validation failed", p.stdout)
+
+    def test_a_missing_tool_stops_the_build_before_it_starts(self):
+        tools = "build-plan, key-delta, the IVF tools or the bundled family list is missing"
+        for variable, needle in (("BUILD_PLAN", tools), ("KEY_DELTA", tools), ("IVF_TOOLS", tools), ("BUNDLED_FAMILIES", tools),
+                                 ("OTZARIA_SEMANTIC_CLI", "the sidecar CLI is not at")):
+            with self.subTest(tool=variable):
+                self.calls.unlink(missing_ok=True)
+                p, calls = self.run_driver(**{variable: str(self.root / "bin" / "nowhere")})
                 self.assertNotEqual(p.returncode, 0)
-                self.assertIn(f"base validation failed (exit {code})", p.stdout)
-                after = calls[self.index_of(calls, "validate --index"):]
-                self.assertFalse([c for c in after if c.startswith("gh ") or "release-files" in c])
-                self.assertFalse([c for c in calls if "gh release create" in c or "gh release upload" in c
-                                  or "gh release edit" in c])
-                self.assertFalse((self.state / "ledger").exists())
-
-    def test_a_dry_run_the_validator_does_not_pass_fails_too(self):
-        p, calls = self.run_driver(TO_EMBED=0, VALIDATE_FAILS="G4")
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("base validation failed (exit 1)", p.stdout)
-        self.assertFalse([c for c in calls if "release-files" in c])
-
-    def test_a_missing_validator_stops_the_build_before_it_starts(self):
-        p, calls = self.run_driver(VALIDATE_SEMANTIC_VECTORS=str(self.root / "bin" / "no-validator"))
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("validate_semantic_vectors is not at", p.stdout)
-        self.assertFalse([c for c in calls if "release download" in c])
-
-    def test_the_stub_validator_refuses_what_the_real_one_refuses(self):
-        release, index, plan = self.root / "rel", self.root / "idx", self.root / "plan"
-        release.mkdir(); index.mkdir(); plan.mkdir()
-        for f in ("segment.oxv", "release.json"):
-            (release / f).write_text("x")
-        (plan / "plan-manifest.json").write_text("{}")
-        model, ort = self.root / "q.onnx", self.root / "libonnxruntime.so"
-        model.write_text("x"); ort.write_text("x")
-        g6 = ["--warehouse", str(self.warehouse), "--model", str(model), "--model-identity", str(self.model(LEGACY))]
-        db = self.root / "seforim.db"
-        db.write_text("x")
-        base = ["--index", str(index), "--seforim-db", str(db), "--release", str(release)]
-        report = self.root / "report.json"
-        for args, code in ((base + g6, 0), (base + g6 + ["--onnx-runtime", str(ort), "--plan", str(plan)], 0),
-                           (["--index", str(index), "--release", str(release)] + g6, 2),   # no --seforim-db
-                           (["--index", str(index), "--seforim-db", str(self.root / "nowhere.db"), "--release", str(release)] + g6, 2),
-                           (base + ["--report", str(report)], 1),                       # G6 not given: not run
-                           (base + g6[:2], 2),                                          # G6 half given
-                           (base + g6 + ["--frobnicate", "1"], 2),
-                           (base + ["--skip", "G3", "--skip", "G4", "--skip", "G6"], 2),
-                           (base + ["--skip", "G6"], 0),
-                           (["--release", str(release)] + g6, 2),                      # no --index
-                           (["--index", str(index)] + g6, 2),                          # no set
-                           (base + g6 + ["--threads", "0"], 2),
-                           (["--index", str(index), "--release", str(self.root)] + g6, 2),   # not a release
-                           (base + g6 + ["--plan", str(self.root / "nowhere")], 2)):
-            with self.subTest(args=args):
-                p = subprocess.run([str(self.root / "bin" / "validate")] + args, capture_output=True, text=True,
-                                   env=dict(os.environ, CALLS=str(self.calls)))
-                self.assertEqual(p.returncode, code, p.stderr)
-        self.assertEqual(json.loads(report.read_text())["gates"][2], {"gate": "G6", "status": "notRun"})
+                self.assertIn(needle, p.stdout)
+                self.assertFalse([c for c in calls if "release download" in c])
 
     def test_a_publish_is_a_draft_at_the_library_commit_with_the_data_first_and_the_manifest_last(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0)
@@ -2394,12 +2317,12 @@ else:
         for name, prefix in FAMILIES:
             with self.subTest(family=name):
                 create = self.index_of(calls, f"gh release create {prefix}-{TAG} ")
-                for arg in ("--draft", "--target " + TAG_COMMIT, "--latest=false"):
+                for arg in ("--draft", "--target " + TAG_COMMIT, "--prerelease=true", "--latest=false"):
                     self.assertIn(arg, calls[create])
                 uploads = [c for c in calls if c.startswith(f"gh release upload {prefix}-{TAG} ")]
                 self.assertTrue(all(self.index_of(calls, u) > create for u in uploads))
                 names = [Path(u.split()[4]).name for u in uploads]
-                self.assertEqual(names, [self.stem(name) + ".oxv.zst", "gates.json", "validation.json",
+                self.assertEqual(names, [self.stem(name) + ".ivf.faiss.zst", "keys.olk", "keys.oka", "gates.json", "validation.json",
                                          self.stem(name) + ".manifest.json"])   # data first, the manifest last
 
     def test_the_draft_is_published_only_once_its_files_are_checked_and_then_the_ledger_is_persisted(self):
@@ -2416,12 +2339,13 @@ else:
                 self.assertEqual(calls[edit], "gh release edit " + release + " --repo o/r --draft=false --latest=false")
                 # Published data is immutable; a final read verifies the transition.
                 self.assertFalse([c for c in calls[edit + 1:] if c.startswith(f"gh release upload {release} ") or c.startswith(f"gh release edit {release} ")])
-                ledger = self.state / "ledger" / self.id8(name)
-                expected = ["ledger-v30.keys", "ledger-v30.manifest.json", "pairs-v30.bin", "published.json", "base-state.json", "transaction.json"]
+                ledger = self.state / "ledger-keyed" / self.id8(name)
+                # and the base the next delta installs after
+                expected = ["ledger-v30.keys", "ledger-v30.manifest.json", "pairs-v30.bin", "published.json", "base-state.json", "transaction.json", "release"]
+                self.assertEqual(sorted(f.name for f in (ledger / "release").iterdir()), ["release.json", "segment.oxv"])
                 if name == WINDOWS:
-                    expected += ["occurrences-v30.bin", "release", "backup-manifest.json"]   # and the base the next delta installs after
+                    expected.append("occurrences-v30.bin")
                     self.assertEqual((ledger / "occurrences-v30.bin").read_text(), "windowed occurrence metadata\n")
-                    self.assertEqual(sorted(f.name for f in (ledger / "release").iterdir()), ["release.json", "segment.oxv"])
                 self.assertEqual(sorted(f.name for f in ledger.iterdir()), sorted(expected))
                 published = json.loads((ledger / "published.json").read_text())
                 self.assertEqual(published["published"], release)
@@ -2430,40 +2354,16 @@ else:
                 self.assertEqual((published["kind"], published["from"], published["to"], published["base_tag"],
                                   published["deltas_since_base"], published["family"], published["codec"], published["alias_threshold"]),
                                  ("base", None, 30, release, 0, name, codec, threshold))
-        # Chunk data and the rotation are uploaded before the backup commit manifest.
-        backup=self.assert_chunked_backup()
-        uploads=[(i,c) for i,c in enumerate(calls) if c.startswith(f"gh release upload vectors-ledger-{TAG} ")]
-        self.assertLess(edits[-1],uploads[0][0])
-        self.assertIn(backup.name,uploads[-1][1])
-        self.assertTrue(any(".rotation-" in c for _,c in uploads))
-        self.assertTrue(all("--clobber" not in c for _,c in uploads))
-        self.assertEqual(sorted(p.name for p in (self.state/"ledger").iterdir()),
-                         sorted([self.id8(n) for n,_ in FAMILIES]+["rotations"]))
+        self.assertEqual(sorted(p.name for p in (self.state / "ledger-keyed").iterdir()), sorted(self.id8(n) for n, _ in FAMILIES))
+        self.assertEqual([p.name for p in (self.state / "ledger").iterdir()], ["rotations"])
         self.assertTrue((self.state/"work"/TAG/"checkpoints").exists())
-
-    def test_a_publish_is_a_prerelease_unless_the_variable_says_false(self):
-        for value, flag in ((None, "--prerelease=true"), ("", "--prerelease=true"), ("true", "--prerelease=true"),
-                            ("false", "--prerelease=false")):
-            self.reset_execution(ledger=True)
-            (self.root / "uploaded.tsv").unlink(missing_ok=True)
-            shutil.rmtree(self.state / "ledger", ignore_errors=True)
-            env = {} if value is None else {"LIBRARY_VECTORS_PRERELEASE": value}
-            p, calls = self.run_driver(mode="base", TO_EMBED=0, **env)
-            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-            self.assertIn(" " + flag + " ", calls[self.index_of(calls, "gh release create")], value)
-
-    def test_a_mistyped_prerelease_value_stops_before_anything_runs(self):
-        p, calls = self.run_driver(mode="base", LIBRARY_VECTORS_PRERELEASE="yes")
-        self.assertEqual(p.returncode, 64)
-        self.assertIn("LIBRARY_VECTORS_PRERELEASE is true or false", p.stdout)
-        self.assertEqual(calls, [])
 
     def test_a_draft_that_does_not_hold_the_files_built_is_never_published(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0, SHORT_UPLOAD="gates.json")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("final release digest mismatch", p.stdout + p.stderr)
         self.assertFalse([c for c in calls if "release edit" in c])
-        self.assertFalse((self.state / "ledger").exists())
+        self.assertFalse((self.state / "ledger-keyed").exists())
 
     def test_a_library_tag_that_names_no_commit_stops_before_the_build(self):
         p, calls = self.run_driver(mode="base", TAG_COMMIT="not-a-commit")
@@ -2483,7 +2383,7 @@ else:
         self.assertIn("base assembly/gate failed", p.stdout)
         self.assertFalse([c for c in calls if "release create" in c or "release upload" in c or "release edit" in c
                           or "release-files" in c])
-        self.assertFalse((self.state / "ledger").exists())
+        self.assertFalse((self.state / "ledger-keyed").exists())
 
     def test_an_existing_vectors_release_is_never_rebuilt_in_place(self):
         for existing in ("1", "vectors-" + TAG, "vectors-windows-" + TAG):
@@ -2494,89 +2394,31 @@ else:
                 self.assertIn("published base lacks its required manifest or gate reports", p.stdout+p.stderr)
                 self.assertFalse([c for c in calls if input_download(c)])
 
-    def test_a_handoff_an_earlier_run_left_partial_is_replaced_and_nothing_is_downloaded(self):
-        inputs = self.root / "producer"
-        (inputs / "index").mkdir(parents=True)
-        (inputs / "index" / "meta.json").write_bytes(b'{"segments": []}')
-        (inputs / "seforim.db").write_bytes(self.db_bytes)
-        handoff = [sys.executable, str(HERE / "input_handoff.py")]
-        common = ["--cache", str(self.state / "input-cache"), "--tag", TAG, "--provenance", str(self.provenance)]
-        env = dict(os.environ, VECTORS_CAPACITY_RESERVE_GIB="0")
-        subprocess.run([*handoff, "publish", *common, "--index", str(inputs / "index"), "--db", str(inputs / "seforim.db")],
-                       check=True, capture_output=True, env=env)
-        work = self.state / "work" / TAG
-
-        def killed_restore():
-            # SIGTERM while the first file is copied, as a cancelled run's descendants get it
-            stub = self.root / "killed"
-            stub.mkdir()
-            (stub / "cp").write_text('#!/usr/bin/env bash\nprintf half > "${!#}"\nkill -TERM "$PPID"\n')
-            (stub / "cp").chmod(0o755)
-            p = subprocess.run([*handoff, "restore", *common, "--out", str(work / "handoff")], capture_output=True,
-                               env=dict(env, PATH=str(stub) + os.pathsep + os.environ["PATH"]))
-            self.assertEqual(p.returncode, -signal.SIGTERM, p.stderr)
-            self.assertEqual((work / "handoff" / "index" / "index" / "meta.json").read_bytes(), b"half")
-
-        def crash_between_the_moves():
-            subprocess.run([*handoff, "restore", *common, "--out", str(work / "handoff")], check=True, env=env)
-            (work / "handoff" / "index").rename(work / "index")
-
-        for leave in (killed_restore, crash_between_the_moves):
-            with self.subTest(leave.__name__):
-                self.reset_execution()
-                leave()
-                p, calls = self.run_driver(TO_EMBED=0, args=("--family", LEGACY))
-                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-                self.assertNotIn("handoff destination already exists", p.stderr)
-                self.assertEqual([c for c in calls if ".part-" in c or "seforim-schema6.db.zst" in c], [])
-                self.assertEqual((work / "seforim.db").read_bytes(), self.db_bytes)
-                self.assertEqual((work / "index" / "index" / "meta.json").read_bytes(), b'{"segments": []}')
-                self.assertFalse((work / "handoff").exists())
-
-    def test_a_damaged_index_part_is_refused(self):
-        part = self.root / "assets" / TAG / "otzaria-library-index.tar.zst.part-001"
-        part.write_bytes(part.read_bytes() + b"x")
-        p, calls = self.run_driver()
-        self.assertNotEqual(p.returncode, 0)
-        self.assertFalse([c for c in calls if c.startswith("export ") and "--identity-only" not in c])
-
-    def assert_refused_before_the_parts(self, p, calls, needle="provenance"):
+    def assert_refused_before_the_database(self, p, calls, needle="provenance"):
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn(needle, p.stdout)
-        self.assertFalse([c for c in calls if ".part-" in c and ("release download" in c or c.startswith("curl "))])   # nothing large is fetched
-        self.assertFalse([c for c in calls if (c.startswith("export ") and "--identity-only" not in c) or "release create" in c or "release edit" in c])
-        self.assertFalse((self.state / "ledger").exists())
+        # nothing large is fetched
+        self.assertFalse([c for c in calls if (c.rstrip() + " ").find("seforim-schema6.db.zst ") >= 0 or "seforim-schema6.db.zst.part-" in c])
+        self.assertFalse([c for c in calls if planned(c) or "release create" in c or "release edit" in c])
+        self.assertFalse((self.state / "ledger-keyed").exists())
 
-    def test_an_index_whose_provenance_is_not_this_releases_is_refused_before_its_parts_download(self):
-        audit = json.dumps({"schemaVersion": 1, "libraryReleaseTag": "v29-20260801000000", "indexArchive": "unrelated.tar.zst",
-                            "indexArchiveSha256": "0" * 64, "seforimDbZstSha256": "f" * 64, "searchEngineVersion": "0.8.7"})
+    def test_an_index_whose_provenance_is_not_this_releases_is_refused_before_the_database_downloads(self):
         prov = "the index provenance"
-        cases = (({"libraryReleaseTag": "v29-20260927072953"}, {}, "another release"), ({"libraryReleaseTag": None}, {}, prov),
-                 ({"indexArchiveSha256": "0" * 64}, {}, prov), ({"indexArchiveSha256": None}, {}, prov),
-                 ({"indexArchive": "unrelated.tar.zst"}, {}, prov), ({"indexArchive": None}, {}, prov),
-                 ({"seforimDbZstSha256": "f" * 64}, {}, "another database"), ({"seforimDbZstSha256": None}, {}, prov),
-                 ({"schemaVersion": 2}, {}, prov), ({"schemaVersion": None}, {}, prov),
-                 (audit, {}, prov), ("not json", {}, prov), ("", {}, prov),
-                 # absent on both sides is no match
-                 ({"indexArchiveSha256": None}, {"sha256": None}, "the index manifest"),
-                 ({"indexArchive": None}, {"archive": None}, "the index manifest"),
-                 ({}, {"archive": "otzaria-library-index.tar.gz"}, "the index manifest"))
-        manifest = json.loads(self.manifest.read_text())
-        for changes, man, needle in cases:
-            with self.subTest(provenance=changes, manifest=man):
+        cases = (({"libraryReleaseTag": "v29-20260927072953"}, "another release"), ({"libraryReleaseTag": None}, prov),
+                 ({"seforimDbZstSha256": "f" * 64}, "another database"), ({"seforimDbZstSha256": None}, prov),
+                 ({"schemaVersion": 2}, prov), ({"schemaVersion": None}, prov), ("not json", "no vectors are built"), ("", "no vectors are built"))
+        for changes, needle in cases:
+            with self.subTest(provenance=changes):
                 self.calls.unlink(missing_ok=True)
-                (self.root / "uploaded.tsv").unlink(missing_ok=True)
-                shutil.rmtree(self.state / "ledger", ignore_errors=True)
                 if isinstance(changes, str):
                     self.provenance.write_text(changes)
                 else:
                     self.write_provenance(**changes)
-                self.manifest.write_text(json.dumps({k: v for k, v in {**manifest, **man}.items() if v is not None}))
                 p, calls = self.run_driver(mode="base", TO_EMBED=0)
-                self.assert_refused_before_the_parts(p, calls, needle)
+                self.assert_refused_before_the_database(p, calls, needle)
 
-    def test_a_rerun_from_other_code_keeps_the_inputs_and_their_catalog(self):
-        args = ("--family", LEGACY)
+    def test_a_rerun_from_other_code_keeps_the_database(self):
+        args = ("--family", FIRST)
         driver = self.unpinned_driver()
         p, _ = self.run_driver(TO_EMBED=0, args=args, driver=driver)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -2588,42 +2430,24 @@ else:
             p, calls = self.run_driver(TO_EMBED=0, args=args, driver=driver)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertEqual(database.read_bytes(), self.db_bytes)
-            self.assertTrue([c for c in calls if c.startswith("export ") and "--model" in c and " --out " in c], "the plan was not made again")
-            return ([c for c in calls if ".part-" in c or "seforim-schema6.db.zst" in c],
-                    [c for c in calls if "--source-catalog-out" in c])
+            self.assertTrue([c for c in calls if planned(c)], "the plan was not made again")
+            return [c for c in calls if "seforim-schema6.db.zst" in c]
 
         def edit(name):
             path = driver.parent / name
             return lambda: path.write_text(path.read_text() + "\n# another commit\n")
 
-        self.assertEqual(rerun(edit("embed_worker.py")), ([], []))
-        downloads, catalogs = rerun(edit("artifact_io.py"))
-        self.assertEqual((len(downloads), len(catalogs)), (3, 1), downloads)
-        downloads, _ = rerun(lambda: (edit("embed_worker.py")(), database.write_bytes(b"damaged")))
-        self.assertEqual(len(downloads), 3, downloads)
+        self.assertEqual(rerun(edit("embed_worker.py")), [])
+        downloads = rerun(edit("artifact_io.py"))
+        self.assertEqual(len(downloads), 1, downloads)
+        downloads = rerun(lambda: (edit("embed_worker.py")(), database.write_bytes(b"damaged")))
+        self.assertEqual(len(downloads), 1, downloads)
 
-    def test_an_index_published_whole_is_built_without_a_manifest(self):
-        assets = self.root / "assets" / TAG
-        parts = sorted(assets.glob("otzaria-library-index.tar.zst.part-*"))
-        (assets / "otzaria-library-index.tar.zst").write_bytes(b"".join(p.read_bytes() for p in parts))
-        for path in (*parts, self.manifest):
-            path.unlink()
-        p, calls = self.run_driver(TO_EMBED=0)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertTrue([c for c in calls if "--pattern otzaria-library-index.tar.zst " in c+" "])
-        self.assertFalse([c for c in calls if "otzaria-library-index.tar.zst.manifest.json" in c])
-        self.assert_the_planner_and_the_validator_read_the_database(calls)
-        (assets / "otzaria-library-index.tar.zst").write_bytes(b"not the archive")
-        self.reset_execution()
-        p, calls = self.run_driver(TO_EMBED=0)
-        self.assertNotEqual(p.returncode, 0)
-        self.assertIn("artifact I/O", p.stdout + p.stderr)
-
-    def assert_the_planner_and_the_validator_read_the_database(self, calls):
+    def assert_the_planner_and_the_gates_read_the_database(self, calls):
         db = self.state / "work" / TAG / "seforim.db"
         self.assertEqual(db.read_bytes(), self.db_bytes)   # the stub zstd passes it through
         self.assertTrue([c for c in calls if c.startswith("zstd -dc --long=31 --memory=2048MB")])
-        for tool in ("export --index", "validate --index"):
+        for tool in ("build-plan --seforim-db ", "keyed_gates.py"):
             self.assertIn("--seforim-db " + str(db) + " ", calls[self.index_of(calls, tool)])
         # the compressed DB is removed once expanded; only its manifest, if split, stays
         self.assertFalse([p for p in (self.state / "work" / TAG / "dl").iterdir()
@@ -2636,25 +2460,24 @@ else:
         p, calls = self.run_driver()
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("candidate index, not the released application's", p.stdout)
-        self.assertFalse(any("cli warehouse-add" in c or "export --index" in c for c in calls))
+        self.assertFalse(any("cli warehouse-add" in c or planned(c) for c in calls))
         self.reset_execution()
-        models = {name: {"familyId": "otzaria/Other", "chunkingIdentity": "1"} for name in (LEGACY, WINDOWS)}
+        models = {name: {"familyId": "otzaria/Other", "chunkingIdentity": "1"} for name in (FIRST, WINDOWS)}
         self.write_provenance(channel="released", semanticModels=models, lineTextVersion=4)
         p, calls = self.run_driver()
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("would not install in the released application", p.stdout)
-        self.assertFalse(any("export --index" in c for c in calls))
+        self.assertFalse(any(planned(c) for c in calls))
 
     def test_an_index_whose_provenance_is_this_releases_is_built_with_the_database_held_to_that_digest(self):
         p, calls = self.run_driver(TO_EMBED=0)   # a dry run keeps its work directory
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("0.8.7 engine", p.stdout)
         self.assertTrue(self.index_of(calls, "gh api repos/o/r/releases/tags/" + TAG)
-                        < self.index_of(calls, "--pattern otzaria-library-index.tar.zst.part-000"))
+                        < self.index_of(calls, "--pattern otzaria-library-index.provenance.json"))
         db = next(i for i, c in enumerate(calls) if "--pattern seforim-schema6.db.zst " in c+" ")
-        self.assertLess(self.index_of(calls, "--pattern otzaria-library-index.tar.zst.part-001"), db)
-        self.assertLess(db, self.index_of(calls, "--library-version "))
-        self.assert_the_planner_and_the_validator_read_the_database(calls)
+        self.assertLess(self.index_of(calls, "--pattern otzaria-library-index.provenance.json"), db)
+        self.assertLess(db, self.index_of(calls, "build-plan --seforim-db "))
+        self.assert_the_planner_and_the_gates_read_the_database(calls)
         p, calls = self.run_driver(mode="base", TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 
@@ -2669,7 +2492,7 @@ else:
         split = {"schemaVersion": 1, "archive": "seforim-schema6.db.zst", "size": len(self.db_bytes), "sha256": self.db_sha,
                  "parts": parts}
         cases = ((split, None, None),
-                 # refused on the manifest alone, before any part (the index's or the DB's) downloads
+                 # refused on the manifest alone, before any part downloads
                  (dict(split, sha256="f" * 64), "provenance", "before"), (dict(split, sha256=None), "provenance", "before"),
                  # refused once its parts are read, before anything is planned
                  (dict(split, parts=[dict(parts[0], sha256="a" * 64), parts[1]]), "part digest mismatch", "after"),
@@ -2683,7 +2506,6 @@ else:
             with self.subTest(manifest=manifest):
                 self.reset_execution(ledger=True)
                 (self.root / "uploaded.tsv").unlink(missing_ok=True)
-                shutil.rmtree(self.state / "ledger", ignore_errors=True)
                 (assets / "seforim-schema6.db.zst.manifest.json").write_text(
                     json.dumps({k: v for k, v in manifest.items() if v is not None}))
                 p, calls = self.run_driver(TO_EMBED=0)
@@ -2692,13 +2514,13 @@ else:
                     self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                     for name in chunks:
                         self.assertTrue([c for c in calls if "--pattern " + name + " " in c+" "])
-                    self.assert_the_planner_and_the_validator_read_the_database(calls)
+                    self.assert_the_planner_and_the_gates_read_the_database(calls)
                 elif when == "before":
-                    self.assert_refused_before_the_parts(p, calls, needle)
+                    self.assert_refused_before_the_database(p, calls, needle)
                 else:
                     self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
                     self.assertIn(needle, p.stdout+p.stderr)
-                    self.assertFalse([c for c in calls if c.startswith("export ") or c.startswith("validate ")])
+                    self.assertFalse([c for c in calls if planned(c) or "keyed_gates.py" in c])
                     self.assertFalse((self.state / "work" / TAG / "seforim.db").exists())
 
     def test_the_database_the_release_build_kept_on_this_machine_is_not_downloaded(self):
@@ -2708,7 +2530,7 @@ else:
         p, calls = self.run_driver(TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse([c for c in calls if "--pattern seforim-schema6.db.zst " in c + " "])
-        self.assert_the_planner_and_the_validator_read_the_database(calls)
+        self.assert_the_planner_and_the_gates_read_the_database(calls)
         self.assertTrue(kept.exists())
         # a damaged copy is never used
         self.reset_execution(ledger=True)
@@ -2717,22 +2539,22 @@ else:
         p, calls = self.run_driver(TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertTrue([c for c in calls if "--pattern seforim-schema6.db.zst " in c + " "])
-        self.assert_the_planner_and_the_validator_read_the_database(calls)
+        self.assert_the_planner_and_the_gates_read_the_database(calls)
 
     def test_a_database_that_does_not_expand_is_refused_before_the_plan(self):
         p, calls = self.run_driver(TO_EMBED=0, ZSTD_FAIL=1)
         self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("could not expand seforim-schema6.db.zst", p.stdout+p.stderr)
         self.assertTrue(any("--pattern seforim-schema6.db.zst " in c+" " for c in calls))
-        self.assertFalse([c for c in calls if c.startswith("export ") and "--identity-only" not in c])
+        self.assertFalse([c for c in calls if planned(c)])
 
     def test_a_release_that_states_no_digest_of_its_database_is_refused(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0, NO_DIGEST=1)
-        self.assert_refused_before_the_parts(p, calls, "no sha256")
+        self.assert_refused_before_the_database(p, calls, "no sha256")
         (self.root / "assets" / TAG / "seforim-schema6.db.zst").unlink()
         self.calls.unlink()
         p, calls = self.run_driver(mode="base", TO_EMBED=0)
-        self.assert_refused_before_the_parts(p, calls, "no full DB")
+        self.assert_refused_before_the_database(p, calls, "no full DB")
 
     def test_state_and_work_paths_with_spaces_and_odd_characters_build_and_publish(self):
         odd = self.root / "state with spaces & 'quotes' |pipes| back\\slash"
@@ -2746,11 +2568,11 @@ else:
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertTrue([c for c in calls if "gh release edit" in c])
                 for name, _ in FAMILIES:
-                    self.assertTrue((odd / "ledger" / self.id8(name) / "published.json").exists())
+                    self.assertTrue((odd / "ledger-keyed" / self.id8(name) / "published.json").exists())
         work = self.root / "work with spaces & 'quotes' |pipes|"
         p, calls = self.run_driver(TO_EMBED=5, args=("--work", str(work)))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertTrue((work / "index" / "index" / "meta.json").exists())
+        self.assertTrue((work / "seforim.db").exists())
 
     def test_newlines_in_state_and_work_reach_release_files_as_one_path(self):
         odd = self.root / "state\nwith newline"
@@ -2762,13 +2584,14 @@ else:
                 p, _ = self.run_driver(TO_EMBED=0, args=("--work", str(work)))
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 files = [json.loads(l) for l in (self.root / "release-file-args.json").read_text().splitlines()]
-                self.assertEqual(files, [[str(work / name / "files" / (self.stem(name) + ".oxv.zst"))] for name, _ in FAMILIES])
+                self.assertEqual(files, [[str(work / name / files / (self.stem(name) + suffix))] for name, _ in FAMILIES
+                                         for files, suffix in (("files", ".oxv.zst"), ("keyed/files", ".ivf.faiss.zst"))])
                 self.assertTrue(all(Path(f[0]).is_file() for f in files))
 
     def test_work_overlapping_state_or_persistent_paths_is_refused_without_changes(self):
         alias = self.root / "state-alias"
         alias.symlink_to(self.state, target_is_directory=True)
-        for persistent in ("ledger", "ledger.next", "ledger.prev", "model-cache"):
+        for persistent in ("ledger", "ledger-keyed", "keys", "ivf", "model-cache"):
             (self.state / persistent).mkdir()
             (self.state / persistent / "keep").write_text("persistent content")
         external = self.root / "external-cache"
@@ -2780,7 +2603,7 @@ else:
                  self.warehouse.parent, self.warehouse, self.warehouse / "new-scratch",
                  alias / "bin" / "new-scratch", self.state / "venv", self.state / ".lock",
                  external, external / "new-scratch", self.root / "bin"]
-        works += [self.state / name for name in ("ledger", "ledger.next", "ledger.prev")]
+        works += [self.state / name for name in ("ledger", "ledger-keyed", "keys", "ivf")]
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         for work in works:
             with self.subTest(work=work):
@@ -2798,7 +2621,7 @@ else:
         p, _ = self.run_driver(TO_EMBED=0, args=("--work", str(work)))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual((work / "old-scratch").read_text(), "replace me")
-        self.assertTrue((work / LEGACY / "files" / (self.stem(LEGACY) + ".oxv.zst")).is_file())
+        self.assertTrue((work / FIRST / "files" / (self.stem(FIRST) + ".oxv.zst")).is_file())
 
     def test_work_cannot_delete_custom_gh_or_zstd_executables(self):
         for variable, tool in (("GH", "gh"), ("ZSTD", "zstd")):
@@ -2815,20 +2638,6 @@ else:
                 self.assertEqual(calls, [])
                 self.assertEqual(executable.read_bytes(), before)
 
-    def test_an_index_manifest_that_names_no_part_of_its_archive_is_refused(self):
-        manifest = json.loads(self.manifest.read_text())
-        part = manifest["parts"][0]
-        for parts, needle in (([dict(part, name="../otzaria-library-index.tar.zst.part-000")], "unexpected part"),
-                              ([dict(part, name="otzaria-library-index.tar.zst.part-000 x")], "unexpected part"),
-                              ([dict(part, name="seforim-schema6.db.zst")], "unexpected part"),
-                              ([], "lists no parts")):
-            with self.subTest(parts=parts):
-                self.calls.unlink(missing_ok=True)
-                self.manifest.write_text(json.dumps(dict(manifest, parts=parts)))
-                p, calls = self.run_driver()
-                self.assert_refused_before_the_parts(p, calls, needle)
-                self.assertFalse([c for c in calls if "release download" in c and "seforim-schema6.db.zst" in c])
-
     def test_without_gh_the_release_is_read_anonymously_and_held_to_its_provenance(self):
         assets = self.root / "assets" / TAG
         api = f"curl -fsSL https://api.github.com/repos/o/r/releases/tags/{TAG} -o "
@@ -2841,7 +2650,7 @@ else:
             return p, calls
 
         for label, prov, env, needle in (("this release's index", {}, {}, None),
-                                         ("the audit's v29 provenance", {"libraryReleaseTag": "v29-20260801000000"}, {}, "another release"),
+                                         ("another release's provenance", {"libraryReleaseTag": "v29-20260801000000"}, {}, "another release"),
                                          ("no digest", {}, {"NO_DIGEST": 1}, "no sha256"),
                                          ("the release API fails", {}, {"CURL_FAIL": "api"}, "could not read the release"),
                                          ("no published_at", {}, {"NO_PUBLISHED_AT": 1}, "could not read when")):
@@ -2849,15 +2658,13 @@ else:
                 self.write_provenance(**prov)
                 p, calls = run(**env)
                 if needle:
-                    self.assert_refused_before_the_parts(p, calls, needle)
-                    self.assertFalse([c for c in calls if c.endswith(download + "seforim-schema6.db.zst")])
+                    self.assert_refused_before_the_database(p, calls, needle)
                     continue
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
                 self.assertTrue([c for c in calls if c.startswith(api)])
-                self.assertTrue([c for c in calls if c.endswith(download + "otzaria-library-index.tar.zst.part-001")])
                 self.assertTrue([c for c in calls if c.endswith(download + "seforim-schema6.db.zst")])
-                self.assertIn("--created-at 2026-09-30T21:38:29Z", calls[self.index_of(calls, "--library-version ")])
-                self.assert_the_planner_and_the_validator_read_the_database(calls)
+                self.assertIn("--created-at 2026-09-30T21:38:29Z", next(c for c in calls if planned(c)))
+                self.assert_the_planner_and_the_gates_read_the_database(calls)
         with self.subTest("a split DB"):
             self.write_provenance()
             (assets / "seforim-schema6.db.zst").unlink()
@@ -2869,7 +2676,7 @@ else:
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertTrue([c for c in calls if c.endswith(download + "seforim-schema6.db.zst.manifest.json")])
             self.assertTrue([c for c in calls if c.endswith(download + "seforim-schema6.db.zst.part-000")])
-            self.assert_the_planner_and_the_validator_read_the_database(calls)
+            self.assert_the_planner_and_the_gates_read_the_database(calls)
         with self.subTest("an asset the release lacks stops the build at its download"):
             (assets / "otzaria-library-index.provenance.json").unlink()
             p, calls = run()
@@ -2892,13 +2699,13 @@ else:
     def test_the_planner_is_given_the_model_the_warehouse_and_the_release(self):
         p, calls = self.run_driver(TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        plan = calls[self.index_of(calls, "--library-version ")]
+        plan = next(c for c in calls if planned(c))
         for arg in ("--library-version 30", "--release-tag " + TAG, "--model ", "--passage-quantization fp32",
                     "--warehouse ", "--created-at 2026-09-30T21:38:29Z", "--out "):
             self.assertIn(arg, plan)
         self.assertNotIn("--chunking", plan)   # the recipe comes from the model
         # one planner for every family, each with its own model, into its own work directory
-        exports = [c for c in calls if c.startswith("export --index") and " --out " in c]
+        exports = [c for c in calls if planned(c)]
         work = self.state / "work" / TAG
         self.assertEqual(len(exports), len(FAMILIES))
         for (name, _), c in zip(FAMILIES, exports):
@@ -2908,29 +2715,24 @@ else:
     def test_every_family_is_built_in_order_and_the_first_is_published_before_the_next_runs(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        # the index and the DB are fetched once, and the warehouse verified once, for every family
-        self.assertEqual(len([c for c in calls if "--pattern otzaria-library-index.tar.zst.part-000 " in c+" "]), 1)
+        # the DB is fetched once, and the warehouse verified once, for every family
         self.assertEqual(len([c for c in calls if "--pattern seforim-schema6.db.zst " in c+" "]), 1)
         self.assertEqual(len([c for c in calls if "warehouse-verify" in c]), 1)
         published = self.index_of(calls, f"gh release edit vectors-{TAG} ")
-        self.assertLess(published,next(i for i,c in enumerate(calls) if c.startswith("export ") and " --out " in c and f"--model {self.model(WINDOWS)} " in c))
+        self.assertLess(published,next(i for i,c in enumerate(calls) if planned(c) and f"--model {self.model(WINDOWS)} " in c))
         self.assertLess(published, self.index_of(calls, f"gh release create vectors-windows-{TAG} "))
-        self.assertNotEqual(self.id8(LEGACY), self.id8(WINDOWS))   # their assets are told apart by the identity
-        notes = [c for c in calls if c.startswith("gh release create") and "vectors-ledger-" not in c]
+        self.assertNotEqual(self.id8(FIRST), self.id8(WINDOWS))   # their assets are told apart by the identity
+        notes = [c for c in calls if c.startswith("gh release create")]
         self.assertEqual([c.split()[3] for c in notes], [prefix + "-" + TAG for _, prefix in FAMILIES])
 
-    def test_the_first_familys_notes_are_as_before_and_a_later_ones_name_it(self):
+    def test_a_later_familys_notes_name_it(self):
         p, _ = self.run_driver(mode="base", TO_EMBED=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        legacy = (self.root / f"uploaded.tsv.notes.vectors-{TAG}").read_text().splitlines()
-        self.assertEqual(legacy[0], f"Semantic vectors for library release {TAG} (base).")
-        self.assertEqual([l.split(":")[0] for l in legacy[1:] if l and not l.startswith("<!--")], ["Manifest", "Gates"])
+        first = (self.root / f"uploaded.tsv.notes.vectors-{TAG}").read_text().splitlines()
+        self.assertEqual(first[0], f"Semantic vectors for library release {TAG} (base).")
+        self.assertFalse([l for l in first if l.startswith("Family:")])
         windows = (self.root / f"uploaded.tsv.notes.vectors-windows-{TAG}").read_text()
-        self.assertIn(f"Family: `{WINDOWS}`, chunking identity `{CHUNKING_IDENTITY[WINDOWS]}`.", windows)
-        self.assertIn("Standalone source text: 8700 / 10000 normalized standalone characters", windows)
-        self.assertIn("1300 outside, 2 partially windowed standalone lines, 0 standalone lines with no window", windows)
-        self.assertIn("3 context-borrowing lines excluded", windows)
-        self.assertIn("does not certify complete source text coverage or semantic recall", windows)
+        self.assertIn(f"Family: `{WINDOWS}`, chunking identity `{MODELS[WINDOWS]['chunking_identity']}`.", windows)
 
     def test_each_family_retains_verified_work_for_recovery_before_the_next_starts(self):
         for mode in ("base", "dry-run"):
@@ -2938,59 +2740,59 @@ else:
                 self.reset_execution(ledger=True)
                 p,calls=self.run_driver(mode=mode,TO_EMBED=5)
                 self.assertEqual(p.returncode,0,p.stdout+p.stderr)
-                works=[c.split()[1:] for c in calls if c.startswith("export-work")]
+                works=[c.split()[1:] for c in calls if c.startswith("plan-work")]
                 self.assertEqual(len(works),len(FAMILIES))
-                self.assertEqual((LEGACY in works[0],WINDOWS in works[0]),(True,False))
-                self.assertIn(LEGACY,works[1])
+                self.assertEqual((FIRST in works[0],WINDOWS in works[0]),(True,False))
+                self.assertIn(FIRST,works[1])
                 self.assertEqual(len([c for c in calls if c.startswith("cli warehouse-add")]),len(FAMILIES))
                 for name,_ in FAMILIES:
                     fw=self.state/"work"/TAG/name
-                    for required in ("plan/plan-manifest.json","release/validation.json","shards","files","warehouse-import.json","validation-all.json"):
+                    for required in ("plan/plan-manifest.json","release/validation.json","shards","files","warehouse-import.json","keyed/files"):
                         self.assertTrue((fw/required).exists(),required)
                 self.assertTrue((self.state/"work"/TAG/"checkpoints").is_dir())
 
     def test_each_family_needs_the_free_space_when_it_starts(self):
-        # a df that answers DF_FREE_KB's values in turn: the preflight's, then each family's
+        # a df that finds the disk full once the first family is complete
         df = self.root / "df-stub"
         df.mkdir()
-        (df / "df").write_text(STUB_DF)
+        (df / "df").write_text("""#!/usr/bin/env bash
+free=2000000; [ ! -f "$FIRST_COMPLETE" ] || free=10
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "stub 1 1 $free 1% /"
+""")
         (df / "df").chmod(0o755)
         path = os.pathsep.join([str(df), str(self.root / "net"), os.environ["PATH"]])
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_CAPACITY_RESERVE_GIB=1,
-                                   DF_COUNT=self.root / "df-count", DF_FREE_KB="2000000 2000000 2000000 2000000 10")
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, PATH=path, VECTORS_CAPACITY_RESERVE_GIB=1, VECTORS_OVERLAP_UPLOADS="false",
+                                   FIRST_COMPLETE=self.state / "work" / TAG / FIRST / "completed.json")
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertIn("::error::only 0.0 GiB free on", p.stdout)
         self.assertIn(f"family {WINDOWS} needs 0.0 GiB plus the 1.0 GiB reserve", p.stdout)
         self.assertIn(f"vectors-{TAG} stay published", p.stdout)
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-{TAG} ")])
-        self.assertFalse([c for c in calls if f"--model {self.model(WINDOWS)}" in c and "--identity-only" not in c])
+        self.assertFalse([c for c in calls if planned(c) and f"--model {self.model(WINDOWS)}" in c])
 
     def test_a_later_family_that_fails_leaves_the_first_published(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, VALIDATE_FAILS_FOR=WINDOWS)
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, GATES_FAIL_FOR=WINDOWS)
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertIn(f"the family {WINDOWS} failed; vectors-{TAG} stay published — retry it alone with --family {WINDOWS}", p.stdout)
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-{TAG} ")])
         self.assertFalse([c for c in calls if f"vectors-windows-{TAG}" in c and ("release create" in c or "release edit" in c)])
-        self.assertEqual([p.name for p in (self.state / "ledger").iterdir()], [self.id8(LEGACY)])
+        self.assertEqual([p.name for p in (self.state / "ledger-keyed").iterdir()], [self.id8(FIRST)])
         self.assertTrue((self.state / "work" / TAG / "seforim.db").exists())   # the work directory stays, as after any failure
 
     def test_a_first_family_that_fails_stops_before_the_next(self):
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, VALIDATE_FAILS_FOR=LEGACY)
+        p, calls = self.run_driver(mode="base", TO_EMBED=0, GATES_FAIL_FOR=FIRST)
         self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
         self.assertNotIn("stay published", p.stdout)
-        self.assertFalse([c for c in calls if c.startswith("gh release create") or (f"--model {self.model(WINDOWS)}" in c and "--identity-only" not in c)])
+        self.assertFalse([c for c in calls if c.startswith("gh release create") or (planned(c) and f"--model {self.model(WINDOWS)}" in c)])
 
     def test_one_family_is_built_alone_when_named(self):
         p, calls = self.run_driver(mode="base", TO_EMBED=0, EXISTING="vectors-" + TAG, args=("--family", WINDOWS))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual([c.split()[3] for c in calls if c.startswith("gh release create")],
-                         [f"vectors-windows-{TAG}", f"vectors-ledger-{TAG}"])
-        self.assertFalse([c for c in calls if f"--model {self.model(LEGACY)}" in c])
+                         [f"vectors-windows-{TAG}"])
+        self.assertFalse([c for c in calls if f"--model {self.model(FIRST)}" in c])
         self.assertFalse([c for c in calls if c.startswith(f"gh release view vectors-{TAG} ")])
-        self.calls.unlink()
-        p, calls = self.run_driver(TO_EMBED=0, args=("--family", "all"))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertEqual(len([c for c in calls if c.startswith("export --index") and " --out " in c]), len(FIXTURE_FAMILIES))
 
     def test_a_family_that_is_not_pinned_is_refused_before_anything_runs(self):
         for args, needle in ((("--family", "meivin-round2"), "is not a family of FAMILY_CONFIGS"),
@@ -3014,42 +2816,17 @@ else:
 
     PREV = "v29-20260927072953"
 
-    def identity_sha(self, name, text="stub"):
-        """What the driver records of the stub plan's identity: sha256 of `jq -cS .identity`."""
-        family = hashlib.sha256(self.model(name).read_bytes()).hexdigest()[:16]
-        line = json.dumps({"family": family, "text": text}, sort_keys=True, separators=(",", ":")) + "\n"
-        return hashlib.sha256(line.encode()).hexdigest()
+    def identity_sha(self, name):
+        """What the driver records of the plan's identity: sha256 of `jq -cS .identity`."""
+        identity = plan_identity.identity_of(json.loads(self.model(name).read_text()), "i8-sym-vec")
+        return hashlib.sha256((json.dumps(identity, sort_keys=True, separators=(",", ":")) + "\n").encode()).hexdigest()
 
-    def assert_chunked_backup(self, name=WINDOWS):
-        """Verify the actual uploaded manifest/chunk inventory against persisted ledger bytes."""
-        root=self.root/"uploaded.tsv.d"/("vectors-ledger-"+TAG)
-        path=root/("vectors-windows-"+self.id8(name)+".ledger-manifest.json")
-        document=json.loads(path.read_text())
-        self.assertEqual(document["format"],"otzaria-ledger-backup-v1")
-        self.assertEqual(document["chain_depth"],0)
-        self.assertEqual(document["retention_dependencies"],[])
-        self.assertEqual({row["path"] for row in document["files"]},
-            {"base-state.json","ledger-v30.keys","ledger-v30.manifest.json","pairs-v30.bin","occurrences-v30.bin"})
-        ledger=self.state/"ledger"/self.id8(name)
-        for row in document["files"]:
-            content=b""
-            for chunk in row["chunks"]:
-                item=chunk["object"]
-                raw=(self.root/"uploaded.tsv.d"/item["tag"]/item["name"]).read_bytes()
-                self.assertEqual(hashlib.sha256(raw).hexdigest(),item["sha256"])
-                self.assertEqual(len(raw),item["size"])
-                self.assertEqual(hashlib.sha256(raw).hexdigest(),chunk["sha256"])
-                content+=raw  # test zstd is an identity codec
-            self.assertEqual(content,(ledger/row["path"]).read_bytes())
-            self.assertEqual(hashlib.sha256(content).hexdigest(),row["sha256"])
-        self.assertNotRegex(path.name,r"^otzaria-vectors-.*\.manifest\.json$")
-        return path
-
-    def write_chain(self, keep_release=True, chain=0, **changes):
+    def write_chain(self, keep_release=True, chain=0, kept=True, **changes):
         """The windows family's ledger as a publish of PREV persisted it, with a chain of a base and
-        `chain` deltas a device applied before it; changes override published.json (None drops a
-        field), or with `ledger_manifest` the ledger's manifest."""
-        ledger = self.state / "ledger" / self.id8(WINDOWS)
+        `chain` deltas a device applied before it, and unless `kept` is false the key files and
+        quantizers its next delta extends; changes override published.json (None drops a field), or
+        with `ledger_manifest` the ledger's manifest."""
+        ledger = self.state / "ledger-keyed" / self.id8(WINDOWS)
         ledger.mkdir(parents=True)
         for i in range(chain + 1 if chain else 0):
             d = ledger / "chain" / ("base" if i == 0 else f"delta-{i}")
@@ -3060,29 +2837,22 @@ else:
                                                         "fromLibraryVersion": 0 if i == 0 else v - 1}))
         for f in ("ledger-v29.keys", "pairs-v29.bin", "occurrences-v29.bin"):
             (ledger / f).write_text(f)
-        manifest = {"library_version": 29, "passage_package": {"checksum": LEGACY_PIN["PASSAGE_PACKAGE_CHECKSUM"]}, "deltas_since_base": 0,
+        manifest = {"library_version": 29, "passage_package": {"checksum": TEST_PIN["PASSAGE_PACKAGE_CHECKSUM"]}, "deltas_since_base": 0,
                     "codec": {"name": "rot192-i8i4", "params_sha256": "e" * 64}, "alias_threshold": 0.99}
         manifest.update(changes.pop("ledger_manifest", {}))
         (ledger / "ledger-v29.manifest.json").write_text(json.dumps(manifest))
-        self.prev_segment = b"the v29 base segment"
-        stem = f"otzaria-vectors-{self.id8(WINDOWS)}-v29-base"
-        release = {"kind": "base", "identityDigest": self.id8(WINDOWS) + "0" * 8, "fromLibraryVersion": 0, "toLibraryVersion": 29,
-                   "segment": {"sha256": hashlib.sha256(self.prev_segment).hexdigest(), "size": len(self.prev_segment)}}
+        segment = b"the v29 base segment"
+        release = {"kind": "base", "identityDigest": self.digest(WINDOWS), "fromLibraryVersion": 0, "toLibraryVersion": 29,
+                   "segment": {"sha256": hashlib.sha256(segment).hexdigest(), "size": len(segment)}}
         if keep_release:
             (ledger / "release").mkdir()
-            (ledger / "release" / "segment.oxv").write_bytes(self.prev_segment)
+            (ledger / "release" / "segment.oxv").write_bytes(segment)
             (ledger / "release" / "release.json").write_text(json.dumps(release))
-        # the published base, as a device downloads it (the stub zstd passes data through)
-        published_manifest = json.dumps({**release, "files": [{"file": stem + ".oxv.zst", "sha256": hashlib.sha256(self.prev_segment).hexdigest()}]}).encode()
-        assets = self.root / "assets" / f"vectors-windows-{self.PREV}"
-        assets.mkdir(parents=True, exist_ok=True)
-        (assets / (stem + ".manifest.json")).write_bytes(published_manifest)
-        (assets / (stem + ".oxv.zst")).write_bytes(self.prev_segment)
         published = {"published": f"vectors-windows-{self.PREV}", "library_release_tag": self.PREV,
-                     "manifest": stem + ".manifest.json", "manifest_sha256": hashlib.sha256(published_manifest).hexdigest(),
+                     "manifest": f"otzaria-vectors-{self.id8(WINDOWS)}-v29-base.manifest.json", "manifest_sha256": "d" * 64,
                      "family": WINDOWS, "to": 29, "base_tag": f"vectors-windows-{self.PREV}", "codec": "rot192-i8i4",
                      "alias_threshold": "0.99", "epoch_sha256": "e" * 64,
-                     "passage_package": LEGACY_PIN["PASSAGE_PACKAGE_CHECKSUM"], "plan_identity_sha256": self.identity_sha(WINDOWS),
+                     "passage_package": TEST_PIN["PASSAGE_PACKAGE_CHECKSUM"], "plan_identity_sha256": self.identity_sha(WINDOWS),
                      "kind": "base", "from": None, "deltas_since_base": 0}
         for key, value in changes.items():
             if value is None:
@@ -3090,11 +2860,14 @@ else:
             else:
                 published[key] = value
         (ledger / "published.json").write_text(json.dumps(published))
+        for version in {29, 29 - chain} if kept else ():
+            self.keep_delta_state(version)
         return ledger
 
     def run_auto(self, **env):
-        env.setdefault("PUBLISHED_TAGS", f"vectors-{self.PREV} vectors-windows-{self.PREV} vectors-windows-delta-{self.PREV} vectors-ledger-{self.PREV}")
-        return self.run_driver(mode="auto", TO_EMBED=0, **env)
+        """The windows family alone, as the released application's one family is built after its last release."""
+        return self.run_driver(**{"mode": "auto", "TO_EMBED": 0, "args": ("--family", WINDOWS),
+                                  "PUBLISHED_TAGS": f"vectors-windows-{self.PREV}", **env})
 
     def assert_a_base_alone(self, p, calls, why):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -3105,22 +2878,18 @@ else:
         self.assertFalse([c for c in calls if "assemble --kind delta" in c or "--keep-epoch" in c])
         self.assertFalse([c for c in calls if f"vectors-windows-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload", "gh release edit"))])
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-windows-{TAG} ")])
-        published = json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())
+        published = json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())
         self.assertEqual((published["kind"], published["published"], published["to"]), ("base", f"vectors-windows-{TAG}", 30))
 
-    def test_auto_publishes_the_windows_familys_base_and_a_delta_from_its_last_release(self):
+    def test_auto_publishes_the_base_and_a_delta_from_the_familys_last_release(self):
         ledger = self.write_chain()
         p, calls = self.run_auto()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         fw, id8 = self.state / "work" / TAG / WINDOWS, self.id8(WINDOWS)
-        # the first family is a base alone, exactly as in mode base
-        legacy = [c for c in calls if f"/{LEGACY}/" in c and (c.startswith("export") or c.startswith("cli assemble"))]
-        self.assertFalse([c for c in legacy if "--previous" in c or "--keep-epoch" in c or "--kind delta" in c])
-        self.assertTrue([c for c in calls if f"/{LEGACY}/" in c and c.startswith("cli assemble --kind base")])
-        # the windows family: planned against its ledger, a delta and a base in the chain's epoch, both gated with it
+        # planned against its ledger, a delta and a base in the chain's epoch, both gated with it
         frozen = fw / "previous-ledger"
         prev = f"--previous {frozen} --previous-version 29"
-        self.assertIn(f"--previous-ledger {frozen} ", next(c for c in calls if c.startswith("export ") and " --out " in c and f"--model {self.model(WINDOWS)} " in c))
+        self.assertIn(f"--previous-ledger {frozen} ", next(c for c in calls if planned(c)))
         delta = self.index_of(calls, "cli assemble --kind delta")
         self.assertIn(f"{prev} --out {fw / 'delta'} ", calls[delta])
         base = self.index_of(calls, f"cli assemble --kind base --verify --plan {fw / 'plan'}")
@@ -3131,12 +2900,6 @@ else:
         self.assertIn("--verify", calls[delta])
         self.assertIn("--verify", calls[base])
         self.assertEqual(len([c for c in calls if c.startswith("cli assemble") and str(fw/"plan") in c]),2)
-        # validated alone, and the delta installed after the base it extends
-        validations = [c for c in calls if c.startswith("validate --index") and f"/{WINDOWS}/" in c]
-        self.assertEqual(len(validations), 2)
-        self.assertIn(f"--release {fw / 'release'} --seforim-db", validations[0])
-        self.assertIn(f"--release {frozen / 'release'} --release {fw / 'delta'} --seforim-db", validations[1])
-        self.assertIn(f"--report {fw / 'delta' / 'validation.json'}", validations[1])
         # published after the base, as a prerelease of its own, through a draft
         stem = f"otzaria-vectors-{id8}-v29-v30"
         dtag = f"vectors-windows-delta-{TAG}"
@@ -3145,19 +2908,11 @@ else:
         for arg in ("--draft", "--target " + TAG_COMMIT, "--prerelease=true", "--latest=false"):
             self.assertIn(arg, calls[create])
         self.assertIn(f"--title Library vectors delta {TAG} --notes-file", calls[create])
-        # the ledger is persisted and backed up before the delta is published
-        self.assertLess(self.index_of(calls, f"gh release upload vectors-ledger-{TAG} "), create)
-        uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {dtag} ")]
-        self.assertEqual(uploads, [stem + ".oxv.zst", "gates.json", "validation.json", stem + ".manifest.json"])
         self.assertIn(f"gh release edit {dtag} --repo o/r --draft=false --latest=false", calls)
         manifest = self.root / "uploaded.tsv.d" / dtag / (stem + ".manifest.json")
         notes = (self.root / f"uploaded.tsv.notes.{dtag}").read_text()
         self.assertIn(f"Manifest: `{stem}.manifest.json`, SHA-256 `{hashlib.sha256(manifest.read_bytes()).hexdigest()}`", notes)
         self.assertIn(f"a delta from v29, on the vectors of vectors-windows-{self.PREV}", notes)
-        # the base keeps its notes and names; the first family publishes no delta
-        self.assertEqual([Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload vectors-windows-{TAG} ")][-1],
-                         self.stem(WINDOWS) + ".manifest.json")
-        self.assertFalse([c for c in calls if f"vectors-delta-{TAG}" in c])
         # the next chain: the base's ledger and assembly, and what was published
         published = json.loads((ledger / "published.json").read_text())
         self.assertEqual({k: published[k] for k in ("kind", "from", "to", "base_tag", "published", "delta_tag", "delta_manifest",
@@ -3175,8 +2930,14 @@ else:
         self.assertEqual(json.loads((ledger / "chain" / "base" / "release.json").read_text())["toLibraryVersion"], 29)
         self.assertEqual(json.loads((ledger / "chain" / "delta-1" / "release.json").read_text())["kind"], "delta")
         self.assertFalse((ledger / "chain.pending").exists())
-        self.assert_chunked_backup()
-        self.assertIn("--prerelease=true", calls[self.index_of(calls, f"gh release create vectors-ledger-{TAG} ")])
+
+    def test_auto_without_a_ledger_publishes_each_family_as_a_base(self):
+        p, calls = self.run_driver(mode="auto", TO_EMBED=0, PUBLISHED_TAGS=f"vectors-{self.PREV} vectors-windows-{self.PREV}")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertFalse([c for c in calls if "--previous" in c or "--keep-epoch" in c or "--kind delta" in c])
+        for name, prefix in FAMILIES:
+            self.assertIn(f"::warning::{prefix}-{TAG} is published as a base alone, with no delta: no ledger of {prefix} here", p.stdout)
+            self.assertTrue([c for c in calls if c.startswith(f"gh release edit {prefix}-{TAG} ")])
 
     def test_auto_publishes_a_base_alone_when_the_chain_cannot_be_extended(self):
         newer = f"vectors-windows-v29-20260929000000"
@@ -3191,18 +2952,17 @@ else:
             ({"alias_threshold": "0.98"}, {}, "the ledger shares short lines' vectors at '0.98', and this family at '0.99'"),
             ({"codec": None}, {}, "the ledger is in codec ''"),
             ({"plan_identity_sha256": None}, {}, "the ledger records no identity"),
-            ({}, {"PLAN_IDENTITY": "another recipe"}, "the identity preflight requires a new epoch"),
+            ({"plan_identity_sha256": "0" * 64}, {}, "the identity preflight requires a new epoch"),
+            ({"keep_release": False}, {}, f"the base of vectors-windows-{self.PREV} is not kept beside its ledger"),
         )
         for changes, env, why in cases:
             with self.subTest(why=why):
-                shutil.rmtree(self.state / "ledger", ignore_errors=True)
-                shutil.rmtree(self.root / "assets" / f"vectors-windows-{self.PREV}", ignore_errors=True)
                 self.reset_execution(ledger=True)
                 (self.root / "uploaded.tsv").unlink(missing_ok=True)
                 self.write_chain(**changes)
                 p, calls = self.run_auto(**env)
                 if "identity" in why and "records" not in why:
-                    plans = [c for c in calls if f"--model {self.model(WINDOWS)} " in c and c.startswith("export") and " --out " in c]
+                    plans = [c for c in calls if f"--model {self.model(WINDOWS)} " in c and planned(c)]
                     self.assertEqual(["--previous-ledger" in c for c in plans], [False])
                 self.assert_a_base_alone(p, calls, why)
                 # a new epoch: its rotation, and the family's alias threshold
@@ -3215,17 +2975,17 @@ else:
         p, calls = self.run_auto(G7_FAIL="1")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn(f"::warning::vectors-windows-{TAG} is published as a base alone, with no delta: the delta is past G7's share", p.stdout)
-        plans = [c for c in calls if c.startswith("export") and " --out " in c and f"--model {self.model(WINDOWS)} " in c]
+        plans = [c for c in calls if planned(c) and f"--model {self.model(WINDOWS)} " in c]
         self.assertEqual(len(plans), 1)   # not planned again
         fw = self.state / "work" / TAG / WINDOWS
         base = calls[self.index_of(calls, f"cli assemble --kind base --verify --plan {fw / 'plan'}")]
         self.assertIn(f"--keep-epoch --previous {fw / 'previous-ledger'} --previous-version 29 --alias-threshold 0.99 --out", base)
         self.assertFalse([c for c in calls if "fit-rotation" in c or f"vectors-windows-delta-{TAG}" in c and c.startswith(("gh release create", "gh release upload", "gh release edit"))])
-        self.assertEqual(len([c for c in calls if c.startswith("validate --index") and f"/{WINDOWS}/" in c]), 1)
+        self.assertEqual(len([c for c in calls if "keyed_gates.py" in c]), 1)
         published = json.loads((ledger / "published.json").read_text())
         self.assertEqual((published["kind"], published["epoch_sha256"], published["published"]), ("base", "e" * 64, f"vectors-windows-{TAG}"))
 
-    def test_a_new_rot192_epoch_fits_its_rotation_once_keeps_it_and_backs_it_up(self):
+    def test_a_new_rot192_epoch_fits_its_rotation_once_and_keeps_it(self):
         other = self.state / "ledger" / "rotations" / f"{WINDOWS}.fp32-00000000.bin"   # another warehouse's: not this one's
         other.parent.mkdir(parents=True); other.write_text("fitted on another warehouse")
         p, calls = self.run_driver(mode="base", TO_EMBED=0)
@@ -3236,14 +2996,14 @@ else:
         base = calls[self.index_of(calls, f"cli assemble --kind base --verify --plan {fw / 'plan'}")]
         self.assertIn(f"--codec rot192-i8i4 --rotation {fw / 'rotation.bin'} --alias-threshold 0.99 --out", base)
         self.assertLess(fit, self.index_of(calls, f"cli assemble --kind base --verify --plan {fw / 'plan'}"))
-        legacy = calls[self.index_of(calls, f"cli assemble --kind base --verify --plan {self.state / 'work' / TAG / LEGACY / 'plan'}")]
-        self.assertFalse([a for a in ("--codec", "--rotation", "--alias-threshold", "--keep-epoch") if a in legacy])
+        first = calls[self.index_of(calls, f"cli assemble --kind base --verify --plan {self.state / 'work' / TAG / FIRST / 'plan'}")]
+        self.assertFalse([a for a in ("--codec", "--rotation", "--alias-threshold", "--keep-epoch") if a in first])
         self.assertEqual(len([c for c in calls if "fit-rotation" in c]), 1)
         epoch = hashlib.sha256(kept.read_bytes()).hexdigest()
-        self.assertEqual(json.loads((self.state / "ledger" / self.id8(WINDOWS) / "published.json").read_text())["epoch_sha256"], epoch)
-        self.assertEqual(json.loads((self.state / "ledger" / self.id8(LEGACY) / "published.json").read_text())["epoch_sha256"], "stub-i8-sym-vec")
+        self.assertEqual(json.loads((self.state / "ledger-keyed" / self.id8(WINDOWS) / "published.json").read_text())["epoch_sha256"], epoch)
+        self.assertEqual(json.loads((self.state / "ledger-keyed" / self.id8(FIRST) / "published.json").read_text())["epoch_sha256"], "stub-i8-sym-vec")
         # a later new epoch takes the one kept here, and fits none
-        shutil.rmtree(self.state / "ledger" / self.id8(WINDOWS))
+        shutil.rmtree(self.state / "ledger-keyed" / self.id8(WINDOWS))
         self.reset_execution()
         p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
@@ -3258,7 +3018,7 @@ else:
 
     def test_fitted_rotation_is_verified_and_reused_after_validation_interruption(self):
         args=("--family",WINDOWS)
-        p,calls=self.run_driver(mode="base",TO_EMBED=0,args=args,VALIDATE_FAILS_FOR=WINDOWS)
+        p,calls=self.run_driver(mode="base",TO_EMBED=0,args=args,GATES_FAIL_FOR=WINDOWS)
         self.assertNotEqual(p.returncode,0,p.stdout+p.stderr)
         self.assertEqual(len([c for c in calls if "cli fit-rotation" in c]),1)
         self.assertFalse(any("gh release create" in c for c in calls))
@@ -3273,45 +3033,31 @@ else:
         self.assertEqual((rotation.read_bytes(),rotation.stat().st_mtime_ns),before)
         self.assertIn("rotation: retained fitted epoch verified",p.stdout)
         self.assertFalse(any("cli fit-rotation" in c or "cli assemble" in c
-                             or (c.startswith("export ") and " --out " in c) for c in calls))
+                             or (planned(c)) for c in calls))
         self.assertEqual(kept.read_bytes(),before[0])
         self.assertTrue(any(c.startswith("gh release edit vectors-windows-"+TAG+" ") for c in calls))
 
     def driver_with_rotation(self, pinned, copy_name="scripts"):
-        """A copy of the driver whose pins.env pins rotation/<windows>.bin at `pinned` ("" pins none)."""
+        """A copy of the driver that also pins the tests' families, with rotation/<windows>.bin at `pinned` ("" pins none)."""
         copy = self.root / copy_name
         shutil.copytree(HERE, copy / "vectors")
         for name in ("db_asset_names.sh", "input_cache.py"):
             shutil.copy(SCRIPTS / name, copy / name)
-        (copy / "vectors" / "rotation").mkdir(exist_ok=True)
         (copy / "vectors" / "rotation" / f"{WINDOWS}.bin").write_bytes(b"the committed rotation")
+        (copy / "vectors" / "model-pins" / "test.env").write_text("".join(f"{key}={value}\n" for key, value in TEST_PIN.items()))
         pins = copy / "vectors" / "pins.env"
         rotations = f'ROTATIONS="{WINDOWS}={pinned}"' if pinned else 'ROTATIONS=""'
         pins.write_text(re.sub(r"^ROTATIONS=.*$", rotations, pins.read_text(), count=1, flags=re.M))
         with pins.open("a") as out:
-            out.write("\n" + "\n".join(f"{key}={value}" for key, value in LEGACY_PIN.items()) + "\n")
-            out.write('\nFAMILY_CONFIGS="config/models/meivin-round2-onnx:vectors '
-                      'config/models/meivin-round2-windows-onnx:vectors-windows:rot192-i8i4:0.99 $FAMILY_CONFIGS"\n'
-                      'OPT_IN_FAMILY_CONFIGS="$OPT_IN_FAMILY_CONFIGS '
-                      'config/models/meivin-qa491-complete-notes-onnx:vectors-qa491-complete-notes:i8-sym-vec"\n'
-                      'FAMILY_MODEL_PROFILES="$FAMILY_MODEL_PROFILES meivin-qa491-complete-notes-onnx:qa491"\n'
-                      'DELTA_PREFIXES="$DELTA_PREFIXES vectors-windows"\n'
-                      'G6_FLOORS="$G6_FLOORS meivin-round2-windows-onnx=0.97,0.97 '
-                      'meivin-qa491-complete-notes-onnx=0.98,0.99"\n'
-                      'G6_QUERIES="$G6_QUERIES meivin-round2-windows-onnx=2000"\n')
+            out.write(f'\nFAMILY_CONFIGS="models/{FIRST}:vectors models/{WINDOWS}:vectors-windows:rot192-i8i4:0.99 $FAMILY_CONFIGS"\n'
+                      f'FAMILY_MODEL_PROFILES="$FAMILY_MODEL_PROFILES {FIRST}:test {WINDOWS}:test"\n'
+                      f'G6_FLOORS="$G6_FLOORS {WINDOWS}=0.97,0.97"\nG6_QUERIES="$G6_QUERIES {WINDOWS}=2000"\n')
         return copy / "vectors" / DRIVER.name
 
     def unpinned_driver(self):
         """The driver with no rotation pinned, so a new rot192-i8i4 epoch fits one, as the tests expect."""
         driver = self.root / "unpinned" / "vectors" / DRIVER.name
         return driver if driver.exists() else self.driver_with_rotation("", "unpinned")
-
-    def test_the_committed_pins_start_a_new_windows_base_in_the_committed_rotation(self):
-        name = "meivin-qa491-windows-onnx"
-        p, calls = self.run_driver(mode="base", TO_EMBED=0, driver=DRIVER, args=("--family", name))
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertFalse([c for c in calls if "fit-rotation" in c])
-        self.assertIn(f"--rotation {HERE / 'rotation' / (name + '.bin')} ", calls[self.index_of(calls, "cli assemble --kind base")])
 
     def test_a_pinned_rotation_is_held_to_its_digest_and_never_fitted(self):
         good = hashlib.sha256(b"the committed rotation").hexdigest()
@@ -3328,7 +3074,7 @@ else:
 
     def test_a_dry_run_of_the_new_codec_keeps_recall_metrics_even_below_the_floor(self):
         summary=self.root/"summary.md"
-        for env,code in (({},0),({"VALIDATE_FAILS":"G6"},2)):
+        for env,code in (({},0),({"GATES_FAIL_FROM":1},2)):
             with self.subTest(env=env):
                 self.reset_execution()
                 summary.unlink(missing_ok=True)
@@ -3344,80 +3090,11 @@ else:
                     self.assertIn(WINDOWS,summary.read_text())
                 self.assertFalse([c for c in calls if c.startswith("gh release create") or c.startswith("gh release upload")])
 
-    def test_a_ledger_a_runner_lost_is_restored_from_its_backup_and_its_base_downloaded(self):
-        ledger = self.write_chain(keep_release=False)
-        id8 = ledger.name
-        backup = self.root / "assets" / f"vectors-ledger-{self.PREV}"
-        backup.mkdir(parents=True)
-        with tarfile.open(backup / f"vectors-windows.ledger-{id8}-v29.tar.zst", "w") as tar:   # the stub zstd passes it through
-            tar.add(ledger, arcname=id8)
-        rotation = b"the rotation fitted on this warehouse"
-        (backup / f"vectors-windows.rotation-{ROTATION_KEY}-{hashlib.sha256(rotation).hexdigest()[:16]}.bin").write_bytes(rotation)
-        shutil.rmtree(self.state / "ledger")
-        p, calls = self.run_auto()
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn(f"ledger: restored {ledger} from vectors-ledger-{self.PREV}", p.stdout)
-        self.assertEqual((self.state / "ledger" / "rotations" / f"{ROTATION_KEY}.bin").read_bytes(), rotation)
-        fw = self.state / "work" / TAG / WINDOWS
-        self.assertTrue([c for c in calls if c.startswith(f"gh release download vectors-windows-{self.PREV} ")])
-        chain = [c for c in calls if c.startswith("validate --index") and "/delta " in c]
-        self.assertEqual(len(chain), 1)
-        self.assertIn(f"--release {fw / 'previous-ledger/previous-base'} --release {fw / 'delta'} ", chain[0])
-        self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-windows-delta-{TAG} ")])
-
-    def test_a_previous_base_larger_than_the_host_fails_with_its_computed_need(self):
-        ledger = self.write_chain(keep_release=False)
-        stem = f"otzaria-vectors-{ledger.name}-v29-base"
-        manifest = self.root / "assets" / f"vectors-windows-{self.PREV}" / (stem + ".manifest.json")
-        body = json.loads(manifest.read_text())
-        body["segment"]["size"] = 15 * 1024 ** 3
-        manifest.write_bytes(json.dumps(body).encode())
-        published = json.loads((ledger / "published.json").read_text())
-        published["manifest_sha256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
-        (ledger / "published.json").write_text(json.dumps(published))
-        df_env = self.install_host_df_stub()
-        p, calls = self.run_auto(VECTORS_HOST_FREE_PATH=str(self.root), VECTORS_CAPACITY_RESERVE_GIB=2,
-                                 HOST_FREE_KB=25 * 1024 * 1024, **df_env)
-        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn(f"; the base of vectors-windows-{self.PREV} needs 30.1 GiB plus the 2.0 GiB reserve", p.stdout)
-        self.assertFalse([c for c in calls if f"--pattern {stem}.oxv.zst" in c])
-
-    def test_a_backup_that_holds_more_than_a_ledger_or_a_base_that_does_not_hash_gives_a_base_alone(self):
-        for case in ("escape", "link", "base"):
-            with self.subTest(case=case):
-                for d in (self.state / "ledger", self.root / "assets" / f"vectors-ledger-{self.PREV}",
-                          self.root / "assets" / f"vectors-windows-{self.PREV}"):
-                    shutil.rmtree(d, ignore_errors=True)
-                self.reset_execution(ledger=True)
-                (self.root / "uploaded.tsv").unlink(missing_ok=True)
-                ledger = self.write_chain(keep_release=False)
-                if case in ("escape", "link"):
-                    backup = self.root / "assets" / f"vectors-ledger-{self.PREV}"
-                    backup.mkdir(parents=True)
-                    with tarfile.open(backup / f"vectors-windows.ledger-{ledger.name}-v29.tar.zst", "w") as tar:
-                        tar.add(ledger, arcname=ledger.name)
-                        if case == "escape":
-                            info = tarfile.TarInfo(f"{ledger.name}/../escaped"); info.size = 1
-                            tar.addfile(info, io.BytesIO(b"x"))
-                        else:
-                            info = tarfile.TarInfo(f"{ledger.name}/escaped"); info.type = tarfile.SYMTYPE
-                            info.linkname = str(self.state / "escaped")
-                            tar.addfile(info)
-                    shutil.rmtree(self.state / "ledger")
-                    why = "no ledger of vectors-windows here, and none backed up in vectors-ledger-" + self.PREV
-                else:
-                    (self.root / "assets" / f"vectors-windows-{self.PREV}" / f"otzaria-vectors-{ledger.name}-v29-base.oxv.zst").write_bytes(b"other")
-                    why = f"the base of vectors-windows-{self.PREV} could not be had"
-                p, calls = self.run_auto()
-                self.assert_a_base_alone(p, calls, why)
-                self.assertFalse((self.state / "escaped").exists() or (self.state / "ledger" / "escaped").exists())
-
     def test_a_delta_that_fails_a_gate_or_a_validation_leaves_a_base_in_the_chains_epoch(self):
         for env, why in (({"DELTA_VERIFY_EXIT": "2"}, "a gate of the delta failed (assemble --verify exited 2)"),
-                         ({"VALIDATE_FAILS_FROM": "2"}, "the independently validated delta failed"),
-                         ({"VALIDATE_FAILS_FROM": "3"}, "the independently validated chain failed")):
-            with self.subTest(why=why):
-                shutil.rmtree(self.state / "ledger", ignore_errors=True)
+                         ({"GATES_FAIL_FROM": "2"}, "the delta, installed as a device installs it, did not pass its gates"),
+                         ({"GATES_FAIL_FROM": "3"}, "the delta, installed as a device installs it, did not pass its gates")):
+            with self.subTest(env=env):
                 self.reset_execution(ledger=True)
                 (self.root / "uploaded.tsv").unlink(missing_ok=True)
                 ledger = self.write_chain(chain=2)
@@ -3441,28 +3118,11 @@ else:
         self.assertTrue(report["passed"])
         self.assertEqual(json.loads((ledger/"published.json").read_text())["kind"],"base")
 
-    def test_the_delta_is_checked_at_the_end_of_the_chain_devices_applied_and_the_chain_grows(self):
-        ledger = self.write_chain(chain=2)   # a device at the v27 base, with the v28 and v29 deltas
-        p, calls = self.run_auto()
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        fw = self.state / "work" / TAG / WINDOWS
-        chained = [c for c in calls if c.startswith("validate --index") and "validation-chain.json" in c]
-        self.assertEqual(len(chained), 1)
-        chain = ledger / "chain"
-        self.assertIn(f"--release {fw / 'previous-ledger/chain/base'} --release {fw / 'previous-ledger/chain/delta-1'} --release {fw / 'previous-ledger/chain/delta-2'} --release {fw / 'delta'} --seforim-db",
-                      chained[0])
-        dtag = f"vectors-windows-delta-{TAG}"
-        uploads = [Path(c.split()[4]).name for c in calls if c.startswith(f"gh release upload {dtag} ")]
-        self.assertEqual(uploads[-2:], ["validation-chain.json", f"otzaria-vectors-{self.id8(WINDOWS)}-v29-v30.manifest.json"])
-        self.assertIn("installed at the end of a chain of 4 releases from the base of v27", (self.root / f"uploaded.tsv.notes.{dtag}").read_text())
-        self.assertEqual(sorted(f.name for f in chain.iterdir()), ["base", "delta-1", "delta-2", "delta-3"])
-        self.assertEqual(json.loads((chain / "base" / "release.json").read_text())["toLibraryVersion"], 27)
-
     def test_a_chain_as_long_as_a_device_applies_starts_again_from_the_last_base(self):
         ledger = self.write_chain(chain=7)
         p, calls = self.run_auto()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        chained = [c for c in calls if c.startswith("validate --index") and "validation-chain.json" in c]
+        chained = [c for c in calls if "keyed_gates.py" in c and "validation-chain.json" in c]
         self.assertEqual(chained[0].count("--release "), 9)   # its base, 7 deltas, and this one: 8 deltas
         self.assertEqual(sorted(f.name for f in (ledger / "chain").iterdir()), ["base", "delta-1"])
         self.assertEqual(json.loads((ledger / "chain" / "base" / "release.json").read_text())["toLibraryVersion"], 29)
@@ -3481,7 +3141,6 @@ else:
         self.assertEqual((published["kind"], published["published"], published["to"]), ("base", f"vectors-windows-{TAG}", 30))
         self.assertFalse((ledger/"chain").exists())
         self.assertTrue((ledger/"chain.pending").exists())
-        self.assertTrue([c for c in calls if c.startswith(f"gh release upload vectors-ledger-{TAG} ")])
 
     def test_thresholds_are_compared_as_numbers(self):
         self.write_chain(alias_threshold="0.990")
@@ -3490,10 +3149,10 @@ else:
         self.assertTrue([c for c in calls if c.startswith(f"gh release edit vectors-windows-delta-{TAG} ")])
 
     def test_an_earlier_epoch_of_the_family_is_pruned_once_a_new_one_is_published(self):
-        old = self.state / "ledger" / "0badc0de"
+        old = self.state / "ledger-keyed" / "0badc0de"
         old.mkdir(parents=True)
         (old / "published.json").write_text(json.dumps({"published": f"vectors-windows-{self.PREV}"}))
-        anchor = self.state / "ledger" / "abcdef01"
+        anchor = self.state / "ledger-keyed" / "abcdef01"
         anchor.mkdir()
         (anchor / "published.json").write_text(json.dumps({"published": f"vectors-{self.PREV}"}))
         p, calls = self.run_driver(mode="base", TO_EMBED=0, args=("--family", WINDOWS))
@@ -3530,61 +3189,6 @@ else:
         self.assertIn("--mode is auto, base or dry-run", p.stdout)
         self.assertEqual(calls, [])
 
-    def write_single_ledger(self, manifest):
-        """The ledger as a build of one family persisted it: its files in ledger/ itself."""
-        ledger = self.state / "ledger"
-        ledger.mkdir()
-        for f in ("ledger-v29.keys", "pairs-v29.bin", "ledger-v29.manifest.json"):
-            (ledger / f).write_text(f)
-        (ledger / "published.json").write_text(json.dumps({"published": "vectors-v29-20260927072953", "manifest": manifest}))
-
-    def test_the_single_ledger_moves_under_its_familys_identity_once(self):
-        for manifest in ("otzaria-vectors-abcdef01-v28-v29.manifest.json", "otzaria-vectors-abcdef01-v29-base.manifest.json"):
-            with self.subTest(manifest=manifest):
-                shutil.rmtree(self.state / "ledger", ignore_errors=True)
-                self.calls.unlink(missing_ok=True)
-                (self.root / "uploaded.tsv").unlink(missing_ok=True)
-                self.assert_the_single_ledger_moves(manifest)
-
-    def assert_the_single_ledger_moves(self, manifest):
-        self.write_single_ledger(manifest)
-        p, calls = self.run_driver(TO_EMBED=0)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("ledger: moved to " + str(self.state / "ledger" / "abcdef01"), p.stdout)
-        old = self.state / "ledger" / "abcdef01"
-        self.assertEqual(sorted(f.name for f in old.iterdir()),
-                         ["ledger-v29.keys", "ledger-v29.manifest.json", "pairs-v29.bin", "published.json"])
-        self.assertEqual(sorted(p.name for p in (self.state / "ledger").iterdir()), ["abcdef01"])
-        self.assertFalse((self.state / "ledger.migrating").exists())
-        p, calls = self.run_driver(TO_EMBED=0)   # once: the next build finds the per-family layout
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertNotIn("ledger: moved", p.stdout)
-
-    def test_a_move_cut_short_is_finished_and_an_unknown_ledger_is_refused(self):
-        moved = self.state / "ledger.migrating" / "abcdef01"
-        moved.mkdir(parents=True)
-        (moved / "published.json").write_text("{}")
-        p, _ = self.run_driver(TO_EMBED=0)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertTrue((self.state / "ledger" / "abcdef01" / "published.json").exists())
-        self.assertFalse((self.state / "ledger.migrating").exists())
-        shutil.rmtree(self.state / "ledger")
-        self.calls.unlink()
-        for manifest in ("seforim-vectors.manifest.json", "otzaria-vectors-abcdef01-v-base.manifest.json",
-                         "otzaria-vectors-abcdef01-v29x-base.manifest.json", None):
-            with self.subTest(manifest=manifest):
-                shutil.rmtree(self.state / "ledger", ignore_errors=True)
-                self.calls.unlink(missing_ok=True)
-                self.write_single_ledger(manifest or "")
-                if manifest is None:
-                    (self.state / "ledger" / "published.json").write_text("{not json")
-                p, calls = self.run_driver(mode="base", TO_EMBED=0)
-                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-                self.assertIn("::error::" + str(self.state / "ledger" / "published.json"), p.stdout)
-                self.assertIn("its family is unknown", p.stdout)
-                self.assertTrue((self.state / "ledger" / "published.json").exists())   # left as it was
-                self.assertFalse([c for c in calls if "release download" in c])
-
 STUB_GIT = r"""#!/usr/bin/env bash
 echo "git $*" >> "$CALLS"
 if [ "$1" = -C ]; then
@@ -3600,17 +3204,9 @@ if [ "$1" = clone ]; then           # git clone -q --filter=blob:none <url> <des
   url=${@: -2:1}; dest=${@: -1}
   mkdir -p "$dest"
   case "$url" in *SeforimSemanticSearch*)   # the workspace, its sidecar crate in crates/engine
-    for family in meivin-round2-onnx meivin-round2-windows-onnx meivin-qa491-onnx meivin-qa491-windows-onnx pardesqa491-windows-onnx meivin-qa491-complete-notes-onnx; do
-      mkdir -p "$dest/crates/engine/config/models/$family"
-      echo "{\"family_id\":\"$family\"}" > "$dest/crates/engine/config/models/$family/model.json"
-      echo '{"chunking_version":1}' > "$dest/crates/engine/config/models/$family/chunking.json"
-    done
     mkdir -p "$dest/crates/engine/tools/ivf" "$dest/crates/api/src"
     touch "$dest/crates/engine/tools/ivf/build_ivf.py" "$dest/crates/engine/tools/ivf/retrain_ivf.py"
     printf 'const BUNDLED_FAMILIES: [&str; 2] = [\n    "a/b",\n    "c/d@1",\n];\n' > "$dest/crates/api/src/catalog.rs" ;;
-    *otzaria_search_engine*)   # the plugin's crate, its lock pinning LOCKED_SIDECAR
-      mkdir -p "$dest/rust"
-      echo "source = \"git+https://github.com/Otzaria/otzaria-semantic-search?rev=$LOCKED_SIDECAR#$LOCKED_SIDECAR\"" > "$dest/rust/Cargo.lock" ;;
   esac
 fi
 """
@@ -3636,20 +3232,19 @@ class ReleasedAppIdentity(unittest.TestCase):
     """released_app_identity.py: a family's identity against the released application's models."""
 
     HELPER = HERE / "released_app_identity.py"
-    MODELS = {"meivin-qa491-windows-onnx": {"familyId": "otzaria/Meivin-Embed-QA491-native256",
-                                            "chunkingIdentity": "320260894818558297"}}
+    MODELS = {DAAS: {"familyId": "otzaria/Daas-P256-v1", "chunkingIdentity": "320260894818558297"}}
 
-    def run_helper(self, provenance, identity, family="meivin-qa491-windows-onnx", required=True):
+    def run_helper(self, provenance, identity, family=DAAS, required=True, extra=()):
         with tempfile.TemporaryDirectory() as d:
             (Path(d) / "p.json").write_text(json.dumps(provenance))
-            # The identity as export_semantic_plan prints it, its 64-bit integers exact.
+            # The identity as plan_identity.py prints it, its 64-bit integers exact.
             (Path(d) / "i.json").write_text(identity)
             args = [sys.executable, "-I", str(self.HELPER), "--provenance", str(Path(d) / "p.json"),
                     "--identity-file", str(Path(d) / "i.json"), "--family", family]
-            p = subprocess.run(args + (["--required"] if required else []), capture_output=True, text=True)
+            p = subprocess.run([*args, *extra] + (["--required"] if required else []), capture_output=True, text=True)
             return p.returncode, p.stdout
 
-    IDENTITY = ('{"identity":{"model":{"family_id":"otzaria/Meivin-Embed-QA491-native256",'
+    IDENTITY = ('{"identity":{"model":{"family_id":"otzaria/Daas-P256-v1",'
                 '"chunking_identity":320260894818558297},"text":{"line_text_version":4,"key_version":1}},'
                 '"identityDigest":"' + "a" * 64 + '"}')
 
@@ -3665,7 +3260,7 @@ class ReleasedAppIdentity(unittest.TestCase):
     def test_vectors_it_would_refuse_are_neither_built_nor_skipped(self):
         cases = {
             "another chunking": self.IDENTITY.replace("320260894818558297", "320260894818558298"),
-            "another model": self.IDENTITY.replace("native256", "native384"),
+            "another model": self.IDENTITY.replace("Daas-P256-v1", "Daas-P384-v1"),
             "another line text": self.IDENTITY.replace('"line_text_version":4', '"line_text_version":5'),
         }
         for label, identity in cases.items():
@@ -3678,14 +3273,27 @@ class ReleasedAppIdentity(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("candidate index", log)
 
+    def test_an_index_dry_run_feeds_only_a_run_that_asked_for_one(self):
+        dry = self.provenance(channel="dry-run")
+        self.assertEqual(self.run_helper(dry, self.IDENTITY)[0], 1)
+        self.assertEqual(self.run_helper(dry, self.IDENTITY, extra=["--dry-run-index"])[0], 0)
+        self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY, extra=["--dry-run-index"])[0], 1)
+
     def test_an_index_from_before_the_record_is_not_held(self):
         code, log = self.run_helper(self.provenance(channel=None, semanticModels=None), self.IDENTITY)
         self.assertEqual(code, 0)
         self.assertIn("::warning::", log)
 
+    def test_an_index_that_states_no_line_text_version_is_named_as_unchecked(self):
+        code, log = self.run_helper(self.provenance(lineTextVersion=None), self.IDENTITY)
+        self.assertEqual(code, 0)
+        self.assertIn("::warning::the index provenance states no lineTextVersion", log)
+        self.assertIn("line_text_version 4 is not held to the released application's", log)
+        self.assertNotIn("::warning::", self.run_helper(self.provenance(), self.IDENTITY)[1])
+
     def test_a_family_the_application_lacks(self):
-        self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY, family="meivin-qa491-onnx")[0], 1)
-        code, log = self.run_helper(self.provenance(), self.IDENTITY, family="pardesqa491-windows-onnx",
+        self.assertEqual(self.run_helper(self.provenance(), self.IDENTITY, family=FIRST)[0], 1)
+        code, log = self.run_helper(self.provenance(), self.IDENTITY, family=WINDOWS,
                                     required=False)
         self.assertEqual(code, 0)
         self.assertIn("built on request", log)
@@ -3695,7 +3303,7 @@ class ReleasedAppIdentity(unittest.TestCase):
         skip = driver[driver.index('SKIP_FAMILIES=" "'):driver.index("# A successful older invocation")]
         self.assertIn("--pattern otzaria-library-index.provenance.json", skip)
         self.assertLess(skip.index('released_identity "$name" "$identity_file"'), skip.index("release_transport.py\" inspect"))
-        stage1 = driver[driver.index("# ─── 1 index"):]
+        stage1 = driver[driver.index("# ─── 1 database"):]
         self.assertIn('released_identity "$name" "$WORK/released-identity-$name.json" "$provenance"', stage1)
         self.assertLess(stage1.index("this index was built from another database"), stage1.index("released_identity"))
 
@@ -3703,7 +3311,8 @@ class ReleasedAppIdentity(unittest.TestCase):
 class Bootstrap(unittest.TestCase):
     """bootstrap_runner.sh against stub git, cargo and venv: what it builds, records and hands pip."""
 
-    PLUGIN_BUILD = "--features semantic --bin export_semantic_plan --bin validate_semantic_vectors"
+    SIDECAR_BUILD = "-p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search"
+    TOOLS_BUILD = "-p build-plan -p key-delta --bin build-plan --bin key-delta"
 
     @staticmethod
     def venv_stub():
@@ -3745,37 +3354,27 @@ class Bootstrap(unittest.TestCase):
 
     def run_bootstrap(self, args=(), **env):
         self.calls.unlink(missing_ok=True)
-        e = {"PATH": self.path, "CALLS": str(self.calls), "HOME": str(self.root), "SYSTEM_CA": str(self.ca),
-             "LOCKED_SIDECAR": PIN["SIDECAR_REV"]}
+        e = {"PATH": self.path, "CALLS": str(self.calls), "HOME": str(self.root), "SYSTEM_CA": str(self.ca)}
         e.update({k: str(v) for k, v in env.items()})
         p = subprocess.run(["bash", str(BOOTSTRAP), "--state", str(self.state), *args], capture_output=True, text=True, env=e)
         return p, (self.calls.read_text().splitlines() if self.calls.exists() else [])
 
-    def test_plugin_tools_share_one_checkout_and_dependency_target(self):
+    def test_every_tool_is_built_from_one_checkout_and_dependency_target(self):
         cargo = self.root / "bin" / "cargo"
         cargo.write_text(STUB_CARGO + r"""
 case "${bins[0]}" in
   otzaria-semantic-search) touch "$CARGO_TARGET_DIR/sidecar-only" ;;
-  export_semantic_plan)
-    [ -e "$CARGO_TARGET_DIR/sidecar-only" ] || exit 21
-    [ "${bins[1]}" = validate_semantic_vectors ] || exit 22
-    touch "$CARGO_TARGET_DIR/plugin-dependencies" ;;
+  build-plan) [ -e "$CARGO_TARGET_DIR/sidecar-only" ] || exit 21; [ "${bins[1]}" = key-delta ] || exit 22 ;;
 esac
 """)
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        clones = [c for c in calls if c.startswith("git clone ")]
-        self.assertEqual(len(clones), 2, clones)
-        self.assertEqual(sum("otzaria_search_engine.git" in c for c in clones), 1)
-        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 3)
-        plugin = [c for c in calls if c.startswith("cargo ") and "export_semantic_plan" in c]
-        self.assertEqual(len(plugin), 1)
-        self.assertIn(self.PLUGIN_BUILD, plugin[0])
-        self.assertIn('patch."https://github.com/Otzaria/otzaria-semantic-search".otzaria-semantic-search.path=', plugin[0])
-        self.assertIn('/build/sidecar/crates/engine"', plugin[0])
-        self.assertFalse([c for c in calls if c.startswith("cargo ") and "build_semantic_index" in c])
+        clone, = [c for c in calls if c.startswith("git clone ")]
+        self.assertIn(f"https://github.com/{PIN['SIDECAR_REPO']}.git ", clone)
+        self.assertEqual([c for c in calls if c.startswith("cargo ")],
+                         [f"cargo build --release --locked {build}" for build in (self.SIDECAR_BUILD, self.TOOLS_BUILD)])
         self.assertFalse((self.state / "build").exists())
-        self.assertTrue((self.state / "compiler-cache" / "plugin-dependencies").exists())
+        self.assertTrue((self.state / "compiler-cache" / "sidecar-only").exists())
 
     def test_bootstrap_discards_previous_invocation_scratch_before_building(self):
         scratch = self.state / "build" / "target"
@@ -3789,43 +3388,40 @@ esac
 
     def test_failed_shared_build_stops_and_cleans_scratch(self):
         cargo = self.root / "bin" / "cargo"
-        cargo.write_text(STUB_CARGO + '\n[ "${bins[0]}" != export_semantic_plan ] || exit 19\n')
+        cargo.write_text(STUB_CARGO + '\n[ "${bins[0]}" != build-plan ] || exit 19\n')
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 19, p.stdout + p.stderr)
-        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 3)
-        self.assertFalse((self.state / "bin" / "export_semantic_plan.rev").exists())
-        self.assertFalse((self.state / "bin" / "validate_semantic_vectors.rev").exists())
+        self.assertEqual(len([c for c in calls if c.startswith("cargo ")]), 2)
+        self.assertFalse((self.state / "bin" / "build-plan.rev").exists())
+        self.assertFalse((self.state / "bin" / "key-delta.rev").exists())
         self.assertFalse((self.state / "build").exists())
 
-    def test_a_plugin_from_another_checkout_is_refused_before_patching_or_building_it(self):
+    def test_a_sidecar_from_another_checkout_is_refused_before_patching_or_building_it(self):
         git = self.root / "bin" / "git"
         git.write_text(STUB_GIT.replace('rev-parse) cat "$source/fixture-revision" ;;',
-            'rev-parse) case "$source" in */plugin) echo 0000000000000000000000000000000000000000 ;; '
+            'rev-parse) case "$source" in */sidecar) echo 0000000000000000000000000000000000000000 ;; '
             '*) cat "$source/fixture-revision" ;; esac ;;'))
         p, calls = self.run_bootstrap()
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("wrong upstream checkout for plugin", p.stderr)
-        self.assertFalse([c for c in calls if c.startswith("cargo ") and "export_semantic_plan" in c])
-        self.assertFalse([c for c in calls if "/plugin apply " in c])
+        self.assertIn("wrong upstream checkout for sidecar", p.stderr)
+        self.assertFalse([c for c in calls if c.startswith("cargo ")])
+        self.assertFalse([c for c in calls if "/sidecar apply " in c])
 
-    def test_the_validator_is_built_able_to_run_g6_and_recorded_like_every_binary(self):
+    def test_every_binary_is_recorded_and_a_second_run_builds_nothing(self):
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         b = self.state / "bin"
         for name, rev, build in (
-                ("otzaria-semantic-search", PIN["SIDECAR_REV"], "-p otzaria-semantic-search --features onnx-backend --bin otzaria-semantic-search"),
-                *((tool, PIN["SIDECAR_REV"], "-p build-plan -p key-delta --bin build-plan --bin key-delta")
-                  for tool in ("build-plan", "key-delta")),
-                ("export_semantic_plan", PIN["PLUGIN_REV"], self.PLUGIN_BUILD),
-                ("validate_semantic_vectors", PIN["PLUGIN_REV"], self.PLUGIN_BUILD)):
+                ("otzaria-semantic-search", PIN["SIDECAR_REV"], self.SIDECAR_BUILD),
+                *((tool, PIN["SIDECAR_REV"], self.TOOLS_BUILD) for tool in ("build-plan", "key-delta"))):
             self.assertTrue(os.access(b / name, os.X_OK), name)
             self.assertEqual((b / f"{name}.rev").read_text().strip(), rev, name)
             self.assertEqual((b / f"{name}.build").read_text().strip(), build, name)
             self.assertEqual((b / f"{name}.patches").read_text().strip(),
                              hashlib.sha256((HERE / "patches" / "manifest.json").read_bytes()).hexdigest(), name)
-        for name, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES:
-            self.assertEqual(json.loads((b / "families" / name / "model.json").read_text()), {"family_id": name})
-            self.assertTrue((b / "families" / name / "chunking.json").exists())
+        for name, _ in CONFIGURED_FAMILIES:   # the recipes committed here
+            for file in ("model.json", "chunking.json"):
+                self.assertEqual((b / "families" / name / file).read_bytes(), (HERE / "models" / name / file).read_bytes())
         self.assertFalse((b / "family-model.json").exists() or (b / "chunking.json").exists())
         self.assertTrue((b / "ivf" / "build_ivf.py").is_file() and (b / "ivf" / "retrain_ivf.py").is_file())
         self.assertEqual((b / "bundled-families").read_text().split(), ["a/b", "c/d@1"])
@@ -3835,39 +3431,39 @@ esac
         self.assertFalse([c for c in calls if c.startswith("cargo ")])
         self.assertFalse([c for c in calls if c.startswith("git clone ") or " -m pip install " in c])
 
-    def test_a_stale_validator_receipt_rebuilds_the_plugin_pair_together(self):
+    def test_a_stale_receipt_rebuilds_the_tools_built_together(self):
         p, _ = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        (self.state / "bin" / "validate_semantic_vectors.patches").write_text("stale patchset")
+        (self.state / "bin" / "key-delta.patches").write_text("stale patchset")
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         builds = [c for c in calls if c.startswith("cargo ")]
         self.assertEqual(len(builds), 1)
-        self.assertIn(self.PLUGIN_BUILD, builds[0])
-        for name in ("export_semantic_plan", "validate_semantic_vectors"):
-            self.assertEqual((self.state / "bin" / (name + ".build")).read_text().strip(), self.PLUGIN_BUILD)
+        self.assertIn(self.TOOLS_BUILD, builds[0])
+        for name in ("build-plan", "key-delta"):
+            self.assertEqual((self.state / "bin" / (name + ".build")).read_text().strip(), self.TOOLS_BUILD)
             self.assertEqual((self.state / "bin" / (name + ".patches")).read_text().strip(),
                              hashlib.sha256((HERE / "patches" / "manifest.json").read_bytes()).hexdigest())
 
-    def test_interrupted_plugin_install_invalidates_both_receipts_and_recovers_together(self):
+    def test_an_interrupted_install_invalidates_both_receipts_and_recovers_together(self):
         p, _ = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        (self.state / "bin" / "validate_semantic_vectors.patches").write_text("stale")
+        (self.state / "bin" / "key-delta.patches").write_text("stale")
         real_mv = shutil.which("mv")
         mover = self.root / "bin" / "mv"
         mover.write_text('#!/usr/bin/env bash\n'
                          '[ "${!#}" != "${FAIL_INSTALL_TARGET:-}" ] || exit 24\n'
                          'exec "${FIXTURE_REAL_MV:?}" "$@"\n')
         mover.chmod(0o755)
-        p, _ = self.run_bootstrap(FAIL_INSTALL_TARGET=self.state / "bin" / "validate_semantic_vectors", FIXTURE_REAL_MV=real_mv)
+        p, _ = self.run_bootstrap(FAIL_INSTALL_TARGET=self.state / "bin" / "key-delta", FIXTURE_REAL_MV=real_mv)
         self.assertEqual(p.returncode, 24, p.stdout + p.stderr)
-        for name in ("export_semantic_plan", "validate_semantic_vectors"):
+        for name in ("build-plan", "key-delta"):
             self.assertFalse((self.state / "bin" / (name + ".patches")).exists())
         p, calls = self.run_bootstrap(FIXTURE_REAL_MV=real_mv)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         builds = [c for c in calls if c.startswith("cargo ")]
         self.assertEqual(len(builds), 1)
-        self.assertIn(self.PLUGIN_BUILD, builds[0])
+        self.assertIn(self.TOOLS_BUILD, builds[0])
 
     def test_oversized_compiler_cache_is_removed_after_executables_are_installed(self):
         cache = self.state / "compiler-cache"
@@ -3876,7 +3472,7 @@ esac
         p, calls = self.run_bootstrap(VECTORS_COMPILER_CACHE_GIB=0)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse(cache.exists())
-        for name in ("otzaria-semantic-search", "export_semantic_plan", "validate_semantic_vectors"):
+        for name in ("otzaria-semantic-search", "build-plan", "key-delta"):
             self.assertTrue(os.access(self.state / "bin" / name, os.X_OK))
 
     def test_the_single_familys_files_make_way_for_every_familys(self):
@@ -3887,7 +3483,7 @@ esac
         p, calls = self.run_bootstrap()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertFalse((b / "family-model.json").exists() or (b / "chunking.json").exists())
-        self.assertEqual(sorted(d.name for d in (b / "families").iterdir()), sorted(n for n, _ in CONFIGURED_FAMILIES + OPT_IN_FAMILIES + CATALOG_FAMILIES))
+        self.assertEqual(sorted(d.name for d in (b / "families").iterdir()), sorted(n for n, _ in CONFIGURED_FAMILIES))
 
     def test_pip_is_handed_the_system_ca_bundle_unless_it_is_told_another(self):
         for env, expected in (({}, str(self.ca)), ({"PIP_CERT": "/elsewhere/bundle.pem"}, "/elsewhere/bundle.pem"),
@@ -3936,15 +3532,15 @@ esac
         python.write_text(self.venv_stub() + f'[ "${{1:-}}" != -c ] || exec "{sys.executable}" "$@"\n')
         seed = self.root / "seed"
         seed.mkdir()
-        (seed / PIN["MODEL_GRAPH"]).write_bytes(b"not the pinned graph")
+        (seed / DAAS_PIN["MODEL_GRAPH"]).write_bytes(b"not the pinned graph")
         (seed / "tokenizer.json").write_text("{}")
         p, calls = self.run_bootstrap(args=("--seed-model-dir", str(seed)))
         sys.path.insert(0, str(HERE))
         import model_package
-        got = model_package.package_checksum(seed, PIN["MODEL_GRAPH"])
+        got = model_package.package_checksum(seed, DAAS_PIN["MODEL_GRAPH"])
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-        self.assertIn(f"the seed package hashes to {got}, not {PIN['PASSAGE_PACKAGE_CHECKSUM']}", p.stderr)
-        self.assertFalse((odd / "model-cache" / PIN["PASSAGE_PACKAGE_CHECKSUM"]).exists())
+        self.assertIn(f"the seed package hashes to {got}, not {DAAS_PIN['PASSAGE_PACKAGE_CHECKSUM']}", p.stderr)
+        self.assertFalse((odd / "model-cache" / DAAS_PIN["PASSAGE_PACKAGE_CHECKSUM"]).exists())
 
     def test_with_no_cargo_it_says_to_install_rustup_first(self):
         (self.root / "bin" / "cargo").unlink()

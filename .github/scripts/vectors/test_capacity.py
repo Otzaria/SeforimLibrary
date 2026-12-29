@@ -70,54 +70,6 @@ class CapacityPreflight(unittest.TestCase):
         self.assertGreaterEqual(budgets["work"]["publication_digest_fallback"],
                                 capacity.compression_bound(self.estimate["base_upper_bytes"]))
 
-    def test_cold_forecast_keeps_one_bounded_pilot_on_work_even_if_inference_fits(self):
-        budgets = capacity.cold_run_budgets(self.estimate)
-        pilot = capacity.pilot_storage_bound(768, 1024, False)
-        self.assertEqual(budgets["work"]["retained_retrieval_pilot"], pilot)
-        self.assertEqual(budgets["work"]["retained_shards"], self.estimate["shard_bytes"])
-        self.assertNotIn("retained_retrieval_pilot", budgets["state"])
-        without_pilot = budgets["work_bytes"] - pilot
-        with self.volumes({self.work: 1, self.state: 2},
-                          {self.work: without_pilot, self.state: 100 * capacity.GIB}):
-            checks = capacity.cold_run_checks(budgets, self.work, self.state, 0)
-        self.assertFalse(next(row for row in checks if row["roles"] == ["work"])["passed"])
-        # More full-run vectors do not increase the protocol-limited pilot copy.
-        larger = dict(self.estimate, vectors_to_embed=8192,
-            shard_bytes=2 * self.estimate["shard_bytes"],
-            warehouse_append_bytes=2 * self.estimate["warehouse_append_bytes"])
-        self.assertEqual(capacity.cold_run_budgets(larger)["work"]["retained_retrieval_pilot"], pilot)
-        small = dict(self.estimate, vectors_to_embed=7)
-        self.assertEqual(capacity.cold_run_budgets(small)["work"]["retained_retrieval_pilot"],
-                         capacity.pilot_storage_bound(768, 7, False))
-
-    def test_pilot_bound_covers_full_rotation_and_retained_binary_copies(self):
-        for dimension, keys in ((1, 1), (768, 1024), (8192, 1024)):
-            with self.subTest(dimension=dimension, keys=keys):
-                plain = capacity.pilot_storage_bound(dimension, keys, False)
-                rotated = capacity.pilot_storage_bound(dimension, keys, True)
-                self.assertIsInstance(plain, int)
-                # Derived raw sample + warehouse + three f32-sized candidates;
-                # no alias, reduced layout or compression savings are assumed.
-                self.assertGreater(plain, 5 * keys * 4 * dimension)
-                self.assertGreater(rotated, plain)
-                matrix = 4 * dimension * dimension
-                # Three segment parameter sections, two hex ledger sections and
-                # a separate fitted-rotation file survive at the same peak.
-                self.assertGreaterEqual(rotated - plain, 7 * matrix)
-        self.assertGreater(capacity.pilot_storage_bound(768, 1024, False),
-                           capacity.pilot_storage_bound(768, 1, False))
-
-    def test_pilot_bound_rejects_unbounded_or_ambiguous_protocol_inputs(self):
-        for dimension, keys, rotated in (
-            (0, 1, False), (8193, 1, False), (True, 1, False),
-            (1.0, 1, False), (float("inf"), 1, False),
-            (1, 0, False), (1, 1025, False), (1, True, False),
-            (1, float("nan"), False), (1, 1, 0), (1, 1, "false"),
-        ):
-            with self.subTest(dimension=dimension, keys=keys, rotated=rotated):
-                with self.assertRaises(ValueError):
-                    capacity.pilot_storage_bound(dimension, keys, rotated)
-
     def publication_fixture(self):
         release, previous, chain, delta = [self.work / name for name in ("release", "previous", "chain", "delta")]
         for directory in (release, previous, delta):

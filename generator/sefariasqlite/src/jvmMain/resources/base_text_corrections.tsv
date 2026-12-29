@@ -36,3 +36,39 @@ Mechokekei Yehudah; Yahel Ohr	add	Ibn Ezra HaKatzar on Exodus
 # Same omission; 871 and 246 inline tags.
 Mechokekei Yehudah; Karnei Ohr	add	Ibn Ezra on Exodus
 Mechokekei Yehudah; Karnei Ohr	add	Ibn Ezra HaKatzar on Exodus
+
+# Maharsha (Chidushei Halachot) explains the Tosafot of its tractate as much as the Gemara: its segments open
+# with "תוס' בד"ה ..." and Sefaria types 6,456 of its rows to the same tractate's Tosafot as commentary. The index
+# declares only the tractate, so the rows were oriented only where link density chained Tosafot (ratio >= 0.8:
+# 9 tractates); in the other 19 (Shabbat 724/906 = 0.799) they fell to OTHER and Maharsha was missing from
+# Tosafot's commentators. Otzaria/otzaria#8393. Every volume with such rows is listed, so the result no longer
+# depends on the ratio. Checked against the Sefaria export 2026-12-17_17-12-50085246524-1 (library v44).
+# https://www.sefaria.org/Chidushei_Halachot_on_Shabbat.105b.1
+Chidushei Halachot on Avodah Zarah	add	Tosafot on Avodah Zarah
+Chidushei Halachot on Bava Batra	add	Tosafot on Bava Batra
+Chidushei Halachot on Bava Kamma	add	Tosafot on Bava Kamma
+Chidushei Halachot on Bava Metzia	add	Tosafot on Bava Metzia
+Chidushei Halachot on Beitzah	add	Tosafot on Beitzah
+Chidushei Halachot on Bekhorot	add	Tosafot on Bekhorot
+Chidushei Halachot on Berakhot	add	Tosafot on Berakhot
+Chidushei Halachot on Chagigah	add	Tosafot on Chagigah
+Chidushei Halachot on Chullin	add	Tosafot on Chullin
+Chidushei Halachot on Eruvin	add	Tosafot on Eruvin
+Chidushei Halachot on Gittin	add	Tosafot on Gittin
+Chidushei Halachot on Ketubot	add	Tosafot on Ketubot
+Chidushei Halachot on Kiddushin	add	Tosafot on Kiddushin
+Chidushei Halachot on Makkot	add	Tosafot on Makkot
+Chidushei Halachot on Megillah	add	Tosafot on Megillah
+Chidushei Halachot on Menachot	add	Tosafot on Menachot
+Chidushei Halachot on Moed Katan	add	Tosafot on Moed Katan
+Chidushei Halachot on Niddah	add	Tosafot on Niddah
+Chidushei Halachot on Pesachim	add	Tosafot on Pesachim
+Chidushei Halachot on Rosh Hashanah	add	Tosafot on Rosh Hashanah
+Chidushei Halachot on Sanhedrin	add	Tosafot on Sanhedrin
+Chidushei Halachot on Shabbat	add	Tosafot on Shabbat
+Chidushei Halachot on Shevuot	add	Tosafot on Shevuot
+Chidushei Halachot on Sotah	add	Tosafot on Sotah
+Chidushei Halachot on Sukkah	add	Tosafot on Sukkah
+Chidushei Halachot on Taanit	add	Tosafot on Taanit
+Chidushei Halachot on Yevamot	add	Tosafot on Yevamot
+Chidushei Halachot on Yoma	add	Tosafot on Yoma

@@ -37,6 +37,7 @@ data class CatalogCategory(
  * Simplified book representation for the catalog tree.
  * Contains only the essential information needed for navigation.
  * @property leadsShelf Whether the book precedes its category's subcategories (schema 8).
+ * @property unlisted Above 0 when the book is not listed in the tree (schema 8), see [Book.unlisted].
  */
 @Serializable
 data class CatalogBook(
@@ -54,4 +55,5 @@ data class CatalogBook(
     @ProtoNumber(12) val hasOtherConnection: Boolean = false,
     @ProtoNumber(13) val hasAltStructures: Boolean = false,
     @ProtoNumber(14) val leadsShelf: Boolean = false,
+    @ProtoNumber(15) val unlisted: Int = 0,
 )

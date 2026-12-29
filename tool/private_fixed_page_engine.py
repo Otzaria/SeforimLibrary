@@ -21,6 +21,10 @@ APPROVER = "palmoni5"
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
 PENDING = 75
+# The most pages of one edition that may change without a person; the engine uses the same number.
+SMALL_CHANGE_PAGES = 10
+# What the engine writes for a new layout that passed every automatic check.
+CHECKED_LAYOUT = "new-candidate-automated-qa-passed"
 
 
 def canonical(value):
@@ -246,12 +250,12 @@ def safe_name(name):
             and "\\" not in name and ":" not in name and str(path) == name)
 
 
-def trusted_run(run, request, workflow, *, manual=False):
+def trusted_run(run, request, workflow, *, manual=False, repo=PRIVATE_REPO):
     if (run.get("path", "").split("@")[0] != f".github/workflows/{workflow}"
             or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
             or run.get("conclusion") != "success" or run.get("head_sha") != request["engine"]["sha"]
             or run.get("head_branch") != request["engine"]["ref"]
-            or run.get("head_repository", {}).get("full_name") != PRIVATE_REPO):
+            or run.get("head_repository", {}).get("full_name") != repo):
         raise ValueError("Approval run is not a successful pinned engine workflow")
     if manual and (run.get("actor", {}).get("login") != APPROVER
                    or run.get("triggering_actor", {}).get("login") != APPROVER):
@@ -286,9 +290,23 @@ def validate_approval(receipt, request, run, build_run):
     elif approval.get("kind") == "unchanged-layout":
         trusted_run(run, request, WORKFLOW)
         if receipt["layoutChanged"] is not False or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
-            raise ValueError("A changed layout cannot be sealed as unchanged")
+            raise ValueError("A changed layout requires explicit manual approval")
+    elif approval.get("kind") == "small-change":
+        # Sealed by its own build: few pages changed since the edition the library publishes. No person saw them.
+        trusted_run(run, request, WORKFLOW)
+        if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
+            raise ValueError("Only the build that compared a small change may approve it")
+        editions = approval.get("editions")
+        if not isinstance(editions, dict) or set(editions) != set(request["editions"]):
+            raise ValueError("A small change must be compared in every requested edition")
+        for entry in editions.values():
+            pages = entry.get("changedPages")
+            if (not HASH.fullmatch(entry.get("previousSha256") or "") or not isinstance(pages, list)
+                    or len(pages) > SMALL_CHANGE_PAGES or any(type(page) is not int or page < 1 for page in pages)
+                    or pages != sorted(set(pages))):
+                raise ValueError("Too many pages changed for an automatic approval")
     elif approval.get("kind") == "automated-qa":
-        # Sealed by its own build after every automatic check; no person reviewed it.
+        # Any other new layout, sealed by its own build after every automatic check. No person saw it.
         trusted_run(run, request, WORKFLOW)
         if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
             raise ValueError("Only the build that checked a changed layout may seal it")
@@ -437,6 +455,78 @@ def _approved_artifact(run, request, destination):
                  api(f"repos/{repo}/actions/runs/{build_id}/attempts/{attempt}"))
     unpack_approved(raw, request, destination, run=run, build_run=build_run)
     return True
+
+
+def approve_import(artifact, build_repo, digest, root, output):
+    """Approve, as the approver, a candidate that the pinned engine built in the approver's copy of its repository.
+
+    The Actions run of an exact engine commit cannot run other code, and GitHub signs the artifact
+    it uploaded. So the build is trusted by its commit and digest wherever it ran, and the approval
+    by the person who is signed in to gh and names the digest they reviewed. Writes OUTPUT/candidate
+    and OUTPUT/request.json, ready for stage-release, publish-release and persist.
+    """
+    if build_repo != PRIVATE_REPO and not re.fullmatch(re.escape(APPROVER) + r"/[A-Za-z0-9._-]+", build_repo):
+        raise ValueError("The build must run in the engine repository or in the approver's own copy")
+    output = Path(output)
+    if output.exists():
+        raise ValueError("Refusing to overwrite a candidate directory")
+    if api("user").get("login") != APPROVER:
+        raise ValueError(f"Only {APPROVER} may approve a layout; sign in to gh as {APPROVER}")
+    with zipfile.ZipFile(artifact) as archive:
+        names = archive.namelist()
+        if len(set(names)) != len(names) or any(not safe_name(n) for n in names):
+            raise ValueError("Unsafe or duplicate candidate path")
+        if sum(i.file_size for i in archive.infolist()) > 1024 ** 3:
+            raise ValueError("Candidate bundle exceeds one GiB")
+        data = {name: archive.read(name) for name in names}
+    metadata = {"request.json", "candidate-receipt.json", "build-result.json"}
+    files = {name.removeprefix("candidate/"): content for name, content in data.items() if name not in metadata}
+    if not metadata <= set(data) or any(not name.startswith("candidate/") for name in set(data) - metadata):
+        raise ValueError("The artifact is not a review candidate of the engine")
+    request = validate_request(_json(data["request.json"]))
+    candidate, engine = _json(data["candidate-receipt.json"]), request["engine"]
+    if hashlib.sha256(canonical(candidate)).hexdigest() != digest:
+        raise ValueError("The approved digest is not that of this candidate")
+    if (candidate.get("files") != {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+            or candidate.get("buildResultSha256") != hashlib.sha256(data["build-result.json"]).hexdigest()):
+        raise ValueError("Candidate changed after its receipt was made")
+    result = _json(data["build-result.json"])
+    if (result.get("status") != "candidate-ready" or result.get("requestId") != request["requestId"]
+            or len(result.get("books", [])) != len(request["editions"])
+            or any(book.get("qaStatus") != CHECKED_LAYOUT for book in result["books"])):
+        raise ValueError("The candidate did not pass the automatic checks")
+    if api(f"repos/{engine['repo']}/commits/{engine['ref']}")["sha"] != engine["sha"]:
+        raise ValueError("Private engine tag moved from its reviewed commit")
+    run_id, attempt = candidate.get("privateBuildRunId"), candidate.get("privateBuildRunAttempt")
+    if type(run_id) is not int or run_id < 1 or type(attempt) is not int or attempt < 1:
+        raise ValueError("Invalid candidate build identity")
+    run = api(f"repos/{build_repo}/actions/runs/{run_id}/attempts/{attempt}")
+    trusted_run(run, request, WORKFLOW, repo=build_repo)
+    uploaded = api(f"repos/{build_repo}/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+    if "sha256:" + file_hash(artifact) not in {a.get("digest") for a in uploaded
+                                               if a["name"].startswith("candidate-fixed-pages-")}:
+        raise ValueError("The artifact is not the one that this build uploaded")
+    receipt = {"protocolVersion": 2, "requestId": request["requestId"], "engineCommit": engine["sha"],
+               "libraryCommit": request["libraryCommit"], "inputHashes": request["inputHashes"],
+               "candidateReceipt": candidate, "candidateDigest": digest, "files": candidate["files"],
+               "layoutChanged": result.get("requiresApproval"),
+               "approval": {"kind": "manual-import", "actor": APPROVER, "buildRepo": build_repo,
+                            "buildRunId": run_id, "buildRunAttempt": attempt}}
+    if type(receipt["layoutChanged"]) is not bool or any(
+            candidate.get(key) != receipt[key] for key in ("requestId", "engineCommit", "libraryCommit", "inputHashes")):
+        raise ValueError("Approval belongs to different inputs, engine or candidate digest")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
+        staging = Path(temporary) / "import"
+        for name, content in files.items():
+            target = staging / "candidate" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        (staging / "candidate/approved-receipt.json").write_bytes(canonical(receipt) + b"\n")
+        (staging / "request.json").write_bytes(data["request.json"])
+        plan_adoption(root, staging / "candidate", request)
+        staging.rename(output)
+    return receipt
 
 
 def ensure(request, input_release, destination, wait_seconds=0):
@@ -767,6 +857,18 @@ def _complete_family(root, write, delete, family, new_family, new_index, new_act
     _put(root, write, f"{FAMILY}/bundle-manifest.json", canonical(manifest) + b"\n")
 
 
+def check_small_change(receipt, active, pins):
+    """A small change was measured from one published edition, so it may replace only that edition."""
+    approval = receipt.get("approval", {})
+    if approval.get("kind") != "small-change":
+        return
+    for edition, entry in approval["editions"].items():
+        published = active.get(edition, {}).get("releaseAsset")
+        # An edition that already pins this candidate was adopted by an earlier run.
+        if published != pins[edition] and (published is None or published["sha256"] != entry["previousSha256"]):
+            raise ValueError(f"The small change of {edition} was compared with another edition than the published one")
+
+
 def _adoption(root, candidate, request):
     """The exact fixed-pages/ changes that adopt a reviewed candidate, and its release assets."""
     import fixed_pages as fp
@@ -795,6 +897,7 @@ def _adoption(root, candidate, request):
         if registered is not None and (build_spec(registered, request["engine"]["sha"])["recipe"] != spec["recipe"]
                                        or registered.get("books") != spec["books"]):
             raise ValueError(f"Registry entry of {edition} changed after its build was requested")
+    check_small_change(receipt, active, pins)
     if set(index) != set(family):
         raise ValueError("The adopted bundle manifest does not index every adopted edition")
     retired = set(family) - set(active) - set(updates)
@@ -1264,6 +1367,12 @@ def main():
     p.add_argument("--input-release", required=True)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--wait-seconds", type=int, default=0)
+    p = sub.add_parser("approve-import", help="Approve a candidate built in the approver's copy of the engine repository")
+    p.add_argument("--artifact", type=Path, required=True, help="The candidate-fixed-pages-* zip, as GitHub serves it")
+    p.add_argument("--build-repo", required=True)
+    p.add_argument("--digest", required=True, help="The candidate digest in the summary of the reviewed run")
+    p.add_argument("--root", type=Path, required=True)
+    p.add_argument("--output", type=Path, required=True)
     p = sub.add_parser("import-reviewed")
     for name in ("db", "registry", "candidate", "request", "report"):
         p.add_argument(f"--{name}", required=True, type=Path)
@@ -1308,6 +1417,9 @@ def main():
         request = json.loads(args.request.read_text("utf-8"))
         if not ensure(request, args.input_release, args.output, args.wait_seconds):
             parser.exit(PENDING, "Private build/review pending. Resume after approval; no layout was published.\n")
+    elif args.command == "approve-import":
+        receipt = approve_import(args.artifact, args.build_repo, args.digest, args.root, args.output)
+        print(f"mikraot-gedolot-{receipt['requestId']}")
     elif args.command == "import-reviewed":
         import_reviewed(args.db, args.registry, args.candidate,
                         json.loads(args.request.read_text("utf-8")), args.report)

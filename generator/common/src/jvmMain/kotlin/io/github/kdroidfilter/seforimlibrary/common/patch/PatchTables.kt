@@ -145,7 +145,7 @@ internal val SCHEMA_7_TABLES: Set<String> =
 internal val SCHEMA_7_COLUMNS: Map<String, Set<String>> = mapOf("book" to setOf("contentHash"))
 
 /** Columns schema 8 added to older tables; a 6/7 -> 8 delta adds them by ADD COLUMN and upserts the rows. */
-internal val SCHEMA_8_COLUMNS: Map<String, Set<String>> = mapOf("book" to setOf("leadsShelf"))
+internal val SCHEMA_8_COLUMNS: Map<String, Set<String>> = mapOf("book" to setOf("leadsShelf", "unlisted"))
 
 /** Schema-6 contract, frozen. */
 internal val PATCH_TABLES_SCHEMA_7: List<PatchTable> =

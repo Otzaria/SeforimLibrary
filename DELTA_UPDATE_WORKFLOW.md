@@ -280,6 +280,14 @@ A 6/7 -> 8 delta carries `ALTER TABLE "book" ADD COLUMN "leadsShelf" …` and up
 whose value is 1; the appliers need no change, as they read upsert columns from the patch and
 hash every physical column. A stamp as schema 7 or older drops the column.
 
+Schema 8 also adds `book.unlisted INTEGER NOT NULL DEFAULT 0`, delivered and dropped the same way:
+1 keeps the book out of the app's library tree and reference finder, 2 also out of its full-text
+search results. The prebuilt index and vectors hold every book, and the app filters when it searches;
+commentaries, links and fixed pages use the book as before. seedAllMetadata writes it only from the
+optional ForDB `unlisted_books.csv` (`UnlistedBooks.kt`), for a book of any source. A row whose book
+cannot be identified fails the build; an out-of-date title or path that fits one book applies with a
+warning, and fails `validateForDbInputs`.
+
 ### 1.6 Snapshot tables outside the contract
 
 `book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows) and

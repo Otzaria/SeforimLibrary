@@ -102,6 +102,7 @@ fun io.github.kdroidfilter.seforimlibrary.db.Book.toModel(json: Json, authors: L
         hasTeamim = hasTeamim == 1L,
         hasNekudot = hasNekudot == 1L,
         leadsShelf = leadsShelf == 1L,
+        unlisted = unlisted.toInt(),
     )
 }
 

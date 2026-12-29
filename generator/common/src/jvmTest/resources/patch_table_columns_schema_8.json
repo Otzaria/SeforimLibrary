@@ -70,7 +70,8 @@
       "orderIndex",
       "sourceId",
       "title",
-      "totalLines"
+      "totalLines",
+      "unlisted"
     ],
     "book_author": [
       "authorId",

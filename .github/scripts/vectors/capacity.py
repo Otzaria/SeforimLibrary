@@ -20,9 +20,7 @@ from pipeline_state import atomic_json
 
 GIB = 1024 ** 3
 MIB = 1024 ** 2
-PILOT_MAX_KEYS = 1024
-PILOT_MAX_DIMENSION = 8192
-PILOT_METADATA_LIMIT = 64 * MIB
+MAX_DIMENSION = 8192
 CODECS = {"f32", "i8-sym-vec", "i8-sym-dim", "rot192-i8i4"}
 
 
@@ -38,53 +36,6 @@ def compression_bound(size):
     # zstd's worst-case framing expansion is below this 1/128 allowance. The
     # fixed part also covers separate chunk frames and their small manifests.
     return size + (size + 127) // 128 + 16 * MIB if size else 0
-
-
-def pilot_storage_bound(dimension, keys, rotated):
-    """Additional live disk bytes for one isolated, retained retrieval attempt.
-
-    The helper admits at most 1024 vectors/occurrences, dimension at most 8192,
-    and 64 MiB per source JSON document. This envelope deliberately uses the
-    longest legal book names and full-dimensional rotation, rather than the
-    observed names, customary 128+64 rotation, compression or temporary cleanup.
-    The original committed shard is already paid; its derived sample is not.
-    Child TMPDIR must be inside the attempt so installations use this volume.
-    Model/index inputs are read in place. Unbounded diagnostic logs and external
-    writers are outside the payload bound; the separate reserve still applies.
-    """
-    if type(dimension) is not int or not 1 <= dimension <= PILOT_MAX_DIMENSION:
-        raise ValueError("pilot dimension must be an integer in [1,8192]")
-    if type(keys) is not int or not 1 <= keys <= PILOT_MAX_KEYS:
-        raise ValueError("pilot keys must be an integer in [1,1024]")
-    if type(rotated) is not bool:
-        raise ValueError("pilot rotated must be a boolean")
-    # Source books.json is capped independently, and the segment format limits
-    # each UTF-8 name to 65535 bytes. Each retained key has one native occurrence.
-    names = min(keys * 65535, PILOT_METADATA_LIMIT)
-    # All nonrotated codecs fit this parameter bound. A supplied rotation may
-    # keep all dimensions, so do not assume the default reduced output layout.
-    params = (20 + 8 * dimension + 4 * dimension * dimension
-              if rotated else 12 + 4 * dimension)
-    payload = (keys * (4 * dimension + 16 + 4 + 4 + 1)
-               + keys * (12 + 32 + 12 + 48) + names + params)
-    base = 4096 + payload + 32 * 4095 + 4 * ((payload + MIB - 1) // MIB + 32)
-    # Ledger codec params are hexadecimal (2 bytes per binary byte); JSON book
-    # names may require six bytes per source byte for escaped control characters.
-    ledger = keys * 256 + 6 * names + 2 * params + 4096
-    components = {
-        "derived_sample_shard": keys * (4 * dimension + 32),
-        "isolated_warehouse_and_index": keys * (4 * dimension + 32 + 40),
-        "subset_plan_records_and_books": keys * 128 + 6 * names,
-        "base_g8_and_installed_candidate": 3 * base,
-        "base_and_g8_ledgers": 2 * ledger,
-        "separate_sample_rotation": params if rotated else 0,
-        # Copied plan/embed/shard/parity metadata, warehouse/release identities,
-        # validation and receipts. Book-name and rotation expansion is already
-        # separate above. The helper rejects over-cap source/receipt documents.
-        "bounded_json_envelope": 16 * PILOT_METADATA_LIMIT,
-    }
-    payload = sum(components.values())
-    return payload + max(64 * MIB, (payload + 127) // 128)
 
 
 def _ordinary_size(path):
@@ -108,7 +59,7 @@ def _tree_size(path):
 
 def publication_budgets(release, *, keep_base, previous_release=None,
                         previous_chain=None, delta=None, chain_count=0,
-                        chain_limit=8, rotation=None, upload_assets=()):
+                        chain_limit=8, rotation=None, upload_assets=(), backup=True):
     """Additional publisher allocations from a sealed, immutable prepared family.
 
     The caller has checked its typed capsule/content receipt and holds STATE's
@@ -118,9 +69,10 @@ def publication_budgets(release, *, keep_base, previous_release=None,
     charged again. Pass every upload asset for the no-API-digest transfer bound,
     and keep publisher TMPDIR on WORK. These are upper budgets, including a full
     backup fallback even when old content-addressed objects can be reused.
+    `backup` is false for the keyed layout, whose ledger is kept on this machine alone.
     """
-    if type(keep_base) is not bool:
-        raise ValueError("keep_base must be a boolean")
+    if type(keep_base) is not bool or type(backup) is not bool:
+        raise ValueError("keep_base and backup must be booleans")
     chain_count = byte_count(chain_count, "chain_count")
     chain_limit = byte_count(chain_limit, "chain_limit")
     if chain_limit == 0 or not isinstance(upload_assets, (list, tuple)):
@@ -159,14 +111,15 @@ def publication_budgets(release, *, keep_base, previous_release=None,
              "retained_previous_chain": chosen_chain, "retained_new_delta": delta_bytes,
              "retained_rotation": rotation_bytes}
     state["metadata_and_allocation_margin"] = max(64 * MIB, (sum(state.values()) + 127) // 128)
-    backup = compression_bound(core + state["metadata_and_allocation_margin"]) if keep_base else 0
+    backed_up = keep_base and backup
+    backup = compression_bound(core + state["metadata_and_allocation_margin"]) if backed_up else 0
     largest_asset = max((_ordinary_size(p) for p in upload_assets), default=0)
     # Client.digest falls back to a temporary download when GitHub omits SHA256.
     # A prior backup object may use the protocol's maximum 512 MiB chunk even
     # when today's core ledger is smaller; verification is sequential.
-    backup_object = compression_bound(512 * MIB) if keep_base else 0
+    backup_object = compression_bound(512 * MIB) if backed_up else 0
     work = {"full_core_backup": backup,
-            "rotation_upload_copy": rotation_bytes if keep_base else 0,
+            "rotation_upload_copy": rotation_bytes if backed_up else 0,
             "one_asset_digest_fallback": max(largest_asset, backup, backup_object)}
     work["metadata_and_allocation_margin"] = max(64 * MIB, (sum(work.values()) + 127) // 128)
     return {"work": work, "state": state,
@@ -237,7 +190,7 @@ def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
     codec = estimate.get("codec")
     if not isinstance(codec, str) or codec not in CODECS:
         raise ValueError("cold preflight requires a supported estimate codec")
-    if (records == 0 or not 1 <= dimension <= PILOT_MAX_DIMENSION or values["slots_upper"] < records
+    if (records == 0 or not 1 <= dimension <= MAX_DIMENSION or values["slots_upper"] < records
             or base < 4096 or shards < records * (dimension * 4 + 32)
             or append < shards + records * 40 or assembly < 3 * base + 8192):
         raise ValueError("cold preflight needs a nonempty, consistent conservative estimate; zero/optimistic bounds are refused")
@@ -247,10 +200,6 @@ def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
     delta = base + chain if chain else 0
     work = {
         "retained_shards": shards,
-        # Charge a new-profile pilot even if a qualification receipt will make
-        # it unnecessary. Resumed/new attempts also have their own local guard.
-        "retained_retrieval_pilot": pilot_storage_bound(
-            dimension, min(records, PILOT_MAX_KEYS), codec == "rot192-i8i4"),
         "base_assembly_g8_and_installed_candidate": assembly,
         "delta_assembly_g8_and_installed_candidate": assembly + 5 * chain if chain else 0,
         # The delta envelope includes one installed delta, but not its previous
@@ -292,7 +241,6 @@ def cold_run_budgets(estimate, *, known_chain_bytes=0, warehouse_index_bytes=0,
                 "Zero known_chain_bytes means no previous base, delta or chain candidate.",
                 "WORK holds build/validation/packaging temporaries; STATE holds warehouse and persisted ledgers.",
                 "No reflink savings, compression savings, backup reuse or early temporary cleanup is assumed.",
-                "One isolated retained retrieval pilot is charged at the 1024-key/8192-dimension protocol bounds; source metadata is capped and child TMPDIR stays in WORK.",
                 "Dependency/model packages must already be admitted separately; unrelated writes and unlimited diagnostic retention are outside this bound.",
                 "This is conservative disk headroom, not an RSS/VRAM bound or a prediction of measured peak usage.",
             ]}

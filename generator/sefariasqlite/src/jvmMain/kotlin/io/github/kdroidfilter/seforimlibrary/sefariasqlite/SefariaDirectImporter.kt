@@ -42,8 +42,10 @@ class SefariaDirectImporter(
     private val allocator: IdAllocator = InMemoryIdAllocator.load(path = null),
     private val buildVersion: Int = 0,
     private val logger: Logger = Logger.withTag("SefariaDirectImporter"),
-    // Runs after discovery, before the first write, with every imported book's category path.
-    private val beforeWrites: (List<List<String>>) -> Unit = {},
+    // Runs after discovery, before the first write, with every imported book's category path and heTitle.
+    private val beforeWrites: (categoryPaths: List<List<String>>, heTitles: List<String>) -> Unit = { _, _ -> },
+    // ForDB/book_renames.csv, for the title line inside each book. Empty leaves it as Sefaria spells it.
+    private val bookTitleRenames: List<Pair<String, String>> = emptyList(),
 ) {
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
     private val bindings = IdAllocatorBindings(allocator, repository)
@@ -101,6 +103,7 @@ class SefariaDirectImporter(
         val baseTextCorrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
         val bookPayloadReader = SefariaBookPayloadReader(
             json, logger, authorTitles, preferredVersions, { authorNames.canonical(it) }, baseTextCorrections,
+            bookTitleRenames,
         )
         val schemaLookup = bookPayloadReader.buildSchemaLookup(schemaDir)
 
@@ -179,7 +182,7 @@ class SefariaDirectImporter(
                 }
             }
         }
-        beforeWrites(orderedDescriptors.map { it.categoriesHe })
+        beforeWrites(orderedDescriptors.map { it.categoriesHe }, orderedDescriptors.map { it.heTitle })
 
         // Disable synchronous writes during bulk import
         repository.executeRawQuery("PRAGMA synchronous = OFF")

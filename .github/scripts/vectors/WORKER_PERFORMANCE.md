@@ -176,9 +176,9 @@ topology validation. This change does not implement or claim that migration.
 
 ## Offline bootstrap receipts
 
-The exporter and validator share one Cargo invocation with `--features semantic`
-and both `--bin` flags. Their revision/build/patch receipts are checked together;
-if either is stale both are rebuilt. Files are staged before replacement and
+`build-plan` and `key-delta` share one Cargo invocation with both `--bin` flags.
+Their revision/build/patch receipts are checked together; if either is stale
+both are rebuilt. Files are staged before replacement and
 the pair's patch commit markers are invalidated before renames, so interruption
 cannot turn a partial installation into a warm cache hit. Compiler output is
 shared and remains bounded by `VECTORS_COMPILER_CACHE_GIB` (8 GiB default).

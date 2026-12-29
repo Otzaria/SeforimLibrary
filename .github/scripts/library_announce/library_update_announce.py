@@ -193,11 +193,13 @@ def build_catalog(db_path):
         sources = dict(conn.execute("SELECT id, name FROM source"))
         editions = book_editions(conn, split)
         books = {}
-        for book_id, title, category_id, source_id in conn.execute(
-                "SELECT id, title, categoryId, sourceId FROM book"):
+        # Schema 8: a book the app does not list. Older DBs have no such column.
+        has_unlisted = conn.execute("SELECT 1 FROM pragma_table_info('book') WHERE name='unlisted'").fetchone()
+        for book_id, title, category_id, source_id, unlisted in conn.execute(
+                f"SELECT id, title, categoryId, sourceId, {'unlisted' if has_unlisted else 0} FROM book"):
             edition = editions.get(book_id)
             books[book_id] = {"id": book_id, "title": title, "path": paths[category_id],
-                              "source": sources[source_id], "lines": 0, "chars": 0, "hash": None,
+                              "source": sources[source_id], "unlisted": unlisted > 0, "lines": 0, "chars": 0, "hash": None,
                               "edition": edition[0] if edition else None,
                               "edition_name": edition[1] if edition else None}
         digest, current = None, None
@@ -286,9 +288,13 @@ def diff_catalogs(old, new):
     def sort(entries):
         return sorted(entries, key=lambda e: e["name"])
 
+    # An unlisted book is only seen inside other books, so it is no new or removed book.
+    def announced(books):
+        return sort(entry(b) for b in books if id(b) not in paired and not b.get("unlisted"))
+
     changes = {
-        "added": sort(entry(b) for b in added if id(b) not in paired),
-        "removed": sort(entry(b) for b in removed if id(b) not in paired),
+        "added": announced(added),
+        "removed": announced(removed),
         "moved": sort(moved),
         "changed": sort(changed),
     }

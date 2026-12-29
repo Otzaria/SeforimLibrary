@@ -104,6 +104,7 @@ private suspend fun buildCatalogCategoryRecursive(
                 hasOtherConnection = book.hasOtherConnection,
                 hasAltStructures = book.hasAltStructures,
                 leadsShelf = book.leadsShelf,
+                unlisted = book.unlisted,
             )
         }
         ?.sortedBy { it.order }

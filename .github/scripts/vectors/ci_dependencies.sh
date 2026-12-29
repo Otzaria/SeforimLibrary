@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce the reviewed dependency build from clean upstream checkouts. No
+# Reproduce the reviewed dependency build from a clean upstream checkout. No
 # production model, warehouse, credentials or self-hosted runner is required.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -14,24 +14,11 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
 export CARGO_INCREMENTAL=0
 
-for dependency in sidecar plugin; do
-  if [ "$dependency" = sidecar ]; then repo=$SIDECAR_REPO; revision=$SIDECAR_REV
-  else repo=$PLUGIN_REPO; revision=$PLUGIN_REV; fi
-  [ ! -e "$work/$dependency" ] || { echo "refusing to replace existing dependency checkout: $work/$dependency" >&2; exit 1; }
-  git clone -q --filter=blob:none --no-checkout "https://github.com/$repo.git" "$work/$dependency"
-  git -C "$work/$dependency" checkout -q "$revision"
-  python3 "$HERE/dependency_patches.py" apply --name "$dependency" --source "$work/$dependency"
-done
+[ ! -e "$work/sidecar" ] || { echo "refusing to replace existing dependency checkout: $work/sidecar" >&2; exit 1; }
+git clone -q --filter=blob:none --no-checkout "https://github.com/$SIDECAR_REPO.git" "$work/sidecar"
+git -C "$work/sidecar" checkout -q "$SIDECAR_REV"
+python3 "$HERE/dependency_patches.py" apply --name sidecar --source "$work/sidecar"
 
 cargo test --manifest-path "$work/sidecar/Cargo.toml" -p otzaria-semantic-search --locked --features mock-embedding
 cargo check --manifest-path "$work/sidecar/Cargo.toml" -p otzaria-semantic-search --locked --features onnx-backend --bin otzaria-semantic-search
 cargo check --manifest-path "$work/sidecar/Cargo.toml" --locked -p build-plan -p key-delta --bin build-plan --bin key-delta
-
-sidecar_path=$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$work/sidecar/$SIDECAR_CRATE")
-config=(--config "patch.\"$SIDECAR_PLUGIN_SOURCE\".otzaria-semantic-search.path=$sidecar_path")
-cd "$work/plugin/rust"
-cargo test --locked "${config[@]}" --no-default-features --features sqlite-bundled,semantic-mock \
-  --bin export_semantic_plan --bin validate_semantic_vectors \
-  --test export_semantic_plan --test validate_semantic_vectors
-cargo test --locked "${config[@]}" --no-default-features --features sqlite-bundled,semantic-mock --lib semantic_plan
-cargo check --locked "${config[@]}" --features semantic --bin export_semantic_plan --bin validate_semantic_vectors

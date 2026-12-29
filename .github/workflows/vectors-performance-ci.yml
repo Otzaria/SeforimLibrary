@@ -50,7 +50,7 @@ jobs:
           # qualification remains a separate measured run on the GPU machine.
           python -m pip install --quiet torch==2.9.1 --index-url https://download.pytorch.org/whl/cpu
           . .github/scripts/vectors/pins.env
-          python -m pip install --quiet pyyaml $PY_PINS
+          python -m pip install --quiet pyyaml $PY_PINS $IVF_FAISS_PIN
           if ! command -v zstd >/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq zstd
@@ -59,7 +59,7 @@ jobs:
         run: python .github/scripts/vectors/run_test_suites.py
 
   rust:
-    name: Patched Rust dependencies and production feature builds
+    name: Patched sidecar and production feature builds
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -80,5 +80,5 @@ jobs:
             ~/.cargo/git/db
           key: vectors-rust-1.92-${{ runner.os }}-${{ hashFiles('.github/scripts/vectors/patches/manifest.json') }}
           restore-keys: vectors-rust-1.92-${{ runner.os }}-
-      - name: Apply exact patches and test both dependency feature sets
+      - name: Apply the exact patch and test the feature sets
         run: bash .github/scripts/vectors/ci_dependencies.sh

@@ -29,7 +29,7 @@ ARCHITECTURES = {
 SHA256 = re.compile(r"[0-9a-f]{64}")
 REQUIRED = (
     "otzaria", "otzaria.bin", "lib/libapp.so", "lib/libflutter_linux_gtk.so",
-    "lib/libsearch_engine.so", "lib/libWPEInjectedBundle.so",
+    "lib/libseforim_search_native.so", "lib/libWPEInjectedBundle.so",
     "lib/WPEWebProcess", "lib/WPENetworkProcess", "data/flutter_assets/version.json",
 )
 
@@ -188,7 +188,8 @@ def extract_application(tar_path, output, architecture):
                     candidates.append(parent)
         if len(candidates) != 1:
             raise ValueError("DEB must contain exactly one complete Otzaria application bundle")
-        prefix = candidates[0] + "/"
+        application = candidates[0]
+        prefix = application + "/"
         selected = {name[len(prefix):]: member for name, member in members.items() if name.startswith(prefix)}
         for name, member in selected.items():
             if not (member.isdir() or member.isfile() or member.issym() or member.islnk()):
@@ -254,7 +255,7 @@ def extract_application(tar_path, output, architecture):
                 if member.isdir():
                     os.chmod(root / name, member.mode & 0o777)
             os.rename(root, output)
-    return candidates[0]
+    return application
 
 
 def extract_deb(path, output, selected):

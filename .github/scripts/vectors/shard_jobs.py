@@ -251,7 +251,6 @@ def build_jobs(plan_dir, shards, window, output, checks=(), pilot_records=0):
             archived.append(str(target))
     result = {"format": "otzaria-embed-jobs", "version": 1, "plan_sha256": plan["plan_sha256"],
               "completed_records": completed, "jobs": jobs, "space_checks": list(checks),
-              "retained_pilot_shard": str(complete[0][2].absolute()) if complete else None,
               "verified_shards": len(complete), "preserved_partial_directories": archived,
               "pilot_records": min(pilot_records, window, plan["records"]) if completed == 0 else 0}
     output.parent.mkdir(parents=True, exist_ok=True)

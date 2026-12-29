@@ -141,6 +141,31 @@ class LinePrecomputeTest {
     }
 
     @Test
+    fun siddurCorrectionsCountVisibleBracketsButKeepBothSourceKeys() {
+        val book = "Siddur Edot HaMizrach"
+        val source = "(רחיטנו) רַהִיטֵ֖נוּ בְּרוֹתִֽים׃ אֲנִי֙ חֲבַצֶּ֣לֶת הַשָּׁר֔וֹן ... (לכי) לָ֛ךְ רַעְיָתִ֥י"
+        val refs = listOf(
+            RefEntry("$book, Song of Songs,  5", "שיר השירים ה", "p", 1),
+            RefEntry("$book, Kabbalat Shabbat,  5", "קבלת שבת ה", "p", 2),
+        )
+        val p = payload(listOf(source, source), refs).copy(enTitle = book).precomputeLineData()
+        val pre = requireNotNull(p.precomputed)
+        val stored = requireNotNull(pre.storedLines)
+        val counts = requireNotNull(pre.lineCharCounts)
+        assertTrue("׃ <br><br>אֲנִי֙" in stored.contents[0])
+        assertEquals(source.length + 4, counts[0])
+        assertEquals(countVisibleChars(stored.contents[0]), counts[0])
+        assertSame(source, stored.contents[1])
+        assertEquals(source.length, counts[1])
+        assertEquals(mapOf(0 to cleanedLineShift(0)), stored.anchorCleanShifts)
+        for (idx in refs.indices) {
+            assertSame(source, p.lines[idx])
+            assertContentEquals(IdAllocatorBindings.lineNaturalKeyHash(source), pre.lineKeyHashes!![idx])
+            assertContentEquals(LegacyLineKey.hash(source, refs[idx].heRef), pre.legacyLineKeyHashes!![idx])
+        }
+    }
+
+    @Test
     fun heRefNeverEntersTheNaturalKey() {
         val p = payload().precomputeLineData()
         val pre = requireNotNull(p.precomputed)

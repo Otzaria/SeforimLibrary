@@ -158,6 +158,20 @@ class ForDbEarlyCheckTest {
         assertEquals(1, count(root, "book"))
     }
 
+    @Test
+    fun `an unlisted book that no source has stops the import, and a library or Sefaria one does not`() = withFixture { root ->
+        writeArchive(root.resolve("fordb.zip"), "ספר בדיקה מוקדמת,תלמוד בבלי/אחרונים,1\nספר ספרייה,מדף שגוי,0\nאין כזה,הלכה,1\n")
+        val result = runImport(root, withFolder = true)
+        assertTrue(result.first != 0, result.second)
+        assertTrue("1 row(s) of $UNLISTED_BOOKS_FILE" in result.second, result.second)
+        assertTrue("'אין כזה' in 'הלכה'" in result.second, result.second)
+        assertEquals(0, count(root, "book"))
+
+        writeArchive(root.resolve("fordb.zip"), "ספר בדיקה מוקדמת,תלמוד בבלי/אחרונים,1\nספר ספרייה,מדף שגוי,0\n")
+        val passed = runImport(root, withFolder = true)
+        assertEquals(0, passed.first, passed.second)
+    }
+
     private fun <T> withFixture(action: (Path) -> T): T {
         val root = Files.createTempDirectory("fordb-early-check")
         try {
@@ -180,7 +194,7 @@ class ForDbEarlyCheckTest {
         }
     }
 
-    private fun writeArchive(target: Path) {
+    private fun writeArchive(target: Path, unlistedRows: String = "") {
         val files = FOR_DB_CSV_FILES.values.associateWith { "" } + mapOf(
             "category_moves.csv" to "Source path,Destination parent path\n",
             "book_moves.csv" to "name,Source path,Destination path\n",
@@ -191,6 +205,7 @@ class ForDbEarlyCheckTest {
             "sefaria_metadata_changes.csv" to "",
             BOOK_BANNERS_FILE to "\"id\",\"sourceName\",\"bookName\",\"text\"\n",
             BOOK_PROTECTION_FILE to "\"sourceName\",\"bookName\",\"level\"\n",
+            UNLISTED_BOOKS_FILE to "name,Category path,search\n$unlistedRows",
         )
         ZipOutputStream(Files.newOutputStream(target)).use { zip ->
             for ((name, text) in files) {
@@ -203,7 +218,10 @@ class ForDbEarlyCheckTest {
 
     private fun runImport(root: Path, withFolder: Boolean): Pair<Int, String> {
         val library = Files.createDirectories(root.resolve("otzaria/אוצריא/תלמוד בבלי/אחרונים"))
-        if (withFolder) Files.createDirectories(library.resolve("תבואות השדה"))
+        if (withFolder) {
+            Files.createDirectories(library.resolve("תבואות השדה"))
+            Files.writeString(library.resolve("תבואות השדה/ספר ספרייה.txt"), "")
+        }
         val archive = root.resolve("fordb.zip")
         val digest = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(archive))
             .joinToString("") { "%02x".format(it) }
