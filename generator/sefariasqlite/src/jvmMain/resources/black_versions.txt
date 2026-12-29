@@ -70,6 +70,9 @@ Persian translation by Mashallah Rahman Pour Davud and Hakham Musa Zargari, Otza
 # ערבית-יהודית (המקור של מורה נבוכים והכוזרי) — נחסם כשפה זרה:
 מורה נבוכים | Judeo Arabic, Paris, 1856 [jrb]
 הכוזרי | Kitab al Khazari [jrb]
+# תרגומי אליהו פרידמן לתפסיר רס"ג (ערבית באות ערבית, ואנגלית):
+בראשית | Eliyahu Freedman's Rendering of the Judeo-Arabic in the Classical Arabic Script [ar]
+תפסיר רס"ג | Eliyahu Freedman's English Translation of the Judeo Arabic
 # תוכן יידיש שמצהיר actualLanguage=he — השער עיוור לו, ולכן חסימה ידנית (ספר אחד בלבד):
 בראשית | Tanakh in Yiddish. Translated by Ch. Neuhausen, A. Hyman Charlap; NY 1914 [yi]
 
