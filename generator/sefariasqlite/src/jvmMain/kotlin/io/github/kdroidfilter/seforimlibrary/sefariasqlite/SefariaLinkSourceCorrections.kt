@@ -9,6 +9,7 @@ internal data class CorrectedSefariaLinkCitations(
     val discardCharLevelData1: Boolean = false,
     val discardCharLevelData2: Boolean = false,
     val connectionType: ConnectionType? = null,
+    val retired: Boolean = false,
 )
 
 /**
@@ -29,6 +30,7 @@ internal fun correctKnownSefariaLinkCitations(
     citation1: String,
     citation2: String,
     blankType: Boolean = false,
+    maharsha: SefariaMaharshaTosafotCorrections? = null,
 ): CorrectedSefariaLinkCitations? {
     if (blankType) {
         // links10.csv:42969 (2026-12-03). Bikkurim 2 has only 11 mishnayot.
@@ -63,7 +65,7 @@ internal fun correctKnownSefariaLinkCitations(
             CorrectedSefariaLinkCitations(citation1, it, discardCharLevelData2 = true)
         } ?: correctedBiurHalachaBase(citation2, citation1)?.let {
             CorrectedSefariaLinkCitations(it, citation2, discardCharLevelData1 = true)
-        }
+        } ?: maharsha?.correct(citation1, citation2)
     }
 }
 
