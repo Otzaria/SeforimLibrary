@@ -53,6 +53,13 @@ class DibburMatchedAnchorsTest {
         return countVisibleChars(html, i + word.length)
     }
 
+    /** Visible offset of the first letter of [word] in [html]. */
+    private fun before(html: String, word: String): Int {
+        val i = html.indexOf(word)
+        require(i >= 0) { "$word not in line" }
+        return countVisibleChars(html, i)
+    }
+
     private fun anchorOf(html: String, dibbur: String): Int? =
         DibburMatcher.find(DibburMatcher.tokens(dibbur), DibburMatcher.words(html))?.visEnd
 
@@ -443,6 +450,172 @@ class DibburMatchedAnchorsTest {
         assertEquals(anchors, query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"))
         assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
         assertEquals(anchors, query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"))
+    }
+
+    @Test
+    fun `the Gra strips explicit headings but a bare letter needs the first comment`() {
+        assertEquals("וחוץ מניגוב כו'", withoutGraSeifHeading("ס\"ג וחוץ מניגוב כו'", "ג", firstComment = true))
+        assertEquals("מצא ארנקי", withoutGraSeifHeading("סי\"ג מצא ארנקי", "יג", firstComment = true))
+        assertEquals("יתגבר כו'", withoutGraSeifHeading("סעי' א יתגבר כו'", "א", firstComment = true))
+        assertEquals("ברכה אחרונה", withoutGraSeifHeading("ס\"י ברכה אחרונה", "י", firstComment = false))
+        assertEquals("טוב כו'", withoutGraSeifHeading("ה טוב כו'", "ה", firstComment = true))
+        assertEquals("ה טוב כו'", withoutGraSeifHeading("ה טוב כו'", "ה", firstComment = false))
+        assertEquals("ס\"ח ינענע כו'", withoutGraSeifHeading("ס\"ח ינענע כו'", "יא", firstComment = true))
+        assertEquals("סדר כו'", withoutGraSeifHeading("סדר כו'", "ה", firstComment = true))
+        assertEquals("אם היה כו'", withoutGraSeifHeading("ס\"יג אם היה כו'", "יג", firstComment = true))
+        assertEquals("ישן כו'", withoutGraSeifHeading("ס\"טו ישן כו'", "טו", firstComment = true))
+        assertEquals("נר בתוך", withoutGraSeifHeading("סי\"ה נר בתוך", "טו", firstComment = false))
+        assertEquals("או חולה", withoutGraSeifHeading("סעיף ב' או חולה", "ב", firstComment = true))
+        assertEquals("אם הגדיל", withoutGraSeifHeading("סעי' יא אם הגדיל", "יא", firstComment = false))
+        assertEquals("לא יקנח", withoutGraSeifHeading("יא לא יקנח", "יא", firstComment = true))
+        assertEquals("נעילת כו'", withoutGraSeifHeading("ט\"ז נעילת כו'", "טז", firstComment = true))
+        // A siman citation, "some say", and ordinary words are not headings.
+        for ((dibbur, seif) in listOf("סי' תו ס\"א כיון" to "י", "י\"א כו'" to "יא", "לא יאמר" to "לא", "אם כו'" to "מא")) {
+            assertEquals(dibbur, withoutGraSeifHeading(dibbur, seif, firstComment = true))
+        }
+    }
+
+    @Test
+    fun `Beur HaGra anchors first and later dibburim in their seif`() {
+        val base = "שולחן ערוך, אורח חיים"
+        val first = "(א) יתגבר כארי לעמוד בבוקר לעבודת בוראו שיהא הוא מעורר השחר"
+        val later = "(י) ברכה אחרונה אשר נתן לנו"
+        val gra = "ביאור הגר\"א על שולחן ערוך אורח חיים"
+        val db = db(
+            baseLines = listOf(first, later),
+            baseRefs = listOf("$base, א, א", "$base, קלט, י"),
+            comments = listOf(
+                "$gra, א, א, א" to "<b>סעי' א יתגבר כו' לעבודת כו'. </b>כמ\"ש בפרק ה' דאבות",
+                "$gra, א, א, ב" to "<b>כארי לעמוד. </b>מ\"ר פ' בלק",
+                "$gra, א, א, ג" to "<b>שיהא כו'. </b>ירושלמי פ\"ק דברכות",
+                "$gra, קלט, י, ה" to "<b>ס\"י ברכה אחרונה. </b>מתניתין וגמ'",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1), Triple(3L, 0, 2), Triple(4L, 1, 3)),
+            commentaryTitle = gra,
+            baseTitle = base,
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(4, report.written)
+        assertEquals(
+            listOf(
+                listOf<Any?>(1, before(first, "יתגבר"), null, "א"),
+                listOf<Any?>(2, before(first, "כארי"), null, "ב"),
+                listOf<Any?>(3, before(first, "שיהא"), null, "ג"),
+                listOf<Any?>(4, before(later, "ברכה"), null, "ה"),
+            ),
+            query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"),
+        )
+        assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
+    }
+
+    @Test
+    fun `a repeated Gra quotation is anchored only where its neighbours fix the place`() {
+        val base = "שולחן ערוך, אורח חיים"
+        val gra = "ביאור הגר\"א על שולחן ערוך אורח חיים"
+        val between = "(יא) יש אומרים שמותר לשתות ויש אומרים שאסור לאכול ויש אומרים בדיעבד"
+        val open = "(ב) ויש אומרים שמותר ויש אומרים שאסור"
+        val db = db(
+            baseLines = listOf(between, open),
+            baseRefs = listOf("$base, רעא, יא", "$base, רעא, ב"),
+            comments = listOf(
+                "$gra, רעא, יא, א" to "<b>ס\"יא שמותר כו'. </b>פירוש",
+                "$gra, רעא, יא, ב" to "<b>וי\"א כו'. </b>פירוש",
+                "$gra, רעא, יא, ג" to "<b>לאכול. </b>פירוש",
+                "$gra, רעא, ב, א" to "<b>ס\"ב וי\"א כו'. </b>פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1), Triple(3L, 0, 2), Triple(4L, 1, 3)),
+            commentaryTitle = gra,
+            baseTitle = base,
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.ambiguous)
+        assertEquals(
+            listOf(
+                listOf<Any?>(1, before(between, "שמותר"), "א"),
+                listOf<Any?>(2, before(between, "ויש אומרים שאסור"), "ב"),
+                listOf<Any?>(3, before(between, "לאכול"), "ג"),
+            ),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"),
+        )
+    }
+
+    @Test
+    fun `an identical Gra quotation only anchors in its named siman and seif`() {
+        val base = "שולחן ערוך, אורח חיים"
+        val gra = "ביאור הגר\"א על שולחן ערוך אורח חיים"
+        val seif = "יין מותר לשתות"
+        val refs = listOf("$base, קג, א", "$base, קד, ב", "$base, קג,  ב", "$base, קג", "$base, קג, ב, א")
+        val db = db(
+            baseLines = refs.map { seif },
+            baseRefs = refs,
+            comments = listOf("$gra, קג, ב, ג" to "<b>יין מותר.</b> פירוש"),
+            links = refs.indices.map { Triple(it + 1L, it, 0) },
+            commentaryTitle = gra,
+            baseTitle = base,
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.written)
+        assertEquals(4, report.notFound)
+        assertEquals(
+            listOf(listOf<Any?>(3, before(seif, "יין"), "ג")),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor"),
+        )
+        assertEquals(refs.size, query(db, "SELECT id FROM link").size)
+    }
+
+    @Test
+    fun `rejecting another seif does not give a Gra comment priority over its neighbours`() {
+        val base = "שולחן ערוך, אורח חיים"
+        val gra = "ביאור הגר\"א על שולחן ערוך אורח חיים"
+        // Library v44, 159:17. The first comment names a later word in this edition.
+        val seif = "לא יטול מהנהר מים בידו אחת ויתן על ידו השנית לפי שאין כאן לא נטילה ולא טבילה"
+        val db = db(
+            baseLines = listOf(seif, "ידו אחת בנטילה וידו אחת בטבילה"),
+            baseRefs = listOf("$base, קנט, יז", "$base, קנט, יח"),
+            comments = listOf(
+                "$gra, קנט, יז, א" to "<b>סי\"ז ולא כו'. </b>אף לר\"ת",
+                "$gra, קנט, יז, ב" to "<b>ידו כו'. </b>גיטין",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 1, 0), Triple(3L, 0, 1)),
+            commentaryTitle = gra,
+            baseTitle = base,
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.written)
+        assertEquals(
+            listOf(listOf<Any?>(3, before(seif, "ידו השנית"), "ב")),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor"),
+        )
+    }
+
+    @Test
+    fun `Biur Halacha keeps a leading letter that belongs to its dibbur`() {
+        val base = "שולחן ערוך, אורח חיים"
+        val seif = "טוב לאדם ללמוד ה טוב ארץ"
+        val db = db(
+            baseLines = listOf(seif),
+            baseRefs = listOf("$base, קד, ה"),
+            comments = listOf("ביאור הלכה, קד, ה, א" to "<b>ה טוב.</b> פירוש"),
+            links = listOf(Triple(1L, 0, 0)),
+            commentaryTitle = "ביאור הלכה",
+            baseTitle = base,
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.written)
+        assertEquals(
+            listOf(listOf<Any?>(1, seif.indexOf("ה טוב"), "*")),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor"),
+        )
     }
 
     @Test
