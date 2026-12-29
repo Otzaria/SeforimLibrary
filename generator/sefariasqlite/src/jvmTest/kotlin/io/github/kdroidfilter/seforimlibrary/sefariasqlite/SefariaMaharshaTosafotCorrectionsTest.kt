@@ -129,6 +129,37 @@ class SefariaMaharshaTosafotCorrectionsTest {
     }
 
     @Test
+    fun reviewedUntypedPairsCanShareACommentAndOnlyMatchUntypedRows() = runBlocking {
+        val comment = "Chidushei Halachot on Shabbat 26b:4"
+        val base = "Tosafot on Shabbat"
+        val target = "$base 26b:3:1"
+        val segments = listOf(
+            RefEntry(comment, "", "maharsha", 1),
+            RefEntry(target, "", "tosafot", 1),
+        )
+        val rules = SefariaMaharshaTosafotCorrections.prepare(
+            segments.groupBy { canonicalCitation(it.ref) },
+            mapOf(("maharsha" to 0) to 11L, ("tosafot" to 0) to 21L),
+            {
+                listOf(
+                    Line(11, 1, 0, """בד"ה ואימא לרבות כו' שנרבה שלשה"""),
+                    Line(21, 2, 0, "ואימא לרבות שלשה על שלשה"),
+                )
+            },
+            logger,
+        )
+        for (stale in listOf("$base 26b:5:1", "$base 26b:5:2")) {
+            assertNull(rules.correct(comment, stale))
+            assertEquals(
+                CorrectedSefariaLinkCitations(
+                    target, comment, discardCharLevelData1 = true, connectionType = ConnectionType.COMMENTARY,
+                ),
+                correctKnownSefariaLinkCitations(ConnectionType.OTHER, stale, comment, blankType = true, maharsha = rules),
+            )
+        }
+    }
+
+    @Test
     fun malformedAndDuplicateRowsAreRejected() {
         val row = "Bava Metzia\t112b:1\t112a:7:1\t112b:3:2\tשקלוה רבנן\tשקלוה רבנן"
         for (bad in listOf(row.replace("112b:3:2", "112a:7:1"), row.replace("112b:3:2", "112a"), row + "\t")) {

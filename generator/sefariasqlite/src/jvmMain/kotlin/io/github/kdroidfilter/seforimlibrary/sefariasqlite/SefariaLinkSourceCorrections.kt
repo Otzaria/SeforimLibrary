@@ -45,7 +45,7 @@ internal fun correctKnownSefariaLinkCitations(
             citation1 == wrong && citation2 == kehati -> CorrectedSefariaLinkCitations(
                 rambam, citation2, discardCharLevelData1 = true, connectionType = ConnectionType.REFERENCE,
             )
-            else -> null
+            else -> maharsha?.correct(citation1, citation2, blankType = true)
         }
     }
     if (type != ConnectionType.COMMENTARY) return null

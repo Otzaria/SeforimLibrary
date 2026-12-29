@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 import io.github.kdroidfilter.seforimlibrary.core.models.Line
 
 /**
@@ -9,23 +10,26 @@ import io.github.kdroidfilter.seforimlibrary.core.models.Line
  * target, including a legitimate continuation from a different amud, is left alone.
  */
 internal class SefariaMaharshaTosafotCorrections private constructor(
-    private val byComment: Map<String, Target>,
+    private val byComment: Map<String, List<Target>>,
 ) {
-    private data class Target(val stale: String, val replacement: String?)
+    private data class Target(val stale: String, val replacement: String?, val blankType: Boolean)
 
-    fun correct(first: String, second: String): CorrectedSefariaLinkCitations? {
+    fun correct(first: String, second: String, blankType: Boolean = false): CorrectedSefariaLinkCitations? {
         val reversed = when {
             first.startsWith(PREFIX) -> false
             second.startsWith(PREFIX) -> true
             else -> return null
         }
-        val target = byComment[if (reversed) second else first] ?: return null
-        if (target.stale != (if (reversed) first else second)) return null
+        val stale = if (reversed) first else second
+        val target = byComment[if (reversed) second else first]
+            ?.firstOrNull { it.stale == stale && it.blankType == blankType } ?: return null
         val base = target.replacement ?: return CorrectedSefariaLinkCitations(first, second, retired = true)
+        // A reviewed replacement for an untyped row is a commentary even across amudim.
+        val type = ConnectionType.COMMENTARY.takeIf { blankType }
         return if (reversed) {
-            CorrectedSefariaLinkCitations(base, second, discardCharLevelData1 = true)
+            CorrectedSefariaLinkCitations(base, second, discardCharLevelData1 = true, connectionType = type)
         } else {
-            CorrectedSefariaLinkCitations(first, base, discardCharLevelData2 = true)
+            CorrectedSefariaLinkCitations(first, base, discardCharLevelData2 = true, connectionType = type)
         }
     }
 
@@ -43,20 +47,26 @@ internal class SefariaMaharshaTosafotCorrections private constructor(
             val replacement: String?,
             val opening: String,
             val baseOpening: String,
+            val blankType: Boolean,
         )
 
         internal fun parse(rows: Sequence<String>): List<Entry> {
             val entries = rows.filterNot { it.isBlank() || it.startsWith('#') }.map { row ->
                 val cells = row.split('\t')
-                require(cells.size == 6 && cells.all { it.isNotBlank() && it == it.trim() }) { "$RESOURCE: $row" }
+                require((cells.size == 6 || cells.size == 7 && cells[6] == "blank") && cells.all { it.isNotBlank() && it == it.trim() }) { "$RESOURCE: $row" }
                 val (tractate, comment, old, new) = cells
                 require(comment.matches(commentAddress) && (old.matches(baseAddress) || old.matches(commentAddress)) &&
                     old != new && (new == "-" || new.matches(baseAddress)) && (new == "-") == (cells[5] == "-")
                 ) { "$RESOURCE: invalid addresses or opening in $row" }
                 val base = "Tosafot on $tractate "
-                Entry("$PREFIX$tractate $comment", base + old, if (new == "-") null else base + new, cells[4], cells[5])
+                Entry(
+                    "$PREFIX$tractate $comment", base + old, new.takeUnless { it == "-" }?.let { base + it },
+                    cells[4], cells[5], blankType = cells.size == 7,
+                )
             }.toList()
-            require(entries.distinctBy { it.comment }.size == entries.size) { "$RESOURCE: duplicate commentary address" }
+            require(entries.distinctBy { Triple(it.comment, it.stale, it.blankType) }.size == entries.size) {
+                "$RESOURCE: duplicate citation pair for the same CSV type"
+            }
             return entries
         }
 
@@ -87,7 +97,7 @@ internal class SefariaMaharshaTosafotCorrections private constructor(
                 val content = contents[ids[ref]] ?: return false
                 return SefariaCuratedCommentaryLinks.opensWith(separators.replace(content, " "), opening)
             }
-            val targets = mutableMapOf<String, Target>()
+            val targets = mutableMapOf<String, MutableList<Target>>()
             for (entry in entries) {
                 // A different dibbur at this address invalidates the rule, including a retirement.
                 if (entry.comment in ids && !matches(entry.comment, entry.opening)) {
@@ -100,7 +110,8 @@ internal class SefariaMaharshaTosafotCorrections private constructor(
                     logger.w { "$RESOURCE: missing or changed replacement for ${entry.comment} -> $base" }
                 }
                 // Never fall back to the stale target or to a section's first segment.
-                targets[entry.comment] = Target(entry.stale, base.takeIf { verified })
+                targets.getOrPut(entry.comment, ::mutableListOf)
+                    .add(Target(entry.stale, base.takeIf { verified }, entry.blankType))
             }
             return SefariaMaharshaTosafotCorrections(targets)
         }
