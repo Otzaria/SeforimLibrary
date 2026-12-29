@@ -1213,6 +1213,20 @@ jobs:
             echo "FORDB_ARCHIVE_SHA=$FORDB_ARCHIVE_SHA"
           } >> "$GITHUB_ENV"
 
+      # The findings go to the log: this workflow uses no Actions artifact storage.
+      - name: Audit Maharsha–Tosafot links in the pinned export
+        if: steps.resume.outputs.resume != 'true' && hashFiles('scripts/check_maharsha_tosafot.py') != ''
+        run: |
+          set -euo pipefail
+          AUDIT_DIR="$RUNNER_TEMP/maharsha-tosafot-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$AUDIT_DIR"
+          python3 scripts/check_maharsha_tosafot.py "$SEFARIA_EXTRACT_ROOT" --warn-on-drift \
+            --candidates "$AUDIT_DIR/candidates.tsv" | tee "$AUDIT_DIR/audit.log"
+          if grep -q '^Warning:' "$AUDIT_DIR/audit.log"; then
+            echo "::warning::Maharsha–Tosafot correction rules have drifted. See this step's log."
+          fi
+          tail -n 2 "$AUDIT_DIR/audit.log" >> "$GITHUB_STEP_SUMMARY"
+
       # Optional private books (RELEASE.md "Private books"): merged into the Otzaria
       # extract as extra source folder(s). Its own step keeps the token out of the rest.
       - name: Merge private books

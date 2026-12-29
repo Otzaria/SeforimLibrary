@@ -115,9 +115,13 @@ internal class SefariaLinksImporter(
 
         logger.i { "Processing ${csvFiles.size} link files..." }
 
+        val maharsha = SefariaMaharshaTosafotCorrections.prepare(
+            refsByCanonical, lineKeyToId, repository::getLinesByIds, logger,
+        )
         // Pre-scan of typed commentary rows: daf alignment and Mishnah homes.
         val typedEvidence = computeTypedCommentaryEvidence(
             csvFiles = csvFiles,
+            maharsha = maharsha,
             refsByCanonical = refsByCanonical,
             refsByBase = refsByBase,
             lineKeyToId = lineKeyToId,
@@ -136,6 +140,7 @@ internal class SefariaLinksImporter(
             launch(Dispatchers.IO) {
                 processLinkFile(
                     file = file,
+                    maharsha = maharsha,
                     refsByCanonical = refsByCanonical,
                     refsByBase = refsByBase,
                     lineKeyToId = lineKeyToId,
@@ -235,6 +240,7 @@ internal class SefariaLinksImporter(
      */
     private suspend fun computeTypedCommentaryEvidence(
         csvFiles: List<Path>,
+        maharsha: SefariaMaharshaTosafotCorrections,
         refsByCanonical: Map<String, List<RefEntry>>,
         refsByBase: Map<String, RefEntry>,
         lineKeyToId: Map<Pair<String, Int>, Long>,
@@ -272,12 +278,12 @@ internal class SefariaLinksImporter(
                         val originalC1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
                         val originalC2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
                         val correction = correctKnownSefariaLinkCitations(
-                            ConnectionType.COMMENTARY, originalC1, originalC2,
+                            ConnectionType.COMMENTARY, originalC1, originalC2, maharsha = maharsha,
                         )
                         val c1 = correction?.citation1 ?: originalC1
                         val c2 = correction?.citation2 ?: originalC2
                         if (c1.isEmpty() || c2.isEmpty() ||
-                            correction != null && !correction.hasExactEndpoints(refsByCanonical) ||
+                            correction != null && (correction.retired || !correction.hasExactEndpoints(refsByCanonical)) ||
                             SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(ConnectionType.COMMENTARY, c1, c2)
                         ) continue
                         val tok1 = topLevelAddressToken(c1)
@@ -456,6 +462,7 @@ internal class SefariaLinksImporter(
 
     private suspend fun processLinkFile(
         file: Path,
+        maharsha: SefariaMaharshaTosafotCorrections,
         refsByCanonical: Map<String, List<RefEntry>>,
         refsByBase: Map<String, RefEntry>,
         lineKeyToId: Map<Pair<String, Int>, Long>,
@@ -541,12 +548,12 @@ internal class SefariaLinksImporter(
                 val originalC1 = normalizeCitation(row.getOrNull(idxC1).orEmpty())
                 val originalC2 = normalizeCitation(row.getOrNull(idxC2).orEmpty())
                 val correction = correctKnownSefariaLinkCitations(
-                    csvConnectionType, originalC1, originalC2, blankType = connIsBlank,
+                    csvConnectionType, originalC1, originalC2, blankType = connIsBlank, maharsha = maharsha,
                 )
                 val c1 = correction?.citation1 ?: originalC1
                 val c2 = correction?.citation2 ?: originalC2
                 if (c1.isEmpty() || c2.isEmpty() ||
-                    correction != null && !correction.hasExactEndpoints(refsByCanonical) ||
+                    correction != null && (correction.retired || !correction.hasExactEndpoints(refsByCanonical)) ||
                     SefariaPilpulaChariftaRoshLinks.replacesSefariaRow(csvConnectionType, c1, c2)
                 ) {
                     rowsDroppedByType.bump(csvConnectionType)

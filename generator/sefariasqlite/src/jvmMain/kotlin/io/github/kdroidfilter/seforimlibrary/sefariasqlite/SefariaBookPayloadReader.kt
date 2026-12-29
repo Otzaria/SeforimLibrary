@@ -345,7 +345,9 @@ internal class SefariaBookPayloadReader(
             schemaJson["base_text_titles"]?.jsonArray ?: schemaObj["base_text_titles"]?.jsonArray,
             logger,
         )
-        val sameTractateHeTitle = sameTractateHeTitle(declaredBaseTextTitles, schemaDir, schemaLookup)
+        val sameTractateHeTitle = sameTractateHeTitle(
+            baseTextCorrections.referenceBaseTitle(englishTitle, declaredBaseTextTitles), schemaDir, schemaLookup,
+        )
         // merged.json "versions" is a list of [title, url] pairs. A single
         // entry means the merged text IS that version verbatim — the
         // precondition for exact charLevelData offsets.
@@ -588,15 +590,11 @@ internal class SefariaBookPayloadReader(
 
     /** The Hebrew title of the single Bavli tractate this book comments on, or null. */
     private fun sameTractateHeTitle(
-        declaredBaseTextTitles: JsonArray?,
+        baseTitle: String?,
         schemaDir: Path,
         schemaLookup: Map<String, Path>,
     ): String? {
-        val baseTitle = when (val el = declaredBaseTextTitles?.singleOrNull()) {
-            is JsonPrimitive -> el.contentOrNull
-            is JsonObject -> el["en"]?.stringOrNull()
-            else -> null
-        } ?: return null
+        if (baseTitle == null) return null
         val basePath = resolveSchemaPath(baseTitle, null, null, schemaDir, schemaLookup) ?: return null
         val baseJson = json.parseToJsonElement(basePath.readText()).jsonObject
         val categories = (baseJson["categories"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
