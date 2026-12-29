@@ -41,6 +41,14 @@ internal val DIBBUR_ANCHOR_RULES = listOf(
         commentsPerSeif = true,
         sourceName = "Sefaria",
     ),
+    // Otzaria/otzaria#8399: Sefaria's Orach Chayim has no marker for Beur HaGra (the other three parts
+    // do), and its refs number the Gra's comments within each seif.
+    DibburAnchorRule(
+        commentaryTitleGlob = "ביאור הגר\"א על שולחן ערוך אורח חיים",
+        baseTitleGlob = "שולחן ערוך, אורח חיים",
+        commentsPerSeif = true,
+        sourceName = "Sefaria",
+    ),
     // Sefaria's Sefer HaChinuch has no marker for Minchat Chinuch, and often links a comment to
     // the mitzvah's first paragraph rather than the one it quotes.
     DibburAnchorRule(
@@ -180,6 +188,21 @@ internal fun commentLabel(heRef: String?, perSeif: Boolean = false): CommentLabe
     return if (parts[3] == "א") CommentLabel.Letter(parts[2], parts[1]) else CommentLabel.LaterSegment
 }
 
+// "ס\"ג", "סי\"ג", "סעי' א" or a bare "ה": the seif number that opens a seif's first comment (Beur HaGra).
+private val SEIF_LABEL = Regex("""^\s*(?:ס(?:עי(?:ף|['׳])?\s*([א-ת]{1,3})|([א-ת]{0,2}["״'׳][א-ת]?))|([א-ת]))[\s.]+""")
+
+/**
+ * [dibbur] without an opening seif number, when that number is the comment's own seif
+ * ([chapter] = "siman, seif"); the quotation follows it. Any other opening stays.
+ */
+internal fun withoutSeifLabel(dibbur: String, chapter: String): String {
+    val m = SEIF_LABEL.find(dibbur) ?: return dibbur
+    val number = m.groupValues.drop(1).first { it.isNotEmpty() }.filter { it in 'א'..'ת' }
+    val seif = chapter.substringAfterLast(',').trim()
+    if (number.isEmpty() || hebrewNumber(number) != hebrewNumber(seif)) return dibbur
+    return dibbur.substring(m.range.last + 1)
+}
+
 private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int): DibburAnchorReport {
     val perSeif = rule.commentsPerSeif
     var candidates = 0
@@ -240,7 +263,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                     CommentLabel.None -> { noLabel++; continue }
                 }
                 val dh = DhExtractor.extract(rs.getString(5) ?: "", DhExtractor.Format.BOLD)
-                val tokens = dh?.let { DibburMatcher.tokens(it.display) }.orEmpty()
+                val quoted = dh?.display?.let { if (perSeif) withoutSeifLabel(it, label.chapter) else it }
+                val tokens = quoted?.let { DibburMatcher.tokens(it) }.orEmpty()
                 if (tokens.isEmpty()) {
                     noDibbur++
                     continue

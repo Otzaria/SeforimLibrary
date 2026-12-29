@@ -446,6 +446,50 @@ class DibburMatchedAnchorsTest {
     }
 
     @Test
+    fun `a seif's own number before the Gra's dibbur is not part of the quotation`() {
+        assertEquals("וחוץ מניגוב כו'", withoutSeifLabel("ס\"ג וחוץ מניגוב כו'", "קעג, ג"))
+        assertEquals("מצא ארנקי", withoutSeifLabel("סי\"ג מצא ארנקי", "רסו, יג"))
+        assertEquals("יתגבר כו' לעבודת כו'", withoutSeifLabel("סעי' א יתגבר כו' לעבודת כו'", "א, א"))
+        assertEquals("טוב כו'", withoutSeifLabel("ה טוב כו'", "א, ה"))
+        // Another seif's number, or a word that only reads as a number, stays.
+        assertEquals("ס\"ח ינענע כו'", withoutSeifLabel("ס\"ח ינענע כו'", "תרנא, יא"))
+        assertEquals("סדר כו'", withoutSeifLabel("סדר כו'", "תרכא, ה"))
+        assertEquals("כארי לעמוד", withoutSeifLabel("כארי לעמוד", "א, א"))
+    }
+
+    @Test
+    fun `Beur HaGra on Orach Chayim anchors after each dibbur, numbered within the seif`() {
+        // Otzaria/otzaria#8399: Sefaria's Orach Chayim carries no marker for the Gra, whose
+        // refs number the comments within each seif (siman 1, seif 1, comments 1–3).
+        val seif = "(א) יתגבר כארי לעמוד בבוקר לעבודת בוראו שיהא הוא מעורר השחר"
+        val gra = "ביאור הגר\"א על שולחן ערוך אורח חיים"
+        val db = db(
+            baseLines = listOf(seif),
+            comments = listOf(
+                "$gra, א, א, א" to "<b>סעי' א יתגבר כו' לעבודת כו'. </b>כמ\"ש בפרק ה' דאבות",
+                "$gra, א, א, ב" to "<b>כארי לעמוד. </b>מ\"ר פ' בלק",
+                "$gra, א, א, ג" to "<b>שיהא כו'. </b>ירושלמי פ\"ק דברכות",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1), Triple(3L, 0, 2)),
+            commentaryTitle = gra,
+            baseTitle = "שולחן ערוך, אורח חיים",
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(3, report.written)
+        assertEquals(
+            listOf(
+                listOf<Any?>(1, after(seif, "יתגבר"), null, "א"),
+                listOf<Any?>(2, after(seif, "לעמוד"), null, "ב"),
+                listOf<Any?>(3, after(seif, "שיהא"), null, "ג"),
+            ),
+            query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"),
+        )
+        assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
+    }
+
+    @Test
     fun `per-seif comments are told apart by seif, also on a rerun`() {
         val first = "(א) יתגבר כארי לעמוד בבוקר"
         val second = "(ב) המשכים להתחנן לפני בוראו"
