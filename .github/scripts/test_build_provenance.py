@@ -193,6 +193,20 @@ class BuildProvenanceContractTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 contract.load(self.write(tmp, dict(value, schema_version=5, fixed_page_allow_regression="edition")))
 
+    def test_v7_records_the_sefaria_selection_only_when_the_build_had_one(self):
+        acronymizer = {"tag": "20261203", "asset": "acronymizer.db", "sha256": "c" * 64}
+        selection = {"commit": "e" * 40, "lists_sha256": "f" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            value = self.value()
+            value.update(schema_version=7, acronymizer=acronymizer, allocator_seed=None, sefaria_selection=selection)
+            contract.validate(contract.load(self.write(tmp, value)))
+            for bad in (None, {}, dict(selection, commit="e" * 39), dict(selection, lists_sha256="F" * 64),
+                        dict(selection, extra=1), {"commit": selection["commit"]}):
+                with self.assertRaises(ValueError, msg=bad):
+                    contract.validate(contract.load(self.write(tmp, dict(value, sefaria_selection=bad))))
+            with self.assertRaises(ValueError):
+                contract.load(self.write(tmp, dict(value, schema_version=5)))
+
     def test_published_v2_contract_remains_readable(self):
         with tempfile.TemporaryDirectory() as tmp:
             contract.validate(contract.load(self.write(tmp, self.downgrade(2))))

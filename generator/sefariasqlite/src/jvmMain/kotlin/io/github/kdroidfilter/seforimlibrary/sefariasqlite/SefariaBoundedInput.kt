@@ -38,12 +38,15 @@ internal data class SefariaBookDescriptor(
 
 internal data class SefariaBookScan(
     val books: List<SefariaBookDescriptor>,
-    val blacklistResult: BlacklistFilterResult<*>,
-)
+    /** Books the selection keeps out. */
+    val skipped: List<Skipped>,
+) {
+    data class Skipped(val heTitle: String, val normalizedPath: String, val rule: String)
+}
 
 /**
  * Discovery holds just metadata: the importer's own header reader (same JSON,
- * schema, preferred-version and author handling) and blacklist predicates.
+ * schema, preferred-version and author handling) and the selection's decisions.
  * The text is walked once, when the book is consumed.
  */
 internal fun scanSefariaBooks(
@@ -51,51 +54,24 @@ internal fun scanSefariaBooks(
     mergedFiles: List<Path>,
     schemaDir: Path,
     schemaLookup: Map<String, Path>,
-    blacklists: SefariaBlacklists,
+    selection: SefariaSelection,
 ): SefariaBookScan {
     val books = ArrayList<SefariaBookDescriptor>()
-    var skippedTotal = 0
-    var skippedByBook = 0
-    var skippedByAuthor = 0
-    val skippedBookExamples = ArrayList<String>(5)
-    val skippedAuthorExamples = ArrayList<String>(5)
-    val skippedPaths = LinkedHashSet<String>()
-    val skippedTitles = LinkedHashSet<String>()
-
+    val skipped = ArrayList<SefariaBookScan.Skipped>()
     for (path in mergedFiles) {
-        val payload = reader.readBookHeader(path, schemaDir, schemaLookup) ?: continue
-        val filtered = filterBlacklistedPayloads(listOf(payload), blacklists)
-        if (filtered.skippedTotal != 0) {
-            skippedTotal += filtered.skippedTotal
-            skippedByBook += filtered.skippedByBook
-            skippedByAuthor += filtered.skippedByAuthor
-            skippedPaths += filtered.skippedNormalizedPaths
-            skippedTitles += filtered.skippedHeTitles
-            if (skippedBookExamples.size < 5) {
-                skippedBookExamples += filtered.skippedBookExamples.take(5 - skippedBookExamples.size)
-            }
-            if (skippedAuthorExamples.size < 5) {
-                skippedAuthorExamples += filtered.skippedAuthorExamples.take(5 - skippedAuthorExamples.size)
-            }
-        } else {
+        val header = reader.readBookHeader(path, schemaDir, schemaLookup) ?: continue
+        if (selection.allowsBook(path, header.enTitle, header.heTitle)) {
             books += SefariaBookDescriptor(
-                path, payload.heTitle, payload.enTitle, payload.categoriesHe, estimateDecodedBytes(payload.textElement),
+                path, header.heTitle, header.enTitle, header.categoriesHe, estimateDecodedBytes(header.textElement),
+            )
+        } else {
+            skipped += SefariaBookScan.Skipped(
+                header.heTitle, normalizedBookPath(header.categoriesHe, header.heTitle), selection.rule(path),
             )
         }
     }
-    return SefariaBookScan(
-        books,
-        BlacklistFilterResult(
-            payloads = emptyList<SefariaBookIdentity>(),
-            skippedTotal = skippedTotal,
-            skippedByBook = skippedByBook,
-            skippedByAuthor = skippedByAuthor,
-            skippedBookExamples = skippedBookExamples,
-            skippedAuthorExamples = skippedAuthorExamples,
-            skippedNormalizedPaths = skippedPaths,
-            skippedHeTitles = skippedTitles,
-        ),
-    )
+    selection.requireAllFound(books.map { it.path })
+    return SefariaBookScan(books, skipped)
 }
 
 /**

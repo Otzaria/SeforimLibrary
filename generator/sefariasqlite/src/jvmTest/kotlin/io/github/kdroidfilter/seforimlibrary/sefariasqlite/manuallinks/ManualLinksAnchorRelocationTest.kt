@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite.manuallinks
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaSelection
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -311,6 +312,7 @@ class ManualLinksAnchorRelocationTest {
             expectedOldConfigSha256 = null,
             expectedOldToolCommit = null,
             sefariaExport = temp.resolve("export"),
+            selection = SefariaSelection.AllowAll,
             releaseMetadataPath = metadata,
             releaseMetadataSha256 = ManualLinksJson.rawSha256(metadata),
             changelogDir = null,

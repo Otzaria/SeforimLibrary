@@ -9,6 +9,7 @@ import io.github.kdroidfilter.seforimlibrary.core.models.PubDate
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -45,6 +46,7 @@ internal class SefariaBookPayloadReader(
     // ForDB/book_renames.csv, applied to the book's own heading. The `book` row is
     // renamed after the import, by the same rules (see renameBookTitle).
     private val bookTitleRenames: List<Pair<String, String>> = emptyList(),
+    private val selection: SefariaSelection = SefariaSelection.AllowAll,
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -226,6 +228,7 @@ internal class SefariaBookPayloadReader(
             if (e is MissingPreferredVersionException) throw e
             if (e is SefariaSchemaException) throw e
             if (e is SefariaAuthorMappingException) throw e
+            if (e is SefariaSelectionException) throw e
             logger.w(e) { "Failed to prepare book from $textPath" }
         }.getOrNull()
 
@@ -238,13 +241,12 @@ internal class SefariaBookPayloadReader(
         val textElement: JsonElement,
         val schemaPath: Path,
         val schemaObj: JsonObject,
-        override val heTitle: String,
-        override val enTitle: String,
-        override val categoriesHe: List<String>,
+        val heTitle: String,
+        val enTitle: String,
+        val categoriesHe: List<String>,
         val categoriesEn: List<String>,
         val authorLines: List<String>,
-        override val authors: List<String>,
-        override val authorMatchKeys: List<String>,
+        val authors: List<String>,
         val sameTractateHeTitle: String?,
         val singleVersionTitle: String?,
         val versionsMeta: List<VersionMeta>,
@@ -261,7 +263,20 @@ internal class SefariaBookPayloadReader(
         val collectiveTitleEn: String?,
         val titleAliasKeys: List<String>,
         val isReferenceWork: Boolean,
-    ) : SefariaBookIdentity
+    )
+
+    /** merged.json, with its text rebuilt from the approved editions when others supplied part of it. */
+    private fun approvedText(textPath: Path, mergedJson: JsonObject): JsonObject {
+        val files = selection.textFrom(textPath) ?: return mergedJson
+        val editions = files.map { file ->
+            runCatching { json.parseToJsonElement(file.readText()).jsonObject }
+                .getOrElse { throw SefariaSelectionException("$file, part of an approved text, cannot be read: $it") }
+        }
+        val text = editions.map { it["text"] }.reduceOrNull(::mergeVersionTexts)
+            ?: throw SefariaSelectionException("$textPath: the approved editions hold no text")
+        val versions = editions.map { JsonArray(listOf(it.getValue("versionTitle"), it["versionSource"] ?: JsonNull)) }
+        return JsonObject(mergedJson + mapOf("text" to text, "versions" to JsonArray(versions)))
+    }
 
     private fun readHeader(
         textPath: Path,
@@ -283,7 +298,7 @@ internal class SefariaBookPayloadReader(
                 val text = mergeVersionTexts(primary["text"], fill["text"])
                 if (text == null) primary else JsonObject(primary + ("text" to text))
             }
-            ?: mergedJson
+            ?: approvedText(textPath, mergedJson)
         val fileTitle = textJson["title"]?.stringOrNull()
         val fileHeTitle = textJson["heTitle"]?.stringOrNull()
         val folderName = textPath.parent?.fileName?.name
@@ -335,11 +350,6 @@ internal class SefariaBookPayloadReader(
         }
         val authorLines = mappedAuthors.map { (_, canonical) -> canonical.orEmpty() }
         val authors = mappedAuthors.mapNotNull { it.second }.distinct()
-        // Keep every form for blacklist matching — see BookPayload.authorMatchKeys.
-        val authorMatchKeys = (authorEntries.flatMap { (he, slug) ->
-            listOf(he) + authorTitles.allNameForms(slug)
-        } + authors).distinct()
-
         val declaredBaseTextTitles = baseTextCorrections.apply(
             englishTitle,
             schemaJson["base_text_titles"]?.jsonArray ?: schemaObj["base_text_titles"]?.jsonArray,
@@ -398,7 +408,6 @@ internal class SefariaBookPayloadReader(
             categoriesEn = categoriesEn,
             authorLines = authorLines,
             authors = authors,
-            authorMatchKeys = authorMatchKeys,
             sameTractateHeTitle = sameTractateHeTitle,
             singleVersionTitle = singleVersionTitle,
             versionsMeta = versionsMeta,
@@ -460,7 +469,6 @@ internal class SefariaBookPayloadReader(
             refEntries = refs,
             headings = headings,
             authors = header.authors,
-            authorMatchKeys = header.authorMatchKeys,
             description = description,
             heShortDesc = header.heShortDesc,
             pubDates = header.pubDates,
@@ -781,7 +789,7 @@ internal class SefariaBookPayloadReader(
         val preserved = HashSet<String>()
         for (file in discoverSefariaVersionFiles(bookDir.toString())) {
             val doc = runCatching { json.parseToJsonElement(file.readText()).jsonObject }.getOrNull() ?: continue
-            // Match the importer's language and required-field gates. Blacklisted
+            // Match the importer's language and required-field gates. Unapproved
             // Hebrew editions may conservatively prevent folding as well.
             if (doc["actualLanguage"]?.stringOrNull()?.trim() != "he" ||
                 doc["versionTitle"]?.stringOrNull().isNullOrBlank()

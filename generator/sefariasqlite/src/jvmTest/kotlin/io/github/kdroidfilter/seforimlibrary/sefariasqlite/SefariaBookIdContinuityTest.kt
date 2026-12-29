@@ -46,7 +46,7 @@ class SefariaBookIdContinuityTest {
         val out = LinkedHashMap<BookKey, Long>()
         try {
             val payloads = sefaria.map { (title, lines) -> payload(title, lines) }
-            SefariaDirectImporter(Files.createTempDirectory("export"), repo, allocator, version).registerBookAliases(payloads)
+            SefariaDirectImporter(Files.createTempDirectory("export"), repo, SefariaSelection.AllowAll, allocator, version).registerBookAliases(payloads)
             for (p in payloads) {
                 // As the insert loop: the book id, then its line ids.
                 val bookId = allocator.bookId("Sefaria", p.heTitle)

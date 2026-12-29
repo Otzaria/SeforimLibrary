@@ -110,9 +110,16 @@ fun main(args: Array<String>) = runBlocking {
 
         // The Otzaria library the pipeline appends next (-PsourceDir): check ForDB against it first.
         val otzariaSourceDir = System.getProperty("sourceDir")?.takeIf { it.isNotBlank() }
+        val selection = SefariaSelection.decide(
+            exportRoot = exportRoot,
+            authorChanges = downloadOptionalForDbFile(AUTHOR_CHANGES_FILE, logger),
+            otzariaBooks = otzariaSourceDir?.let { SefariaSelection.bookFiles(Paths.get(it).resolve("אוצריא")) },
+            logger = logger,
+        )
         val importer = SefariaDirectImporter(
             exportRoot = exportRoot,
             repository = repository,
+            selection = selection,
             allocator = allocator,
             buildVersion = buildVersion,
             logger = Logger.withTag("SefariaDirect"),

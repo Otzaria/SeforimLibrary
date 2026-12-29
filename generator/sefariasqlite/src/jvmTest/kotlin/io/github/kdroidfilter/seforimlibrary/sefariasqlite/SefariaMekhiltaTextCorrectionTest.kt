@@ -443,7 +443,7 @@ class SefariaMekhiltaTextCorrectionTest {
             val repository = SeforimRepository(args[1], driver)
             val allocator = InMemoryIdAllocator.load(Path.of(args[2]))
             try {
-                SefariaDirectImporter(Path.of(args[0]), repository, allocator).import()
+                SefariaDirectImporter(Path.of(args[0]), repository, SefariaSelection.AllowAll, allocator).import()
                 allocator.snapshotTo(Path.of(args[2]))
             } finally {
                 repository.close()

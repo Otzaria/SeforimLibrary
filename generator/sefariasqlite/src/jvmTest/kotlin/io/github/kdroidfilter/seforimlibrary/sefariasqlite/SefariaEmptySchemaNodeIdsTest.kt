@@ -157,7 +157,7 @@ class SefariaEmptySchemaNodeIdsTest {
         val repository = SeforimRepository(":memory:", driver)
         try {
             val root = Path.of(requireNotNull(after.sourceDirPath)).parent.parent
-            SefariaDirectImporter(root, repository, second).import()
+            SefariaDirectImporter(root, repository, SefariaSelection.AllowAll, second).import()
             val bookId = requireNotNull(second.peekBookId("Sefaria", "ספר"))
             val lines = repository.getLines(bookId, 0, after.lines.size)
             assertEquals(after.lines, lines.map { it.content })

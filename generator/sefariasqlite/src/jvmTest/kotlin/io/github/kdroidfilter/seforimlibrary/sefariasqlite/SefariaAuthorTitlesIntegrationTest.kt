@@ -86,43 +86,6 @@ class SefariaAuthorTitlesIntegrationTest {
         val unmapped = read(layout(withAuthorsFile = true))
         assertEquals(unmapped.lines.drop(2), payload.lines.drop(2))
         assertEquals(unmapped.refEntries, payload.refEntries)
-        // A blacklist entry written under the canonical name still matches.
-        assertTrue("רבי אברהם יצחק הכהן קוק" in payload.authorMatchKeys)
-        assertTrue("הראי\"ה" in payload.authorMatchKeys)
-    }
-
-    @Test
-    fun `blacklist keys keep the bare schema name as well as the variants`() {
-        val payload = read(layout(withAuthorsFile = true))
-        assertTrue("אברהם יצחק הכהן קוק" in payload.authorMatchKeys, payload.authorMatchKeys.toString())
-        assertTrue("הרב אברהם יצחק הכהן קוק" in payload.authorMatchKeys)
-        assertTrue("הראי\"ה" in payload.authorMatchKeys)
-    }
-
-    @Test
-    fun `an author blacklisted under the bare name is still blocked after enrichment`() {
-        // The regression this guards: the display name became the honorific
-        // form, and a blacklist entry written bare stopped matching.
-        val payload = read(layout(withAuthorsFile = true))
-        val blacklists = SefariaBlacklists(
-            bookTitleKeys = emptySet(),
-            bookPathKeys = emptySet(),
-            authorKeys = setOfNotNull(normalizeTitleKey("אברהם יצחק הכהן קוק")),
-        )
-        val result = filterBlacklistedPayloads(listOf(payload), blacklists)
-        assertTrue(result.payloads.isEmpty(), "book should have been filtered out")
-        assertEquals(1, result.skippedByAuthor)
-    }
-
-    @Test
-    fun `an author blacklisted under an acronym is blocked too`() {
-        val payload = read(layout(withAuthorsFile = true))
-        val blacklists = SefariaBlacklists(
-            bookTitleKeys = emptySet(),
-            bookPathKeys = emptySet(),
-            authorKeys = setOfNotNull(normalizeTitleKey("הראי\"ה")),
-        )
-        assertTrue(filterBlacklistedPayloads(listOf(payload), blacklists).payloads.isEmpty())
     }
 
     private companion object {

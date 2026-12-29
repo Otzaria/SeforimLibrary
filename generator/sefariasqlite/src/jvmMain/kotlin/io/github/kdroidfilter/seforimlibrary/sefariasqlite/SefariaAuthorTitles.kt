@@ -15,8 +15,8 @@ import kotlin.io.path.readText
  * סגל", "אברהם יצחק הכהן קוק". Sefaria's `topics` collection holds every other
  * form the same person is known by, honorifics included, and the export writes
  * them to `authors.json` (SefariaExport `run_authors_export`). This reads that
- * file and answers two questions: what should we call this author, and what
- * else is he called (which is what the blacklist has to match against).
+ * file to decide what we should call this author. (scripts/sefaria_selection.py
+ * reads it too: an author rule matches every form.)
  *
  * The file is optional. An export produced before the authors step existed has
  * none, and then every name stays exactly as the schema gave it.
@@ -44,9 +44,6 @@ internal class SefariaAuthorTitles private constructor(
             .maxWithOrNull(compareBy({ it.length }, { it }))
             ?: schemaHe
     }
-
-    /** Every Hebrew name form known for [slug]; empty when it is unknown. */
-    fun allNameForms(slug: String?): List<String> = bySlug[slug?.trim()] ?: emptyList()
 
     /** True when [candidate] is exactly [base] with honorific words in front. */
     private fun isHonorificOf(candidate: String, base: String): Boolean {

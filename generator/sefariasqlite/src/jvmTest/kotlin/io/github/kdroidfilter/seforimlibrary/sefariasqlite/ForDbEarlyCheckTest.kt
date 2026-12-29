@@ -172,6 +172,32 @@ class ForDbEarlyCheckTest {
         assertEquals(0, passed.first, passed.second)
     }
 
+    @Test
+    fun `a book nobody approved stays out, and with no other book the import stops`() = withFixture { root ->
+        approveBooks(root, "ספר אחר לגמרי")
+        val result = runImport(root, withFolder = true)
+        assertTrue(result.first != 0, result.second)
+        assertTrue("The selection approves no book" in result.second, result.second)
+        assertEquals(0, count(root, "book"))
+    }
+
+    @Test
+    fun `an unreadable list stops the import`() = withFixture { root ->
+        Files.writeString(selectionList(root, "authors_whitelist.txt"), "")
+        val result = runImport(root, withFolder = true)
+        assertTrue(result.first != 0, result.second)
+        assertTrue("authors_whitelist.txt: the file is empty" in result.second, result.second)
+        assertEquals(0, count(root, "book"))
+    }
+
+    @Test
+    fun `a new Sefaria book does not replace an Otzaria book of the same name`() = withFixture { root ->
+        Files.writeString(root.resolve("otzaria/אוצריא/ספר בדיקה מוקדמת.txt"), "")
+        val result = runImport(root, withFolder = true)
+        assertTrue(result.first != 0, result.second)
+        assertTrue("יש ספר של אוצריא בשם הזה" in result.second, result.second)
+    }
+
     private fun <T> withFixture(action: (Path) -> T): T {
         val root = Files.createTempDirectory("fordb-early-check")
         try {
@@ -184,10 +210,14 @@ class ForDbEarlyCheckTest {
             """.trimIndent())
             val dir = Files.createDirectories(export.resolve("json/EarlyCheck"))
             Files.writeString(dir.resolve("merged.json"), """
-                {"title":"EarlyCheck","heTitle":"ספר בדיקה מוקדמת","language":"he","text":["גוף"]}
+                {"title":"EarlyCheck","heTitle":"ספר בדיקה מוקדמת","language":"he","text":["גוף"],"versions":[["מהדורה",""]]}
             """.trimIndent())
             Files.writeString(export.resolve("table_of_contents.json"), "[]")
+            Files.writeString(
+                Files.createDirectories(root.resolve("otzaria/אוצריא/תלמוד בבלי/אחרונים")).resolve("ספר אחר.txt"), "",
+            )
             writeArchive(root.resolve("fordb.zip"))
+            approveBooks(root, "ספר בדיקה מוקדמת")
             return action(root)
         } finally {
             Files.walk(root).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) }
@@ -235,6 +265,7 @@ class ForDbEarlyCheckTest {
             "--enable-native-access=ALL-UNNAMED", "-Dfile.encoding=UTF-8",
             "-DforDbArchive=$archive", "-DforDbSha256=$digest", "-DinMemoryDb=false",
             "-DsourceDir=${root.resolve("otzaria")}", "-DimageCacheDir=${root.resolve("images")}",
+            "-DsefariaSelectionScript=${selectionScript(root)}",
             "-DimageEmbedReport=${root.resolve("images.json")}", "-DgeneratorReportDir=${root.resolve("reports")}",
             "-cp", classpath, "io.github.kdroidfilter.seforimlibrary.sefariasqlite.GenerateSefariaSqliteKt",
             root.resolve("seforim.db").toString(), root.resolve("export").toString(),

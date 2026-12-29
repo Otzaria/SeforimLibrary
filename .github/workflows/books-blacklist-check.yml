@@ -5,6 +5,9 @@ name: Books blacklist check
 # matching blocks nothing, silently. Certain fixes are committed to the trunk;
 # the rest go to an issue with suggestions, and the run fails.
 # See .github/scripts/blacklist/books_blacklist_check.py.
+#
+# The `registry` job then records what the lists let in, so that an approved item stays approved
+# when Sefaria renames it. See docs/SEFARIA_SELECTION.md.
 
 on:
   schedule:
@@ -32,6 +35,8 @@ jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
     env:
       GH_TOKEN: ${{ github.token }}
       ISSUE_TITLE: 'Books blacklist: lines that block nothing'
@@ -137,3 +142,57 @@ jobs:
         run: |
           echo "::error::${{ steps.check.outputs.unresolved }} blacklist line(s) match no book; suggestions are in the job summary and the issue"
           exit 1
+
+  registry:
+    needs: check
+    # A blacklist line that needs a decision must not hold back the record.
+    if: ${{ !cancelled() && needs.check.outputs.run == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      FIX: ${{ github.event_name == 'schedule' || inputs.fix }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: otzaria
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Download the latest Sefaria export and clone the Otzaria library
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/export"
+          tag="$(gh release view -R Otzaria/SefariaExport --json tagName --jq .tagName)"
+          echo "Export $tag"
+          gh release download "$tag" -R Otzaria/SefariaExport -D "$RUNNER_TEMP/release" -p 'sefaria-exports-*'
+          # Only the books decide; links and images are most of the archive's files.
+          cat "$RUNNER_TEMP"/release/sefaria-exports-*.tar.zst* | zstd -dc \
+            | tar -x -C "$RUNNER_TEMP/export" --wildcards '*/json/*' '*/schemas/*' '*authors.json'
+          rm -r "$RUNNER_TEMP/release"
+          git clone --quiet --depth 1 --filter=blob:none --no-checkout \
+            https://github.com/Otzaria/otzaria-library "$RUNNER_TEMP/library"
+
+      - name: Record what the lists let in
+        run: |
+          python scripts/sefaria_selection.py record --today "$(TZ=Asia/Jerusalem date +%F)" \
+            --export "$RUNNER_TEMP/export" --otzaria-library "$RUNNER_TEMP/library"
+          git diff --stat
+
+      - name: Commit the registry
+        if: env.FIX == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add generator/sefariasqlite/src/jvmMain/resources/sefaria_registry.tsv
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git commit -m "Sefaria registry: record the books and editions the library holds"
+          git pull --rebase origin otzaria
+          git push origin HEAD:otzaria

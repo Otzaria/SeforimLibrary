@@ -77,6 +77,7 @@ jobs:
             test_release_checkpoint \
             test_phase1_recovery \
             test_phase1_checkpoint \
+            test_sefaria_selection \
             test_gh_retry_shim; do
             suites+=("$suite")
             rm -f "$RUNNER_TEMP/$suite.ok"

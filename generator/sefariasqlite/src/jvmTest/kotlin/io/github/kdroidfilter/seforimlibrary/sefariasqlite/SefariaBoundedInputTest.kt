@@ -163,7 +163,7 @@ class SefariaBoundedInputTest {
                 }
             }
             val logger = Logger(StaticConfig(Severity.Info, listOf(editAfterInsert)), "version snapshot")
-            SefariaDirectImporter(root, repo, logger = logger).import()
+            SefariaDirectImporter(root, repo, SefariaSelection.AllowAll, logger = logger).import()
 
             assertTrue(changed)
             val book = repo.getAllBooks().single()

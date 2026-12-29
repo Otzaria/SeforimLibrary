@@ -48,15 +48,29 @@ kotlin {
     }
 }
 
+// scripts/sefaria_selection.py decides which Sefaria books enter, from the lists of its own checkout.
+// The weekly build passes the workflow commit's copy: -PsefariaSelectionScript (see docs/SEFARIA_SELECTION.md).
+fun JavaExec.selectSefariaBooks() {
+    val script = (project.findProperty("sefariaSelectionScript") as String?)?.let(rootProject::file)
+        ?: rootProject.file("scripts/sefaria_selection.py")
+    systemProperty("sefariaSelectionScript", script.absolutePath)
+    systemProperty(
+        "sefariaSelectionOut",
+        rootProject.layout.buildDirectory.file("sefaria-selection.json").get().asFile.absolutePath,
+    )
+}
+
 // Generated-DB regressions run the release QA; script changes must invalidate their results.
 tasks.named("jvmTest") {
     inputs.files(rootProject.fileTree("scripts/qa") { include("*.py") })
+    inputs.file(rootProject.file("scripts/sefaria_selection.py"))
 }
 
 tasks.register<JavaExec>("refreshManualLinks") {
     group = "application"
     description = "Refresh manual Otzaria link indices from stable Sefaria refs."
 
+    selectSefariaBooks()
     dependsOn("jvmJar")
     mainClass.set("io.github.kdroidfilter.seforimlibrary.sefariasqlite.manuallinks.RefreshManualLinksMainKt")
     classpath = files(tasks.named("jvmJar")) + configurations.getByName("jvmRuntimeClasspath")
@@ -86,6 +100,7 @@ tasks.register<JavaExec>("refreshManualLinks") {
 tasks.register<JavaExec>("manualLinksCorpusTest") {
     group = "verification"
     description = "Run the pinned full-corpus manual-links gate with explicit expected counts."
+    selectSefariaBooks()
     dependsOn("jvmJar")
     mainClass.set("io.github.kdroidfilter.seforimlibrary.sefariasqlite.manuallinks.ManualLinksCorpusMainKt")
     classpath = files(tasks.named("jvmJar")) + configurations.getByName("jvmRuntimeClasspath")
@@ -107,6 +122,7 @@ tasks.register<JavaExec>("generateSefariaSqlite") {
     group = "application"
     description = "Convert Sefaria export directly into a SQLite DB (one-step pipeline)."
 
+    selectSefariaBooks()
     dependsOn("jvmJar")
     mainClass.set("io.github.kdroidfilter.seforimlibrary.sefariasqlite.GenerateSefariaSqliteKt")
     classpath = files(tasks.named("jvmJar")) + configurations.getByName("jvmRuntimeClasspath")

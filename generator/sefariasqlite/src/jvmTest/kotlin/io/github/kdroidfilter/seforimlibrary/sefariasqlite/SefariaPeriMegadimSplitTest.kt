@@ -736,7 +736,7 @@ class SefariaPeriMegadimSplitTest {
             val savedSidecar = System.getProperty("linkerSidecarPath")
             try {
                 if (linkerSidecar) System.setProperty("linkerSidecarPath", root.resolve("sidecar.tsv").toString())
-                SefariaDirectImporter(root, activeRepository, allocator).import()
+                SefariaDirectImporter(root, activeRepository, SefariaSelection.AllowAll, allocator).import()
             } finally {
                 if (savedSidecar == null) System.clearProperty("linkerSidecarPath")
                 else System.setProperty("linkerSidecarPath", savedSidecar)

@@ -86,28 +86,14 @@ internal fun lineWasModifiedByCleaning(encodedShift: Int): Boolean = encodedShif
 internal fun generatedPrefixLength(encodedShift: Int): Int =
     if (lineWasModifiedByCleaning(encodedShift)) -(encodedShift + 1) else encodedShift
 
-/** The fields the blacklists match on, shared by a book's header and its full payload. */
-internal interface SefariaBookIdentity {
-    val heTitle: String
-    val enTitle: String
-    val categoriesHe: List<String>
-    val authors: List<String>
-    val authorMatchKeys: List<String>
-}
-
 internal data class BookPayload(
-    override val heTitle: String,
-    override val enTitle: String,
-    override val categoriesHe: List<String>,
+    val heTitle: String,
+    val enTitle: String,
+    val categoriesHe: List<String>,
     val lines: List<String>,
     val refEntries: List<RefEntry>,
     val headings: List<Heading>,
-    override val authors: List<String>,
-    // Every name form these authors are known by: the bare schema names plus
-    // the honorific/acronym variants from authors.json. `authors` holds only
-    // the chosen display name, so blacklist matching must use this instead —
-    // otherwise a titled display name walks past an entry listed bare.
-    override val authorMatchKeys: List<String> = emptyList(),
+    val authors: List<String>,
     // Long description (Sefaria heDesc) → book.heDesc
     val description: String?,
     // Short one-line summary (Sefaria heShortDesc) → book.heShortDesc
@@ -185,7 +171,7 @@ internal data class BookPayload(
     // The exact edition selected for the primary text. Unlike singleVersionTitle,
     // this also covers a preferred-version file without a merged versions array.
     val sourceVersionTitle: String? = singleVersionTitle,
-) : SefariaBookIdentity {
+) {
     /**
      * Text-only per-line derivations for this book: computed on the parallel
      * parse worker by [precomputeLineData], read by the single-threaded insert
