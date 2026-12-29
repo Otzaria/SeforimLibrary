@@ -14,6 +14,8 @@ import java.util.TreeMap
  *
  * With [sign], the print instead sets that sign before the dibbur. With [commentsPerSeif], the
  * refs number the comments within each seif (`ביאור הלכה, א, א, ב`: siman 1, seif 1, second comment).
+ * With [graSeifHeadings], match the Gra only within the seif named in its ref, and omit the
+ * Gra's opening seif heading from the quotation.
  * With [searchChapter], locate the quotation among the paragraphs of the numbered mitzvah
  * ([matchChapters]). A source link may name only the mitzvah, represented by its first paragraph.
  */
@@ -24,9 +26,13 @@ internal data class DibburAnchorRule(
     val commentsPerSeif: Boolean = false,
     val sourceName: String? = null,
     val searchChapter: Boolean = false,
+    val graSeifHeadings: Boolean = false,
 ) {
     init {
         require(!searchChapter || sign == null) { "searchChapter places anchors after the dibbur only" }
+        require(!graSeifHeadings || commentsPerSeif && !searchChapter) {
+            "Gra seif headings require links within the named seif"
+        }
     }
 }
 
@@ -42,12 +48,13 @@ internal val DIBBUR_ANCHOR_RULES = listOf(
         sourceName = "Sefaria",
     ),
     // Otzaria/otzaria#8399: Sefaria's Orach Chayim has no marker for Beur HaGra (the other three parts
-    // do), and its refs number the Gra's comments within each seif.
+    // do). The synthetic navigation letters come from Sefaria's comment numbers within each seif.
     DibburAnchorRule(
         commentaryTitleGlob = "ביאור הגר\"א על שולחן ערוך אורח חיים",
         baseTitleGlob = "שולחן ערוך, אורח חיים",
         commentsPerSeif = true,
         sourceName = "Sefaria",
+        graSeifHeadings = true,
     ),
     // Sefaria's Sefer HaChinuch has no marker for Minchat Chinuch, and often links a comment to
     // the mitzvah's first paragraph rather than the one it quotes.
@@ -67,7 +74,7 @@ data class DibburAnchorReport(
     val laterSegments: Int = 0,
     val noDibbur: Int = 0,
     val noLabel: Int = 0,
-    /** Links whose base line does not hold the dibbur (also the other lines of a comment placed elsewhere). */
+    /** Links whose base line does not hold the dibbur or does not match the rule's required seif. */
     val notFound: Int = 0,
     /** Links with multiple possible positions or base lines that order could not tell apart. */
     val ambiguous: Int = 0,
@@ -86,7 +93,7 @@ data class DibburAnchorReport(
 }
 
 /**
- * Base-side point anchors, labelled with the printed letter or sign, for the commentaries in
+ * Base-side point anchors, labelled with a commentary letter or sign, for the commentaries in
  * [rules] (`:generator-common:buildDibburAnchors`). Each COMMENTARY link's dibbur is located in
  * its base line by [DibburMatcher], the comments of a line in commentary order; the anchor
  * stands right after the quoted words, or right before them for a rule with a sign.
@@ -188,19 +195,32 @@ internal fun commentLabel(heRef: String?, perSeif: Boolean = false): CommentLabe
     return if (parts[3] == "א") CommentLabel.Letter(parts[2], parts[1]) else CommentLabel.LaterSegment
 }
 
-// "ס\"ג", "סי\"ג", "סעי' א" or a bare "ה": the seif number that opens a seif's first comment (Beur HaGra).
-private val SEIF_LABEL = Regex("""^\s*(?:ס(?:עי(?:ף|['׳])?\s*([א-ת]{1,3})|([א-ת]{0,2}["״'׳][א-ת]?))|([א-ת]))[\s.]+""")
+// Explicit labels can occur in later comments too. A bare letter is only a seif heading at its opening.
+private val GRA_SEIF_HEADING =
+    Regex("""^\s*(?:ס(?:עי(?:ף|['׳])?\s*([א-ת]{1,3})|([א-ת]{0,2}["״'׳][א-ת]?))|([א-ת]))[\s.]+""")
 
-/**
- * [dibbur] without an opening seif number, when that number is the comment's own seif
- * ([chapter] = "siman, seif"); the quotation follows it. Any other opening stays.
- */
-internal fun withoutSeifLabel(dibbur: String, chapter: String): String {
-    val m = SEIF_LABEL.find(dibbur) ?: return dibbur
-    val number = m.groupValues.drop(1).first { it.isNotEmpty() }.filter { it in 'א'..'ת' }
-    val seif = chapter.substringAfterLast(',').trim()
-    if (number.isEmpty() || hebrewNumber(number) != hebrewNumber(seif)) return dibbur
-    return dibbur.substring(m.range.last + 1)
+/** Omits a Beur HaGra heading when it names the seif of the comment. */
+internal fun withoutGraSeifHeading(dibbur: String, seif: String, firstComment: Boolean): String {
+    val match = GRA_SEIF_HEADING.find(dibbur) ?: return dibbur
+    val number = match.groups[1]?.value
+        ?: match.groups[2]?.value?.filter { it in 'א'..'ת' }
+        ?: match.groups[3]?.value?.takeIf { firstComment }
+        ?: return dibbur
+    if (number.isEmpty() || number.any { it !in HEBREW_VALUES } || hebrewNumber(number) != hebrewNumber(seif)) {
+        return dibbur
+    }
+    return dibbur.substring(match.range.last + 1)
+}
+
+private fun graBaseSeif(baseRef: String?, baseTitle: String): String? {
+    val prefix = "$baseTitle,"
+    if (baseRef == null || !baseRef.startsWith(prefix)) return null
+    val parts = baseRef.substring(prefix.length).split(',')
+    if (parts.size != 2) return null
+    val siman = parts[0].trim()
+    val seif = parts[1].trim()
+    if (!HEBREW_NUMBER.matches(siman) || !HEBREW_NUMBER.matches(seif)) return null
+    return "$siman, $seif"
 }
 
 private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int): DibburAnchorReport {
@@ -210,6 +230,8 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     var noDibbur = 0
     var noLabel = 0
     var already = 0
+    var wrongSeif = 0
+    val commentsLinkedOutsideSeif = HashSet<Long>()
     val byBaseLine = LinkedHashMap<Long, MutableList<Candidate>>()
     // Neighbours a previous run anchored are not reloaded, so their chapters are not matched again.
     val anchoredChapters = HashSet<Pair<Long, String>>()
@@ -227,12 +249,14 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
                 AND (s.reasonMask & ${SuppressionReason.ANCHOR_NOT_SEGMENT}) != 0)
     """.trimIndent() else "0"
 
+    val baseRef = if (rule.graSeifHeadings) "(SELECT heRef FROM line WHERE id = l.sourceLineId)" else "NULL"
+
     // Start with the matching books, then visit their indexed links, even before ANALYZE.
     conn.prepareStatement(
         """
         SELECT l.id, l.sourceLineId, l.targetLineId, cl.heRef, cl.content, l.targetBookId,
                EXISTS (SELECT 1 FROM link_anchor x WHERE x.linkId = l.id AND x.side = 0),
-               l.sourceBookId, $fixedLine, $sectionOnly
+               l.sourceBookId, $fixedLine, $sectionOnly, $baseRef
         FROM book cb
         CROSS JOIN link l INDEXED BY idx_link_target_book ON l.targetBookId = cb.id
         JOIN book bb ON bb.id = l.sourceBookId
@@ -251,25 +275,41 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
         ps.executeQuery().use { rs ->
             while (rs.next()) {
                 candidates++
-                if (rs.getInt(7) != 0) {
-                    already++
-                    (commentLabel(rs.getString(4), perSeif) as? CommentLabel.Letter)
-                        ?.let { anchoredChapters += rs.getLong(6) to it.chapter }
+                val commentaryRef = rs.getString(4)
+                val parsedLabel = commentLabel(commentaryRef, perSeif)
+                // A repeated dibbur can match the wrong seif. Exclude mismatched links before
+                // they influence the order of the other quotations on either line.
+                if (rule.graSeifHeadings && parsedLabel is CommentLabel.Letter &&
+                    graBaseSeif(rs.getString(11), rule.baseTitleGlob) != parsedLabel.chapter
+                ) {
+                    wrongSeif++
+                    commentsLinkedOutsideSeif += rs.getLong(3)
                     continue
                 }
-                val label = when (val l = commentLabel(rs.getString(4), perSeif)) {
-                    is CommentLabel.Letter -> l
+                if (rs.getInt(7) != 0) {
+                    already++
+                    if (parsedLabel is CommentLabel.Letter) {
+                        anchoredChapters += rs.getLong(6) to parsedLabel.chapter
+                    }
+                    continue
+                }
+                val label = when (parsedLabel) {
+                    is CommentLabel.Letter -> parsedLabel
                     CommentLabel.LaterSegment -> { later++; continue }
                     CommentLabel.None -> { noLabel++; continue }
                 }
                 val dh = DhExtractor.extract(rs.getString(5) ?: "", DhExtractor.Format.BOLD)
-                val quoted = dh?.display?.let { if (perSeif) withoutSeifLabel(it, label.chapter) else it }
+                val quoted = dh?.display?.let {
+                    if (rule.graSeifHeadings) {
+                        withoutGraSeifHeading(it, label.chapter.substringAfter(", "), firstComment = label.value == "א")
+                    } else it
+                }
                 val tokens = quoted?.let { DibburMatcher.tokens(it) }.orEmpty()
                 if (tokens.isEmpty()) {
                     noDibbur++
                     continue
                 }
-                val printed = if (perSeif) PrintedBiurHalachaStart.get(rs.getString(4), dh?.display) else null
+                val printed = if (perSeif && rule.sign != null) PrintedBiurHalachaStart.get(commentaryRef, dh?.display) else null
                 val c = Candidate(
                     rs.getLong(1), rs.getLong(2), rs.getLong(3), rs.getLong(6), label, tokens, printed,
                     rs.getLong(8), rs.getInt(9) != 0, rs.getInt(10) != 0,
@@ -297,10 +337,10 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     val matches = if (rule.searchChapter) {
         matchChapters(conn, byBaseLine.values.flatten(), duplicates)
     } else {
-        matchLinkedLines(conn, byBaseLine, rule.sign != null)
+        matchLinkedLines(conn, byBaseLine, rule.sign != null, commentsLinkedOutsideSeif)
     }
     val accepted = matches.found.toMutableList()
-    var notFound = matches.notFound
+    var notFound = matches.notFound + wrongSeif
     val placed = accepted.associateBy { it.candidate.commentaryLineId to it.originalBaseLineId }
     for ((key, extra) in duplicates) {
         val f = placed[key]
@@ -370,7 +410,10 @@ private data class Placements(
 )
 
 private fun matchLinkedLines(
-    conn: Connection, byBaseLine: Map<Long, List<Candidate>>, beforeDibbur: Boolean,
+    conn: Connection,
+    byBaseLine: Map<Long, List<Candidate>>,
+    beforeDibbur: Boolean,
+    commentsLinkedOutsideSeif: Set<Long>,
 ): Placements {
     data class BaseLine(val words: List<DibburMatcher.Word>, val index: Int, val heRef: String?)
     val baseLines = HashMap<Long, BaseLine>()
@@ -388,6 +431,10 @@ private fun matchLinkedLines(
     // the wrong line cannot push the in-order search past that line's own comments.
     val linesPerComment = byBaseLine.values.flatten().groupBy { it.commentaryLineId }
         .mapValues { (_, v) -> v.mapTo(HashSet()) { it.baseLineId }.size }
+    // Even after rejecting its other links, a Gra comment with conflicting source links
+    // must fit between the seif's own anchored neighbours.
+    fun hasOneLinkedLine(c: Candidate): Boolean =
+        c.commentaryLineId !in commentsLinkedOutsideSeif && linesPerComment.getValue(c.commentaryLineId) == 1
     fun found(c: Candidate, lineIndex: Int, words: List<DibburMatcher.Word>, match: DibburMatcher.Match): Found {
         val point = if (beforeDibbur) c.markerOffset(words[match.firstWord]) else match.visEnd
         return Found(c, lineIndex, match, point)
@@ -397,7 +444,7 @@ private fun matchLinkedLines(
     var ambiguousStarts = 0
     for ((baseLineId, list) in byBaseLine) {
         val (words, lineIndex, baseRef) = baseLines.getValue(baseLineId)
-        val single = list.filter { linesPerComment.getValue(it.commentaryLineId) == 1 }
+        val single = list.filter(::hasOneLinkedLine)
         val matches = if (beforeDibbur) {
             val result = DibburMatcher.orderedStarts(single.map { it.possibleStarts(words, baseRef) })
             ambiguousStarts += result.ambiguousCount
@@ -419,7 +466,7 @@ private fun matchLinkedLines(
         val neighbours = acceptedByLine[baseLineId].orEmpty()
         val placed = ArrayList<Found>()
         // In number order, so consecutive multi-line comments keep their order too.
-        for (c in list.filter { linesPerComment.getValue(it.commentaryLineId) > 1 }.sortedBy { it.number }) {
+        for (c in list.filterNot(::hasOneLinkedLine).sortedBy { it.number }) {
             // Multiple possible starting points of a preceding range cannot bound another one.
             val bounds = (if (beforeDibbur) neighbours else neighbours + placed).filter { it.candidate.sameChapter(c) }
             val after = bounds.filter { it.candidate.number < c.number }.maxOfOrNull { it.point } ?: -1
