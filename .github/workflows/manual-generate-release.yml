@@ -1709,6 +1709,7 @@ jobs:
         timeout-minutes: 15
         env:
           BOT_TOKEN: ${{ steps.early_layout_bot.outputs.token }}
+          RUNNER_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           REQUEST_ID: ${{ steps.early_layout_request.outputs.request_id }}
@@ -2568,6 +2569,7 @@ jobs:
         if: steps.private_layout_request.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
         env:
           GH_TOKEN: ${{ steps.private_layout_bot.outputs.token }}
+          RUNNER_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
           INPUT_RELEASE: ${{ steps.private_layout_input.outputs.release }}
         run: |
           set -euo pipefail

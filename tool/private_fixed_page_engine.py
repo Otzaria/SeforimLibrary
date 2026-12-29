@@ -16,7 +16,13 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE_REPO = "Otzaria/tzurat-hadaf-data"
 WORKFLOW = "build-mikraot-gedolot.yml"
-APPROVAL_WORKFLOW = "approve-mikraot-gedolot.yml"
+# The pinned engine runs from this public repository, which has Actions minutes. Its workflow checks out
+# the engine by the commit of the request, keeps the engine out of its logs, and uploads only the approved
+# bundle, which is published anyway. RUNNER_TOKEN dispatches it; GH_TOKEN still reads the private tag.
+RUNNER_REPO = "Otzaria/build-runner"
+RUNNER_WORKFLOW = "build.yml"
+RUNNER_APPROVAL = "approve.yml"
+RUNNER_BRANCH = "main"
 APPROVER = "palmoni5"
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
@@ -70,12 +76,17 @@ def validate_request(value):
     return value
 
 
-def api(endpoint, payload=None, raw=False):
+def runner_api(endpoint, payload=None, raw=False):
+    return api(f"repos/{RUNNER_REPO}/{endpoint}", payload, raw, os.environ.get("RUNNER_TOKEN"))
+
+
+def api(endpoint, payload=None, raw=False, token=None):
     args = ["gh", "api", endpoint]
     if payload is not None:
         args += ["--method", "POST", "--input", "-"]
     result = subprocess.run(args, input=canonical(payload) if payload is not None else None,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120,
+                            env=os.environ | {"GH_TOKEN": token} if token else None)
     if result.returncode:
         # gh masks authentication; do not print headers, environment or request tokens.
         raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip())
@@ -250,16 +261,26 @@ def safe_name(name):
             and "\\" not in name and ":" not in name and str(path) == name)
 
 
-def trusted_run(run, request, workflow, *, manual=False, repo=PRIVATE_REPO):
+def runner_run(run, workflow, *, manual=False):
+    """Accept a run of the public runner. The receipt, not the run, names the engine commit it checked out."""
+    if (run.get("path", "").split("@")[0] != f".github/workflows/{workflow}"
+            or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
+            or run.get("conclusion") != "success" or run.get("head_branch") != RUNNER_BRANCH
+            or run.get("head_repository", {}).get("full_name") != RUNNER_REPO):
+        raise ValueError("Approval run is not a successful run of the build runner")
+    if manual and (run.get("actor", {}).get("login") != APPROVER
+                   or run.get("triggering_actor", {}).get("login") != APPROVER):
+        raise ValueError("Layout approval was not explicitly dispatched by the approver")
+
+
+def trusted_run(run, request, workflow, *, repo=PRIVATE_REPO):
+    """Accept a run of the engine's own workflow at its pinned tag, as approve-import needs."""
     if (run.get("path", "").split("@")[0] != f".github/workflows/{workflow}"
             or run.get("event") != "workflow_dispatch" or run.get("status") != "completed"
             or run.get("conclusion") != "success" or run.get("head_sha") != request["engine"]["sha"]
             or run.get("head_branch") != request["engine"]["ref"]
             or run.get("head_repository", {}).get("full_name") != repo):
         raise ValueError("Approval run is not a successful pinned engine workflow")
-    if manual and (run.get("actor", {}).get("login") != APPROVER
-                   or run.get("triggering_actor", {}).get("login") != APPROVER):
-        raise ValueError("Layout approval was not explicitly dispatched by the approver")
 
 
 def validate_approval(receipt, request, run, build_run):
@@ -282,18 +303,18 @@ def validate_approval(receipt, request, run, build_run):
             or approval.get("buildRunAttempt") != build_run.get("run_attempt")
             or approval.get("runId") != run.get("id") or approval.get("runAttempt") != run.get("run_attempt")):
         raise ValueError("Approval run or candidate build identity mismatch")
-    trusted_run(build_run, request, WORKFLOW)
+    runner_run(build_run, RUNNER_WORKFLOW)
     if approval.get("kind") == "manual-dispatch":
-        trusted_run(run, request, APPROVAL_WORKFLOW, manual=True)
+        runner_run(run, RUNNER_APPROVAL, manual=True)
         if approval.get("actor") != APPROVER:
             raise ValueError("Invalid explicit approver")
     elif approval.get("kind") == "unchanged-layout":
-        trusted_run(run, request, WORKFLOW)
+        runner_run(run, RUNNER_WORKFLOW)
         if receipt["layoutChanged"] is not False or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
             raise ValueError("A changed layout requires explicit manual approval")
     elif approval.get("kind") == "small-change":
         # Sealed by its own build: few pages changed since the edition the library publishes. No person saw them.
-        trusted_run(run, request, WORKFLOW)
+        runner_run(run, RUNNER_WORKFLOW)
         if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
             raise ValueError("Only the build that compared a small change may approve it")
         editions = approval.get("editions")
@@ -428,8 +449,7 @@ def withdraw_input(request, repo):
 
 
 def _approved_artifact(run, request, destination):
-    repo = request["engine"]["repo"]
-    assets = api(f"repos/{repo}/actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
+    assets = runner_api(f"actions/runs/{run['id']}/artifacts?per_page=100")["artifacts"]
     name = f"approved-fixed-pages-{request['requestId']}-{run['run_attempt']}"
     assets = [a for a in assets if a["name"] == name and not a["expired"]
               and a.get("workflow_run", {}).get("id") == run["id"]]
@@ -437,7 +457,7 @@ def _approved_artifact(run, request, destination):
         return False
     if len(assets) != 1:
         raise ValueError("Completed approval has no unique approved bundle")
-    raw = api(f"repos/{repo}/actions/artifacts/{assets[0]['id']}/zip", raw=True)
+    raw = runner_api(f"actions/artifacts/{assets[0]['id']}/zip", raw=True)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         info = archive.getinfo("approved-receipt.json")
         if info.file_size > 1024 * 1024:
@@ -447,7 +467,7 @@ def _approved_artifact(run, request, destination):
     if type(build_id) is not int or build_id < 1 or type(attempt) is not int or attempt < 1:
         raise ValueError("Invalid candidate build identity")
     build_run = (run if (build_id, attempt) == (run["id"], run["run_attempt"]) else
-                 api(f"repos/{repo}/actions/runs/{build_id}/attempts/{attempt}"))
+                 runner_api(f"actions/runs/{build_id}/attempts/{attempt}"))
     unpack_approved(raw, request, destination, run=run, build_run=build_run)
     return True
 
@@ -535,19 +555,18 @@ def ensure(request, input_release, destination, wait_seconds=0):
         raise ValueError("Private engine tag moved from its reviewed commit")
     deadline, dispatched, failed = time.monotonic() + wait_seconds, False, set()
     while True:
-        approvals = api(f"repos/{repo}/actions/workflows/{APPROVAL_WORKFLOW}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
+        approvals = runner_api(f"actions/workflows/{RUNNER_APPROVAL}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
         for approval in approvals:
-            if (approval["display_title"] != f"approve mikraot-gedolot {request['requestId']}"
-                    or approval["head_sha"] != pin or approval["status"] != "completed"
+            if (approval["display_title"] != f"approve {request['requestId']}"
+                    or approval["status"] != "completed"
                     or approval["conclusion"] != "success"):
                 continue
-            run = api(f"repos/{repo}/actions/runs/{approval['id']}")
-            trusted_run(run, request, APPROVAL_WORKFLOW, manual=True)
+            run = runner_api(f"actions/runs/{approval['id']}")
+            runner_run(run, RUNNER_APPROVAL, manual=True)
             if _approved_artifact(run, request, destination):
                 return True
-        runs = api(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
-        matching = [r for r in runs if r["display_title"] == f"mikraot-gedolot {request['requestId']}" and r["head_sha"] == pin
-                    and r["id"] not in failed]
+        runs = runner_api(f"actions/workflows/{RUNNER_WORKFLOW}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
+        matching = [r for r in runs if r["display_title"] == f"build {request['requestId']}" and r["id"] not in failed]
         if matching and not dispatched and matching[0]["status"] == "completed" and matching[0]["conclusion"] != "success":
             # It failed before this call: a rerun of the release asks again, once.
             failed, matching = {r["id"] for r in matching}, []
@@ -556,14 +575,14 @@ def ensure(request, input_release, destination, wait_seconds=0):
             if run["status"] == "completed":
                 if run["conclusion"] != "success":
                     raise RuntimeError(f"Private build failed: {run['html_url']}")
-                run = api(f"repos/{repo}/actions/runs/{run['id']}")
-                trusted_run(run, request, WORKFLOW)
+                run = runner_api(f"actions/runs/{run['id']}")
+                runner_run(run, RUNNER_WORKFLOW)
                 if _approved_artifact(run, request, destination):
                     return True
             print(f"Private build or layout review is pending: {run['html_url']}", flush=True)
         elif not dispatched:
-            api(f"repos/{repo}/actions/workflows/{WORKFLOW}/dispatches", {
-                "ref": tag, "inputs": {"request_id": request["requestId"],
+            runner_api(f"actions/workflows/{RUNNER_WORKFLOW}/dispatches", {
+                "ref": RUNNER_BRANCH, "inputs": {"request_id": request["requestId"],
                     "requester_run_id": str(request["requester"]["runId"]),
                     "input_release": input_release},
             })
