@@ -108,6 +108,19 @@ class SefariaBaseTextCorrectionsTest {
     }
 
     @Test
+    fun onlyAnUnambiguousOriginalOrReplacementBaseCanShortenReferences() {
+        val corrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
+        val shabbat = buildJsonObject { put("en", "Shabbat"); put("he", "שבת") }
+        val maharsha = "Chidushei Halachot on Shabbat"
+        val multiple = JsonArray(listOf(shabbat, JsonPrimitive("Missing schema")))
+        assertEquals(null, corrections.referenceBaseTitle("Other", multiple))
+        assertEquals(null, corrections.referenceBaseTitle(maharsha, corrections.apply(maharsha, multiple, logger)))
+        val alreadyCorrected = JsonArray(listOf(shabbat, JsonPrimitive("Tosafot on Shabbat")))
+        assertEquals("Shabbat", corrections.referenceBaseTitle(maharsha, alreadyCorrected))
+        assertEquals(null, corrections.referenceBaseTitle("Other", alreadyCorrected))
+    }
+
+    @Test
     fun removesThenAddsKeepingTheDeclaredOrder() {
         val corrections = SefariaBaseTextCorrections.parse(
             listOf("# comment", "", "Book\tremove\tWrong", "Book\tadd\tRight", "Book\tadd\tSecond"),
