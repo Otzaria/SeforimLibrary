@@ -56,6 +56,7 @@ class SefariaSiddurSongOfSongsLayoutTest {
     fun touchesOnlyTheSongOfThisSiddur() {
         assertSame(raw, SefariaSiddurSongOfSongsLayout.apply(raw, book, null))
         assertSame(raw, SefariaSiddurSongOfSongsLayout.apply(raw, book, "$book, Kabbalat Shabbat 5"))
+        assertSame(raw, SefariaSiddurSongOfSongsLayout.apply(raw, book, "$book, Song of Songs, Introduction 5"))
         assertSame(raw, SefariaSiddurSongOfSongsLayout.apply(raw, "Siddur Sefard", ref))
         assertSame(raw, SefariaSiddurSongOfSongsLayout.apply(raw, "Song of Songs", "Song of Songs 1"))
         // The default node's address as the reader writes it.
@@ -74,6 +75,21 @@ class SefariaSiddurSongOfSongsLayoutTest {
         assertSame(last, SefariaSiddurSongOfSongsLayout.apply(last, book, ref))
         val beforeSmall = "בְשָׂמִֽים׃ </small>"
         assertSame(beforeSmall, SefariaSiddurSongOfSongsLayout.apply(beforeSmall, book, ref))
+    }
+
+    @Test
+    fun skipsAmbiguousOrPartialMatches() {
+        val pair = "(לכי) לָ֛ךְ"
+        for (source in listOf("$pair $pair", "${pair}א", "א׃ אני חבצלת׃ השרון", "א׃ אני <b>חבצלת</b> השרון")) {
+            assertSame(source, SefariaSiddurSongOfSongsLayout.apply(source, book, ref))
+        }
+    }
+
+    @Test
+    fun breaksTwiceInOneParagraphWithoutReplacingExistingBreaks() {
+        val source = "נדיב׃ שובי שובי השולמית׃ <br><br>לכה דודי׃ צפנתי לך׃ מי יתנך כאח לי"
+        val expected = "נדיב׃ <br><br>שובי שובי השולמית׃ <br><br>לכה דודי׃ צפנתי לך׃ <br><br>מי יתנך כאח לי"
+        assertEquals(expected, SefariaSiddurSongOfSongsLayout.apply(source, book, "$book, Song of Songs 10"))
     }
 
     @Test

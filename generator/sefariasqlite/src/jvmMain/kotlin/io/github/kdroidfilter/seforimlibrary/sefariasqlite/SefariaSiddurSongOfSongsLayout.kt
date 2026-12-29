@@ -17,7 +17,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
  * as they are (call it where [SefariaMekhiltaTextCorrection] is called).
  */
 internal object SefariaSiddurSongOfSongsLayout {
-    private const val BOOK = "Siddur Edot HaMizrach"
+    const val BOOK = "Siddur Edot HaMizrach"
     private val NODE_PREFIX = canonicalCitation("$BOOK, Song of Songs") + " "
 
     private const val SOF_PASUQ = '\u05C3'
@@ -44,10 +44,9 @@ internal object SefariaSiddurSongOfSongsLayout {
 
     fun apply(content: String, bookTitle: String, ref: String?): String {
         if (bookTitle != BOOK || ref == null) return content
-        if (!canonicalCitation(ref).startsWith(NODE_PREFIX)) return content
-        val marked = markKetivQere(content)
-        val broken = breakChapters(marked)
-        return if (broken == content) content else broken
+        val address = canonicalCitation(ref)
+        if (!address.startsWith(NODE_PREFIX) || address.substring(NODE_PREFIX.length).toIntOrNull() == null) return content
+        return breakChapters(markKetivQere(content))
     }
 
     private fun markKetivQere(content: String): String {
@@ -56,25 +55,40 @@ internal object SefariaSiddurSongOfSongsLayout {
             val plain = "($ketiv) $qere"
             val start = result.indexOf(plain)
             if (start < 0 || start != result.lastIndexOf(plain)) continue
+            val end = start + plain.length
+            if (end < result.length && !result[end].isWhitespace()) continue
             val marked = "<span class=\"mam-kq\"><span class=\"mam-kq-k\">($ketiv)</span> " +
                 "<span class=\"mam-kq-q\">[$qere]</span></span>"
-            result = result.replaceRange(start, start + plain.length, marked)
+            result = result.replaceRange(start, end, marked)
         }
         return result
     }
 
     /** The break goes after the space that follows the sof pasuq, as Sefaria writes it. */
     private fun breakChapters(content: String): String {
-        val sb = StringBuilder(content)
-        for (i in content.length - 2 downTo 0) {
+        var out: StringBuilder? = null
+        var from = 0
+        for (i in 0 until content.lastIndex) {
             if (content[i] != SOF_PASUQ || content[i + 1] != ' ') continue
-            val verse = lettersFrom(content, i + 2)
-            if (CHAPTER_OPENINGS.any(verse::startsWith)) sb.insert(i + 2, PARAGRAPH_BREAK)
+            val start = i + 2
+            if (CHAPTER_OPENINGS.none { matchesOpening(content, start, it) }) continue
+            if (out == null) out = StringBuilder(content.length + PARAGRAPH_BREAK.length)
+            out.append(content, from, start).append(PARAGRAPH_BREAK)
+            from = start
         }
-        return sb.toString()
+        return out?.append(content, from, content.length)?.toString() ?: content
     }
 
-    /** Letters of the verse that starts right at [start]; empty where markup starts there. */
-    private fun lettersFrom(content: String, start: Int): String =
-        content.substring(start).takeWhile { it != '<' && it != SOF_PASUQ }.filter { it in 'א'..'ת' }
+    /** Match only the opening letters, ignoring vowel and cantillation marks within this verse. */
+    private fun matchesOpening(content: String, start: Int, opening: String): Boolean {
+        var letter = 0
+        for (i in start until content.length) {
+            val c = content[i]
+            if (c == '<' || c == SOF_PASUQ) return false
+            if (c !in 'א'..'ת') continue
+            if (c != opening[letter]) return false
+            if (++letter == opening.length) return true
+        }
+        return false
+    }
 }

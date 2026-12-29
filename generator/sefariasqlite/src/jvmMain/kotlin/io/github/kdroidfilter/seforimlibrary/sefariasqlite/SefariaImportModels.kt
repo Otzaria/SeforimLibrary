@@ -219,7 +219,6 @@ internal class LinePrecompute(
     val hasNekudot: Boolean,
     lineKeyHashes: Array<ByteArray>,
     legacyLineKeyHashes: Array<ByteArray>,
-    lineCharCounts: IntArray,
     lineIsHeading: BooleanArray,
     storedLines: StoredLines,
     omittedLineKeysBefore: Map<Int, List<OmittedLineKeys>> = emptyMap(),
@@ -247,9 +246,7 @@ internal class LinePrecompute(
     var legacyLineKeyHashes: Array<ByteArray>? = legacyLineKeyHashes
         private set
 
-    /// Per line, `countVisibleChars(content)`.
-    var lineCharCounts: IntArray? = lineCharCounts
-        private set
+    val lineCharCounts: IntArray? get() = storedLines?.charCounts
 
     /// Per line, whether the content carries an `<h1>`…`<h4>` tag; such lines are no link endpoints.
     /// [BookPayload.titleSegmentHeadingLines] are excluded, so links to their folded segment survive.
@@ -267,7 +264,6 @@ internal class LinePrecompute(
     fun release() {
         lineKeyHashes = null
         legacyLineKeyHashes = null
-        lineCharCounts = null
         lineIsHeading = null
         storedLines = null
         omittedLineKeysBefore = emptyMap()
@@ -275,11 +271,30 @@ internal class LinePrecompute(
 }
 
 /**
- * A book's lines as stored. The line keys and char counts come from the source lines, before
- * any change made here.
+ * Choose the correction once per book or edition. Other books need no per-line ref,
+ * shift or insertion lookups for corrections. The source text still determines both keys.
  */
+internal fun sefariaLineCorrection(
+    bookTitle: String,
+    versionTitle: String?,
+    cleanShifts: Map<Int, Int>,
+    generatedInsertions: Map<Int, GeneratedTextInsertion>,
+): ((content: String, lineIndex: Int, ref: String?) -> String)? = when (bookTitle) {
+    SefariaMekhiltaTextCorrection.BOOK -> { content, idx, ref ->
+        SefariaMekhiltaTextCorrection.apply(
+            content, bookTitle, versionTitle, ref, cleanShifts[idx], generatedInsertions[idx],
+        )
+    }
+    SefariaSiddurSongOfSongsLayout.BOOK -> { content, _, ref ->
+        SefariaSiddurSongOfSongsLayout.apply(content, bookTitle, ref)
+    }
+    else -> null
+}
+
+/** A book's lines as stored, including the visible length after editorial corrections. */
 internal class StoredLines(
     val contents: Array<String>,
+    val charCounts: IntArray,
     /// Lines whose dash dibbur was bolded.
     val boldedLineIndexes: BitSet,
     /// Lines that are nothing but a range, see [SefariaRangeMarkerLines].
@@ -296,14 +311,15 @@ private fun BookPayload.storedLines(refsByLineIndex: Map<Int, RefEntry>): Stored
     val rangeMarkerLineIndexes = BitSet()
     val refLinkAnchors = LinkedHashMap<Int, List<SefariaRefAnchor>>()
     val shiftedLines = ArrayList<Int>()
+    val correction = sefariaLineCorrection(
+        enTitle, sourceVersionTitle, cleanShiftByLineIndex, generatedInsertionByLineIndex,
+    )
+    val charCounts = IntArray(lines.size)
     val contents = Array(lines.size) { idx ->
         val content = lines[idx]
         if (SefariaRangeMarkerLines.isRangeMarker(content)) rangeMarkerLineIndexes.set(idx)
-        // A reviewed content correction never reaches the line's keys.
-        val corrected = SefariaMekhiltaTextCorrection.apply(
-            content, enTitle, sourceVersionTitle, refsByLineIndex[idx]?.ref,
-            cleanShiftByLineIndex[idx], generatedInsertionByLineIndex[idx],
-        ).let { SefariaSiddurSongOfSongsLayout.apply(it, enTitle, refsByLineIndex[idx]?.ref) }
+        val corrected = correction?.invoke(content, idx, refsByLineIndex[idx]?.ref) ?: content
+        charCounts[idx] = countVisibleChars(corrected)
         // Editorial "<…>" is stored as text; the char count already counts it.
         val visible = encodeBareAngleBrackets(corrected)
         val bolded = if (boldDashDibburim) SefariaTalmudDibburBold.bold(visible) else visible
@@ -317,6 +333,7 @@ private fun BookPayload.storedLines(refsByLineIndex: Map<Int, RefEntry>): Stored
     }
     return StoredLines(
         contents = contents,
+        charCounts = charCounts,
         boldedLineIndexes = boldedLineIndexes,
         rangeMarkerLineIndexes = rangeMarkerLineIndexes,
         refLinkAnchors = refLinkAnchors,
@@ -344,13 +361,11 @@ internal fun BookPayload.precomputeLineData(): BookPayload {
     val count = lines.size
     val hashes = arrayOfNulls<ByteArray>(count)
     val legacyHashes = arrayOfNulls<ByteArray>(count)
-    val charCounts = IntArray(count)
     val isHeading = BooleanArray(count)
     for (idx in 0 until count) {
         val content = lines[idx]
         hashes[idx] = lineKeyHashOverrides[idx] ?: IdAllocatorBindings.lineNaturalKeyHash(rawSegmentForKey(idx, content))
         legacyHashes[idx] = LegacyLineKey.hash(content, refsByLineIndex[idx]?.heRef)
-        charCounts[idx] = countVisibleChars(content)
         isHeading[idx] = idx !in titleSegmentHeadingLines && (
             content.contains("<h1>") || content.contains("<h2>") ||
                 content.contains("<h3>") || content.contains("<h4>")
@@ -364,7 +379,6 @@ internal fun BookPayload.precomputeLineData(): BookPayload {
         hasNekudot = nekudot,
         lineKeyHashes = hashes as Array<ByteArray>,
         legacyLineKeyHashes = legacyHashes as Array<ByteArray>,
-        lineCharCounts = charCounts,
         lineIsHeading = isHeading,
         storedLines = storedLines(refsByLineIndex),
         omittedLineKeysBefore = omittedLinesBefore.mapValues { (_, lines) ->

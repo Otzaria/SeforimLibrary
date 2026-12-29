@@ -223,6 +223,7 @@ internal class SefariaVersionsImporter(
         var segmentsUnmatched = 0
         val rows = ArrayList<VersionLine>(walk.refs.size)
         val seenRefs = HashSet<String>(walk.refs.size)
+        val correction = sefariaLineCorrection(input.enTitle, versionTitle, walk.cleanShifts, walk.generatedInsertions)
         walk.refs.forEach { ref ->
             // The reader checked all Hebrew editions before folding these
             // main-text refs. Other refs always retain their edition text.
@@ -246,11 +247,9 @@ internal class SefariaVersionsImporter(
                 segmentsUnmatched++
                 return@forEach
             }
-            val sourceContent = SefariaSameTractateRefs.strip(walk.lines[ref.lineIndex - 1], input.sameTractateHeTitle)
-            val content = SefariaMekhiltaTextCorrection.apply(
-                sourceContent, input.enTitle, versionTitle, ref.ref,
-                walk.cleanShifts[ref.lineIndex - 1], walk.generatedInsertions[ref.lineIndex - 1],
-            ).let { SefariaSiddurSongOfSongsLayout.apply(it, input.enTitle, ref.ref) }
+            val idx = ref.lineIndex - 1
+            val sourceContent = SefariaSameTractateRefs.strip(walk.lines[idx], input.sameTractateHeTitle)
+            val content = correction?.invoke(sourceContent, idx, ref.ref) ?: sourceContent
             rows += VersionLine(
                 versionId = 0,
                 lineId = lineId,
