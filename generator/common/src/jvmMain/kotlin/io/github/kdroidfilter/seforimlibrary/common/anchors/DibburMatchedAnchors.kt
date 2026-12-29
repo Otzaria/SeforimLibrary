@@ -12,8 +12,10 @@ import java.util.TreeMap
  * whose Sefaria refs number the comments through the chapter (`יכין ברכות, א, יב, א`: the
  * twelfth comment of chapter 1, its first segment) the way the letters run.
  *
- * With [sign], the print instead sets that sign before the dibbur. With [commentsPerSeif], the
- * refs number the comments within each seif (`ביאור הלכה, א, א, ב`: siman 1, seif 1, second comment).
+ * With [sign], the print sets that sign instead of a letter. With [beforeDibbur], the marker stands
+ * before the dibbur, and a quotation whose place the order leaves open is not anchored.
+ * With [commentsPerSeif], the refs number the comments within each seif (`ביאור הלכה, א, א, ב`:
+ * siman 1, seif 1, second comment).
  * With [graSeifHeadings], match the Gra only within the seif named in its ref, and omit the
  * Gra's opening seif heading from the quotation.
  * With [searchChapter], locate the quotation among the paragraphs of the numbered mitzvah
@@ -23,13 +25,14 @@ internal data class DibburAnchorRule(
     val commentaryTitleGlob: String,
     val baseTitleGlob: String,
     val sign: String? = null,
+    val beforeDibbur: Boolean = false,
     val commentsPerSeif: Boolean = false,
     val sourceName: String? = null,
     val searchChapter: Boolean = false,
     val graSeifHeadings: Boolean = false,
 ) {
     init {
-        require(!searchChapter || sign == null) { "searchChapter places anchors after the dibbur only" }
+        require(!searchChapter || !beforeDibbur) { "searchChapter places anchors after the dibbur only" }
         require(!graSeifHeadings || commentsPerSeif && !searchChapter) {
             "Gra seif headings require links within the named seif"
         }
@@ -44,14 +47,16 @@ internal val DIBBUR_ANCHOR_RULES = listOf(
         commentaryTitleGlob = "ביאור הלכה",
         baseTitleGlob = "שולחן ערוך, אורח חיים",
         sign = "*",
+        beforeDibbur = true,
         commentsPerSeif = true,
         sourceName = "Sefaria",
     ),
     // Otzaria/otzaria#8399: Sefaria's Orach Chayim has no marker for Beur HaGra (the other three parts
-    // do). The synthetic navigation letters come from Sefaria's comment numbers within each seif.
+    // do, before the dibbur). Its text prints no letters, so they follow Sefaria's numbers in the seif.
     DibburAnchorRule(
         commentaryTitleGlob = "ביאור הגר\"א על שולחן ערוך אורח חיים",
         baseTitleGlob = "שולחן ערוך, אורח חיים",
+        beforeDibbur = true,
         commentsPerSeif = true,
         sourceName = "Sefaria",
         graSeifHeadings = true,
@@ -96,7 +101,7 @@ data class DibburAnchorReport(
  * Base-side point anchors, labelled with a commentary letter or sign, for the commentaries in
  * [rules] (`:generator-common:buildDibburAnchors`). Each COMMENTARY link's dibbur is located in
  * its base line by [DibburMatcher], the comments of a line in commentary order; the anchor
- * stands right after the quoted words, or right before them for a rule with a sign.
+ * stands right after the quoted words, or right before them for a rule with [DibburAnchorRule.beforeDibbur].
  *
  * A comment linked to several base lines is searched in each only between its neighbours by
  * number, and kept only where exactly one line fits ([resolveByOrder]). Nothing is guessed: a
@@ -195,21 +200,26 @@ internal fun commentLabel(heRef: String?, perSeif: Boolean = false): CommentLabe
     return if (parts[3] == "א") CommentLabel.Letter(parts[2], parts[1]) else CommentLabel.LaterSegment
 }
 
-// Explicit labels can occur in later comments too. A bare letter is only a seif heading at its opening.
-private val GRA_SEIF_HEADING =
-    Regex("""^\s*(?:ס(?:עי(?:ף|['׳])?\s*([א-ת]{1,3})|([א-ת]{0,2}["״'׳][א-ת]?))|([א-ת]))[\s.]+""")
+// Explicit labels can occur in later comments too; `סי' תו` cites a siman, so a quote must have letters after it.
+private val GRA_SEIF_LABEL =
+    Regex("""^\s*ס(?:עי(?:ף|['׳])?\s*([א-ת]{1,3})['׳]?|([א-ת]{0,2}["״'׳][א-ת]{1,2}))[\s.]+""")
+private val GRA_BARE_SEIF = Regex("""^\s*([א-ת]["״]?[א-ת]?)[\s.]+""")
 
-/** Omits a Beur HaGra heading when it names the seif of the comment. */
+/** Numerals that also open a quotation: `י"א` is "some say", the others are common words. */
+private val NUMERAL_WORDS = setOf("י\"א", "י״א", "לא", "לו", "מה")
+
+/** Omits a Beur HaGra heading when it names the seif of the comment; a bare number only at the seif's opening. */
 internal fun withoutGraSeifHeading(dibbur: String, seif: String, firstComment: Boolean): String {
-    val match = GRA_SEIF_HEADING.find(dibbur) ?: return dibbur
-    val number = match.groups[1]?.value
-        ?: match.groups[2]?.value?.filter { it in 'א'..'ת' }
-        ?: match.groups[3]?.value?.takeIf { firstComment }
-        ?: return dibbur
-    if (number.isEmpty() || number.any { it !in HEBREW_VALUES } || hebrewNumber(number) != hebrewNumber(seif)) {
-        return dibbur
+    val label = GRA_SEIF_LABEL.find(dibbur)
+    if (label != null) {
+        val number = label.groupValues[1].ifEmpty { label.groupValues[2] }.filter { it in 'א'..'ת' }
+        val named = number.all { it in HEBREW_VALUES } && hebrewNumber(number) == hebrewNumber(seif)
+        return if (named) dibbur.substring(label.range.last + 1) else dibbur
     }
-    return dibbur.substring(match.range.last + 1)
+    val bare = GRA_BARE_SEIF.find(dibbur)?.takeIf { firstComment } ?: return dibbur
+    val number = bare.groupValues[1]
+    if (number in NUMERAL_WORDS || number.filter { it in 'א'..'ת' } != seif) return dibbur
+    return dibbur.substring(bare.range.last + 1)
 }
 
 private fun graBaseSeif(baseRef: String?, baseTitle: String): String? {
@@ -337,7 +347,7 @@ private fun anchorRule(conn: Connection, rule: DibburAnchorRule, batchSize: Int)
     val matches = if (rule.searchChapter) {
         matchChapters(conn, byBaseLine.values.flatten(), duplicates)
     } else {
-        matchLinkedLines(conn, byBaseLine, rule.sign != null, commentsLinkedOutsideSeif)
+        matchLinkedLines(conn, byBaseLine, rule.beforeDibbur, commentsLinkedOutsideSeif)
     }
     val accepted = matches.found.toMutableList()
     var notFound = matches.notFound + wrongSeif

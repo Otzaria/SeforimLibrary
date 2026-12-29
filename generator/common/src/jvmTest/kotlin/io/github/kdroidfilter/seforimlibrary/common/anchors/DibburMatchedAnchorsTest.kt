@@ -53,6 +53,13 @@ class DibburMatchedAnchorsTest {
         return countVisibleChars(html, i + word.length)
     }
 
+    /** Visible offset of the first letter of [word] in [html]. */
+    private fun before(html: String, word: String): Int {
+        val i = html.indexOf(word)
+        require(i >= 0) { "$word not in line" }
+        return countVisibleChars(html, i)
+    }
+
     private fun anchorOf(html: String, dibbur: String): Int? =
         DibburMatcher.find(DibburMatcher.tokens(dibbur), DibburMatcher.words(html))?.visEnd
 
@@ -455,6 +462,17 @@ class DibburMatchedAnchorsTest {
         assertEquals("ה טוב כו'", withoutGraSeifHeading("ה טוב כו'", "ה", firstComment = false))
         assertEquals("ס\"ח ינענע כו'", withoutGraSeifHeading("ס\"ח ינענע כו'", "יא", firstComment = true))
         assertEquals("סדר כו'", withoutGraSeifHeading("סדר כו'", "ה", firstComment = true))
+        assertEquals("אם היה כו'", withoutGraSeifHeading("ס\"יג אם היה כו'", "יג", firstComment = true))
+        assertEquals("ישן כו'", withoutGraSeifHeading("ס\"טו ישן כו'", "טו", firstComment = true))
+        assertEquals("נר בתוך", withoutGraSeifHeading("סי\"ה נר בתוך", "טו", firstComment = false))
+        assertEquals("או חולה", withoutGraSeifHeading("סעיף ב' או חולה", "ב", firstComment = true))
+        assertEquals("אם הגדיל", withoutGraSeifHeading("סעי' יא אם הגדיל", "יא", firstComment = false))
+        assertEquals("לא יקנח", withoutGraSeifHeading("יא לא יקנח", "יא", firstComment = true))
+        assertEquals("נעילת כו'", withoutGraSeifHeading("ט\"ז נעילת כו'", "טז", firstComment = true))
+        // A siman citation, "some say", and ordinary words are not headings.
+        for ((dibbur, seif) in listOf("סי' תו ס\"א כיון" to "י", "י\"א כו'" to "יא", "לא יאמר" to "לא", "אם כו'" to "מא")) {
+            assertEquals(dibbur, withoutGraSeifHeading(dibbur, seif, firstComment = true))
+        }
     }
 
     @Test
@@ -482,14 +500,47 @@ class DibburMatchedAnchorsTest {
         assertEquals(4, report.written)
         assertEquals(
             listOf(
-                listOf<Any?>(1, after(first, "יתגבר"), null, "א"),
-                listOf<Any?>(2, after(first, "לעמוד"), null, "ב"),
-                listOf<Any?>(3, after(first, "שיהא"), null, "ג"),
-                listOf<Any?>(4, after(later, "אחרונה"), null, "ה"),
+                listOf<Any?>(1, before(first, "יתגבר"), null, "א"),
+                listOf<Any?>(2, before(first, "כארי"), null, "ב"),
+                listOf<Any?>(3, before(first, "שיהא"), null, "ג"),
+                listOf<Any?>(4, before(later, "ברכה"), null, "ה"),
             ),
             query(db, "SELECT linkId, charStart, charEnd, label FROM link_anchor ORDER BY linkId"),
         )
         assertEquals(0, connect(db).use { buildDibburMatchedAnchors(it, logger) }.written)
+    }
+
+    @Test
+    fun `a repeated Gra quotation is anchored only where its neighbours fix the place`() {
+        val base = "שולחן ערוך, אורח חיים"
+        val gra = "ביאור הגר\"א על שולחן ערוך אורח חיים"
+        val between = "(יא) יש אומרים שמותר לשתות ויש אומרים שאסור לאכול ויש אומרים בדיעבד"
+        val open = "(ב) ויש אומרים שמותר ויש אומרים שאסור"
+        val db = db(
+            baseLines = listOf(between, open),
+            baseRefs = listOf("$base, רעא, יא", "$base, רעא, ב"),
+            comments = listOf(
+                "$gra, רעא, יא, א" to "<b>ס\"יא שמותר כו'. </b>פירוש",
+                "$gra, רעא, יא, ב" to "<b>וי\"א כו'. </b>פירוש",
+                "$gra, רעא, יא, ג" to "<b>לאכול. </b>פירוש",
+                "$gra, רעא, ב, א" to "<b>ס\"ב וי\"א כו'. </b>פירוש",
+            ),
+            links = listOf(Triple(1L, 0, 0), Triple(2L, 0, 1), Triple(3L, 0, 2), Triple(4L, 1, 3)),
+            commentaryTitle = gra,
+            baseTitle = base,
+        )
+
+        val report = connect(db).use { buildDibburMatchedAnchors(it, logger) }
+
+        assertEquals(1, report.ambiguous)
+        assertEquals(
+            listOf(
+                listOf<Any?>(1, before(between, "שמותר"), "א"),
+                listOf<Any?>(2, before(between, "ויש אומרים שאסור"), "ב"),
+                listOf<Any?>(3, before(between, "לאכול"), "ג"),
+            ),
+            query(db, "SELECT linkId, charStart, label FROM link_anchor ORDER BY linkId"),
+        )
     }
 
     @Test
@@ -512,7 +563,7 @@ class DibburMatchedAnchorsTest {
         assertEquals(1, report.written)
         assertEquals(4, report.notFound)
         assertEquals(
-            listOf(listOf<Any?>(3, after(seif, "מותר"), "ג")),
+            listOf(listOf<Any?>(3, before(seif, "יין"), "ג")),
             query(db, "SELECT linkId, charStart, label FROM link_anchor"),
         )
         assertEquals(refs.size, query(db, "SELECT id FROM link").size)
@@ -540,7 +591,7 @@ class DibburMatchedAnchorsTest {
 
         assertEquals(1, report.written)
         assertEquals(
-            listOf(listOf<Any?>(3, after(seif, "על ידו"), "ב")),
+            listOf(listOf<Any?>(3, before(seif, "ידו השנית"), "ב")),
             query(db, "SELECT linkId, charStart, label FROM link_anchor"),
         )
     }
