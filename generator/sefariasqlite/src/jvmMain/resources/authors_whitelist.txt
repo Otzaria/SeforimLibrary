@@ -3,196 +3,201 @@
 # מחבר חסום נמצא ב־authors_blacklist.txt, וספר מסוים אפשר לחסום ב־books_blacklist.txt גם כשמחברו כאן.
 # המדריך המלא: docs/SEFARIA_SELECTION.md
 #
-# ==================== הצעה לאישור, לא פעילה ====================
-# 379 המחברים שיש להם ספרים בספרייה ואין להם אף ספר חסום, לפי הייצוא מ־29.12.2026.
-# כדי לאשר מחבר מוחקים את ה־«# » שבתחילת השורה שלו.
+# 184 מחברים שיש להם בספרייה שני ספרים או יותר ואין להם אף ספר חסום, מהרב למעט:
+חיים דוד אזולאי | hayyim-joseph-david-azulai
+שמואל שטראשון | shmuel-strashun
+רמב"ם | rambam
+עקיבא איגר | akiva-eiger
+יום-טוב ליפמן הלר | yom-tov-lipmann-heller
+ישראל ליפשיץ | israel-lifschitz
+יעקב עמדין | yaakov-emden
+זאב וואלף רבינוביץ | zeev-wolf-rabinowitz
+אברהם משכיל לאיתן | avraham-maskil-leitan
+ראב"ד | raavad
+יוסף קארו | joseph-karo
+רבי מאיר שמחה הכהן מדווינסק | meir-simha-hakohen-dvinsk
+רש״י | rashi
+יהודה רוזאניס | judah-rosanes
+משה מטראני | moshe-ben-yosef-di-trani
+זאב בן אריה | zev-ben-aryeh
+נחום אש | nachum-asch
+משה מרגלית | moshe-margalit
+אליקים בן יצחק גאטינייו | elyakim-ben-isaac-gaigno
+יצחק מאיו | yitzchak-mayo
+יעקב דוד וילובסקי | yaakov-dovid-wilovsky
+אליהו דוד רבינוביץ' תאומים | eliyahu-david-rabinowitz-teomim
+מסעוד חי רקח | masud-hai-rakkach
+מהרש"א | maharsha
+יצחק בן משה נוניש בילמונטי | isaac-nunis-bilmonte
+עובדיה מברטנורא | ovadiah-bartenura
+שלמה עדני | solomon-adeni
+עמנואל חי בן אברהם ריקי | immanuel-hai-ben-avraham-ricchi
+רבי דוד אלטשולר | david-altschuler
+איסר זלמן מלצר | isser-zalman-meltzer
+משולם בן יואל כץ | meshulam-katz
+אברהם די בוטון | abraham-de-boton
+יוסף בן משה באב"ד | joseph-babad
+מלבי"ם | malbim
+יוסף חיים | yosef-hayyim
+שלמה חכים | shlomo-chakim
+שם טוב בן אברהם אבן גאון | shem-tov-ben-avraham-ibn-gaon
+ישעיה פיק ברלין | isaiah-berlin
+דוד פרנקל | david-frankel
+תוספות | tosafot
+אפרים נבון | ephraim-navon
+אליהו בן שלמה זלמן מווילנה | vilna-gaon
+יוסף רוזין | joseph-rosen
+ישראל איזנשטיין | yisrael-eisenstein
+רא"ש | rosh
+ידידיה שלמה רפאל נורצי | yedidiah-norzi
+אבן עזרא | ibn-ezra
+מהר"ם פדובה | maharam-of-padua
+המאירי | menachem-meiri
+יהושע בועז | joshua-boaz
+אברבנאל | isaac-abarbanel
+זרחיה הלוי | zerachiah-ha-levi-of-girona
+רי"ף | rif
+וידאל די טולושא | vidal-of-tolosa
+יואל בן שמואל סירקיש | yoel-ben-shmuel-sirkes
+ישעיה דטראני | isaiah-dtrani
+מהרש"ל | maharshal
+נחום טרייביטש | menahem-nahum-trebitsch
+נתן נטע שפירא | nathan-nota-spira
+יאיר חיים בכרך | yair-chaim-bacharach
+רד"ק | radak
+צבי הירש חיות | zvi-hirsch-chajes
+רבנו חננאל | rabeinu-chananel
+שלמה בן יחיאל שלם | shlomo-shalem
+שמשון בן אברהם משאנץ | samson-ben-abraham-of-sens
+ירמיה לעוו | jeremiah-lw
+ריטב"א | ritva
+משה סופר | moses-sofer
+רלב"ג | ralbag
+צדוק הכהן רבינוביץ | tzadok-hakohen-of-lublin
+אברהם בן הרמבם | avraham-ben-ha-rambam
+חיים בן עטר | chaim-ibn-attar
+מהר"ם לובלין | maharam-lublin
+ר"ן | nissim-of-gerona-(ran)
+יהונתן אייבשיץ | jonathan-eybeschutz
+יעקב יהושע פלק | jacob-joshua-falk
+מהר"ל | maharal
+מאיר יונה ברנצקי | meir-yonah-brancki
+נתנאל וייל | nathaniel-weil
+רבי ישראל מאיר הכהן | israel-meir-kagan
+יחזקאל לנדא | yehezkel-landau
+מאיר הכהן שיף | meir-ben-jacob-ha-kohen-schiff
+נפתלי צבי יהודה ברלין | naphtali-zevi-yehudah-berlin
+שלמה סיריליו | solomon-sirilio
+גרשום בן יהודה | gershom-ben-yehudah
+דוד בן שלמה אבן אבי זמרא | david-ben-solomon-ibn-(abi)-zimra
+דוד לוריא | david-luria
+זאב וולף איינהורן | zev-wolf-einhorn
+חיים ויטאל | chaim-vital
+שלמה הכהן | shlomo-hakohen
+אלשיך | moses-alshikh
+חנוך זונדל בן יוסף | chanoch-zundel-ben-yosef
+יששכר בער | issachar-berman-ben-naphtali-ha-kohen
+שמואל יפה אשכנזי | shmuel-yaffe-ashkenazi
+יוסף חביבא | yosef-ibn-habib
+יעקב בן יעקב משה מליסא | yaakov-lorberbaum
+יצחק מאיר רוטנברג (אלתר) | yitzchak-meir-rotenberg-alter
+משה חיים לוצאטו | moses-chaim-luzzatto-(ramchal)
+אהרן שמואל קאידנוור | aaron-samuel-kaidanover
+בנימין זאב וולף בוסקוביץ | binyamin-zev-wolf-of-boskowitz
+בצלאל בן אברהם אשכנזי | betzalel-ben-abraham-ashkenazi
+חזקיה די סילוה | hezekiah-da-silva
+יעקב בן אשר | jacob-ben-asher
+רשב״ם | rashbam
+הרב ברוך הלוי אפשטיין | barukh-halevi-epstein
+חנוך צבי הכהן לוין | hanoch-tzvi-hakohen-levin
+יהושע הרטמן | yehoshua-hartman
+יוסף שאול נתנזון | yosef-shaul-nathanson
+יששכר בער איילנבורג | yissachar-eilenburg
+קלונימוס קלמן שפירא | kalonymus-kalman-shapira
+שניאור זלמן מליאדי | shneur-zalman-of-liadi
+אריה לייב גינצבורג | aryeh-leib-ginzburg
+טוביה בן אליעזר | tobiah-ben-eliezer
+יעקב (יאקב) נאומבורג | jacob-naumberg
+יעקב משה אשכנזי | yaakov-moshe-ashkenazi
+מנחם קרקובסקי | menachem-mendel-krakowski
+סעדיה גאון | saadia-gaon
+ספורנו | ovadiah-seforno
+רבינו יונה | rabbeinu-yonah-gerondi
+אברהם אבולעפיה | abraham-ben-samuel-abulafia
+אברהם דנציג | abraham-danzig
+אונקלוס | onkelos
+אליעזר יהודה מפינטשוב | eliezer-yehudah-of-pintshov
+גרשון חנוך העניך ליינר | gershon-henoch-leiner-of-radzin
+דוד הלוי סגל | david-halevi-segal
+ישעיהו זילברשטיין | yeshaya-zilberstein
+נחמן מברסלב | nachman-of-breslov
+נתן שטרנהרץ | nathan-sternhartz
+שבתי בן מאיר הכהן | shabbatai-ben-meir-hakohen
+שלמה אפרים מלונטשיץ | shlomo-ephraim-ben-aaron-luntschitz
+שלמה בובר | solomon-buber
+אפרים זלמן מרגליות | ephraim-zalman-margoliot
+יעקב אטלינגר | yaakov-ettlinger
+יעקב יוסף מפולנאה | jacob-joseph-of-polonne
+משה בן ישראל איסרליש | moses-isserles-(rema)
+משה בן נפתלי הירש רבקש | moses-rivkes
+שלמה בן יהודה אבן גבירול | solomon-ibn-gabirol
+שלמה קלוגר | shlomo-kluger
+אברהם אזולאי | abraham-azulai
+אברהם דוד וואהרמן | abraham-david-wahrman
+אברהם צבי הירש בן יעקב אייזנשטאט | tzvi-hirsh-eisenstadt
+אהרן הלוי | aharon-halevi
+בחיי בן אשר | bachya-ben-asher
+יהושע פלק בן אלכסנדר הכהן | joshua-falk
+יוסף אבן מיגאש | joseph-ibn-migash
+יוסף בן מתתיהו | josephus
+יוסף קורקוס | yosef-kurkus
+יעקב חיים סופר | yaakov-chaim-sofer
+מנחם מאנדל קרנגל | menachem-mendel-krengel
+משה קורדובירו | moses-cordovero
+משה קמחי | moses-kimchi
+ניסים גאון | nissim-gaon
+צבי אלימלך שפירא מדינוב | tzvi-elimelekh-shapira-of-dinov
+רבי שלמה בן יוסף גאנצפריד | shlomo-ganzfried
+רבינו מנוח | rabbenu-manoach
+שלום מרדכי בן משה הכהן שבדרון | sholom-mordechai-schwadron-(maharsham)
+שמואל די אוזידא | samuel-de-ueda
+שמעון בן צמח דוראן | shimon-ben-tzemach-duran
+שמשון רפאל הירש | samson-raphael-hirsch
+אברהם סבע | abraham-saba
+אהרון הלוי הורוביץ | aaron-halevi-horowitz
+אליהו הכהן האיתמרי | eliyahu-hakohen-haitamri
+אריה לייב בן יוסף הכהן הלר | aryeh-leib-heller
+בעל שם טוב | baal-shem-tov
+דב בער שניאורי | dov-baer-schneuri
+דוד שלמה אייבשיץ | david-solomon-eibeschutz
+הרב יחיאל מיכל הלוי אפשטין | yechiel-michel-epstein
+זכריה מנדל בן אריה לייב | zechariah-mendel-ben-aryeh-leib
+זרחיה בן שאלתיאל חן (גרסיאן) | zerahiah-ben-shealtiel-hen-(gracian)
+חיים בן שלמה טירר מטשטרנוביץ | chaim-tyrer-of-tchernovitz
+יהודה בן שמעון אשכנזי | yehudah-ben-shimon-ashkenazi
+יהודה לייב קרינסקי | yehuda-leib-krinsky
+יוסף אבן יחייא | joseph-ibn-yachya
+יוסף בן אברהם אבן ג'קטילה | yosef-giqatillah
+יעקב ריישר | jacob-reischer
+ישראל הופשטיין מקוז'ניץ | israel-hopstein-of-kozhnitz
+מאיר דן רפאל פלוצקי | meir-dan-plotsky
+מאיר הלוי אבולעפיה | meir-abulafia
+מנחם ריקנטי | recanati
+נפתלי צבי הורוביץ | naftali-tzvi-horowitz
+פנחס הלוי איש הורוויץ | pinchas-horowitz
+ר' צדקיה בן ר' אברהם הרופא | zedekiah-ben-abraham-harofei
+רבי יהודה בן שמואל החסיד | yehuda-hechasid
+שלמה הלוי אלקבץ | shlomo-halevi-alkabetz
 #
-# 185 מחברים שיש להם שני ספרים או יותר, מהרב למעט:
-# חיים דוד אזולאי | hayyim-joseph-david-azulai
-# שמואל שטראשון | shmuel-strashun
-# רמב"ם | rambam
-# עקיבא איגר | akiva-eiger
-# יום-טוב ליפמן הלר | yom-tov-lipmann-heller
-# ישראל ליפשיץ | israel-lifschitz
-# יעקב עמדין | yaakov-emden
-# זאב וואלף רבינוביץ | zeev-wolf-rabinowitz
-# אברהם משכיל לאיתן | avraham-maskil-leitan
-# ראב"ד | raavad
-# יוסף קארו | joseph-karo
-# רבי מאיר שמחה הכהן מדווינסק | meir-simha-hakohen-dvinsk
-# רש״י | rashi
-# יהודה רוזאניס | judah-rosanes
-# משה מטראני | moshe-ben-yosef-di-trani
-# זאב בן אריה | zev-ben-aryeh
-# נחום אש | nachum-asch
-# משה מרגלית | moshe-margalit
-# אליקים בן יצחק גאטינייו | elyakim-ben-isaac-gaigno
-# יצחק מאיו | yitzchak-mayo
-# יעקב דוד וילובסקי | yaakov-dovid-wilovsky
-# אליהו דוד רבינוביץ' תאומים | eliyahu-david-rabinowitz-teomim
-# מסעוד חי רקח | masud-hai-rakkach
-# מהרש"א | maharsha
-# יצחק בן משה נוניש בילמונטי | isaac-nunis-bilmonte
-# עובדיה מברטנורא | ovadiah-bartenura
-# שלמה עדני | solomon-adeni
-# עמנואל חי בן אברהם ריקי | immanuel-hai-ben-avraham-ricchi
-# רבי דוד אלטשולר | david-altschuler
-# איסר זלמן מלצר | isser-zalman-meltzer
-# משולם בן יואל כץ | meshulam-katz
-# אברהם די בוטון | abraham-de-boton
-# יוסף בן משה באב"ד | joseph-babad
-# מלבי"ם | malbim
-# יוסף חיים | yosef-hayyim
-# שלמה חכים | shlomo-chakim
-# שם טוב בן אברהם אבן גאון | shem-tov-ben-avraham-ibn-gaon
-# ישעיה פיק ברלין | isaiah-berlin
-# דוד פרנקל | david-frankel
-# תוספות | tosafot
-# אפרים נבון | ephraim-navon
-# אליהו בן שלמה זלמן מווילנה | vilna-gaon
-# יוסף רוזין | joseph-rosen
-# ישראל איזנשטיין | yisrael-eisenstein
-# רא"ש | rosh
-# ידידיה שלמה רפאל נורצי | yedidiah-norzi
-# אבן עזרא | ibn-ezra
-# מהר"ם פדובה | maharam-of-padua
-# המאירי | menachem-meiri
-# יהושע בועז | joshua-boaz
-# אברבנאל | isaac-abarbanel
-# זרחיה הלוי | zerachiah-ha-levi-of-girona
-# רי"ף | rif
-# וידאל די טולושא | vidal-of-tolosa
-# יואל בן שמואל סירקיש | yoel-ben-shmuel-sirkes
-# ישעיה דטראני | isaiah-dtrani
-# מהרש"ל | maharshal
-# נחום טרייביטש | menahem-nahum-trebitsch
-# נתן נטע שפירא | nathan-nota-spira
-# יאיר חיים בכרך | yair-chaim-bacharach
-# רד"ק | radak
-# צבי הירש חיות | zvi-hirsch-chajes
-# רבנו חננאל | rabeinu-chananel
-# שלמה בן יחיאל שלם | shlomo-shalem
-# שמשון בן אברהם משאנץ | samson-ben-abraham-of-sens
-# ירמיה לעוו | jeremiah-lw
-# ריטב"א | ritva
-# משה סופר | moses-sofer
-# רלב"ג | ralbag
-# צדוק הכהן רבינוביץ | tzadok-hakohen-of-lublin
-# אברהם בן הרמבם | avraham-ben-ha-rambam
-# חיים בן עטר | chaim-ibn-attar
-# מהר"ם לובלין | maharam-lublin
-# ר"ן | nissim-of-gerona-(ran)
-# יהונתן אייבשיץ | jonathan-eybeschutz
-# יעקב יהושע פלק | jacob-joshua-falk
-# מהר"ל | maharal
-# מאיר יונה ברנצקי | meir-yonah-brancki
-# נתנאל וייל | nathaniel-weil
-# רבי ישראל מאיר הכהן | israel-meir-kagan
-# יחזקאל לנדא | yehezkel-landau
-# מאיר הכהן שיף | meir-ben-jacob-ha-kohen-schiff
-# נפתלי צבי יהודה ברלין | naphtali-zevi-yehudah-berlin
-# שלמה סיריליו | solomon-sirilio
-# גרשום בן יהודה | gershom-ben-yehudah
-# דוד בן שלמה אבן אבי זמרא | david-ben-solomon-ibn-(abi)-zimra
-# דוד לוריא | david-luria
-# זאב וולף איינהורן | zev-wolf-einhorn
-# חיים ויטאל | chaim-vital
-# שלמה הכהן | shlomo-hakohen
-# אלשיך | moses-alshikh
-# חנוך זונדל בן יוסף | chanoch-zundel-ben-yosef
-# יששכר בער | issachar-berman-ben-naphtali-ha-kohen
-# שמואל יפה אשכנזי | shmuel-yaffe-ashkenazi
-# יוסף חביבא | yosef-ibn-habib
-# יעקב בן יעקב משה מליסא | yaakov-lorberbaum
-# יצחק מאיר רוטנברג (אלתר) | yitzchak-meir-rotenberg-alter
-# משה חיים לוצאטו | moses-chaim-luzzatto-(ramchal)
-# אהרן שמואל קאידנוור | aaron-samuel-kaidanover
-# בנימין זאב וולף בוסקוביץ | binyamin-zev-wolf-of-boskowitz
-# בצלאל בן אברהם אשכנזי | betzalel-ben-abraham-ashkenazi
-# חזקיה די סילוה | hezekiah-da-silva
-# יעקב בן אשר | jacob-ben-asher
-# רשב״ם | rashbam
-# הרב ברוך הלוי אפשטיין | barukh-halevi-epstein
-# חנוך צבי הכהן לוין | hanoch-tzvi-hakohen-levin
-# יהושע הרטמן | yehoshua-hartman
-# יוסף שאול נתנזון | yosef-shaul-nathanson
-# יששכר בער איילנבורג | yissachar-eilenburg
-# קלונימוס קלמן שפירא | kalonymus-kalman-shapira
-# שניאור זלמן מליאדי | shneur-zalman-of-liadi
-# אריה לייב גינצבורג | aryeh-leib-ginzburg
-# טוביה בן אליעזר | tobiah-ben-eliezer
-# יעקב (יאקב) נאומבורג | jacob-naumberg
-# יעקב משה אשכנזי | yaakov-moshe-ashkenazi
-# מנחם קרקובסקי | menachem-mendel-krakowski
-# סעדיה גאון | saadia-gaon
-# ספורנו | ovadiah-seforno
-# רבינו יונה | rabbeinu-yonah-gerondi
-# אברהם אבולעפיה | abraham-ben-samuel-abulafia
-# אברהם דנציג | abraham-danzig
-# אונקלוס | onkelos
-# אליעזר יהודה מפינטשוב | eliezer-yehudah-of-pintshov
-# גרשון חנוך העניך ליינר | gershon-henoch-leiner-of-radzin
-# דוד הלוי סגל | david-halevi-segal
-# דוד צבי הופמן | david-zvi-hoffmann
-# ישעיהו זילברשטיין | yeshaya-zilberstein
-# נחמן מברסלב | nachman-of-breslov
-# נתן שטרנהרץ | nathan-sternhartz
-# שבתי בן מאיר הכהן | shabbatai-ben-meir-hakohen
-# שלמה אפרים מלונטשיץ | shlomo-ephraim-ben-aaron-luntschitz
-# שלמה בובר | solomon-buber
-# אפרים זלמן מרגליות | ephraim-zalman-margoliot
-# יעקב אטלינגר | yaakov-ettlinger
-# יעקב יוסף מפולנאה | jacob-joseph-of-polonne
-# משה בן ישראל איסרליש | moses-isserles-(rema)
-# משה בן נפתלי הירש רבקש | moses-rivkes
-# שלמה בן יהודה אבן גבירול | solomon-ibn-gabirol
-# שלמה קלוגר | shlomo-kluger
-# אברהם אזולאי | abraham-azulai
-# אברהם דוד וואהרמן | abraham-david-wahrman
-# אברהם צבי הירש בן יעקב אייזנשטאט | tzvi-hirsh-eisenstadt
-# אהרן הלוי | aharon-halevi
-# בחיי בן אשר | bachya-ben-asher
-# יהושע פלק בן אלכסנדר הכהן | joshua-falk
-# יוסף אבן מיגאש | joseph-ibn-migash
-# יוסף בן מתתיהו | josephus
-# יוסף קורקוס | yosef-kurkus
-# יעקב חיים סופר | yaakov-chaim-sofer
-# מנחם מאנדל קרנגל | menachem-mendel-krengel
-# משה קורדובירו | moses-cordovero
-# משה קמחי | moses-kimchi
-# ניסים גאון | nissim-gaon
-# צבי אלימלך שפירא מדינוב | tzvi-elimelekh-shapira-of-dinov
-# רבי שלמה בן יוסף גאנצפריד | shlomo-ganzfried
-# רבינו מנוח | rabbenu-manoach
-# שלום מרדכי בן משה הכהן שבדרון | sholom-mordechai-schwadron-(maharsham)
-# שמואל די אוזידא | samuel-de-ueda
-# שמעון בן צמח דוראן | shimon-ben-tzemach-duran
-# שמשון רפאל הירש | samson-raphael-hirsch
-# אברהם סבע | abraham-saba
-# אהרון הלוי הורוביץ | aaron-halevi-horowitz
-# אליהו הכהן האיתמרי | eliyahu-hakohen-haitamri
-# אריה לייב בן יוסף הכהן הלר | aryeh-leib-heller
-# בעל שם טוב | baal-shem-tov
-# דב בער שניאורי | dov-baer-schneuri
-# דוד שלמה אייבשיץ | david-solomon-eibeschutz
-# הרב יחיאל מיכל הלוי אפשטין | yechiel-michel-epstein
-# זכריה מנדל בן אריה לייב | zechariah-mendel-ben-aryeh-leib
-# זרחיה בן שאלתיאל חן (גרסיאן) | zerahiah-ben-shealtiel-hen-(gracian)
-# חיים בן שלמה טירר מטשטרנוביץ | chaim-tyrer-of-tchernovitz
-# יהודה בן שמעון אשכנזי | yehudah-ben-shimon-ashkenazi
-# יהודה לייב קרינסקי | yehuda-leib-krinsky
-# יוסף אבן יחייא | joseph-ibn-yachya
-# יוסף בן אברהם אבן ג'קטילה | yosef-giqatillah
-# יעקב ריישר | jacob-reischer
-# ישראל הופשטיין מקוז'ניץ | israel-hopstein-of-kozhnitz
-# מאיר דן רפאל פלוצקי | meir-dan-plotsky
-# מאיר הלוי אבולעפיה | meir-abulafia
-# מנחם ריקנטי | recanati
-# נפתלי צבי הורוביץ | naftali-tzvi-horowitz
-# פנחס הלוי איש הורוויץ | pinchas-horowitz
-# ר' צדקיה בן ר' אברהם הרופא | zedekiah-ben-abraham-harofei
-# רבי יהודה בן שמואל החסיד | yehuda-hechasid
-# שלמה הלוי אלקבץ | shlomo-halevi-alkabetz
+# מחברים שיש להם גם ספר חסום, מסיבה שאינה קשורה למחבר (כפילות או נוסח חלקי). הספר נשאר בחוץ לפי books_blacklist.txt:
+רמב״ן | ramban
+רשב"א | rashba1
+אברהם דיוויס | avrahom-davis
+יוסף בן מאיר תאומים | joseph-ben-meir-teomim
+#
+# ==================== הצעה לאישור, לא פעילה ====================
+# מחברים שיש להם בספרייה ספר אחד ואין להם אף ספר חסום, לפי הייצוא מ־29.12.2026.
+# כדי לאשר מחבר מוחקים את ה־«# » שבתחילת השורה שלו.
 #
 # 194 מחברים שיש להם ספר אחד:
 # אבא מארי ב"ר משה מלוניל | abba-mari-ben-moses-hayarchi
