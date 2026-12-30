@@ -49,15 +49,6 @@ class SefariaCanonicalAuthorImportTest {
     }
 
     @Test
-    fun aMappingFailureAlsoAbortsTheManualLinkIndex() = withFixture { root ->
-        writeArchive(root, "$HEADER\nbroken-row\n")
-        val result = runWorker(root, "index")
-        assertTrue(result.exitCode != 0, result.output)
-        assertTrue(AUTHOR_CHANGES_FILE in result.output, result.output)
-        assertFalse(Files.exists(root.resolve("index.json")))
-    }
-
-    @Test
     fun aMissingOptionalMappingStillImportsAndIndexesEveryLine() = withFixture { root ->
         writeArchive(root, null)
         assertSucceeded(runWorker(root, "import"))
@@ -109,7 +100,6 @@ class SefariaCanonicalAuthorImportTest {
             assertEquals(original.headings, mapped.headings)
             assertEquals(original.cleanShiftByLineIndex, mapped.cleanShiftByLineIndex)
             assertEquals(original.simanTopicLines, mapped.simanTopicLines)
-            assertTrue(mapped.authorMatchKeys.containsAll(listOf("שם ראשון", "שם שני", "מחבר מאוחד")))
         }
 
     @Test
@@ -165,22 +155,6 @@ class SefariaCanonicalAuthorImportTest {
         assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM author"))
         assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM book_author"))
         assertEquals(listOf(""), query(root, "SELECT content FROM line WHERE lineIndex=1"))
-    }
-
-    @Test
-    fun canonicalAndOriginalBlacklistNamesAreBlockedInBothPipelines() {
-        // The first case needs the canonical key; the second needs the original
-        // key after a rename to an unlisted name. Neither representation may be lost.
-        for ((source, target) in listOf("שם ראשון" to "דניאל רוז", "דניאל רוז" to "שם מותר", "דניאל רוז" to "-")) {
-            withFixture(listOf(source)) { root ->
-                writeArchive(root, "$HEADER\n$source,$target\n")
-                assertSucceeded(runWorker(root, "import"))
-                assertSucceeded(runWorker(root, "index"))
-                assertEquals(listOf("0"), query(root, "SELECT COUNT(*) FROM book"))
-                assertEquals(0, index(root).getValue("accepted").jsonPrimitive.int)
-                assertEquals(1, index(root).getValue("blacklisted").jsonPrimitive.int)
-            }
-        }
     }
 
     @Test
@@ -313,18 +287,17 @@ class SefariaCanonicalAuthorImportTest {
                     val db = root.resolve("import.db")
                     val repository = SeforimRepository(db.toString(), JdbcSqliteDriver("jdbc:sqlite:$db"))
                     try {
-                        SefariaDirectImporter(root, repository, InMemoryIdAllocator.load(path = null)).import()
+                        SefariaDirectImporter(root, repository, SefariaSelection.AllowAll, InMemoryIdAllocator.load(path = null)).import()
                     } finally {
                         repository.close()
                     }
                 }
                 "index" -> {
                     val index = SefariaCorpusIndex.load(
-                        root, setOf(HE_TITLE), emptyMap(), setOf(HE_TITLE), Logger.withTag("CanonicalAuthorIndex"),
+                        root, SefariaSelection.AllowAll, setOf(HE_TITLE), emptyMap(), setOf(HE_TITLE), Logger.withTag("CanonicalAuthorIndex"),
                     )
                     val result = buildJsonObject {
                         put("accepted", index.stats.payloadsAccepted)
-                        put("blacklisted", index.stats.payloadsBlacklisted)
                         if (index.hasPrimaryHeTitle(HE_TITLE)) {
                             val book = index.bookByHeTitle(HE_TITLE)
                             put("firstRefIndex", index.resolveRef(book, "AuthorFixture 1").lineIndex)

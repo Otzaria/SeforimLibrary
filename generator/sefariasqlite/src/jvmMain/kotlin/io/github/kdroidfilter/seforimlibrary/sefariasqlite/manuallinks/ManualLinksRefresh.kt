@@ -4,6 +4,7 @@ import co.touchlab.kermit.Logger
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.node.ArrayNode
 import com.fasterxml.jackson.databind.node.ObjectNode
+import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaSelection
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -143,6 +144,8 @@ internal data class ManualLinksArguments(
     val expectedOldConfigSha256: String?,
     val expectedOldToolCommit: String?,
     val sefariaExport: Path,
+    /** What is a Sefaria book: a link to one is kept by ref, a link to any other book by line. */
+    val selection: SefariaSelection,
     val releaseMetadataPath: Path,
     val releaseMetadataSha256: String,
     val changelogDir: Path?,
@@ -245,6 +248,7 @@ internal class ManualLinksRefresh(
         } && mayBootstrap
         index = SefariaCorpusIndex.load(
             exportRoot = arguments.sefariaExport,
+            selection = arguments.selection,
             candidates = candidates,
             retainedLines = collectRetainedLineRequirements(mayBootstrap),
             fullLineTitles = if (requiresTashmaProof) setOf("משנה ברורה") else emptySet(),
@@ -1068,7 +1072,8 @@ internal class ManualLinksRefresh(
                 put("merged_files_scanned", index.stats.mergedFilesScanned)
                 put("payloads_loaded", index.stats.payloadsLoaded)
                 put("payloads_accepted", index.stats.payloadsAccepted)
-                put("payloads_blacklisted", index.stats.payloadsBlacklisted)
+                // The key otzaria-library's summary script reads.
+                put("payloads_blacklisted", index.stats.payloadsNotApproved)
                 put("retained_anchor_lines", index.stats.retainedAnchorLines)
                 put("full_line_books_loaded", index.stats.fullLineBooksLoaded)
                 put("full_lines_loaded", index.stats.fullLinesLoaded)

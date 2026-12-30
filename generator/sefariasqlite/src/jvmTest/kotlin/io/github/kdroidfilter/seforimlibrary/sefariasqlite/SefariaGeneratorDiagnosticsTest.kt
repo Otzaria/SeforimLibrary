@@ -192,27 +192,16 @@ class SefariaGeneratorDiagnosticsTest {
 
     // ─── Sefaria source hashes ─────────────────────────────────────────────
 
-    private fun blacklistResult(skipped: Set<String>) = BlacklistFilterResult(
-        payloads = emptyList(),
-        skippedTotal = skipped.size,
-        skippedByBook = skipped.size,
-        skippedByAuthor = 0,
-        skippedBookExamples = skipped.toList(),
-        skippedAuthorExamples = emptyList(),
-        skippedNormalizedPaths = emptySet(),
-        skippedHeTitles = skipped,
-    )
-
     @Test
-    fun `a blacklisted book explains its missing source hash, anything else says it does not`() {
-        val blacklist = blacklistResult(setOf("קדמוניות היהודים"))
+    fun `an unapproved book explains its missing source hash, anything else says it does not`() {
+        val skipped = setOf("קדמוניות היהודים")
         assertEquals(
-            "skipped by the book/author blacklist",
-            classifyUnimportedSefariaBook(BookKey("Sefaria", "קדמוניות היהודים"), blacklist),
+            "not approved by the selection",
+            classifyUnimportedSefariaBook(BookKey("Sefaria", "קדמוניות היהודים"), skipped),
         )
         assertEquals(
             "not imported (reason not tracked)",
-            classifyUnimportedSefariaBook(BookKey("Sefaria", "ספר אחר"), blacklist),
+            classifyUnimportedSefariaBook(BookKey("Sefaria", "ספר אחר"), skipped),
         )
     }
 
@@ -225,7 +214,7 @@ class SefariaGeneratorDiagnosticsTest {
             computed = 6216,
             byReason = linkedMapOf(
                 "not imported (reason not tracked)" to listOf("ב", "א"),
-                "skipped by the book/author blacklist" to (1..21).map { "חסום $it" },
+                "not approved by the selection" to (1..21).map { "חסום $it" },
             ),
             logger = capturingLogger(capture),
         )
@@ -238,7 +227,7 @@ class SefariaGeneratorDiagnosticsTest {
         )
         // Biggest class first, names sorted so two builds' logs are comparable.
         assertTrue(
-            warnings[1].startsWith("source hashes: 21 not recorded — skipped by the book/author blacklist ("),
+            warnings[1].startsWith("source hashes: 21 not recorded — not approved by the selection ("),
             warnings[1],
         )
         assertContains(warnings[1], "… and 1 more)")
@@ -247,7 +236,7 @@ class SefariaGeneratorDiagnosticsTest {
         val report = dir.resolve("sefaria-source-hashes-not-recorded.json").readText()
         assertContains(report, "\"computed\": 6216")
         assertContains(report, "\"notRecorded\": 23")
-        assertContains(report, "{ \"reason\": \"skipped by the book/author blacklist\", \"books\": 21 }")
+        assertContains(report, "{ \"reason\": \"not approved by the selection\", \"books\": 21 }")
         assertContains(report, "{ \"title\": \"א\", \"reason\": \"not imported (reason not tracked)\" }")
     }
 
@@ -256,39 +245,5 @@ class SefariaGeneratorDiagnosticsTest {
         val capture = Capture()
         reportUnrecordedSefariaSourceHashes(6216, emptyMap(), capturingLogger(capture))
         assertEquals(emptyList(), capture.lines.map { it.second })
-    }
-
-    // ─── the blacklist filter feeds the classification ─────────────────────
-
-    private fun payload(heTitle: String) = BookPayload(
-        heTitle = heTitle,
-        enTitle = heTitle,
-        categoriesHe = listOf("תנך"),
-        lines = listOf("שורה"),
-        refEntries = emptyList(),
-        headings = emptyList(),
-        authors = emptyList(),
-        description = null,
-        heShortDesc = null,
-        pubDates = emptyList(),
-        altStructures = emptyList(),
-    )
-
-    @Test
-    fun `the blacklist filter records the heTitles it skipped`() {
-        val kept = payload("ברכות")
-        val dropped = payload("קדמוניות היהודים")
-        val result = filterBlacklistedPayloads(
-            listOf(kept, dropped),
-            SefariaBlacklists(
-                authorKeys = emptySet(),
-                bookTitleKeys = setOfNotNull(normalizeTitleKey("קדמוניות היהודים")),
-                bookPathKeys = emptySet(),
-            ),
-        )
-        assertEquals(listOf(kept), result.payloads)
-        // The heTitle IS the natural-key half the source-hash accounting joins
-        // on, so this set is what turns "391 unrecorded" into "391 blacklisted".
-        assertEquals(setOf("קדמוניות היהודים"), result.skippedHeTitles)
     }
 }

@@ -231,39 +231,6 @@ class SefariaVersionsImportTest {
     }
 
     @Test
-    fun versionsBlacklistParsingAndMatching() {
-        val logger = Logger.withTag("SefariaVersionsImportTest")
-        val blacklist = parseVersionsBlacklist(
-            listOf(
-                "Version of the Rashash",
-                "נוסחת הרש\"ש",
-                "משנה ביכורים | נוסחת הגמרא -- מנוקד",
-                "Mishnah Bikkurim | Version of the Gemara - vocalized",
-                " | broken entry",
-            ),
-            logger,
-        )
-        assertEquals(2, blacklist.globalKeys.size)
-        assertEquals(2, blacklist.perBookKeys.values.sumOf { it.size })
-
-        val bookKeys = setOf("משנה ביכורים", "mishnah bikkurim")
-        // Global: any book; quotes/case-insensitive via normalizeTitleKey.
-        assertEquals(
-            true,
-            blacklist.isBlocked(setOf("ספר אחר"), setOfNotNull(normalizeTitleKey("נוסחת הרש''ש"))),
-        )
-        // Scoped: blocked only for the named book.
-        val scopedVersion = setOfNotNull(normalizeTitleKey("Version of the Gemara - Vocalized"))
-        assertEquals(true, blacklist.isBlocked(bookKeys, scopedVersion))
-        assertEquals(false, blacklist.isBlocked(setOf("ספר אחר"), scopedVersion))
-        // Unlisted version passes.
-        assertEquals(
-            false,
-            blacklist.isBlocked(bookKeys, setOfNotNull(normalizeTitleKey("Torat Emet 357"))),
-        )
-    }
-
-    @Test
     fun blacklistedVersionsAreNotImported() = runBlocking {
         val tempDir = Files.createTempDirectory("seforim-versions-blacklist")
         val jsonDir = Files.createDirectories(tempDir.resolve("json"))
@@ -394,12 +361,10 @@ class SefariaVersionsImportTest {
             SefariaVersionsImporter.BookInput(payload = payload, bookId = bookId, bookPath = bookPath)
         }
 
-        // Warsaw 1900 blocked everywhere; Vilna blocked only in ספר בדיקה, by its Hebrew title.
-        val blacklist = parseVersionsBlacklist(
-            listOf("Warsaw 1900", "ספר בדיקה | וילנא תר\"ם"),
-            logger,
-        )
-        SefariaVersionsImporter(repo, InMemoryIdAllocator.load(path = null), json, reader, logger, blacklist)
+        val selection = selectionOf(jsonDir.parent, payloads) { payload, edition ->
+            payload.enTitle != "Test Book" && edition != "Warsaw 1900"
+        }
+        SefariaVersionsImporter(repo, InMemoryIdAllocator.load(path = null), json, reader, logger, selection = selection)
             .import(inputs, lineKeyToId)
 
         val conn: Connection = driver.getConnection()

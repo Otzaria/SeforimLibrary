@@ -246,7 +246,7 @@ class SefariaExplicitParagraphLinksTest {
             val driver = JdbcSqliteDriver("jdbc:sqlite:${args[1]}")
             val repo = SeforimRepository(args[1], driver)
             try {
-                SefariaDirectImporter(Path.of(args[0]), repo, InMemoryIdAllocator.load(path = null)).import()
+                SefariaDirectImporter(Path.of(args[0]), repo, SefariaSelection.AllowAll, InMemoryIdAllocator.load(path = null)).import()
             } finally { repo.close() }
         }
     }

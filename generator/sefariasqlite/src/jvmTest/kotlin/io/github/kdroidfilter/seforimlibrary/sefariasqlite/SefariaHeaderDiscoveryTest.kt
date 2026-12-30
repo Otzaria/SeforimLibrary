@@ -38,10 +38,10 @@ class SefariaHeaderDiscoveryTest {
         }
     }
 
-    private fun scan(root: Path, blacklists: SefariaBlacklists = SefariaBlacklists.Empty): SefariaBookScan {
+    private fun scan(root: Path, selection: SefariaSelection = SefariaSelection.AllowAll): SefariaBookScan {
         val schemas = root.resolve("schemas")
         val merged = SefariaJsonInventory.scan(root.resolve("json")).mergedFiles
-        return scanSefariaBooks(reader, merged, schemas, reader.buildSchemaLookup(schemas), blacklists)
+        return scanSefariaBooks(reader, merged, schemas, reader.buildSchemaLookup(schemas), selection)
     }
 
     @Test
@@ -54,16 +54,22 @@ class SefariaHeaderDiscoveryTest {
         val plain = reader.parseBookFile(books.getValue("Plain").path, schemas, lookup)!!
         books.getValue("Plain").verify(plain)
         val header = reader.readBookHeader(books.getValue("Plain").path, schemas, lookup)!!
-        assertEquals(listOf(plain.authors, plain.authorMatchKeys), listOf(header.authors, header.authorMatchKeys))
+        assertEquals(plain.authors, header.authors)
         assertNull(reader.parseBookFile(root.resolve("json/NoText/merged.json"), schemas, lookup))
     }
 
     @Test
-    fun `a blacklisted book is never walked`() = withExport { root ->
-        val blacklists = SefariaBlacklists(emptySet(), setOfNotNull(normalizeTitleKey("ספר פגום")), emptySet())
-        val result = scan(root, blacklists)
+    fun `an unapproved book is never walked`() = withExport { root ->
+        val selection = SefariaSelection.parse(
+            root,
+            decisions(
+                bookDecision("json/Plain/merged.json", "Plain", "ספר רגיל"),
+                bookDecision("json/BadOffsets/merged.json", "BadOffsets", "ספר פגום", decision = "reject"),
+            ),
+        )
+        val result = scan(root, selection)
         assertEquals(listOf("Plain"), result.books.map { it.enTitle })
-        assertEquals(listOf("ספר פגום"), result.blacklistResult.skippedHeTitles.toList())
+        assertEquals(listOf("ספר פגום"), result.skipped.map { it.heTitle })
     }
 
     @Test

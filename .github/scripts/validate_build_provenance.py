@@ -51,7 +51,7 @@ V6_KEYS = V5_KEYS | {"private_books"}
 # purpose) and the allocator seed asset; private_books is present only for a private build.
 V7_KEYS = V5_KEYS | {"acronymizer", "allocator_seed"}
 # Optional v7 inputs, each present only for a build that used it.
-V7_OPTIONAL_KEYS = {"private_books", "fixed_page_editions", "fixed_page_allow_regression"}
+V7_OPTIONAL_KEYS = {"private_books", "fixed_page_editions", "fixed_page_allow_regression", "sefaria_selection"}
 PRIVATE_REPO = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 LEGACY_FULL_DB_ASSET = "seforim.db.zst"
@@ -191,6 +191,14 @@ def validate(value: dict) -> None:
         allowed = value["fixed_page_allow_regression"]
         if not isinstance(allowed, str) or not re.fullmatch(r"[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*", allowed):
             raise ValueError("invalid fixed_page_allow_regression")
+    if "sefaria_selection" in value:
+        selection = value["sefaria_selection"]
+        if not isinstance(selection, dict) or set(selection) != {"commit", "lists_sha256"}:
+            raise ValueError("sefaria_selection must carry exactly commit and lists_sha256")
+        if not isinstance(selection["commit"], str) or not SHA40.fullmatch(selection["commit"]):
+            raise ValueError("invalid sefaria_selection.commit")
+        if not isinstance(selection["lists_sha256"], str) or not SHA64.fullmatch(selection["lists_sha256"]):
+            raise ValueError("invalid sefaria_selection.lists_sha256")
     assets = value["assets"]
     if not isinstance(assets, list) or not assets:
         raise ValueError("assets must be a non-empty array")

@@ -256,6 +256,7 @@ jobs:
             test_release_checkpoint \
             test_phase1_recovery \
             test_phase1_checkpoint \
+            test_sefaria_selection \
             test_gh_retry_shim; do
             suites+=("$suite")
             rm -f "$RUNNER_TEMP/$suite.ok"
@@ -449,6 +450,9 @@ jobs:
           fi
           ACRONYMIZER=$(jq -cn --arg t "$ACRONYMIZER_TAG" --arg a "$ACRONYMIZER_ASSET" --arg s "$ACRONYMIZER_SHA256" \
             '{tag:$t, asset:$a, sha256:$s}')
+          # ...and the same Sefaria lists. This also refuses a broken list before a runner is leased.
+          # A release without the key was built from a source_commit that has no such lists.
+          SEFARIA_LISTS="$(python3 scripts/sefaria_selection.py digest)" || { echo "$SEFARIA_LISTS"; exit 1; }
           mkdir -p "$RUNNER_TEMP/provenance-scan"
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -s 'add' > "$RUNNER_TEMP/releases.json"
           MATCHES=0
@@ -490,8 +494,8 @@ jobs:
               --arg fd "$FORDB_ARCHIVE_SHA" --arg ft "$FORDB_TAG" \
               --arg phase2 "$PHASE2_IMPLEMENTATION_COMMIT" \
               --argjson private "$PRIVATE_BOOKS" --argjson acronymizer "$ACRONYMIZER" \
-              --argjson editions "$FIXED_PAGE_EDITIONS" \
-              '(.private_books // null)==$private and (.fixed_page_editions // null)==$editions and .acronymizer==$acronymizer and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
+              --argjson editions "$FIXED_PAGE_EDITIONS" --arg lists "$SEFARIA_LISTS" \
+              '(.sefaria_selection.lists_sha256 // $lists)==$lists and (.private_books // null)==$private and (.fixed_page_editions // null)==$editions and .acronymizer==$acronymizer and .source_commit==$source and .sefaria_tag==$st and .sefaria_release_metadata_sha256==$sm and
                .sefaria_archive_sha256==$sa and .otzaria_tag==$ot and .otzaria_asset_sha256==$oa and
                .expected_links_commit==$ec and .otzaria_target_commit==$tc and
                .fordb_archive_sha256==$fd and .fordb_tag==$ft and
@@ -769,6 +773,16 @@ jobs:
             scripts/qa/check9_acronyms.py
             scripts/qa/check10_alt_toc_numbers.py
             scripts/qa/run_all.py
+            scripts/sefaria_selection.py
+            generator/sefariasqlite/src/jvmMain/resources/books_whitelist.txt
+            generator/sefariasqlite/src/jvmMain/resources/books_blacklist.txt
+            generator/sefariasqlite/src/jvmMain/resources/authors_whitelist.txt
+            generator/sefariasqlite/src/jvmMain/resources/authors_blacklist.txt
+            generator/sefariasqlite/src/jvmMain/resources/groups_whitelist.txt
+            generator/sefariasqlite/src/jvmMain/resources/groups_blacklist.txt
+            generator/sefariasqlite/src/jvmMain/resources/white_versions.txt
+            generator/sefariasqlite/src/jvmMain/resources/black_versions.txt
+            generator/sefariasqlite/src/jvmMain/resources/sefaria_registry.tsv
           persist-credentials: false
 
       # PATH also applies read retries to downloads inside helper scripts.
@@ -1485,11 +1499,28 @@ jobs:
           # image — a line change the relink recovery comparison must reject.
           IMAGE_CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/seforimlibrary/textimages"
           mkdir -p "$IMAGE_CACHE_DIR"
+          # Which Sefaria books enter is read from the workflow commit, not from source_commit:
+          # a list changed before this run was dispatched counts, and a rerun sees the same lists.
+          # Named one by one so that phase1_checkpoint.py binds their bytes to its key.
+          for list in \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/books_whitelist.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/books_blacklist.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/authors_whitelist.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/authors_blacklist.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/groups_whitelist.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/groups_blacklist.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/white_versions.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/black_versions.txt \
+            .pipeline-control/generator/sefariasqlite/src/jvmMain/resources/sefaria_registry.tsv; do
+            test -s "$list" || { echo "::error::$list is missing or empty"; exit 1; }
+          done
+          [ -f scripts/sefaria_selection.py ] || echo "::warning::source_commit predates the Sefaria allowlist; its own blacklists apply"
           python3 .pipeline-control/.github/scripts/step_metrics.py run --name generate-db --jvm -- \
             "$GRADLE" generateSeforimDb \
             -PdeferFixedPages=true \
             -PexportDir="$SEFARIA_EXTRACT_ROOT" \
             -PsourceDir="$OTZARIA_EXTRACT_ROOT" \
+            -PsefariaSelectionScript=.pipeline-control/scripts/sefaria_selection.py \
             -PreleaseName=${{ steps.release_meta.outputs.release_tag }} \
             -PdbVersion=${{ steps.discover.outputs.db_version }} \
             -PinMemoryDb=false \
@@ -3188,6 +3219,8 @@ jobs:
           # Canonical, timestamp-free provenance. Asset hashes cover every
           # payload file; build_provenance.json itself is covered by the
           # release verification and pipeline result to avoid a hash cycle.
+          SEFARIA_LISTS="$(python3 .pipeline-control/scripts/sefaria_selection.py digest)"
+          export SEFARIA_LISTS
           python3 - "$STAGE" "$MANUAL_LINKS_LINEAGE" build/db_schema.json "$DESCRIPTORS" <<'PY'
           import hashlib, json, os, pathlib, sys
           stage, lineage_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
@@ -3268,6 +3301,9 @@ jobs:
           # Only a build that allowed a fixed-page readiness regression records it.
           if os.environ.get("ALLOW_REGRESSION"):
               value["fixed_page_allow_regression"] = os.environ["ALLOW_REGRESSION"]
+          # The lists this build selected its Sefaria books with, unless source_commit predates them.
+          if pathlib.Path("scripts/sefaria_selection.py").is_file():
+              value["sefaria_selection"] = {"commit": os.environ["GITHUB_SHA"], "lists_sha256": os.environ["SEFARIA_LISTS"]}
           (stage / "build_provenance.json").write_text(
               json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n",
               encoding="utf-8",

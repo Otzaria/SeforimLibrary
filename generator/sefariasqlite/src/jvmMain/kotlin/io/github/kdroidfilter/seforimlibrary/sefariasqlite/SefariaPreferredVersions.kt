@@ -48,8 +48,10 @@ internal data class SefariaPreferredVersions(
     }
 }
 
+internal const val PREFERRED_VERSIONS_RESOURCE = "preferred_versions.txt"
+
 internal fun loadPreferredVersions(classLoader: ClassLoader?, logger: Logger): SefariaPreferredVersions =
-    parsePreferredVersions(loadBlacklistEntries(classLoader, "preferred_versions.txt", logger), logger)
+    parsePreferredVersions(loadBlacklistEntries(classLoader, PREFERRED_VERSIONS_RESOURCE, logger), logger)
 
 internal fun parsePreferredVersions(entries: List<String>, logger: Logger): SefariaPreferredVersions {
     val fileNamesByTitleKey = LinkedHashMap<String, List<String>>()

@@ -3,13 +3,11 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite.manuallinks
 import co.touchlab.kermit.Logger
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.BookPayload
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.RefEntry
-import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaAuthorCanonicalNames
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaAuthorTitles
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaBaseTextCorrections
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaBookPayloadReader
-import io.github.kdroidfilter.seforimlibrary.sefariasqlite.filterBlacklistedPayloads
+import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaSelection
 import io.github.kdroidfilter.seforimlibrary.sefariasqlite.findDatabaseExportRoot
-import io.github.kdroidfilter.seforimlibrary.sefariasqlite.loadSefariaBlacklists
 import kotlinx.serialization.json.Json
 import java.nio.file.Path
 
@@ -49,7 +47,7 @@ internal data class SefariaCorpusStats(
     val mergedFilesScanned: Int,
     val payloadsLoaded: Int,
     val payloadsAccepted: Int,
-    val payloadsBlacklisted: Int,
+    val payloadsNotApproved: Int,
     val retainedAnchorLines: Int,
     val fullLineBooksLoaded: Int,
     val fullLinesLoaded: Int,
@@ -87,6 +85,7 @@ internal class SefariaCorpusIndex private constructor(
     companion object {
         fun load(
             exportRoot: Path,
+            selection: SefariaSelection,
             candidates: Set<String>,
             retainedLines: Map<String, RetainedLineRequirements>,
             fullLineTitles: Set<String>,
@@ -95,9 +94,6 @@ internal class SefariaCorpusIndex private constructor(
             val dbRoot = findDatabaseExportRoot(exportRoot)
             val jsonDir = dbRoot.resolve("json")
             val schemaDir = dbRoot.resolve("schemas")
-            // Same author titles as the importer: both paths run the same
-            // blacklist, and a book must not be accepted here and rejected
-            // there (or the reverse) because the names differ.
             val corpusJson = Json { ignoreUnknownKeys = true; coerceInputValues = true }
             val reader = SefariaBookPayloadReader(
                 corpusJson,
@@ -105,31 +101,23 @@ internal class SefariaCorpusIndex private constructor(
                 SefariaAuthorTitles.load(dbRoot, corpusJson, logger),
                 // The corrected base decides which tractate name the text drops, as in the importer.
                 baseTextCorrections = SefariaBaseTextCorrections.load(SefariaCorpusIndex::class.java.classLoader),
+                selection = selection,
             )
-            val authorNames by lazy { SefariaAuthorCanonicalNames.load(logger) }
             val schemaLookup = reader.buildSchemaLookup(schemaDir)
-            val blacklists = loadSefariaBlacklists(SefariaCorpusIndex::class.java.classLoader, logger)
-            require(!blacklists.isEmpty()) { "Sefaria book/author blacklist resources are missing" }
             val accepted = ArrayList<ManualBookIndex>()
             var rejected = 0
             val readerStats = reader.readSelectedBooks(jsonDir, schemaDir, schemaLookup, candidates) { payload ->
-                // Match the importer's canonical blacklist keys, but retain the
-                // historical generated prefix for the Tashma vector proof.
-                // The importer preserves the number of author lines too, so
-                // body/ref coordinates are identical in both paths.
-                // Resolve outside parseBookFile: mapping failures must propagate.
-                val canonicalKeys = payload.authors.mapNotNull { authorNames.canonical(it) }
-                val matchingPayload = payload.copy(
-                    authorMatchKeys = (payload.authorMatchKeys + canonicalKeys).distinct(),
-                )
-                val filtered = filterBlacklistedPayloads(listOf(matchingPayload), blacklists).payloads.singleOrNull()
-                if (filtered == null) {
-                    rejected++
-                } else {
-                    accepted += filtered.toManualIndex(
-                        requirements = retainedLines[filtered.heTitle] ?: RetainedLineRequirements(),
-                        retainFullLines = filtered.heTitle in fullLineTitles,
+                // Author names stay as Sefaria spells them: the Tashma vector proof covers the
+                // historical generated prefix. The importer keeps the number of author lines,
+                // so body/ref coordinates are identical in both paths.
+                val mergedPath = Path.of(requireNotNull(payload.sourceDirPath), "merged.json")
+                if (selection.allowsBook(mergedPath, payload.enTitle, payload.heTitle)) {
+                    accepted += payload.toManualIndex(
+                        requirements = retainedLines[payload.heTitle] ?: RetainedLineRequirements(),
+                        retainFullLines = payload.heTitle in fullLineTitles,
                     )
+                } else {
+                    rejected++
                 }
             }
             return SefariaCorpusIndex(
@@ -138,7 +126,7 @@ internal class SefariaCorpusIndex private constructor(
                     mergedFilesScanned = readerStats.mergedFilesScanned,
                     payloadsLoaded = readerStats.payloadsLoaded,
                     payloadsAccepted = accepted.size,
-                    payloadsBlacklisted = rejected,
+                    payloadsNotApproved = rejected,
                     retainedAnchorLines = accepted.sumOf { it.retainedAnchorLineCount },
                     fullLineBooksLoaded = accepted.count { it.retainedFullLineCount > 0 },
                     fullLinesLoaded = accepted.sumOf { it.retainedFullLineCount },
@@ -152,7 +140,7 @@ internal class SefariaCorpusIndex private constructor(
                 mergedFilesScanned = books.size,
                 payloadsLoaded = books.size,
                 payloadsAccepted = books.size,
-                payloadsBlacklisted = 0,
+                payloadsNotApproved = 0,
                 retainedAnchorLines = books.sumOf { it.retainedAnchorLineCount },
                 fullLineBooksLoaded = books.count { it.retainedFullLineCount > 0 },
                 fullLinesLoaded = books.sumOf { it.retainedFullLineCount },

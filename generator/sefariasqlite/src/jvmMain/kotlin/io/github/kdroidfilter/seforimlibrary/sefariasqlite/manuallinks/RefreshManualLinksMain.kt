@@ -1,6 +1,7 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite.manuallinks
 
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.sefariasqlite.SefariaSelection
 import java.nio.file.Path
 import kotlin.system.exitProcess
 
@@ -53,14 +54,24 @@ internal fun readManualLinksArguments(): ManualLinksArguments {
             required("expectedOldToolCommit")
         }
     }
+    val repository = path("manualLinksRepo")
+    val sefariaExport = path("sefariaExport")
+    val selection = SefariaSelection.decide(
+        exportRoot = sefariaExport,
+        logger = Logger.withTag("SefariaSelection"),
+        otzariaRepository = repository,
+        // A book that waits for a decision stops the build, not the refresh.
+        tolerateBlockers = true,
+    )
     return ManualLinksArguments(
         mode = mode,
-        repository = path("manualLinksRepo"),
+        repository = repository,
         configPath = path("manualLinksConfig"),
         lineagePath = lineage,
         expectedOldConfigSha256 = optional("expectedOldConfigSha256"),
         expectedOldToolCommit = optional("expectedOldToolCommit"),
-        sefariaExport = path("sefariaExport"),
+        sefariaExport = sefariaExport,
+        selection = selection,
         releaseMetadataPath = path("sefariaReleaseMetadata"),
         releaseMetadataSha256 = required("sefariaReleaseMetadataSha256"),
         changelogDir = changelog,

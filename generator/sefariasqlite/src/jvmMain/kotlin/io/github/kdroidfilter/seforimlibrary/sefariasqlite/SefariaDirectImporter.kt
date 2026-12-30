@@ -39,6 +39,8 @@ import kotlin.io.path.isDirectory
 class SefariaDirectImporter(
     private val exportRoot: Path,
     private val repository: SeforimRepository,
+    /** Required, so that no caller imports a real export without the lists by forgetting them. */
+    private val selection: SefariaSelection,
     private val allocator: IdAllocator = InMemoryIdAllocator.load(path = null),
     private val buildVersion: Int = 0,
     private val logger: Logger = Logger.withTag("SefariaDirectImporter"),
@@ -103,7 +105,7 @@ class SefariaDirectImporter(
         val baseTextCorrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
         val bookPayloadReader = SefariaBookPayloadReader(
             json, logger, authorTitles, preferredVersions, { authorNames.canonical(it) }, baseTextCorrections,
-            bookTitleRenames,
+            bookTitleRenames, selection,
         )
         val schemaLookup = bookPayloadReader.buildSchemaLookup(schemaDir)
 
@@ -124,37 +126,21 @@ class SefariaDirectImporter(
 
         val classLoader = javaClass.classLoader
         val versionHebrewTitles = loadVersionHebrewTitles(classLoader)
-        val blacklists = loadSefariaBlacklists(classLoader, logger)
-        if (!blacklists.isEmpty()) {
-            logger.i {
-                "Loaded blacklists: authors=${blacklists.authorKeys.size}, " +
-                    "bookTitles=${blacklists.bookTitleKeys.size}, bookPaths=${blacklists.bookPathKeys.size}"
-            }
-        }
-        val scan = scanSefariaBooks(bookPayloadReader, mergedFiles, schemaDir, schemaLookup, blacklists)
-        val blacklistResult = scan.blacklistResult
+        val scan = scanSefariaBooks(bookPayloadReader, mergedFiles, schemaDir, schemaLookup, selection)
         logger.i { "Discovered ${scan.books.size} importable Sefaria books" }
         baseTextCorrections.unusedBookTitles().takeIf { it.isNotEmpty() }?.let { unused ->
             logger.w { "$BASE_TEXT_CORRECTIONS_RESOURCE: no schema for $unused" }
         }
-        if (blacklistResult.skippedTotal > 0) {
-            logger.i {
-                "Skipped ${blacklistResult.skippedTotal} books by blacklist " +
-                    "(books=${blacklistResult.skippedByBook}, authors=${blacklistResult.skippedByAuthor})"
-            }
-            if (blacklistResult.skippedBookExamples.isNotEmpty()) {
-                logger.i { "Book blacklist examples: ${blacklistResult.skippedBookExamples}" }
-            }
-            if (blacklistResult.skippedAuthorExamples.isNotEmpty()) {
-                logger.i { "Author blacklist examples: ${blacklistResult.skippedAuthorExamples}" }
-            }
+        scan.skipped.groupBy { it.rule }.forEach { (rule, books) ->
+            logger.i { "Not approved, ${books.size} book(s), $rule: ${books.take(5).map { it.heTitle }}" }
         }
 
         val priorityEntries = loadPriorityList(classLoader, logger)
         val (orderedDescriptors, missingPriorityEntriesRaw) =
             applyPriorityOrderingByPath(scan.books, priorityEntries) { it.normalizedPath }
-        val (blacklistedPriorityEntries, missingPriorityEntries) = missingPriorityEntriesRaw.partition {
-            normalizePriorityEntry(it) in blacklistResult.skippedNormalizedPaths
+        val skippedPaths = scan.skipped.mapTo(HashSet()) { it.normalizedPath }
+        val (skippedPriorityEntries, missingPriorityEntries) = missingPriorityEntriesRaw.partition {
+            normalizePriorityEntry(it) in skippedPaths
         }
         val baseBookKeys = priorityEntries.toSet()
         val priorityIndexByPath = buildMap {
@@ -173,8 +159,8 @@ class SefariaDirectImporter(
         if (priorityEntries.isNotEmpty()) {
             val matched = priorityEntries.size - missingPriorityEntriesRaw.size
             logger.i { "Applied priority ordering for $matched/${priorityEntries.size} entries" }
-            if (blacklistedPriorityEntries.isNotEmpty()) {
-                logger.i { "Priority entries skipped by blacklist (first 5): ${blacklistedPriorityEntries.take(5)}" }
+            if (skippedPriorityEntries.isNotEmpty()) {
+                logger.i { "Priority entries of unapproved books (first 5): ${skippedPriorityEntries.take(5)}" }
             }
             if (missingPriorityEntries.isNotEmpty()) {
                 logger.w {
@@ -522,15 +508,8 @@ class SefariaDirectImporter(
 
         // Versions pass — after all lines exist so ref→lineId joins always land.
         logger.i { "Importing book versions..." }
-        val versionsBlacklist = loadVersionsBlacklist(classLoader, logger)
-        if (!versionsBlacklist.isEmpty()) {
-            logger.i {
-                "Loaded versions blacklist: global=${versionsBlacklist.globalKeys.size}, " +
-                    "perBook=${versionsBlacklist.perBookKeys.values.sumOf { it.size }}"
-            }
-        }
         SefariaVersionsImporter(
-            repository, allocator, json, bookPayloadReader, logger, versionsBlacklist, versionHebrewTitles,
+            repository, allocator, json, bookPayloadReader, logger, versionHebrewTitles, selection,
             loadCombinedVersions(classLoader, logger),
         ).import(versionBooks, lineKeyToId)
         versionBooks.clear()
@@ -836,10 +815,11 @@ class SefariaDirectImporter(
             persistedLinkCountsByType = persisted
         }
 
+        val skippedHeTitles = scan.skipped.mapTo(HashSet()) { it.heTitle }
         // Persist current source hashes for next build's touched-book detection.
         // We only record hashes for books that actually went through the importer
         // (i.e. whose natural key now exists in the allocator), so books that were
-        // filtered out (blacklists, dedup vs Sefaria) don't get spurious hashes.
+        // filtered out (selection, dedup vs Sefaria) don't get spurious hashes.
         var recorded = 0
         // A computed hash whose natural key never reached the allocator has no
         // book to attach to, so the next build sees that book as `added` and
@@ -852,7 +832,7 @@ class SefariaDirectImporter(
                 recorded++
             } else {
                 unrecordedByReason
-                    .getOrPut(classifyUnimportedSefariaBook(key, blacklistResult)) { mutableListOf() }
+                    .getOrPut(classifyUnimportedSefariaBook(key, skippedHeTitles)) { mutableListOf() }
                     .add(key.canonicalHeTitle)
             }
         }
@@ -945,19 +925,17 @@ private const val MAX_REPORTED_UNRECORDED_HASHES = 20
  * Why a Sefaria book whose source hash was computed never reached the allocator.
  *
  * The hash computer walks `json/**/merged.json` and keys every book it finds by
- * its `heTitle` — exactly [canonicalHeTitle] — but it runs BEFORE the blacklist
- * filter, so every blacklisted book contributes a hash that no book id will ever
- * claim. In the audited build that is essentially the whole gap: 395 payloads
- * skipped by blacklist against 391 unrecorded hashes (the difference being books
- * blacklisted only recently, whose ids the allocator still carries from an
- * earlier cycle, so `peekBookId` still answers).
+ * its `heTitle` — exactly [canonicalHeTitle] — but it covers the
+ * books the selection keeps out too, so each contributes a hash that no book id
+ * will ever claim (unless it was kept out only recently: the allocator still
+ * carries its id from an earlier cycle, so `peekBookId` still answers).
  *
- * Anything the blacklist does not explain is a genuinely unaccounted book and
+ * Anything the selection does not explain is a genuinely unaccounted book and
  * says so rather than being folded into a plausible-looking bucket.
  */
-internal fun classifyUnimportedSefariaBook(key: BookKey, blacklist: BlacklistFilterResult<*>): String =
-    if (key.canonicalHeTitle in blacklist.skippedHeTitles) {
-        "skipped by the book/author blacklist"
+internal fun classifyUnimportedSefariaBook(key: BookKey, skippedHeTitles: Set<String>): String =
+    if (key.canonicalHeTitle in skippedHeTitles) {
+        "not approved by the selection"
     } else {
         "not imported (reason not tracked)"
     }

@@ -30,9 +30,9 @@ internal class MissingVersionLanguageException(message: String) : IllegalStateEx
  *    (single-version books — the book's own lines ARE the edition).
  *
  * Runs after all book lines are inserted, so every joined lineId exists.
- * Versions listed in black_versions.txt are skipped entirely (no row at all),
+ * Versions the selection does not approve are skipped entirely (no row at all),
  * and so are version files whose actualLanguage isn't Hebrew.
- * Hebrew display names from version_titles_he.txt apply after the blacklist.
+ * Hebrew display names from version_titles_he.txt apply after that.
  *
  * Version files declared together in combined_versions.txt are parts of one
  * edition: they share a single row, under the declared names.
@@ -48,8 +48,8 @@ internal class SefariaVersionsImporter(
     private val json: Json,
     private val payloadReader: SefariaBookPayloadReader,
     private val logger: Logger = Logger.withTag("SefariaVersionsImporter"),
-    private val blacklist: VersionsBlacklist = VersionsBlacklist.Empty,
     hebrewTitles: VersionHebrewTitles = VersionHebrewTitles.Empty,
+    private val selection: SefariaSelection = SefariaSelection.AllowAll,
     private val combinedVersions: SefariaCombinedVersions = SefariaCombinedVersions.Empty,
 ) {
     internal data class BookInput(
@@ -94,7 +94,7 @@ internal class SefariaVersionsImporter(
     private var duplicateRefs = 0L
     private var emptyWalks = 0
     private var filesSkipped = 0
-    private var versionsBlacklisted = 0
+    private var versionsUnapproved = 0
     private var versionsForeignLanguage = 0
 
     private val titlesUsage = VersionTitlesUsage(hebrewTitles, logger)
@@ -106,7 +106,7 @@ internal class SefariaVersionsImporter(
     private sealed interface VersionFile {
         class Unusable(val reason: String) : VersionFile
         class Foreign(val versionTitle: String, val language: String) : VersionFile
-        class Blocked(val versionTitle: String) : VersionFile
+        class Unapproved(val versionTitle: String) : VersionFile
 
         /** [version] and [rows] carry the file's own data; their ids are given by the importer. */
         class Edition(
@@ -141,7 +141,7 @@ internal class SefariaVersionsImporter(
             "Versions import: withContent=$versionsWithContent, metadataOnly=$metadataOnlyVersions, " +
                 "versionLines=$versionLineRows, segmentsUnmatched=$segmentsUnmatched, " +
                 "duplicateRefs=$duplicateRefs, emptyWalks=$emptyWalks, filesSkipped=$filesSkipped, " +
-                "blacklisted=$versionsBlacklisted, foreignLanguage=$versionsForeignLanguage"
+                "unapproved=$versionsUnapproved, foreignLanguage=$versionsForeignLanguage"
         }
         titlesUsage.logSummary()
         combinedVersions.entries.filter { it !in matchedCombinations }.forEach {
@@ -153,8 +153,8 @@ internal class SefariaVersionsImporter(
     // are not language-gated; they are metadata-only (hasContent=0, no foreign text).
     private fun importMetadataOnly(input: BookInput) {
         input.versionsMeta.distinctBy { it.title }.forEach { meta ->
-            if (isBlocked(input, meta.title, heVersionTitle = null)) {
-                skipBlacklisted(input, meta.title)
+            if (!selection.allowsEdition(input.sourceDirPath, meta.title)) {
+                skipUnapproved(input, meta.title)
                 return@forEach
             }
             versionBatch += BookVersion(
@@ -222,7 +222,7 @@ internal class SefariaVersionsImporter(
         // עברית בלבד נכנסת ל-DB; כל שפה אחרת נחסמת, יידיש בכלל זה.
         if (actualLanguage != "he") return VersionFile.Foreign(versionTitle, actualLanguage)
         val heVersionTitle = doc["versionTitleInHebrew"]?.stringOrNull()?.trim()?.takeIf { it.isNotEmpty() }
-        if (isBlocked(input, versionTitle, heVersionTitle)) return VersionFile.Blocked(versionTitle)
+        if (!selection.allowsEdition(input.sourceDirPath, versionTitle)) return VersionFile.Unapproved(versionTitle)
 
         val walk = payloadReader.walkTextWithSchema(
             schemaObj = schemaObj,
@@ -319,8 +319,8 @@ internal class SefariaVersionsImporter(
                     logger.i { "Version skipped, actualLanguage=${read.language}: ${input.heTitle} / ${read.versionTitle}" }
                     continue
                 }
-                is VersionFile.Blocked -> {
-                    skipBlacklisted(input, read.versionTitle)
+                is VersionFile.Unapproved -> {
+                    skipUnapproved(input, read.versionTitle)
                     continue
                 }
                 is VersionFile.Edition -> read
@@ -415,16 +415,9 @@ internal class SefariaVersionsImporter(
         }
     }
 
-    private fun isBlocked(input: BookInput, versionTitle: String, heVersionTitle: String?): Boolean {
-        if (blacklist.isEmpty()) return false
-        val bookKeys = setOfNotNull(normalizeTitleKey(input.heTitle), normalizeTitleKey(input.enTitle))
-        val versionKeys = setOfNotNull(normalizeTitleKey(versionTitle), normalizeTitleKey(heVersionTitle))
-        return blacklist.isBlocked(bookKeys, versionKeys)
-    }
-
-    private fun skipBlacklisted(input: BookInput, versionTitle: String) {
-        versionsBlacklisted++
-        logger.i { "Version blacklisted: ${input.heTitle} / $versionTitle" }
+    private fun skipUnapproved(input: BookInput, versionTitle: String) {
+        versionsUnapproved++
+        logger.i { "Version not approved: ${input.heTitle} / $versionTitle" }
     }
 
     private suspend fun flushIfNeeded() {

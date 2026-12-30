@@ -73,7 +73,7 @@ class SefariaBareAngleBracketsImportTest {
         val repository = SeforimRepository(":memory:", driver)
         try {
             val allocator = InMemoryIdAllocator.load(state)
-            SefariaDirectImporter(Path.of(requireNotNull(payload.sourceDirPath)).parent.parent, repository, allocator).import()
+            SefariaDirectImporter(Path.of(requireNotNull(payload.sourceDirPath)).parent.parent, repository, SefariaSelection.AllowAll, allocator).import()
             val lines = repository.getLines(requireNotNull(allocator.peekBookId("Sefaria", "ספר")), 0, payload.lines.size)
             val stored = lines.map { it.content }.filter { !it.startsWith("<h") }
             assertEquals(

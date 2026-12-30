@@ -40,11 +40,11 @@ class SefariaBeitYosefParallelImportTest {
         try {
             writeBooks(root)
             // Import exactly the same source without the links phase first.
-            SefariaDirectImporter(root, baseline, InMemoryIdAllocator.load(path = null)).import()
+            SefariaDirectImporter(root, baseline, SefariaSelection.AllowAll, InMemoryIdAllocator.load(path = null)).import()
             assertEquals(listOf(listOf("0")), rows(baselineDriver, "SELECT COUNT(*) FROM link"))
 
             writeLinks(root)
-            val importer = SefariaDirectImporter(root, repository, InMemoryIdAllocator.load(path = null))
+            val importer = SefariaDirectImporter(root, repository, SefariaSelection.AllowAll, InMemoryIdAllocator.load(path = null))
             importer.import()
 
             for (sql in listOf(

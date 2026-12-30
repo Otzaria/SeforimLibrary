@@ -241,13 +241,12 @@ class SefariaVersionTitlesHeTest {
                 "Missing 2000 => חסר",                       // no such version
             )
         )
-        // Blacklist still keys on Sefaria's original Hebrew name.
         val logger = Logger.withTag("SefariaVersionTitlesHeTest")
-        val blacklist = parseVersionsBlacklist(listOf("ספר בדיקה | בלוק תק\"ס"), logger)
+        val allowed = { edition: String -> edition != "Blocked 1800" }
 
         val capture = Capture()
-        val mapped = importFixture(fixture, blacklist, titles, capturingLogger(capture))
-        val baseline = importFixture(fixture, blacklist, VersionHebrewTitles.Empty, logger)
+        val mapped = importFixture(fixture, allowed, titles, capturingLogger(capture))
+        val baseline = importFixture(fixture, allowed, VersionHebrewTitles.Empty, logger)
 
         assertEquals(
             listOf(
@@ -327,7 +326,7 @@ class SefariaVersionTitlesHeTest {
     /** Returns book_version rows as [id, versionTitle, heVersionTitle], ordered by versionTitle. */
     private suspend fun importFixture(
         fixture: Pair<java.nio.file.Path, java.nio.file.Path>,
-        blacklist: VersionsBlacklist,
+        allowed: (String) -> Boolean,
         titles: VersionHebrewTitles,
         logger: Logger,
     ): List<List<String?>> {
@@ -367,7 +366,8 @@ class SefariaVersionTitlesHeTest {
                 SefariaVersionsImporter.BookInput(payload = payload, bookId = bookId, bookPath = bookPath)
             }
             SefariaVersionsImporter(
-                repo, InMemoryIdAllocator.load(path = null), json, reader, logger, blacklist, titles,
+                repo, InMemoryIdAllocator.load(path = null), json, reader, logger, titles,
+                selectionOf(jsonDir.parent, payloads) { _, edition -> allowed(edition) },
             ).import(inputs, lineKeyToId)
 
             val out = mutableListOf<List<String?>>()

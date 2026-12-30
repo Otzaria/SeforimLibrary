@@ -2780,13 +2780,15 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
                 "ACRONYMIZER_TAG": "20261203", "ACRONYMIZER_ASSET": "acronymizer.db",
                 "ACRONYMIZER_SHA256": "9" * 64, "ALLOCATOR_SEED_TAG": "v41-20261126162443",
                 "ALLOCATOR_SEED_ASSET": "seforim.db.buildstate.zst", "ALLOCATOR_SEED_SHA256": "8" * 64,
-                "PRIVATE_REPO": "",
+                "PRIVATE_REPO": "", "GITHUB_SHA": "a" * 40, "SEFARIA_LISTS": "7" * 64,
             }
+            (root / "scripts").mkdir()
+            (root / "scripts/sefaria_selection.py").write_text("")
             descriptors = root / "descriptors.json"
             subprocess.run([sys.executable, str(SCRIPTS_DIR / "release_descriptors.py"), "freeze",
                             str(stage_dir), str(descriptors)], check=True)
             subprocess.run([sys.executable, str(root / "stage.py"), str(stage_dir), str(lineage), str(schema),
-                            str(descriptors)], env={**os.environ, **env}, check=True)
+                            str(descriptors)], env={**os.environ, **env}, check=True, cwd=root)
             check = subprocess.run([sys.executable, str(VALIDATOR), str(stage_dir / "build_provenance.json")],
                                    capture_output=True, text=True)
             self.assertEqual(check.returncode, 0, check.stderr)
@@ -2794,6 +2796,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             self.assertEqual(value["schema_version"], 7)
             self.assertEqual(value["acronymizer"], {"tag": "20261203", "asset": "acronymizer.db", "sha256": "9" * 64})
             self.assertEqual(value["allocator_seed"]["sha256"], "8" * 64)
+            self.assertEqual(value["sefaria_selection"], {"commit": "a" * 40, "lists_sha256": "7" * 64})
             # Exactly the asset list the per-file hashing used to produce.
             import hashlib  # noqa: PLC0415 - stdlib, only this test needs it
             self.assertEqual(value["assets"], [
@@ -4649,6 +4652,7 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
             "test_release_checkpoint",
             "test_phase1_recovery",
             "test_phase1_checkpoint",
+            "test_sefaria_selection",
             "test_gh_retry_shim",
         ]
         positions = [step.index(suite) for suite in suites]

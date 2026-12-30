@@ -184,24 +184,12 @@ class SefariaAuthorTitlesTest {
     }
 
     @Test
-    fun `all name forms are exposed for blacklist matching`() {
-        val t = titles(control, record("sacks", "יונתן זקס", "הרב לורד יונתן זקס", "זקס"))
-        assertEquals(
-            listOf("יונתן זקס", "הרב לורד יונתן זקס", "זקס"),
-            t.allNameForms("sacks"),
-        )
-        assertEquals(emptyList(), t.allNameForms("nobody"))
-        assertEquals(emptyList(), t.allNameForms(null))
-    }
-
-    @Test
     fun `a slug with only english forms is not indexed`() {
         val root = tmp.newFolder().toPath()
         root.resolve(SefariaAuthorTitles.FILE_NAME).writeText(
             """[{"slug":"en-only","primaryHe":"","primaryEn":"A","titles":[{"text":"A","lang":"en"}]}]"""
         )
         val t = SefariaAuthorTitles.load(root, json, logger)
-        assertEquals(emptyList(), t.allNameForms("en-only"))
         assertEquals("א", t.displayName("en-only", "א"))
     }
 
