@@ -326,6 +326,11 @@ def validate_approval(receipt, request, run, build_run):
                     or len(pages) > SMALL_CHANGE_PAGES or any(type(page) is not int or page < 1 for page in pages)
                     or pages != sorted(set(pages))):
                 raise ValueError("Too many pages changed for an automatic approval")
+    elif approval.get("kind") == "automated-qa":
+        # Any other new layout, sealed by its own build after every automatic check. No person saw it.
+        runner_run(run, RUNNER_WORKFLOW)
+        if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
+            raise ValueError("Only the build that checked a changed layout may seal it")
     else:
         raise ValueError("Unsupported approval method")
 
