@@ -195,6 +195,14 @@ class Books(Fixture):
         self.book("New", "חדש", {}, versions=["Only"])
         self.assertEqual(self.decision("New"), "allow")
 
+    def test_an_approved_book_whose_hebrew_editions_are_blank_is_held(self):
+        """The announcement offers no line for a held book: approving this one changes nothing."""
+        self.book("New", "חדש", {"Blank": [""], "Foreign": ["א"]}, languages={"Foreign": "en"})
+        self.list(sel.BOOKS_WHITE, "חדש")
+        book = self.decide()["New"]
+        self.assertEqual((book.decision, book.held), ("undecided", True))
+        self.assertIn("Foreign", book.rule)
+
 
 class Editions(Fixture):
     def test_a_new_edition_of_a_library_book_waits(self):

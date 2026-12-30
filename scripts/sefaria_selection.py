@@ -2,7 +2,8 @@
 """Which Sefaria books and editions enter the library: the one place that decides.
 
 The forum announcement (SefariaExport), the DB build and the manual-links sync all run this
-file, so they cannot disagree. The importer reads the decisions and refuses to run when they
+file, so they follow the same rules. The announcement runs it some minutes before the build pins
+its inputs, so a change made in between can still change a decision. The importer reads the decisions and refuses to run when they
 do not cover the export exactly. The user's guide is docs/SEFARIA_SELECTION.md.
 
 A book or edition is `allow`, `reject` or `undecided`. Only `allow` is imported: what no rule
@@ -760,7 +761,9 @@ def decide_editions(export, book, lists, entry, used, selection):
         elif edition.file and edition.language is None:
             result = UNDECIDED, "אין actualLanguage בקובץ המהדורה"
             if book.decision == ALLOW:
-                selection.blockers.append(f"«{book.he} | {edition.title}»: אין actualLanguage בקובץ, והייבוא ייפול עליו")
+                selection.blockers.append(
+                    f"«{book.he} | {edition.title}»: אין actualLanguage בקובץ, והייבוא ייפול עליו. "
+                    "שורה ברשימות לא תעזור: צריך לתקן את הייצוא ב־SefariaExport")
         elif edition.file and edition.language != "he":
             result = REJECT, f"המהדורה אינה בעברית ({edition.language})"
         elif listed(lists.white, mine, VERSIONS_WHITE):
@@ -809,7 +812,8 @@ def isolate_main_text(export, book, lists, entry, selection):
         text = merge_texts(text, export.edition_text(book, edition.file))
     names = ", ".join(tainted)
     if is_blank(text) and entry is None:
-        book.decision, book.rule = UNDECIDED, f"כל הטקסט ממהדורות שלא אושרו: {names}"
+        # The book was approved already, so approving it again would change nothing.
+        book.decision, book.rule, book.held = UNDECIDED, f"כל הטקסט ממהדורות שלא אושרו: {names}", True
         return
     if is_blank(text):
         selection.blockers.append(
