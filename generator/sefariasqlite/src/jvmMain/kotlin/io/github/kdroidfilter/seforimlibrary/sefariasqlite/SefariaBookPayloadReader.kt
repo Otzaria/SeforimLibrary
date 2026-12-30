@@ -47,6 +47,7 @@ internal class SefariaBookPayloadReader(
     // renamed after the import, by the same rules (see renameBookTitle).
     private val bookTitleRenames: List<Pair<String, String>> = emptyList(),
     private val selection: SefariaSelection = SefariaSelection.AllowAll,
+    private val sectionTopics: SefariaSectionTopics = SefariaSectionTopics.Empty,
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -452,7 +453,7 @@ internal class SefariaBookPayloadReader(
             header.sameTractateHeTitle,
         )
         val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
-        val titled = completed.withBookHeading(
+        val titled = sectionTopics.apply(hebrewTitle, completed, logger).withBookHeading(
             hebrewTitle,
             sefariaBookHeading(hebrewTitle, header.collectiveTitleEn, bookTitleRenames),
         )
