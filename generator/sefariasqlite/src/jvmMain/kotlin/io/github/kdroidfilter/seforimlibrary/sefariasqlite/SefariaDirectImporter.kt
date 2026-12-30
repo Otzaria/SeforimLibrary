@@ -531,6 +531,7 @@ class SefariaDirectImporter(
         }
         SefariaVersionsImporter(
             repository, allocator, json, bookPayloadReader, logger, versionsBlacklist, versionHebrewTitles,
+            loadCombinedVersions(classLoader, logger),
         ).import(versionBooks, lineKeyToId)
         versionBooks.clear()
 

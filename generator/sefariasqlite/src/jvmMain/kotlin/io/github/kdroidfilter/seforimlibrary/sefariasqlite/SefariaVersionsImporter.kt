@@ -34,6 +34,9 @@ internal class MissingVersionLanguageException(message: String) : IllegalStateEx
  * and so are version files whose actualLanguage isn't Hebrew.
  * Hebrew display names from version_titles_he.txt apply after the blacklist.
  *
+ * Version files declared together in combined_versions.txt are parts of one
+ * edition: they share a single row, under the declared names.
+ *
  * Versions declared in preferred_versions.txt lead the list: their priority is set
  * above every other edition of the same book (the list is ordered by priority DESC).
  * A declared file after the first only fills gaps in the book's text, so its lines
@@ -47,6 +50,7 @@ internal class SefariaVersionsImporter(
     private val logger: Logger = Logger.withTag("SefariaVersionsImporter"),
     private val blacklist: VersionsBlacklist = VersionsBlacklist.Empty,
     hebrewTitles: VersionHebrewTitles = VersionHebrewTitles.Empty,
+    private val combinedVersions: SefariaCombinedVersions = SefariaCombinedVersions.Empty,
 ) {
     internal data class BookInput(
         val bookId: Long,
@@ -74,6 +78,15 @@ internal class SefariaVersionsImporter(
         )
     }
 
+    /** The parts of one combined edition that were read so far. */
+    private class CombinedEdition {
+        var row: BookVersion? = null
+        val partTitles = HashSet<String>()
+        val lineIds = HashSet<Long>()
+        val lines = mutableListOf<VersionLine>()
+    }
+
+    private val matchedCombinations = HashSet<CombinedVersion>()
     private var versionsWithContent = 0
     private var metadataOnlyVersions = 0
     private var versionLineRows = 0L
@@ -131,6 +144,9 @@ internal class SefariaVersionsImporter(
                 "blacklisted=$versionsBlacklisted, foreignLanguage=$versionsForeignLanguage"
         }
         titlesUsage.logSummary()
+        combinedVersions.entries.filter { it !in matchedCombinations }.forEach {
+            logger.w { "$COMBINED_VERSIONS_RESOURCE: no imported version matched: ${it.bookKey} / ${it.versionTitle}" }
+        }
     }
 
     // merged.json's `versions` pairs carry no language field at all, so these rows
@@ -289,6 +305,7 @@ internal class SefariaVersionsImporter(
         var primaryVersionId: Long? = null
         var primaryVersion: BookVersion? = null
         val primaryLineIds = HashSet<Long>()
+        val combinedEditions = LinkedHashMap<CombinedVersion, CombinedEdition>()
 
         for ((file, read) in editions.files) {
             val edition = when (read) {
@@ -313,9 +330,16 @@ internal class SefariaVersionsImporter(
             val versionTitle = edition.version.versionTitle
             val rank = declared.lastIndexOf(file.fileName.name).takeIf { it >= 0 }
             val foldInto = primaryVersionId.takeIf { rank != null && rank > 0 }
-            val versionId = foldInto ?: allocator.bookVersionId(input.bookId, versionTitle)
+            val combination = combinedVersions.find(input.heTitle, input.enTitle, versionTitle)
+            check(combination == null || rank == null) {
+                "${input.heTitle} / $versionTitle מוצהרת גם ב-preferred_versions.txt וגם ב-$COMBINED_VERSIONS_RESOURCE"
+            }
+            val combinedEdition = combination?.let { combinedEditions.getOrPut(it) { CombinedEdition() } }
+            val editionTitle = combination?.versionTitle ?: versionTitle
+            val versionId = foldInto ?: allocator.bookVersionId(input.bookId, editionTitle)
             // Same rule as the text merge: the first declared edition wins.
             val rows = edition.rows.filterNot { foldInto != null && it.lineId in primaryLineIds }
+                .filter { combinedEdition?.lineIds?.add(it.lineId) ?: true }
                 .map { it.copy(versionId = versionId) }
             if (rows.isEmpty()) {
                 emptyWalks++
@@ -343,12 +367,20 @@ internal class SefariaVersionsImporter(
             }
             val version = edition.version.copy(
                 id = versionId,
-                heVersionTitle = titlesUsage.resolve(
+                versionTitle = editionTitle,
+                heVersionTitle = combination?.heVersionTitle ?: titlesUsage.resolve(
                     input.heTitle, input.enTitle, versionTitle, edition.version.heVersionTitle,
                 ),
                 priority = priority,
                 hasContent = rows.isNotEmpty(),
             )
+            if (combinedEdition != null) {
+                // Row and lines wait for all the parts, so the row still lands first.
+                if (combinedEdition.row == null) combinedEdition.row = version
+                combinedEdition.partTitles += versionTitle
+                combinedEdition.lines += rows
+                continue
+            }
             if (rank == 0) {
                 // Delay this row until all supplements have contributed. Even an
                 // empty first file owns the combined edition and its metadata.
@@ -367,6 +399,19 @@ internal class SefariaVersionsImporter(
             val hasContent = primaryLineIds.isNotEmpty()
             versionBatch += version.copy(hasContent = hasContent)
             if (hasContent) versionsWithContent++
+        }
+        combinedEditions.forEach { (combination, edition) ->
+            val row = edition.row ?: return@forEach
+            matchedCombinations += combination
+            val missing = combination.partTitles - edition.partTitles
+            if (missing.isNotEmpty()) {
+                logger.w { "$COMBINED_VERSIONS_RESOURCE: ${input.heTitle}: parts not imported: $missing" }
+            }
+            val hasContent = edition.lines.isNotEmpty()
+            versionBatch += row.copy(hasContent = hasContent)
+            if (hasContent) versionsWithContent++
+            versionLineRows += edition.lines.size
+            lineBatch += edition.lines
         }
     }
 
