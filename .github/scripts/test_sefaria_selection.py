@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """scripts/sefaria_selection.py: what enters, what stays out, and when the build must stop."""
 import contextlib
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,7 +15,9 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "scripts"))
+sys.path.insert(0, str(Path(__file__).parent))
 import sefaria_selection as sel  # noqa: E402
+import test_build_provenance  # noqa: E402
 
 COMMENT = "# הסבר\n"
 KOTLIN = REPO / "generator/sefariasqlite/src/jvmMain/kotlin/io/github/kdroidfilter/seforimlibrary/sefariasqlite"
@@ -560,6 +565,160 @@ class Outputs(Fixture):
             commit()
             with self.subTest(broken=broken), self.assertRaises(sel.SelectionError):
                 sel.read_otzaria_library(library)
+
+
+class Recording(Fixture):
+    """.github/scripts/record_sefaria_registry.sh: the registry is what a published build holds."""
+    RESOURCES = Path("generator/sefariasqlite/src/jvmMain/resources")
+    COPIED = ("scripts/sefaria_selection.py", ".github/scripts/record_sefaria_registry.sh",
+              ".github/scripts/validate_build_provenance.py")
+    GH = """#!/bin/bash
+set -euo pipefail
+case "$1 $2" in
+  "api --paginate") exec jq -r "$5" "$FAKE_GITHUB/releases.json" ;;
+  "release download") mkdir -p "$9"; echo "$3" >> "$FAKE_GITHUB/downloads"; cp "$FAKE_GITHUB/$5/$3"/$7 "$9" ;;
+  *) echo "unexpected: gh $*" >&2; exit 64 ;;
+esac
+"""
+
+    def setUp(self):
+        super().setUp()
+        self.write(self.export / "authors.json", [])
+        self.github, self.trunk, self.library = (self.root / n for n in ("github", "trunk", "library"))
+        for name in self.COPIED:
+            (self.trunk / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(REPO / name, self.trunk / name)
+        shutil.copytree(self.lists, self.trunk / self.RESOURCES)
+        self.lists = self.trunk / self.RESOURCES
+        for folder in ("ForDB", "books"):
+            (self.library / folder).mkdir(parents=True)
+        (self.library / "books/ספר של אוצריא.txt").touch()
+        (self.library / "manual_links_packaging.py").write_text('BOOK_ROOTS = ["books"]\n', encoding="utf-8")
+        (self.library / "ForDB/sefaria_author_changes.csv").write_text("שם בספריא,שם קנוני\n", encoding="utf-8")
+        for repository in (self.trunk, self.library):
+            self.git(repository, "init", "--quiet", "--initial-branch=otzaria")
+            self.git(repository, "config", "uploadpack.allowAnySHA1InWant", "true")
+            self.git(repository, "config", "uploadpack.allowFilter", "true")
+            self.commit(repository)
+        self.fordb_tag = "fordb-sha256-" + "e" * 64
+        self.git(self.library, "tag", self.fordb_tag)
+        gh = self.root / "bin/gh"
+        gh.parent.mkdir()
+        gh.write_text(self.GH, encoding="utf-8")
+        gh.chmod(0o755)
+        self.releases = []
+
+    @staticmethod
+    def git(directory, *arguments):
+        return subprocess.run(["git", "-C", str(directory), "-c", "user.name=t", "-c", "user.email=t@t", *arguments],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(self, repository):
+        self.git(repository, "add", "--all")
+        self.git(repository, "commit", "--quiet", "--allow-empty", "-m", "x")
+        return self.git(repository, "rev-parse", "HEAD")
+
+    def publish(self, number, draft=False, **changes):
+        """A build of today's trunk, library and export, published as a pre-release."""
+        commit, library = self.commit(self.trunk), self.commit(self.library)
+        tag, export_tag = f"v{number}-202612{number:02}000000", f"export-{number}"
+        assets = self.github / "Otzaria/SefariaExport" / export_tag
+        assets.mkdir(parents=True)
+        archive = assets / "sefaria-exports-x.tar.zst"
+        subprocess.run(f"tar -c -C '{self.export}' . | zstd -q -o '{archive}'", shell=True, check=True)
+        value = test_build_provenance.BuildProvenanceContractTest().value()
+        value.update(
+            schema_version=7, allocator_seed=None, acronymizer={"tag": "a", "asset": "acronymizer.db", "sha256": "c" * 64},
+            source_commit=commit, sefaria_tag=export_tag, correlation_id=f"sefaria:1:2:{export_tag}:{'a' * 64}",
+            sefaria_archive_sha256=hashlib.sha256(archive.read_bytes()).hexdigest(), fordb_tag=self.fordb_tag,
+            otzaria_target_commit=library, expected_links_commit=library,
+            sefaria_selection={"commit": commit, "lists_sha256": sel.digest(sel.Lists(self.lists))})
+        value.update(changes)
+        value = {key: item for key, item in value.items() if item != "absent"}
+        release = self.github / "Otzaria/SeforimLibrary" / tag
+        release.mkdir(parents=True)
+        (release / "build_provenance.json").write_text(
+            json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        self.releases.append({"tag_name": tag, "draft": draft, "prerelease": True,
+                              "published_at": f"2026-12-{number:02}T05:00:00Z"})
+        return tag
+
+    def record(self):
+        """The workflow on a fresh checkout of the trunk; returns the books registered after it."""
+        noise = [{"tag_name": tag, "draft": False, "published_at": "2026-12-31T00:00:00Z"}
+                 for tag in ("vectors-v99-20261231000000", "v99-20261231000000-s1", "lines-snapshot-1")]
+        self.write(self.github / "releases.json", noise + self.releases)
+        checkout = Path(tempfile.mkdtemp(dir=self.root))
+        self.commit(self.trunk)
+        self.git(self.root, "clone", "--quiet", "--depth", "1", f"file://{self.trunk}", str(checkout))
+        self.done = subprocess.run(
+            ["bash", ".github/scripts/record_sefaria_registry.sh"], cwd=checkout, capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}", "FAKE_GITHUB": str(self.github),
+                 "GITHUB_REPOSITORY": "Otzaria/SeforimLibrary", "OTZARIA_LIBRARY_URL": f"file://{self.library}"})
+        shutil.copy(checkout / self.RESOURCES / sel.REGISTRY, self.lists / sel.REGISTRY)
+        return set(sel.Lists(self.lists).registry)
+
+    def test_a_block_changes_the_registry_only_once_a_build_without_the_book_is_published(self):
+        self.book("New", "חדש", {"Ed": ["א"]})
+        self.list(sel.BOOKS_WHITE, "חדש")
+        self.publish(1)
+        self.list(sel.BOOKS_BLACK, "ישן")
+        self.assertEqual(self.record(), {"Old", "New"}, self.done)  # what v1 holds, not today's lists
+        self.assertEqual(self.record(), {"Old", "New"})
+        self.assertIn("recorded already", self.done.stdout)
+        self.publish(2)
+        self.assertEqual(self.record(), {"New"}, self.done)
+
+    def test_an_approval_enters_with_the_build_and_then_survives_a_rename(self):
+        self.publish(1)
+        self.book("New", "חדש", {"Ed": ["א"]})
+        self.list(sel.BOOKS_WHITE, "חדש")
+        self.assertEqual(self.record(), {"Old"}, self.done)
+        self.publish(2)
+        self.remove("New")
+        self.book("Newer", "חדש יותר", {"Ed": ["א"]})  # renamed after the build, before it is recorded
+        self.assertEqual(self.record(), {"Old", "New"}, self.done)
+        self.assertEqual(self.decision("Newer"), "allow")
+
+    def test_the_newest_published_build_counts_and_a_withdrawn_one_does_not(self):
+        self.publish(9)
+        self.list(sel.BOOKS_BLACK, "ישן")
+        self.book("New", "חדש", {"Ed": ["א"]})
+        self.list(sel.BOOKS_WHITE, "חדש")
+        self.publish(10)
+        self.publish(11, draft=True)
+        self.assertEqual(self.record(), {"New"}, self.done)
+        self.assertIn("Recorded v10-", self.done.stdout)
+        del self.releases[1]
+        self.assertEqual(self.record(), {"Old"}, self.done)
+
+    def test_a_build_that_cannot_be_repeated_writes_nothing(self):
+        private = {"repo": "Otzaria/private", "tag": "p", "asset_sha256": "c" * 64}
+        self.book("New", "חדש", {"Ed": ["א"]})
+        self.list(sel.BOOKS_WHITE, "חדש")
+        for number, (code, message, changes) in enumerate((
+                (0, "built without these lists", {"sefaria_selection": "absent"}),
+                (1, "private repository", {"private_books": private}),
+                (1, "are not those", {"sefaria_selection": {"commit": self.commit(self.trunk), "lists_sha256": "0" * 64}}),
+                (1, "FAILED", {"sefaria_archive_sha256": "0" * 64})), start=1):
+            with self.subTest(message=message):
+                self.publish(number, **changes)
+                self.assertEqual(self.record(), {"Old"})
+                self.assertEqual(self.done.returncode, code, self.done)
+                self.assertIn(message, self.done.stdout)
+        self.releases = []
+        self.record()
+        self.assertEqual(self.done.returncode, 1)
+
+    def test_every_finished_run_of_the_release_workflow_is_followed(self):
+        workflows = REPO / ".github/workflows"
+        release = (workflows / "manual-generate-release.yml").read_text(encoding="utf-8").splitlines()[0]
+        text = (workflows / "sefaria-registry.yml").read_text(encoding="utf-8")
+        self.assertIn(f"workflows:\n      - {release.removeprefix('name: ')}\n    types: [completed]\n", text)
+        self.assertNotIn("conclusion ", text)
+        self.assertIn("bash .github/scripts/record_sefaria_registry.sh", text)
+        others = [path.name for path in workflows.glob("*.yml") if "sefaria_selection.py record" in path.read_text("utf-8")]
+        self.assertEqual(others, [])
 
 
 class Repository(unittest.TestCase):

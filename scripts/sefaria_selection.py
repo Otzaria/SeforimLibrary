@@ -36,10 +36,11 @@ The same title in a whitelist and its blacklist is an error, not a precedence qu
 merged.json is a mosaic of all Hebrew editions, so an edition that is not allowed can still
 supply the book's own text. Such a book gets `text_from`: the files to merge instead.
 
-Nothing leaves silently. The registry keeps a fingerprint of every text, so an item Sefaria
-renamed without touching its text is followed. When a registered book or edition stops matching
-and something undecided may be the same item with both changed, the run reports a blocker and
-the build stops.
+Nothing leaves silently. The registry is what the newest published build holds, so what a list
+blocks stays in it, and is announced, until a build without it is out. It keeps a fingerprint of
+every text, so an item Sefaria renamed without touching its text is followed. When a registered
+book or edition stops matching and something undecided may be the same item with both changed,
+the run reports a blocker and the build stops.
 """
 
 from __future__ import annotations
@@ -927,7 +928,8 @@ def main(argv=None):
     decide_cmd = commands.add_parser("decide", help="decide every book and edition of an export")
     decide_cmd.add_argument("--out", type=Path, required=True)
     decide_cmd.add_argument("--report-only", action="store_true", help="exit 0 even when there are blockers")
-    record_cmd = commands.add_parser("record", help="register everything the lists allow in an export")
+    record_cmd = commands.add_parser("record", help="register what the lists allow in an export; "
+                                       "only for a published build: .github/scripts/record_sefaria_registry.sh")
     record_cmd.add_argument("--today", required=True, help="YYYY-MM-DD, for books that left the export")
     for command in (decide_cmd, record_cmd):
         command.add_argument("--export", type=Path, required=True)
