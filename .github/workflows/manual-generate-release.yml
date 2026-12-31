@@ -2535,6 +2535,153 @@ jobs:
           FIXED_PAGE_ARTIFACT_DIR: ${{ steps.fixed_page_editions.outputs.dir }}
         run: bash .pipeline-control/.github/scripts/sync_release_fixed_pages.sh "$PREVIOUS_RELEASE_TAG"
 
+      # Registered books outside the family. A text that was already built is only imported; for another, the public
+      # runner builds with the generator that declares the book. An edition named in fixed_page_allow_regression is
+      # not requested. This runs before the family, whose import keeps the pages stored here.
+      - name: Prepare the registered books that need a build
+        id: book_layouts
+        if: steps.resume.outputs.resume != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONTROL_SHA: ${{ github.sha }}
+          LIBRARY_SHA: ${{ inputs.source_commit }}
+          MAY_LOSE: ${{ inputs.fixed_page_allow_regression }}
+        run: |
+          set -euo pipefail
+          [[ -f tool/book_engines.py && -f fixed-pages/book-engine.json && -f build/fixed-page-build-plan.json ]] || {
+            echo "source_commit builds no registered books"; exit 0; }
+          python3 -m pip install --disable-pip-version-check --no-deps \
+            --target "$RUNNER_TEMP/book-python-$GITHUB_RUN_ID" zstandard==0.25.0
+          export PYTHONPATH="$RUNNER_TEMP/book-python-$GITHUB_RUN_ID${PYTHONPATH:+:$PYTHONPATH}"
+          rm -rf -- "$RUNNER_TEMP/book-layouts-$GITHUB_RUN_ID"
+          python3 tool/book_engines.py prepare --db build/seforim.db --registry fixed-pages/editions.json \
+            --plan build/fixed-page-build-plan.json --lock fixed-pages/book-engine.json \
+            --work "$RUNNER_TEMP/book-layouts-$GITHUB_RUN_ID" \
+            --head-sha "$CONTROL_SHA" --library-sha "$LIBRARY_SHA" --skip "$MAY_LOSE"
+
+      - name: Authorize Otzaria Bot to request the books
+        if: steps.book_layouts.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
+        id: book_layouts_bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: tzurat-hadaf-data
+          permission-contents: read
+
+      - name: Request or collect the reviewed books
+        if: steps.book_layouts.outputs.required == 'true' && steps.resume.outputs.resume != 'true'
+        env:
+          BOT_TOKEN: ${{ steps.book_layouts_bot.outputs.token }}
+          RUNNER_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          REQUEST_ID: ${{ steps.book_layouts.outputs.request_id }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/book-layouts-$GITHUB_RUN_ID"
+          if [ "$RELEASE_TOKEN_KIND" = cross-repo ]; then GH_TOKEN="$CROSS_REPO_TOKEN"; else GH_TOKEN="$AUTOMATIC_TOKEN"; fi
+          export GH_TOKEN
+          python3 tool/private_fixed_page_engine.py publish-input --input "$work/input" --repo "$GITHUB_REPOSITORY"
+          GH_TOKEN="$BOT_TOKEN" python3 tool/private_fixed_page_engine.py ensure \
+            --request "$work/input/request.json" --input-release "fixed-page-input-$REQUEST_ID" \
+            --output "$work/reviewed" --wait-seconds 2700
+
+      - name: Import the books into the database
+        if: steps.book_layouts.outputs.pending == 'true' && steps.resume.outputs.resume != 'true'
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$RUNNER_TEMP/book-python-$GITHUB_RUN_ID${PYTHONPATH:+:$PYTHONPATH}"
+          python3 tool/book_engines.py import --db build/seforim.db --registry fixed-pages/editions.json \
+            --work "$RUNNER_TEMP/book-layouts-$GITHUB_RUN_ID" --report build/fixed-page-build-plan.json
+
+      - name: Authorize Otzaria Bot to propose the books
+        if: steps.book_layouts.outputs.pending == 'true' && steps.resume.outputs.resume != 'true'
+        id: book_layouts_pr_bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: SeforimLibrary
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Authorize Otzaria Bot to publish the books
+        if: steps.book_layouts.outputs.pending == 'true' && steps.resume.outputs.resume != 'true'
+        id: book_layouts_assets_bot
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349
+        with:
+          app-id: ${{ secrets.BOT_APP_ID }}
+          private-key: ${{ secrets.BOT_APP_PRIVATE_KEY }}
+          owner: Otzaria
+          repositories: tzurat-hadaf-editions
+          permission-contents: write
+
+      # Published before the pull request that pins them. If that request is not merged, the next build finds the
+      # releases by their text and proposes the same pins again.
+      - name: Publish the books and propose their pins
+        if: steps.book_layouts.outputs.pending == 'true' && steps.resume.outputs.resume != 'true'
+        env:
+          BOT_TOKEN: ${{ steps.book_layouts_pr_bot.outputs.token }}
+          ASSETS_TOKEN: ${{ steps.book_layouts_assets_bot.outputs.token }}
+          AUTOMATIC_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CROSS_REPO_TOKEN: ${{ secrets.PIPELINE_TOKEN }}
+          BOT_SLUG: ${{ steps.book_layouts_pr_bot.outputs.app-slug }}
+          BASE_BRANCH: ${{ github.ref_name }}
+          BASE_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          [[ "$BASE_REF_TYPE" == branch ]] || { echo "::error::new pins need a branch to propose them to"; exit 1; }
+          export PYTHONPATH="$RUNNER_TEMP/book-python-$GITHUB_RUN_ID${PYTHONPATH:+:$PYTHONPATH}"
+          work="$RUNNER_TEMP/book-layouts-$GITHUB_RUN_ID"
+          GH_TOKEN="$ASSETS_TOKEN" python3 tool/book_engines.py publish --work "$work"
+          # The same pins always go to the same branch.
+          key=$(sha256sum "$work/pins.json" | cut -c1-16)
+          names=$(jq -r 'keys | join(", ")' "$work/pins.json")
+          branch="fixed-pages/book-adopt/$key"
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          # The token reaches git through the environment, never through argv or the log.
+          basic=$(printf 'x-access-token:%s' "$BOT_TOKEN" | base64 -w0)
+          echo "::add-mask::$basic"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $basic"
+          if git ls-remote --exit-code --heads "$remote" "refs/heads/$branch" >/dev/null; then
+            echo "::warning::$branch already proposes these pins; merge it so that the next build does not import them again"
+          else
+            git fetch -q --no-tags "$remote" "refs/heads/$BASE_BRANCH"
+            git merge-base --is-ancestor HEAD FETCH_HEAD || {
+              echo "::error::source_commit $(git rev-parse HEAD) is not on $BASE_BRANCH; the pull request would carry unrelated commits"
+              exit 1; }
+            tree="$RUNNER_TEMP/book-adoption-$GITHUB_RUN_ID"
+            rm -rf -- "$tree"
+            trap 'git worktree remove --force "$tree" 2>/dev/null || true; rm -rf -- "$tree"' EXIT
+            git worktree add -q --detach "$tree" HEAD
+            python3 tool/book_engines.py adopt --root "$tree/fixed-pages" --work "$work"
+            git -C "$tree" add -- fixed-pages/editions.json
+            if git -C "$tree" diff --cached --quiet; then
+              echo "These pins are already in editions.json"
+            else
+              bot_id=$(GH_TOKEN="$BOT_TOKEN" gh api "users/${BOT_SLUG}[bot]" --jq .id)
+              git -C "$tree" -c user.name="${BOT_SLUG}[bot]" \
+                -c user.email="${bot_id}+${BOT_SLUG}[bot]@users.noreply.github.com" \
+                commit -q -m "צורת הדף: בנייה חדשה של ספרים רשומים ($key)" -m "$names. ריצה $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT."
+              git -C "$tree" push -q "$remote" "HEAD:refs/heads/$branch"
+              printf '%s\n' "הנוסח של הספרים האלה השתנה, והם נבנו מחדש ואושרו: $names." "" \
+                "נוצר בריצה $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. רק \`releaseAsset\` משתנה." \
+                > "$RUNNER_TEMP/book-adoption-pr.md"
+              GH_TOKEN="$BOT_TOKEN" gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE_BRANCH" --head "$branch" \
+                --title "צורת הדף: בנייה חדשה של ספרים רשומים ($key)" --body-file "$RUNNER_TEMP/book-adoption-pr.md"
+            fi
+          fi
+          if [ -f "$work/input/request.json" ]; then
+            if [ "$RELEASE_TOKEN_KIND" = cross-repo ]; then GH_TOKEN="$CROSS_REPO_TOKEN"; else GH_TOKEN="$AUTOMATIC_TOKEN"; fi
+            export GH_TOKEN
+            python3 tool/private_fixed_page_engine.py withdraw-input \
+              --request "$work/input/request.json" --repo "$GITHUB_REPOSITORY"
+          fi
+
       - name: Prepare a pinned private layout rebuild when needed
         id: private_layout_request
         if: steps.resume.outputs.resume != 'true'

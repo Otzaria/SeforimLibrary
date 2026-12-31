@@ -25,7 +25,7 @@ class PrivateEngineTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.output = Path(self.directory.name) / "candidate"
         self.tag = f"fixed-page-input-{self.request['requestId']}"
-        self.build_run = self.workflow_run(1, bridge.RUNNER_WORKFLOW)
+        self.build_run = self.workflow_run(1, bridge.RUNNER_WORKFLOWS["rebuild"])
         self.approval_run = self.workflow_run(2, bridge.RUNNER_APPROVAL)
 
     def workflow_run(self, run_id, workflow):
