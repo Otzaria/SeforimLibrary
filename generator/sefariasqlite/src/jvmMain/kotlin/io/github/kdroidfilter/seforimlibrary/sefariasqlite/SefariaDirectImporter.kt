@@ -105,7 +105,9 @@ class SefariaDirectImporter(
         val baseTextCorrections = SefariaBaseTextCorrections.load(javaClass.classLoader)
         val bookPayloadReader = SefariaBookPayloadReader(
             json, logger, authorTitles, preferredVersions, { authorNames.canonical(it) }, baseTextCorrections,
-            bookTitleRenames, selection,
+            bookTitleRenames = bookTitleRenames,
+            selection = selection,
+            sectionTopics = SefariaSectionTopics.load(javaClass.classLoader),
         )
         val schemaLookup = bookPayloadReader.buildSchemaLookup(schemaDir)
 

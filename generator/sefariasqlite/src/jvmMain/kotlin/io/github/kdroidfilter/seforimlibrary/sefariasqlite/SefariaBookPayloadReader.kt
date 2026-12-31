@@ -47,6 +47,7 @@ internal class SefariaBookPayloadReader(
     // renamed after the import, by the same rules (see renameBookTitle).
     private val bookTitleRenames: List<Pair<String, String>> = emptyList(),
     private val selection: SefariaSelection = SefariaSelection.AllowAll,
+    private val sectionTopics: SefariaSectionTopics = SefariaSectionTopics.Empty,
 ) {
     // Set by the read entry points before any book is walked (see readBaseTexts).
     @Volatile
@@ -432,6 +433,7 @@ internal class SefariaBookPayloadReader(
         val englishTitle = header.enTitle
         val hebrewTitle = header.heTitle
         val guide = SefariaGuideSubheadings.forMain(header, json, logger)
+        val topics = sectionTopics.forBook(englishTitle)
         fun build(preservedTitleRefs: Set<String> = emptySet(), recordStats: Boolean = true) =
             buildBookContent(
                 schemaObj = header.schemaObj,
@@ -442,6 +444,7 @@ internal class SefariaBookPayloadReader(
                 guide = guide,
                 preservedTitleRefs = preservedTitleRefs,
                 recordStats = recordStats,
+                collectSectionAddresses = topics != null,
             )
         val initial = build()
         // A heading cannot carry an edition's text overlay. Only fold a title
@@ -452,7 +455,8 @@ internal class SefariaBookPayloadReader(
             header.sameTractateHeTitle,
         )
         val completed = SefariaKetubotSourceCompletion.apply(englishTitle, normalized)
-        val titled = completed.withBookHeading(
+        val enriched = topics?.apply(completed, logger) ?: completed
+        val titled = enriched.withBookHeading(
             hebrewTitle,
             sefariaBookHeading(hebrewTitle, header.collectiveTitleEn, bookTitleRenames),
         )
@@ -824,10 +828,11 @@ internal class SefariaBookPayloadReader(
         preservedTitleRefs: Set<String> = emptySet(),
         recordStats: Boolean = true,
         guide: SefariaGuideSubheadings? = null,
+        collectSectionAddresses: Boolean = false,
     ): BuiltBookContent {
         fun walk(labels: OwnLabelPass) = walkBook(
             schemaObj, textElement, bookHeTitle, bookEnTitle, authors, collectLineKeyOverrides, labels,
-            foldTitleSegments, preservedTitleRefs, guide,
+            foldTitleSegments, preservedTitleRefs, guide, collectSectionAddresses,
         )
         val first = OwnLabelPass(recordStats = recordStats)
         val built = walk(first)
@@ -850,6 +855,7 @@ internal class SefariaBookPayloadReader(
         foldTitleSegments: Boolean,
         preservedTitleRefs: Set<String>,
         guide: SefariaGuideSubheadings?,
+        collectSectionAddresses: Boolean = false,
     ): BuiltBookContent {
         // Pre-allocate with estimated capacity
         val output = ArrayList<String>(1000)
@@ -1007,6 +1013,7 @@ internal class SefariaBookPayloadReader(
                     preservedTitleRefs = preservedTitleRefs,
                     foldedSectionTitleRefs = foldedSectionTitleRefs,
                     headingSectionNames = headingSectionNames(node, bookEnTitle, sectionNames),
+                    collectSectionAddresses = collectSectionAddresses,
                 )
                 recordParagraphLines(node, firstRefIndex)
                 if (empty) {
@@ -1054,6 +1061,7 @@ internal class SefariaBookPayloadReader(
             recursiveSections(
                 sectionNames = sectionNames,
                 headingSectionNames = headingSectionNames(schemaObj, bookEnTitle, sectionNames),
+                collectSectionAddresses = collectSectionAddresses,
                 text = textElement,
                 depth = depth,
                 level = 1,
@@ -1199,6 +1207,7 @@ internal class SefariaBookPayloadReader(
         preservedTitleRefs: Set<String> = emptySet(),
         foldedSectionTitleRefs: MutableSet<String>? = null,
         headingSectionNames: List<String?> = sectionNames,
+        collectSectionAddresses: Boolean = false,
     ) {
         // Leaf when depth reached zero, OR when the data is shallower than the
         // schema declares (e.g. Keter Malkhut: schema says depth=2 but most
@@ -1439,6 +1448,11 @@ internal class SefariaBookPayloadReader(
                     level = level,
                     lineIndex = output.size - 1,
                     keyTitleOverride = sourceTitle.takeIf { it != title },
+                    sourceSectionRef = if (collectSectionAddresses) {
+                        trimTrailingSeparators(heRefPrefix + letter)
+                    } else {
+                        null
+                    },
                 )
                 sectionTitle = sourceTitle
             }
@@ -1485,6 +1499,7 @@ internal class SefariaBookPayloadReader(
                 preservedTitleRefs = preservedTitleRefs,
                 foldedSectionTitleRefs = foldedSectionTitleRefs,
                 headingSectionNames = headingSectionNames,
+                collectSectionAddresses = collectSectionAddresses,
             )
             val firstRef = refEntries.getOrNull(refCountBefore)
             if (sectionTitle != null && titleSegmentHeadings != null && lineCountBefore < output.size &&

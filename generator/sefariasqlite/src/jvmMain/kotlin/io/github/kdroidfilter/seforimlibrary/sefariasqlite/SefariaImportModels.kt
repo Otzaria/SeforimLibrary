@@ -446,6 +446,8 @@ internal data class Heading(
     val keyLineIndex: Int = lineIndex,
     // A display correction must not re-key this heading or its descendants.
     val keyTitleOverride: String? = null,
+    // The Sefaria address of a generated heading, even when its first child is another heading.
+    val sourceSectionRef: String? = null,
 )
 
 /** A removed line's old key inputs; retained only for occurrence accounting. */
