@@ -86,7 +86,8 @@ internal fun PeriMegadimSplitResult.relocateLinkerSidecar(row: LinkerSidecarEntr
  * every line/link/TOC id and joined the edition text. Allocation keeps using the
  * complete original source on every build; only the persisted ownership changes.
  * The five shared opening units remain before Mishbezot Zahav in their original
- * positions. No source text or line id is duplicated, removed or rewritten.
+ * positions. No line id is duplicated, removed or rewritten, and no text changes
+ * except the retained part's title line and TOC root, which take its own title.
  *
  * Must run before the later metadata, line-ref and content-hash stages. The small
  * versioned schema_meta record lets a compatible reader relocate a saved original
