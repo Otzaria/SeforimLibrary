@@ -273,6 +273,21 @@ class Editions(Fixture):
         self.book("Old", "ישן", {"Ed A": ["א", "ב"], "Ed B": ["ג"]}, languages={"Ed B": None})
         self.decide()
         self.assertTrue(any("actualLanguage" in b for b in self.selection.blockers))
+        self.book("Old", "ישן", {"Ed A": ["א", "ב"]})
+        self.book("New", "חדש", {"Ed": ["א"], "Unknown": ["ב"]}, languages={"Unknown": None})
+        self.assertEqual(self.decision("New"), "undecided")
+        self.assertEqual(self.selection.blockers, [])
+        self.list(sel.BOOKS_WHITE, "חדש")
+        self.assertEqual(self.decision("New"), "allow")
+        self.assertIn("«חדש | Unknown»: אין actualLanguage", self.selection.blockers[0])
+
+    def test_an_edition_without_a_language_does_not_stop_the_build_over_a_book_it_holds_back(self):
+        self.book("New", "חדש", {"Unknown": ["א"], "Blank": [""]}, languages={"Unknown": None})
+        self.list(sel.BOOKS_WHITE, "חדש")
+        book = self.decide()["New"]
+        self.assertEqual((book.decision, book.held), ("undecided", True))
+        self.assertIn("Unknown (אין actualLanguage", book.rule)
+        self.assertEqual(self.selection.blockers, [])
 
 
 class Renames(Fixture):
@@ -334,6 +349,18 @@ class Renames(Fixture):
         self.list(sel.VERSIONS_WHITE, "ישן | Ed B2")
         self.decide()
         self.assertEqual(self.selection.blockers, [])
+
+    def test_an_edition_that_simply_left_sefaria_is_reported_once_for_all_its_books(self):
+        for en, he in (("Old", "ישן"), ("Second", "שני")):
+            self.book(en, he, {"Ed A": ["א"], "Gone": [f"טקסט {en}"]})
+        self.register("Old", "Second")
+        for en, he in (("Old", "ישן"), ("Second", "שני")):
+            self.book(en, he, {"Ed A": ["א"]})
+        self.decide()
+        self.assertEqual(self.selection.blockers, [])
+        alert, = [a for a in self.selection.alerts if "Gone" in a]
+        self.assertIn("יוצאת מהספרייה", alert)
+        self.assertIn("«ישן», «שני»", alert)
 
     def test_a_blocked_book_that_was_renamed_does_not_come_back(self):
         self.book("Bad", "פסול", {"Ed": ["רע"]})

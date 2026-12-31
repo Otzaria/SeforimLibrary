@@ -74,6 +74,7 @@ SERIES, CATEGORY = "סדרה", "קטגוריה"
 MAX_MISSING = 10
 
 ALLOW, REJECT, UNDECIDED = "allow", "reject", "undecided"
+NO_LANGUAGE = "אין actualLanguage בקובץ המהדורה"
 
 # SefariaAuthorNames.kt missingHebrewAuthorNames; a test pins the two together.
 MISSING_HEBREW_AUTHORS = {
@@ -598,15 +599,20 @@ def decide(export, lists, otzaria_titles=frozenset()):
         decide_editions(export, book, lists, entry, used, selection)
         if book.decision == ALLOW:
             isolate_main_text(export, book, lists, entry, selection)
+            if book.decision == ALLOW:  # the importer reads no edition of a book that was just held
+                selection.blockers += [
+                    f"«{book.he} | {e.title}»: אין actualLanguage בקובץ, והייבוא ייפול עליו. "
+                    "שורה ברשימות לא תעזור: צריך לתקן את הייצוא ב־SefariaExport"
+                    for e in book.editions if e.rule == NO_LANGUAGE]
         elif book.decision == UNDECIDED and entry is not None:
             selection.blockers.append(f"הספר «{book.he}» כבר בספרייה, ועכשיו אין הכרעה לגביו: {book.rule}")
         if book.decision == ALLOW and entry and key(entry.he) != key(book.he) and key(book.he) in otzaria_titles:
             selection.blockers.append(
                 f"ספריא שינתה את שם הספר «{entry.he}» ל«{book.he}», ויש ספר של אוצריא בשם הזה, והוא היה נעלם. "
                 f"יש לשנות את שמו או להסיר אותו ב־otzaria-library, או לחסום את הספר של ספריא ב־{BOOKS_BLACK}")
+    report_missing(selection, registered)
     for text, titles in selection.same_in_books.items():
         selection.alerts.append(f"{text}. בספרים: {', '.join(f'«{t}»' for t in titles)}")
-    report_missing(selection, registered)
     for name, entries in ((BOOKS_WHITE, lists.books_white), (VERSIONS_WHITE, lists.white),
                           (GROUPS_WHITE, lists.groups_white), (GROUPS_BLACK, lists.groups_black)):
         for entry in entries.values():
@@ -759,11 +765,7 @@ def decide_editions(export, book, lists, entry, used, selection):
         if edition.unusable:
             result = REJECT, edition.unusable
         elif edition.file and edition.language is None:
-            result = UNDECIDED, "אין actualLanguage בקובץ המהדורה"
-            if book.decision == ALLOW:
-                selection.blockers.append(
-                    f"«{book.he} | {edition.title}»: אין actualLanguage בקובץ, והייבוא ייפול עליו. "
-                    "שורה ברשימות לא תעזור: צריך לתקן את הייצוא ב־SefariaExport")
+            result = UNDECIDED, NO_LANGUAGE
         elif edition.file and edition.language != "he":
             result = REJECT, f"המהדורה אינה בעברית ({edition.language})"
         elif listed(lists.white, mine, VERSIONS_WHITE):
@@ -813,7 +815,8 @@ def isolate_main_text(export, book, lists, entry, selection):
     names = ", ".join(tainted)
     if is_blank(text) and entry is None:
         # The book was approved already, so approving it again would change nothing.
-        book.decision, book.rule, book.held = UNDECIDED, f"כל הטקסט ממהדורות שלא אושרו: {names}", True
+        reasons = ", ".join(f"{t} ({NO_LANGUAGE})" if by_title[t].rule == NO_LANGUAGE else t for t in tainted)
+        book.decision, book.rule, book.held = UNDECIDED, f"כל הטקסט ממהדורות שלא אושרו: {reasons}", True
         return
     if is_blank(text):
         selection.blockers.append(
@@ -858,6 +861,10 @@ def report_missing(selection, registered):
             selection.blockers.append(
                 f"ב«{book.he}» נעלמה המהדורה {', '.join(gone)}, ויש מהדורה שלא אושרה: {', '.join(new)}. "
                 f"אם זה שינוי שם יש לאשר אותה ב־{VERSIONS_WHITE}, ואם לא, לחסום אותה ב־{VERSIONS_BLACK}")
+            continue
+        for title in gone:
+            selection.same_in_books.setdefault(
+                f"המהדורה «{title}» כבר אינה בייצוא של ספריא, והיא יוצאת מהספרייה", []).append(book.he)
 
 
 # --- output ----------------------------------------------------------------------------------
