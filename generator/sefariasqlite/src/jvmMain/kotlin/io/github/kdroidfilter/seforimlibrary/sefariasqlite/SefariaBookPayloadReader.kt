@@ -1515,6 +1515,16 @@ internal class SefariaBookPayloadReader(
             if (isNumberedParagraph && output.size > lineCountBefore) {
                 headings += Heading(title = "אות $letter", level = level, lineIndex = lineCountBefore)
             }
+            // A dictionary entry's TOC entry is its headword, on the entry line itself;
+            // the following senses of the same headword stay under that one entry.
+            if (depth == 1 && output.size > lineCountBefore) {
+                entryHeadword(bookEnTitle, refPrefix, output[lineCountBefore])?.let { headword ->
+                    val previous = headings.lastOrNull()
+                    if (previous?.level != level || previous.title != headword) {
+                        headings += Heading(title = headword, level = level, lineIndex = lineCountBefore)
+                    }
+                }
+            }
         }
     }
 
