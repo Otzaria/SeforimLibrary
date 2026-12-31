@@ -117,6 +117,31 @@ class ManualReleaseWorkflowContractTest(unittest.TestCase):
         self.assertIn("--wait-seconds 2700", collect)
         self.assertNotIn("artifact-id", collect)
 
+    def test_registered_books_are_built_before_the_family(self):
+        names = ["Validate fixed-page editions and report required rebuilds",
+                 "Prepare the registered books that need a build", "Authorize Otzaria Bot to request the books",
+                 "Request or collect the reviewed books", "Import the books into the database",
+                 "Authorize Otzaria Bot to propose the books", "Authorize Otzaria Bot to publish the books",
+                 "Publish the books and propose their pins", "Prepare a pinned private layout rebuild when needed",
+                 "Gate fixed-page readiness against the previous release"]
+        positions = [self.workflow.index(f"      - name: {name}\n") for name in names]
+        self.assertEqual(positions, sorted(positions))
+        prepare = self.step(names[1])
+        self.assertIn("MAY_LOSE: ${{ inputs.fixed_page_allow_regression }}", prepare)
+        self.assertIn('--skip "$MAY_LOSE"', prepare)
+        self.assertIn("fixed-pages/book-engine.json ", prepare)
+        for name in names[1:8]:
+            self.assertIn("steps.resume.outputs.resume != 'true'", self.step(name))
+        # The private repository is only read with the bot's token; the runner is asked with the pipeline's.
+        bot = self.step(names[2])
+        self.assertIn("repositories: tzurat-hadaf-data\n", bot)
+        self.assertNotIn("write", bot)
+        self.assertIn("--wait-seconds 2700", self.step(names[3]))
+        propose = self.step(names[7])
+        self.assertLess(propose.index("book_engines.py publish"), propose.index("book_engines.py adopt"))
+        self.assertLess(propose.index("gh pr create"), propose.index("withdraw-input"))
+        self.assertIn("add -- fixed-pages/editions.json", propose)
+
     def test_reviewed_private_layouts_are_proposed_on_a_new_branch(self):
         collect = "Request or collect reviewed private layouts"
         token = "Authorize Otzaria Bot to propose the reviewed layouts"

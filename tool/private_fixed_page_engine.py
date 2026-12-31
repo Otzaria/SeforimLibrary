@@ -20,12 +20,16 @@ WORKFLOW = "build-mikraot-gedolot.yml"
 # the engine by the commit of the request, keeps the engine out of its logs, and uploads only the approved
 # bundle, which is published anyway. RUNNER_TOKEN dispatches it; GH_TOKEN still reads the private tag.
 RUNNER_REPO = "Otzaria/build-runner"
-RUNNER_WORKFLOW = "build.yml"
+RUNNER_WORKFLOWS = {"rebuild": "build.yml", "book": "book.yml"}
 RUNNER_APPROVAL = "approve.yml"
 RUNNER_BRANCH = "main"
 APPROVER = "palmoni5"
 SHA = re.compile(r"[0-9a-f]{40}")
 HASH = re.compile(r"[0-9a-f]{64}")
+# What a request may build, by its mode: the tag of its engine, and its editions. "rebuild" is this family;
+# "book" is any other registered edition (book_engines.py).
+MODES = {"rebuild": (re.compile(r"engine-[A-Za-z0-9._-]+"), re.compile(r"mikra-[a-z]+-complete")),
+         "book": (re.compile(r"books-[A-Za-z0-9._-]+"), re.compile(r"(?!mikra-)[a-z0-9][a-z0-9-]*"))}
 PENDING = 75
 # The most pages of one edition that may change without a person; the engine uses the same number.
 SMALL_CHANGE_PAGES = 10
@@ -47,14 +51,15 @@ def request_id(value):
 
 
 def validate_request(value):
-    if value.get("protocolVersion") != 1 or value.get("mode") != "rebuild":
+    if value.get("protocolVersion") != 1 or value.get("mode") not in MODES:
         raise ValueError("Unsupported private build request")
+    engine_ref, edition_id = MODES[value["mode"]]
     if value.get("requestId") != request_id(value):
         raise ValueError("Build request fingerprint mismatch")
     engine, requester, source = value["engine"], value["requester"], value["source"]
     if engine["repo"] != PRIVATE_REPO or not SHA.fullmatch(engine["sha"]):
         raise ValueError("An exact private engine commit is required")
-    if not re.fullmatch(r"engine-[A-Za-z0-9._-]+", engine["ref"]):
+    if not engine_ref.fullmatch(engine["ref"]):
         raise ValueError("Private engine must use an immutable engine tag")
     if requester["repo"] != "Otzaria/SeforimLibrary" or not SHA.fullmatch(requester["headSha"]):
         raise ValueError("Unexpected requesting repository or commit")
@@ -69,7 +74,7 @@ def validate_request(value):
     if not value["editions"] or len(set(value["editions"])) != len(value["editions"]):
         raise ValueError("Build editions must be nonempty and unique")
     if set(value["inputHashes"]) != set(value["editions"]) or any(
-        not re.fullmatch(r"mikra-[a-z]+-complete", edition) or not HASH.fullmatch(pin)
+        not edition_id.fullmatch(edition) or not HASH.fullmatch(pin)
         for edition, pin in value["inputHashes"].items()
     ):
         raise ValueError("Each requested edition needs its exact input hash")
@@ -303,18 +308,19 @@ def validate_approval(receipt, request, run, build_run):
             or approval.get("buildRunAttempt") != build_run.get("run_attempt")
             or approval.get("runId") != run.get("id") or approval.get("runAttempt") != run.get("run_attempt")):
         raise ValueError("Approval run or candidate build identity mismatch")
-    runner_run(build_run, RUNNER_WORKFLOW)
+    workflow = RUNNER_WORKFLOWS[request["mode"]]
+    runner_run(build_run, workflow)
     if approval.get("kind") == "manual-dispatch":
         runner_run(run, RUNNER_APPROVAL, manual=True)
         if approval.get("actor") != APPROVER:
             raise ValueError("Invalid explicit approver")
     elif approval.get("kind") == "unchanged-layout":
-        runner_run(run, RUNNER_WORKFLOW)
+        runner_run(run, workflow)
         if receipt["layoutChanged"] is not False or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
             raise ValueError("A changed layout requires explicit manual approval")
     elif approval.get("kind") == "small-change":
         # Sealed by its own build: few pages changed since the edition the library publishes. No person saw them.
-        runner_run(run, RUNNER_WORKFLOW)
+        runner_run(run, workflow)
         if receipt["layoutChanged"] is not True or run["id"] != build_run["id"] or run["run_attempt"] != build_run["run_attempt"]:
             raise ValueError("Only the build that compared a small change may approve it")
         editions = approval.get("editions")
@@ -549,7 +555,7 @@ def ensure(request, input_release, destination, wait_seconds=0):
     if input_release != input_tag(request):
         raise ValueError("The private build may only read this request's own input release")
     repo, pin = request["engine"]["repo"], request["engine"]["sha"]
-    tag = request["engine"]["ref"]
+    tag, workflow = request["engine"]["ref"], RUNNER_WORKFLOWS[request["mode"]]
     commit = api(f"repos/{repo}/commits/{tag}")["sha"]
     if commit != pin:
         raise ValueError("Private engine tag moved from its reviewed commit")
@@ -565,7 +571,7 @@ def ensure(request, input_release, destination, wait_seconds=0):
             runner_run(run, RUNNER_APPROVAL, manual=True)
             if _approved_artifact(run, request, destination):
                 return True
-        runs = runner_api(f"actions/workflows/{RUNNER_WORKFLOW}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
+        runs = runner_api(f"actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=100")["workflow_runs"]
         matching = [r for r in runs if r["display_title"] == f"build {request['requestId']}" and r["id"] not in failed]
         if matching and not dispatched and matching[0]["status"] == "completed" and matching[0]["conclusion"] != "success":
             # It failed before this call: a rerun of the release asks again, once.
@@ -576,12 +582,12 @@ def ensure(request, input_release, destination, wait_seconds=0):
                 if run["conclusion"] != "success":
                     raise RuntimeError(f"Private build failed: {run['html_url']}")
                 run = runner_api(f"actions/runs/{run['id']}")
-                runner_run(run, RUNNER_WORKFLOW)
+                runner_run(run, workflow)
                 if _approved_artifact(run, request, destination):
                     return True
             print(f"Private build or layout review is pending: {run['html_url']}", flush=True)
         elif not dispatched:
-            runner_api(f"actions/workflows/{RUNNER_WORKFLOW}/dispatches", {
+            runner_api(f"actions/workflows/{workflow}/dispatches", {
                 "ref": RUNNER_BRANCH, "inputs": {"request_id": request["requestId"],
                     "requester_run_id": str(request["requester"]["runId"]),
                     "input_release": input_release},
@@ -1331,7 +1337,8 @@ def import_reviewed(db_path, registry_path, candidate, request, report_path):
             if fp.input_state(db, build_spec(existing[edition], request["engine"]["sha"]), {})[0] != expected:
                 raise ValueError("Library inputs changed while layout review was pending")
         report = fp.sync(db, merged, registry_path.parent, artifact_dir=candidate, font_dir=candidate / "fonts")
-        if any(row["needsBuild"] for row in report):
+        # Another registered book may be missing with permission; the readiness gate decides about it.
+        if any(row["needsBuild"] for row in report if row["editionId"].startswith("mikra-")):
             raise ValueError("Reviewed import left an edition incomplete")
         db.commit()
     except BaseException:
