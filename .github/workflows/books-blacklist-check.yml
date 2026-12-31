@@ -114,7 +114,8 @@ jobs:
           git push origin HEAD:otzaria
 
       - name: Open, update or close the issue
-        if: steps.check.outputs.rc == '0' || steps.check.outputs.rc == '1'
+        # outcome: in the gated-off run rc is null, and null == '0' is true.
+        if: steps.check.outcome == 'success' && (steps.check.outputs.rc == '0' || steps.check.outputs.rc == '1')
         env:
           FIX: ${{ github.event_name == 'schedule' || inputs.fix }}
           RC: ${{ steps.check.outputs.rc }}
