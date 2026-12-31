@@ -437,7 +437,8 @@ class DeclaredEditionsTest(unittest.TestCase):
         adopted = json.loads((mg.DATA / "bundle-manifest.json").read_text(encoding="utf-8"))
         self.assertEqual(bridge.verify_adopted(mg.ROOT / "fixed-pages")["editions"], 5)
         engine = bridge.SEED_ENGINE["sha"]
-        specs = fp.registry_editions(registry)
+        # Other books may be registered beside this family.
+        specs = {k: v for k, v in fp.registry_editions(registry).items() if k.startswith("mikra-")}
         self.assertEqual([baseline["books"][key]["editionId"] for key in mg.BOOKS], list(specs))
         for key in mg.BOOKS:
             approved = baseline["books"][key]

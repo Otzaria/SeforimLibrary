@@ -843,6 +843,64 @@ class ContractImportTest(unittest.TestCase):
                     self.spec["recipe"]["contract"] = contract
                 fp.validate_recipe(self.spec)
 
+    # ── notes ─────────────────────────────────────────────────────────────────
+    def note_table(self):
+        self.db.executescript("""
+            CREATE TABLE line_note(lineId INTEGER NOT NULL, noteIndex INTEGER NOT NULL, charPos INTEGER NOT NULL,
+                hasMarker INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (lineId, noteIndex)) WITHOUT ROWID;
+            INSERT INTO line_note VALUES (1001,0,2,1,'הערה'),(1001,1,3,0,'שנייה'),(3001,0,0,1,'של ספר אחר');
+        """)
+        self.spec["recipe"]["notes"] = True
+
+    def test_notes_sign_the_notes_of_the_declared_books(self):
+        plain = self.state()
+        self.note_table()
+        del self.spec["recipe"]["notes"]
+        self.assertEqual(self.state(), plain, "contract 3 without notes is unchanged")
+        self.spec["recipe"]["notes"] = True
+        signed = self.state()
+        self.assertNotEqual(signed, plain)
+        for statement, expected in (
+                ("UPDATE line_note SET body='אחרת' WHERE lineId=3001", True),
+                ("DELETE FROM line_note WHERE lineId=3001", True),
+                ("UPDATE line_note SET body='אחרת' WHERE lineId=1001 AND noteIndex=0", False),
+                ("UPDATE line_note SET charPos=1 WHERE lineId=1001 AND noteIndex=0", False),
+                ("UPDATE line_note SET hasMarker=1 WHERE lineId=1001 AND noteIndex=1", False),
+                ("UPDATE line_note SET lineId=1002 WHERE lineId=1001", False),
+                ("DELETE FROM line_note WHERE lineId=1001 AND noteIndex=1", False),
+                ("INSERT INTO line_note VALUES (1002,0,0,1,'חדשה')", False)):
+            with self.subTest(statement):
+                self.db.execute("SAVEPOINT change")
+                self.db.execute(statement)
+                self.assertEqual(self.state() == signed, expected)
+                self.db.execute("ROLLBACK TO change")
+                self.db.execute("RELEASE change")
+        self.db.execute("UPDATE line_note SET lineId=lineId+7000")
+        self.db.execute("UPDATE line SET id=id+7000")
+        self.assertEqual(self.state(), signed, "line IDs may change between builds")
+
+    def test_a_changed_note_requires_a_rebuild(self):
+        self.note_table()
+        self.assertFalse(self.publish(self.record())["needsBuild"])
+        self.db.execute("UPDATE line_note SET body='אחרת' WHERE lineId=1001 AND noteIndex=0")
+        self.assertTrue(self.fixture.sync()[0]["needsBuild"])
+
+    def test_invalid_notes(self):
+        self.spec["recipe"]["notes"] = True
+        with self.assertRaisesRegex(ValueError, "require a library with a line_note table"):
+            self.state()
+        for value in (None, False, 1, "true", []):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "notes must be true"):
+                self.spec["recipe"]["notes"] = value
+                fp.validate_recipe(self.spec)
+        self.spec["recipe"]["notes"] = True
+        for contract in (2, None):
+            with self.subTest(contract=contract), self.assertRaisesRegex(ValueError, "notes require contract 3"):
+                self.spec["recipe"].pop("contract", None)
+                if contract:
+                    self.spec["recipe"]["contract"] = contract
+                fp.validate_recipe(self.spec)
+
     # ── scale ─────────────────────────────────────────────────────────────────
     def page_of(self, count):
         """One element of `count` anchored and targeted words, with a gap at every space."""

@@ -517,6 +517,17 @@ def recipe_links(recipe):
     return types
 
 
+def recipe_notes(recipe):
+    """Whether a contract 3 or 4 recipe signs the notes of its books. Contract 2 already signs them."""
+    if "notes" not in recipe:
+        return False
+    if recipe_contract(recipe) < 3:
+        raise ValueError("Recipe notes require contract 3 or 4")
+    if recipe["notes"] is not True:
+        raise ValueError("Recipe notes must be true, or left out")
+    return True
+
+
 def recipe_torah_sections(spec):
     """{book ID: Torah section} that a contract 4 recipe signs; {} otherwise."""
     recipe = spec["recipe"]
@@ -579,6 +590,7 @@ def validate_recipe(spec):
     renderer_version(recipe["renderer"])
     recipe_contract(recipe)
     recipe_links(recipe)
+    recipe_notes(recipe)
     recipe_scopes(spec)
     compose = recipe.get("composeFonts")
     # The fonts the layout was computed with, when they differ from the display pins in `fonts`.
@@ -604,6 +616,20 @@ def format_state(value, spec):
     return value
 
 
+def notes_fingerprint(db, book_ids, inputs):
+    """Every note of the books: its line, its place in the line and its decoded text, in reading order."""
+    if "line_note" not in inputs.tables:
+        raise ValueError("Recipe notes require a library with a line_note table")
+    hasher = hashlib.sha256()
+    for book_id in book_ids:
+        hasher.update(b"B" + canonical(book_id).encode() + b"\n")
+        for line, note, at, marked, body in db.execute(
+                "SELECT l.lineIndex,n.noteIndex,n.charPos,n.hasMarker,n.body FROM line_note n "
+                "JOIN line l ON l.id=n.lineId WHERE l.bookId=? ORDER BY l.lineIndex,l.id,n.noteIndex", (book_id,)):
+            hasher.update(b"N" + canonical([line, note, at, marked, inputs.decode(body)]).encode() + b"\n")
+    return hasher.hexdigest()
+
+
 def input_state(db, spec, cache, inputs=None):
     encoded_recipe = validate_recipe(spec)
     contract = recipe_contract(spec["recipe"])
@@ -623,6 +649,8 @@ def input_state(db, spec, cache, inputs=None):
     links = recipe_links(spec["recipe"])
     if links is not None:
         state["links"] = links_fingerprint(db, spec["books"], links, inputs)
+    if recipe_notes(spec["recipe"]):
+        state["notes"] = notes_fingerprint(db, spec["books"], inputs)
     return digest(canonical(state)), encoded_recipe
 
 
