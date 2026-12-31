@@ -88,7 +88,6 @@ private val HEADWORD_ENTRY_BOOKS = mapOf(
     // "<b>אב</b> הרואה בסוגיא ..."; a bold line alone closes the letter ("נשלם אות האל"ף").
     "Hafla'ah ShebaArakhin on Sefer HeArukh" to Regex("""^<b>(.+?)</b>(?=\s*\S)"""),
 )
-private val ENTRY_CLOSING_REGEX = Regex("""^נשלם\b""")
 
 /** The headword an entry line of a [HEADWORD_ENTRY_BOOKS] book opens with, or null. */
 internal fun entryHeadword(bookEnTitle: String, refPrefix: String, line: String): String? {
@@ -96,7 +95,7 @@ internal fun entryHeadword(bookEnTitle: String, refPrefix: String, line: String)
     if (!refPrefix.startsWith("$bookEnTitle, Letter ")) return null
     val raw = regex.find(line)?.groupValues?.get(1) ?: return null
     val headword = raw.replace(Regex("<[^>]+>"), "").replace('\u00A0', ' ').trim().trimEnd('.', ':')
-    return headword.takeUnless { it.isEmpty() || ENTRY_CLOSING_REGEX.containsMatchIn(it) }
+    return headword.takeUnless { it.isEmpty() }
 }
 
 // Some simanim of the Mishnah Berurah (494-529) mark the seif katan as "{א}"
