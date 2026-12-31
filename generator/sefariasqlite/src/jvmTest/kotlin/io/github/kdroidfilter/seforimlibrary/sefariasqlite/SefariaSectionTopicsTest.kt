@@ -74,6 +74,15 @@ class SefariaSectionTopicsTest {
     }
 
     @Test
+    fun aPartHeadingGetsItsTopicLikeAGate() {
+        val topics = SefariaSectionTopics.parse(sequenceOf("Book\tספר, א\tחלק א\tחוש העין"))
+        assertNotNull(topics.forBook("Book"))
+        // Otzaria/otzaria#7988: the five parts of Tikkun Middot HaNefesh are named by their senses.
+        val bundled = SefariaSectionTopics.load(javaClass.classLoader)
+        assertNotNull(bundled.forBook("The Improvement of the Moral Qualities"))
+    }
+
+    @Test
     fun theBundledFileIncludesBooksWithAndWithoutNamedParts() {
         val topics = SefariaSectionTopics.load(javaClass.classLoader)
         assertNotNull(topics.forBook("Orchot Tzadikim"))
