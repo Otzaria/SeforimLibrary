@@ -70,6 +70,7 @@
 --     book_banner.bookId              -> book(id)                ON DELETE CASCADE
 --     book_banner.bannerId            -> banner(id)
 --     book_protection.bookId          -> book(id)                ON DELETE CASCADE
+--     book_partial.bookId             -> book(id)                ON DELETE CASCADE
 --     line_divine_name.lineId         -> line(id)                ON DELETE CASCADE
 --     line_note.lineId                -> line(id)                ON DELETE CASCADE
 --     line_note_divine_name.(lineId, noteIndex) -> line_note     ON DELETE CASCADE
@@ -665,6 +666,13 @@ CREATE TABLE IF NOT EXISTS book_banner (
 CREATE TABLE IF NOT EXISTS book_protection (
     bookId INTEGER PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE,
     level INTEGER NOT NULL CHECK (level >= 1)
+);
+
+-- Books that hold only part of their work, from ForDB partial_books.csv (sparse). Readers
+-- treat a missing table as no such books. Outside the patch-table contract and the logical
+-- hash, like book_alias_rule (SNAPSHOT_MIGRATION_TABLES in PatchTables.kt).
+CREATE TABLE IF NOT EXISTS book_partial (
+    bookId INTEGER PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE
 );
 
 -- Schema 7. Verified sacred divine names of each line, in the visible-char

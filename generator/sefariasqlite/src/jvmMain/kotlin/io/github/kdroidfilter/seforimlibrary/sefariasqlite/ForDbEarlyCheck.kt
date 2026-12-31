@@ -9,7 +9,7 @@ import java.nio.file.Path
  * Runs before the Sefaria import writes its first row. Parses the ForDB files exactly as
  * renameCategories does before its first transaction, and fails on category paths that
  * renameCategories or seedAllMetadata require but that nothing in this build can create, and
- * on unlisted books it cannot have.
+ * on unlisted or partial books it cannot have.
  * Those stages run half an hour later and keep their own, exact checks.
  */
 internal object ForDbEarlyCheck {
@@ -33,7 +33,7 @@ internal object ForDbEarlyCheck {
         parseBulkMetadata(downloadRequiredForDbFile("all_metadata.json", logger))
         parseDescriptionOverrides(downloadRequiredForDbFile("sefaria_metadata_changes.csv", logger))
         val descriptions = parseCategoryDescriptionOverrides(downloadRequiredForDbFile(CATEGORY_DESCRIPTIONS_FILE, logger))
-        loadBookNoticeRows(logger)
+        val partials = loadBookNoticeRows(logger).partials
         downloadOptionalForDbFile(SHELF_LEADING_BOOKS_FILE, logger)?.let(::parseShelfLeadingBooks)
         val unlisted = downloadOptionalForDbFile(UNLISTED_BOOKS_FILE, logger)?.let(::parseUnlistedBooks).orEmpty()
         downloadOptionalForDbFile(BOOK_BASE_TEXTS_FILE, logger)?.let(::parseBookBaseTexts)
@@ -50,13 +50,19 @@ internal object ForDbEarlyCheck {
             "ForDB early check FAILED: ${failures.size} row(s) address a category this build cannot create:\n" +
                 failures.joinToString("\n")
         }
-        // seedAllMetadata would fail on such a row, over an hour later.
-        if (unlisted.isNotEmpty()) {
+        // seedAllMetadata and seedBookNotices would fail on such a row, over an hour later.
+        val namedBooks = mapOf(
+            UNLISTED_BOOKS_FILE to unlisted.map { it.name to it.categoryPath },
+            PARTIAL_BOOKS_FILE to partials.map { it.bookName to it.sourceName },
+        ).filterValues { it.isNotEmpty() }
+        if (namedBooks.isNotEmpty()) {
             val titles = buildableBareTitles(sefariaTitles, bookRenames, otzariaLibraryRoot)
-            val missing = unlisted.filter { CategoryLabels.stripQuoteMarks(it.name) !in titles }
-            check(missing.isEmpty()) {
-                "ForDB early check FAILED: ${missing.size} row(s) of $UNLISTED_BOOKS_FILE name a book that neither " +
-                    "the Sefaria export nor the library has:\n" + missing.joinToString("\n") { "'${it.name}' in '${it.categoryPath}'" }
+            for ((file, rows) in namedBooks) {
+                val missing = rows.filter { (name, _) -> CategoryLabels.stripQuoteMarks(name) !in titles }
+                check(missing.isEmpty()) {
+                    "ForDB early check FAILED: ${missing.size} row(s) of $file name a book that neither " +
+                        "the Sefaria export nor the library has:\n" + missing.joinToString("\n") { (name, where) -> "'$name' in '$where'" }
+                }
             }
         }
         // ForDB covers the whole library, so seedAllMetadata skips such an order row; only warn here.

@@ -14,7 +14,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
-/** ForDB book_banners.csv / book_protection.csv → banner + book_banner / book_protection. */
+/** ForDB book_banners.csv / book_protection.csv / partial_books.csv → banner + book_banner / book_protection / book_partial. */
 class SeedBookNoticesTest {
     @JvmField @Rule
     val tmp = TemporaryFolder()
@@ -72,10 +72,10 @@ class SeedBookNoticesTest {
             BOOK_BANNERS_FILE to resourceLines("book_banners.csv"),
             BOOK_PROTECTION_FILE to resourceLines("book_protection.csv"),
         )
-        assertEquals(12, loadBookNoticeRows(logger) { requiredForDbFile(files, it) }.banners.size)
+        assertEquals(12, loadBookNoticeRows(logger, files::get) { requiredForDbFile(files, it) }.banners.size)
         for (missing in files.keys) {
             val error = assertFailsWith<IllegalStateException> {
-                loadBookNoticeRows(logger) { requiredForDbFile(files - missing, it) }
+                loadBookNoticeRows(logger, files::get) { requiredForDbFile(files - missing, it) }
             }
             assertContains(error.message.orEmpty(), "is missing required file $missing")
         }
@@ -231,6 +231,90 @@ class SeedBookNoticesTest {
         }
     }
 
+    @Test
+    fun `an archive without a partial list, or with an empty one, marks no book`() {
+        val required = mapOf(
+            BOOK_BANNERS_FILE to resourceLines("book_banners.csv"),
+            BOOK_PROTECTION_FILE to resourceLines("book_protection.csv"),
+        )
+        fun load(partial: List<String>?) =
+            loadBookNoticeRows(logger, mapOf(PARTIAL_BOOKS_FILE to partial)::get) { requiredForDbFile(required, it) }.partials
+
+        assertEquals(emptyList(), load(null))
+        assertEquals(emptyList(), load(emptyList()))
+        assertEquals(emptyList(), load(listOf(PARTIAL_HEADER)))
+        assertEquals(listOf(BookNoticeRow("KSK", "קסק א", Unit)), load(listOf(PARTIAL_HEADER, "\"KSK\",\"קסק א\"")))
+        db().use {
+            assertEquals(0, applyBookNotices(it, partials(), logger).partials)
+            assertEquals(emptyList(), rows(it, "SELECT * FROM book_partial"))
+        }
+    }
+
+    @Test
+    fun `malformed partial rows fail and quote the row`() {
+        fun failure(vararg lines: String) = assertFailsWith<IllegalArgumentException> {
+            parsePartialBooks((listOf(PARTIAL_HEADER) + lines).joinToString("\n"))
+        }.message.orEmpty()
+
+        assertContains(failure("\"KSK\",\"\""), "partial_books.csv record 2 names no book")
+        assertContains(failure("\"KSK\",\" \""), "[KSK,  ]")
+        assertContains(failure("\"\",\"קסק א\""), "record 2 is malformed: [, קסק א]")
+        assertContains(failure("\"KSK\",\"קסק א\",\"1\""), "record 2 is malformed: [KSK, קסק א, 1]")
+        assertContains(
+            failure("\"KSK\",\"קסק א\"", "\"KSK\",\"קסק ב\"", "\"KSK\",\"קסק א\""),
+            "partial_books.csv record 4 repeats source 'KSK' book 'קסק א'",
+        )
+        assertFailsWith<IllegalArgumentException> { parsePartialBooks("\"bookName\",\"sourceName\"\n") }
+    }
+
+    @Test
+    fun `partial rows mark their own books, and a removed row unmarks its book on a rerun`() {
+        db().use {
+            // The same title in another source is a different book.
+            it.createStatement().use { st -> st.execute("INSERT INTO book (id, title, sourceId) VALUES (5, 'ספר ב', 2)") }
+            assertEquals(2, applyBookNotices(it, partials("KSK" to "קסק א", "Wiki" to "ספר ב"), logger).partials)
+            assertEquals(listOf(listOf<Any?>(2), listOf<Any?>(3)), rows(it, "SELECT bookId FROM book_partial ORDER BY bookId"))
+            applyBookNotices(it, partials("KSK" to "קסק א"), logger)
+            assertEquals(listOf(listOf<Any?>(3)), rows(it, "SELECT bookId FROM book_partial"))
+            applyBookNotices(it, partials(), logger)
+            assertEquals(emptyList(), rows(it, "SELECT * FROM book_partial"))
+        }
+    }
+
+    @Test
+    fun `a partial row that does not name exactly one book fails the build and only warns at the ForDB gate`() {
+        val input = partials("KSK" to "אין כזה", "Private" to "קסק א", "Wiki" to "קסק א", "KSK" to "כפול", "KSK" to "קסק ב")
+        val unmatched = listOf("KSK / אין כזה (0 books)", "Private / קסק א (0 books)", "Wiki / קסק א (0 books)", "KSK / כפול (2 books)")
+        db().use {
+            it.createStatement().use { st -> st.execute("INSERT INTO book (id, title, sourceId) VALUES (5, 'כפול', 2), (6, 'כפול', 2)") }
+            val error = assertFailsWith<IllegalStateException> { applyBookNotices(it, input, logger) }
+            assertContains(error.message.orEmpty(), PARTIAL_BOOKS_FILE)
+            for (row in unmatched) assertContains(error.message.orEmpty(), row)
+
+            val result = applyBookNotices(it, input, logger, strict = false)
+            assertEquals(unmatched, result.unmatchedPartials)
+            assertEquals(listOf(listOf<Any?>(4)), rows(it, "SELECT bookId FROM book_partial"))
+        }
+    }
+
+    @Test
+    fun `a partial row must use the current title of a renamed book`() {
+        db().use {
+            it.createStatement().use { st -> st.execute("UPDATE book SET title = 'שו״ת א', heRef = 'שות א' WHERE id = 1") }
+            val error = assertFailsWith<IllegalStateException> {
+                applyBookNotices(it, partials("Wiki" to "שות א"), logger, strict = false, checkRestoredQuoteTitles = true)
+            }
+            assertContains(error.message.orEmpty(), "partial_books.csv (Wiki)")
+            assertContains(error.message.orEmpty(), "'שות א' → 'שו״ת א'")
+            assertEquals(
+                1, applyBookNotices(it, partials("Wiki" to "שו״ת א"), logger, checkRestoredQuoteTitles = true).partials,
+            )
+        }
+    }
+
+    private fun partials(vararg books: Pair<String, String>) =
+        BookNoticeRows(emptyList(), emptyList(), books.map { (source, book) -> BookNoticeRow(source, book, Unit) })
+
     private fun db(): Connection {
         System.setProperty(GeneratorReport.DIR_PROPERTY, tmp.newFolder().absolutePath)
         val conn = DriverManager.getConnection("jdbc:sqlite:${tmp.newFolder().toPath().resolve("s.db")}")
@@ -248,5 +332,9 @@ class SeedBookNoticesTest {
             val n = rs.metaData.columnCount
             buildList { while (rs.next()) add((1..n).map { rs.getObject(it) }) }
         }
+    }
+
+    private companion object {
+        const val PARTIAL_HEADER = "\"sourceName\",\"bookName\""
     }
 }

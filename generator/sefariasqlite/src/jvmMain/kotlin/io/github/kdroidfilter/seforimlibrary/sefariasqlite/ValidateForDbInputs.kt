@@ -250,7 +250,7 @@ fun main(args: Array<String>) {
             applyBookCategoryOrder(conn, bookOrder, categoryOrder, retitledBooks, logger, checkRestoredQuoteTitles)
         }
         // Warnings only: this DB is the last published one, without new or private books.
-        // The build itself (seedBookNotices) fails on an unmatched protection row.
+        // The build itself (seedBookNotices) fails on an unmatched protection or partial row.
         DriverManager.getConnection("jdbc:sqlite:$tempDb").use { conn ->
             conn.autoCommit = false
             applyBookNotices(
@@ -297,7 +297,8 @@ fun main(args: Array<String>) {
                 "${bulkMetadata.size} bulk metadata rows, ${descriptionOverrides.size} description overrides, " +
                 "${categoryDescriptionOverrides.size} category-description overrides, " +
                 "${authorCanonicalNames.size} author renames, ${bookNotices.banners.size} banner rows, " +
-                "${bookNotices.protections.size} protection rows, $divineNameOverrides divine-name override rows, " +
+                "${bookNotices.protections.size} protection rows, " +
+                "${bookNotices.partials.size} partial-book rows, $divineNameOverrides divine-name override rows, " +
                 "${inlineMarkerRules.size} inline-marker alt-TOC rules, ${gemaraDafRules.size} Gemara-daf alt-TOC rules, " +
                 "${shelfLeadingRows.size} shelf-leading overrides (${shelfLeading.leading} books lead), " +
                 "${unlistedRows.size} unlisted-book rows ($unlistedCount books), " +

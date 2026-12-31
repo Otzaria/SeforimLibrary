@@ -173,6 +173,21 @@ class ForDbEarlyCheckTest {
     }
 
     @Test
+    fun `a partial book that no source has stops the import, and a library or Sefaria one does not`() = withFixture { root ->
+        val known = "\"Sefaria\",\"ספר בדיקה מוקדמת\"\n\"MoreBooks\",\"ספר ספרייה\"\n"
+        writeArchive(root.resolve("fordb.zip"), partialRows = known + "\"MoreBooks\",\"אין כזה\"\n")
+        val result = runImport(root, withFolder = true)
+        assertTrue(result.first != 0, result.second)
+        assertTrue("1 row(s) of $PARTIAL_BOOKS_FILE" in result.second, result.second)
+        assertTrue("'אין כזה' in 'MoreBooks'" in result.second, result.second)
+        assertEquals(0, count(root, "book"))
+
+        writeArchive(root.resolve("fordb.zip"), partialRows = known)
+        val passed = runImport(root, withFolder = true)
+        assertEquals(0, passed.first, passed.second)
+    }
+
+    @Test
     fun `a book nobody approved stays out, and with no other book the import stops`() = withFixture { root ->
         approveBooks(root, "ספר אחר לגמרי")
         val result = runImport(root, withFolder = true)
@@ -224,7 +239,7 @@ class ForDbEarlyCheckTest {
         }
     }
 
-    private fun writeArchive(target: Path, unlistedRows: String = "") {
+    private fun writeArchive(target: Path, unlistedRows: String = "", partialRows: String = "") {
         val files = FOR_DB_CSV_FILES.values.associateWith { "" } + mapOf(
             "category_moves.csv" to "Source path,Destination parent path\n",
             "book_moves.csv" to "name,Source path,Destination path\n",
@@ -236,6 +251,7 @@ class ForDbEarlyCheckTest {
             BOOK_BANNERS_FILE to "\"id\",\"sourceName\",\"bookName\",\"text\"\n",
             BOOK_PROTECTION_FILE to "\"sourceName\",\"bookName\",\"level\"\n",
             UNLISTED_BOOKS_FILE to "name,Category path,search\n$unlistedRows",
+            PARTIAL_BOOKS_FILE to "\"sourceName\",\"bookName\"\n$partialRows",
         )
         ZipOutputStream(Files.newOutputStream(target)).use { zip ->
             for ((name, text) in files) {
