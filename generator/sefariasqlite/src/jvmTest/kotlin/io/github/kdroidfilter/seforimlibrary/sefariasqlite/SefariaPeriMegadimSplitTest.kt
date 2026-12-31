@@ -234,7 +234,19 @@ class SefariaPeriMegadimSplitTest {
             val result = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
             assertFalse(result.alreadyApplied)
             assertEquals(fixture.bookId, result.sourceBookId)
-            assertEquals(immutable, conn.immutableRows())
+            // Only the retained part's title line and TOC root take its new title.
+            val titleLineId = oldLines.single { it[1] == "0" }[0]
+            val rootTocId = oldToc.single { it[3] == null }[0]
+            val retitled = conn.rows("SELECT content,charCount FROM line WHERE id=?", titleLineId!!.toLong()).single()
+            val rootTextId = conn.rows("SELECT textId FROM tocEntry WHERE id=?", rootTocId!!.toLong()).single().single()
+            assertEquals(immutable + mapOf(
+                "lines" to immutable.getValue("lines").map {
+                    if (it[0] == titleLineId) listOf(it[0], retitled[0], it[2], retitled[1], it[4]) else it
+                },
+                "toc" to immutable.getValue("toc").map {
+                    if (it[0] == rootTocId) listOf(it[0], rootTextId, it[2], it[3]) else it
+                },
+            ), conn.immutableRows())
             assertEquals(oldLines.size, result.originalLineCount)
             assertTrue(result.eshelStart > 0)
             val identityBytes = oldLines.joinToString("") { "${it[0]}\n" }.toByteArray(Charsets.UTF_8)
