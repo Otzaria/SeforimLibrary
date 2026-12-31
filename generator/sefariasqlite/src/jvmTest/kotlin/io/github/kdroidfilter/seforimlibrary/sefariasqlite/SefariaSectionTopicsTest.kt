@@ -1,75 +1,112 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
-import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertSame
-import kotlin.test.assertTrue
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 class SefariaSectionTopicsTest {
     private val logger = Logger.withTag("SefariaSectionTopicsTest")
 
-    private val built = SefariaBookPayloadReader(Json, logger).walkTextWithSchema(
-        Json.parseToJsonElement("""{"nodes":[
-            {"title":"Part One","heTitle":"חלק ראשון","key":"Part One","depth":2,
-             "sectionNames":["Chapter","Paragraph"],"heSectionNames":["פרק","פסקה"],"addressTypes":["Integer","Integer"]},
-            {"title":"Part Two","heTitle":"חלק שני","key":"Part Two","depth":2,
-             "sectionNames":["Chapter","Paragraph"],"heSectionNames":["פרק","פסקה"],"addressTypes":["Integer","Integer"]}
-        ]}""").jsonObject,
-        Json.parseToJsonElement("""{"Part One":[["א","ב"],["ג"]],"Part Two":[["ד"]]}"""),
-        "ספר", "Book",
-    )
-
-    private fun apply(vararg rows: String) =
-        SefariaSectionTopics.parse(rows.toList()).apply("ספר", built, logger)
-
     @Test
-    fun onlyTheNamedSectionChangesAndNothingMoves() {
-        val result = apply("ספר, חלק שני, א\tפרק א — הענוה")
-        val index = result.lines.indexOf("<h3>פרק א — הענוה</h3>")
+    fun updatesBothAParentAndItsChildBySchemaAddress() {
+        withBook { read ->
+            val before = read(SefariaSectionTopics.Empty)
+            val after = read(SefariaSectionTopics.parse(sequenceOf(
+                "Book\tספר, חלק שני, א\tשער א\tהענוה",
+                "Book\tספר, חלק שני, א, א\tפרק א\tאהבה & שמחה",
+            )))
 
-        assertEquals("<h3>פרק א</h3>", built.lines[index])
-        assertEquals(built.lines.filterIndexed { i, _ -> i != index }, result.lines.filterIndexed { i, _ -> i != index })
-        assertEquals(built.refs, result.refs)
-        assertEquals(built.headings.map { it.lineIndex to it.level }, result.headings.map { it.lineIndex to it.level })
-        val heading = result.headings.single { it.title == "פרק א — הענוה" }
-        assertEquals(index, heading.lineIndex)
-        assertEquals("פרק א", heading.keyTitleOverride)
-        assertContentEquals(
-            IdAllocatorBindings.lineNaturalKeyHash("<h3>פרק א</h3>"),
-            result.lineKeyHashOverrides[index],
-        )
-    }
+            assertEquals(before.refEntries, after.refEntries)
+            assertEquals(before.lines.size, after.lines.size)
+            assertEquals(before.headings.map { it.lineIndex to it.level }, after.headings.map { it.lineIndex to it.level })
+            assertEquals(listOf("שער א — הענוה", "פרק א — אהבה & שמחה"),
+                after.headings.filter { it.keyTitleOverride != null }.map { it.title })
+            assertEquals(1, after.lines.count { it == "<h3>שער א</h3>" })
+            assertEquals(1, after.lines.count { it == "<h4>פרק א — אהבה &amp; שמחה</h4>" })
 
-    @Test
-    fun aHeadingThatChangedUpstreamIsLeftAlone() {
-        val result = apply("ספר, חלק ראשון, א\tשער א — הענוה", "ספר, חלק ראשון, ט\tפרק ט — הענוה")
-        assertEquals(built.lines, result.lines)
-        assertEquals(built.headings, result.headings)
-    }
-
-    @Test
-    fun otherBooksAreReturnedAsTheyAre() {
-        assertSame(built, SefariaSectionTopics.parse(listOf("אחר, א\tפרק א — הענוה")).apply("ספר", built, logger))
-    }
-
-    @Test
-    fun malformedRowsAreRejected() {
-        for (row in listOf("ספר, א", "ספר\tפרק א — הענוה", "ספר, א\tפרק א", "ספר, א\tפרק א — <b>הענוה</b>")) {
-            assertFailsWith<IllegalArgumentException>(row) { SefariaSectionTopics.parse(listOf(row)) }
-        }
-        assertFailsWith<IllegalArgumentException> {
-            SefariaSectionTopics.parse(listOf("ספר, א\tפרק א — הענוה", "ספר, א\tפרק א — הגאוה"))
+            val beforeKeys = requireNotNull(before.precomputed?.lineKeyHashes)
+            val afterKeys = requireNotNull(after.precomputed?.lineKeyHashes)
+            val beforeLegacy = requireNotNull(before.precomputed?.legacyLineKeyHashes)
+            val afterLegacy = requireNotNull(after.precomputed?.legacyLineKeyHashes)
+            for (index in beforeKeys.indices) {
+                assertContentEquals(beforeKeys[index], afterKeys[index], "line $index")
+                // Ref-bearing headings also keep their old ref-based lookup.
+                if (before.refEntries.any { it.lineIndex == index + 1 }) {
+                    assertContentEquals(beforeLegacy[index], afterLegacy[index], "legacy line $index")
+                }
+            }
         }
     }
 
     @Test
-    fun theBundledFileLoads() {
-        assertTrue(SefariaSectionTopics.load(javaClass.classLoader).size > 0)
+    fun ignoresAnAbsentSectionAChangedHeadingAndAnUnrelatedBook() {
+        withBook { read ->
+            val before = read(SefariaSectionTopics.Empty)
+            val after = read(SefariaSectionTopics.parse(sequenceOf(
+                "Book\tספר, חלק ראשון, א\tשער ב\tהענוה",
+                "Book\tספר, חלק ראשון, ט\tשער ט\tהגאוה",
+                "Other\tספר, חלק ראשון, א\tשער א\tהשמחה",
+            )))
+            assertEquals(before.lines, after.lines)
+            assertEquals(before.headings.map { it.title }, after.headings.map { it.title })
+        }
+    }
+
+    @Test
+    fun malformedRowsAndDuplicateSectionsAreRejected() {
+        for (row in listOf(
+            "Book\tספר, א",
+            "Book\tספר\tשער א\tהענוה",
+            "Book\tספר, א\tשער א\t",
+            "Book\tספר, א\tשער א\t<b>הענוה</b>",
+            "Book\tספר, א\tפתיחה\tהענוה",
+        )) {
+            assertFailsWith<IllegalArgumentException>(row) { SefariaSectionTopics.parse(sequenceOf(row)) }
+        }
+        val row = "Book\tספר, א\tשער א\tהענוה"
+        assertFailsWith<IllegalArgumentException> { SefariaSectionTopics.parse(sequenceOf(row, row)) }
+    }
+
+    @Test
+    fun theBundledFileIncludesBooksWithAndWithoutNamedParts() {
+        val topics = SefariaSectionTopics.load(javaClass.classLoader)
+        assertNotNull(topics.forBook("Orchot Tzadikim"))
+        assertNotNull(topics.forBook("Pardes Rimmonim"))
+        assertNull(topics.forBook("Genesis"))
+    }
+
+    private fun withBook(check: ((SefariaSectionTopics) -> BookPayload) -> Unit) {
+        val root = Files.createTempDirectory("section-topics")
+        try {
+            val schema = """
+                {
+                  "schema": {"nodes": [
+                    {"title":"Part One","heTitle":"חלק ראשון","key":"Part One","depth":3,
+                     "sectionNames":["Gate","Chapter","Paragraph"],"heSectionNames":["שער","פרק","פסקה"],
+                     "addressTypes":["Integer","Integer","Integer"]},
+                    {"title":"Part Two","heTitle":"חלק שני","key":"Part Two","depth":3,
+                     "sectionNames":["Gate","Chapter","Paragraph"],"heSectionNames":["שער","פרק","פסקה"],
+                     "addressTypes":["Integer","Integer","Integer"]}
+                  ]},
+                  "categories":["Test"],"heCategories":["Test"]
+                }
+            """.trimIndent()
+            Files.writeString(root.resolve("Book.json"), schema)
+            val merged = Files.writeString(root.resolve("merged.json"),
+                """{"title":"Book","heTitle":"ספר","text":{"Part One":[[["ראשון"]]],"Part Two":[[["פרק א:","שני"]]]}}""",
+            )
+            check { topics ->
+                val reader = SefariaBookPayloadReader(Json, logger, sectionTopics = topics)
+                requireNotNull(reader.parseBookFile(merged, root, reader.buildSchemaLookup(root))).precomputeLineData()
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
     }
 }
