@@ -78,6 +78,26 @@ private val NUMBERED_PARAGRAPH_BOOKS = setOf(
 
 internal fun hasNumberedParagraphs(bookEnTitle: String): Boolean = bookEnTitle in NUMBERED_PARAGRAPH_BOOKS
 
+// Dictionaries whose segments are entries opening with their bold headword: each
+// entry gets a TOC entry on its own line, so it can be found from Find-ref and the
+// in-book heading search (Otzaria/otzaria#7988). Only inside the letter nodes
+// ("Letter Alef" ...): the introduction and the addenda open with bold text too.
+private val HEADWORD_ENTRY_BOOKS = mapOf(
+    // "<b><big>אב</big></b> [פאטר] ..."; "<b>אות אלף</b>" is the letter's title.
+    "Sefer HeArukh" to Regex("""^<b><big>(.+?)</big></b>"""),
+    // "<b>אב</b> הרואה בסוגיא ..."; a bold line alone closes the letter ("נשלם אות האל"ף").
+    "Hafla'ah ShebaArakhin on Sefer HeArukh" to Regex("""^<b>(.+?)</b>(?=\s*\S)"""),
+)
+
+/** The headword an entry line of a [HEADWORD_ENTRY_BOOKS] book opens with, or null. */
+internal fun entryHeadword(bookEnTitle: String, refPrefix: String, line: String): String? {
+    val regex = HEADWORD_ENTRY_BOOKS[bookEnTitle] ?: return null
+    if (!refPrefix.startsWith("$bookEnTitle, Letter ")) return null
+    val raw = regex.find(line)?.groupValues?.get(1) ?: return null
+    val headword = raw.replace(Regex("<[^>]+>"), "").replace('\u00A0', ' ').trim().trimEnd('.', ':')
+    return headword.takeUnless { it.isEmpty() }
+}
+
 // Some simanim of the Mishnah Berurah (494-529) mark the seif katan as "{א}"
 // instead of the printed "(א)".
 private val BRACED_SEGMENT_MARKER_REGEX = Regex("""^\{([א-ת]{1,4})\}""")

@@ -67,7 +67,7 @@ internal class SefariaSectionTopics private constructor(private val books: Map<S
 
     companion object {
         private val whitespace = Regex("\\s+")
-        private val numberedHeading = Regex("(?:פרק|שער|מאמר) [א-ת]{1,4}")
+        private val numberedHeading = Regex("(?:פרק|שער|מאמר|חלק) [א-ת]{1,4}")
 
         val Empty = SefariaSectionTopics(emptyMap())
 
