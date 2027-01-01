@@ -2,6 +2,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import co.touchlab.kermit.Logger
+import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocatorBindings
 import io.github.kdroidfilter.seforimlibrary.common.ids.InMemoryIdAllocator
 import io.github.kdroidfilter.seforimlibrary.core.refs.RefKey
@@ -233,7 +234,19 @@ class SefariaPeriMegadimSplitTest {
             val result = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
             assertFalse(result.alreadyApplied)
             assertEquals(fixture.bookId, result.sourceBookId)
-            assertEquals(immutable, conn.immutableRows())
+            // Only the retained part's title line and TOC root take its new title.
+            val titleLineId = oldLines.single { it[1] == "0" }[0]
+            val rootTocId = oldToc.single { it[3] == null }[0]
+            val retitled = conn.rows("SELECT content,charCount FROM line WHERE id=?", titleLineId!!.toLong()).single()
+            val rootTextId = conn.rows("SELECT textId FROM tocEntry WHERE id=?", rootTocId!!.toLong()).single().single()
+            assertEquals(immutable + mapOf(
+                "lines" to immutable.getValue("lines").map {
+                    if (it[0] == titleLineId) listOf(it[0], retitled[0], it[2], retitled[1], it[4]) else it
+                },
+                "toc" to immutable.getValue("toc").map {
+                    if (it[0] == rootTocId) listOf(it[0], rootTextId, it[2], it[3]) else it
+                },
+            ), conn.immutableRows())
             assertEquals(oldLines.size, result.originalLineCount)
             assertTrue(result.eshelStart > 0)
             val identityBytes = oldLines.joinToString("") { "${it[0]}\n" }.toByteArray(Charsets.UTF_8)
@@ -297,6 +310,30 @@ class SefariaPeriMegadimSplitTest {
                     assertNotNull(RefKey.ofLine(ref, aliases), ref)
                 }
             }
+        }
+    }
+
+    @Test
+    fun retainedPartTitleLineAndTocRootCarryItsOwnTitle() = runBlocking {
+        withImported(versions = true) { fixture ->
+            val conn = fixture.connection
+            val titleLine = conn.rows("SELECT id FROM line WHERE bookId=? AND lineIndex=0", fixture.bookId).single().single()
+            val rootToc = conn.rows("SELECT id FROM tocEntry WHERE bookId=? AND parentId IS NULL", fixture.bookId).single().single()
+            val result = assertNotNull(splitPeriMegadimOrachChayim(conn, fixture.allocator))
+            val heading = "<h1>$PERI_MEGADIM_MISHBEZOT_TITLE</h1>"
+            // Same ids, the new book's own title: no "new title / old title" in a search hit.
+            assertEquals(
+                listOf(titleLine, heading, countVisibleChars(heading).toString()),
+                conn.rows("SELECT id,content,charCount FROM line WHERE bookId=? AND lineIndex=0", result.sourceBookId).single(),
+            )
+            assertEquals(listOf(listOf(rootToc, "0", PERI_MEGADIM_MISHBEZOT_TITLE)), conn.rows(
+                "SELECT t.id,t.level,x.text FROM tocEntry t JOIN tocText x ON x.id=t.textId WHERE t.bookId=? AND t.parentId IS NULL",
+                result.sourceBookId,
+            ))
+            assertEquals(0L, conn.number("SELECT COUNT(*) FROM version_line WHERE content LIKE ?", "%<h1>$PERI_MEGADIM_SOURCE_TITLE</h1>%"))
+            // The Sefaria address is unchanged.
+            assertEquals(listOf(PERI_MEGADIM_SOURCE_TITLE), conn.rows("SELECT heRef FROM book WHERE id=?", result.sourceBookId).single())
+            assertEquals(result.copy(alreadyApplied = true), splitPeriMegadimOrachChayim(conn, fixture.allocator))
         }
     }
 

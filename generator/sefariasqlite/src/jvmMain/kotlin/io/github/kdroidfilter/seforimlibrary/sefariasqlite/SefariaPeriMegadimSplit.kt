@@ -1,5 +1,6 @@
 package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
+import io.github.kdroidfilter.seforimlibrary.common.countVisibleChars
 import io.github.kdroidfilter.seforimlibrary.common.ids.IdAllocator
 import io.github.kdroidfilter.seforimlibrary.core.models.ConnectionType
 import kotlinx.serialization.json.Json
@@ -85,7 +86,8 @@ internal fun PeriMegadimSplitResult.relocateLinkerSidecar(row: LinkerSidecarEntr
  * every line/link/TOC id and joined the edition text. Allocation keeps using the
  * complete original source on every build; only the persisted ownership changes.
  * The five shared opening units remain before Mishbezot Zahav in their original
- * positions. No source text or line id is duplicated, removed or rewritten.
+ * positions. No line id is duplicated, removed or rewritten, and no text changes
+ * except the retained part's title line and TOC root, which take its own title.
  *
  * Must run before the later metadata, line-ref and content-hash stages. The small
  * versioned schema_meta record lets a compatible reader relocate a saved original
@@ -230,10 +232,31 @@ private fun splitPeriMegadimInTransaction(
     }
     conn.splitExecute("UPDATE book_version SET hasContent=EXISTS(SELECT 1 FROM version_line v WHERE v.versionId=book_version.id) WHERE bookId IN (?,?)", sourceId, eshelId)
     conn.splitExecute("UPDATE book SET title=?, totalLines=?, contentHash=0 WHERE id=?", PERI_MEGADIM_MISHBEZOT_TITLE, start, sourceId)
+    retitleRetainedHeading(conn, allocator, sourceId, rootId)
     refreshSplitLinkFlags(conn, sourceId, eshelId)
     conn.splitExecute("INSERT INTO schema_meta(key,value) VALUES (?,?)", PERI_MEGADIM_SPLIT_KEY, result.metadata())
     validatePeriMegadimResult(conn, result)
     return result
+}
+
+/**
+ * The retained part is shown as its own book, so its title line and TOC root
+ * carry its title, as a renamed book's heading does (withBookHeading). Line and
+ * TOC ids stay; heRef keeps the Sefaria address (the reference index alias).
+ */
+private fun retitleRetainedHeading(conn: Connection, allocator: IdAllocator, sourceId: Long, rootId: Long) {
+    val oldHeading = "<h1>$PERI_MEGADIM_SOURCE_TITLE</h1>"
+    val heading = "<h1>$PERI_MEGADIM_MISHBEZOT_TITLE</h1>"
+    val first = conn.splitRows("SELECT id, content FROM line WHERE bookId=? AND lineIndex=0", sourceId).single()
+    check(first["content"] == oldHeading) { "Unexpected Peri Megadim title line" }
+    val lineId = first.long("id")
+    val charCount = countVisibleChars(heading)
+    conn.splitExecute("UPDATE line SET content=?, charCount=? WHERE id=?", heading, charCount, lineId)
+    conn.splitExecute("UPDATE version_line SET content=?, charCount=? WHERE lineId=? AND content=?", heading, charCount, lineId, oldHeading)
+    val textId = allocator.tocTextId(PERI_MEGADIM_MISHBEZOT_TITLE)
+    conn.splitExecute("INSERT OR IGNORE INTO tocText(id, text) VALUES (?, ?)", textId, PERI_MEGADIM_MISHBEZOT_TITLE)
+    check(conn.splitRows("SELECT text FROM tocText WHERE id=?", textId).single()["text"] == PERI_MEGADIM_MISHBEZOT_TITLE)
+    conn.splitExecute("UPDATE tocEntry SET textId=? WHERE id=?", textId, rootId)
 }
 
 /**
