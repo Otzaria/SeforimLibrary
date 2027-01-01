@@ -290,15 +290,17 @@ warning, and fails `validateForDbInputs`.
 
 ### 1.6 Snapshot tables outside the contract
 
-`book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows) and
+`book_alias_rule` (the Acronymizer's general alias rules, a few hundred rows),
 `alt_toc_entry_number` (the chapter number of each top-level "Chapters" alt-TOC entry, a few
-thousand rows) are listed in `SNAPSHOT_MIGRATION_TABLES`, not in the patch-table contract or
-the logical hash. When a table's `CREATE TABLE` or any row differs from prev, the patch's
-`migrations` replace it whole: `DROP TABLE IF EXISTS main."<table>"`, its `CREATE TABLE`, and `INSERT ... VALUES`
+thousand rows) and `book_partial` (the books that hold only part of their work) are listed in
+`SNAPSHOT_MIGRATION_TABLES`, not in the patch-table contract or the logical hash. When a table's
+`CREATE TABLE` or any row differs from prev, the patch's `migrations` replace it whole: `DROP TABLE IF EXISTS main."<table>"`, its `CREATE TABLE`, and `INSERT ... VALUES`
 statements of up to 500 rows. Every released applier (Kotlin and Dart) runs migrations
 verbatim, so delta clients converge with full downloads without a schema bump, and an app
 that does not know the table keeps applying patches and ignores it. An unchanged table ships
-nothing. Promoting such a table into a future contract means removing it from that list.
+nothing. `book_partial` alone references `book(id)`: every applier sets `defer_foreign_keys`
+before the migrations, so a mark may arrive in the same patch as its new book. Promoting a
+snapshot table into a future contract means removing it from that list.
 
 ---
 

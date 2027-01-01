@@ -135,7 +135,17 @@ internal val PATCH_TABLES_IN_FK_ORDER: List<PatchTable> = listOf(
  */
 // Font bindings and globally shared bytes stay outside the signed hash; readers check SHA-256.
 internal val SNAPSHOT_MIGRATION_TABLES: List<String> =
-    listOf("book_alias_rule", "alt_toc_entry_number", "fixed_page_font_data", "fixed_page_font")
+    listOf("book_alias_rule", "alt_toc_entry_number", "book_partial", "fixed_page_font_data", "fixed_page_font")
+
+/**
+ * DDL of `book_partial`, identical to Database.sq. Its foreign key is safe in a snapshot:
+ * every applier defers foreign keys before the migrations, so a row may precede its new book.
+ */
+val BOOK_PARTIAL_DDL: String = """
+    CREATE TABLE IF NOT EXISTS book_partial (
+        bookId INTEGER PRIMARY KEY NOT NULL REFERENCES book(id) ON DELETE CASCADE
+    )
+""".trimIndent()
 
 /** Tables schema 7 added; a 6 -> 7 delta creates them through its migrations. */
 internal val SCHEMA_7_TABLES: Set<String> =

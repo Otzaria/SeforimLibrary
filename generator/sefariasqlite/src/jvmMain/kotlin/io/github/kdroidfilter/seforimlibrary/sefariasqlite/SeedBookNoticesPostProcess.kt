@@ -2,6 +2,7 @@ package io.github.kdroidfilter.seforimlibrary.sefariasqlite
 
 import co.touchlab.kermit.Logger
 import co.touchlab.kermit.Severity
+import io.github.kdroidfilter.seforimlibrary.common.patch.BOOK_PARTIAL_DDL
 import io.github.kdroidfilter.seforimlibrary.common.patch.SCHEMA_7_TABLE_DDL
 import io.github.kdroidfilter.seforimlibrary.common.reports.GeneratorReport
 import java.sql.Connection
@@ -15,8 +16,12 @@ internal const val BOOK_BANNERS_FILE = "book_banners.csv"
 /** Per-book protection level, by source with per-book overrides. Required. */
 internal const val BOOK_PROTECTION_FILE = "book_protection.csv"
 
+/** The books that hold only part of their work, one by one. Optional: no file marks no book. */
+internal const val PARTIAL_BOOKS_FILE = "partial_books.csv"
+
 private val BANNER_HEADER = listOf("id", "sourceName", "bookName", "text")
 private val PROTECTION_HEADER = listOf("sourceName", "bookName", "level")
+private val PARTIAL_HEADER = listOf("sourceName", "bookName")
 
 /**
  * One CSV row: [bookName] empty = the default for every book of [sourceName];
@@ -33,24 +38,28 @@ internal data class BannerText(val id: Long, val text: String)
 internal data class BookNoticeRows(
     val banners: List<BookNoticeRow<BannerText>>,
     val protections: List<BookNoticeRow<Int>>,
+    val partials: List<BookNoticeRow<Unit>> = emptyList(),
 )
 
 internal data class BookNoticesResult(
     val banners: Int,
     val protections: Int,
+    val partials: Int,
     /** Rows (`source / title`, `source / *` for a default) that matched no book. */
     val unmatchedBanners: List<String>,
     val unmatchedProtection: List<String>,
+    val unmatchedPartials: List<String>,
 )
 
 /**
- * Seeds the `banner`, `book_banner` and `book_protection` tables from
- * otzaria-library/ForDB/[BOOK_BANNERS_FILE] and [BOOK_PROTECTION_FILE].
+ * Seeds the `banner`, `book_banner`, `book_protection` and `book_partial` tables from
+ * otzaria-library/ForDB/[BOOK_BANNERS_FILE], [BOOK_PROTECTION_FILE] and [PARTIAL_BOOKS_FILE].
  *
- * Both files are required: a missing one fails the build. Runs after
+ * The first two files are required: a missing one fails the build. Runs after
  * every stage that writes or renames books, so `bookName` is the final DB title.
  * A protection row (per book or source default) that matches no book fails the build:
- * dropping protection silently is worse than a failed release.
+ * dropping protection silently is worse than a failed release. So does a partial row
+ * that does not name exactly one book.
  *
  * Usage:
  *   ./gradlew :sefariasqlite:seedBookNotices -PseforimDb=/path/to/seforim.db
@@ -75,21 +84,23 @@ fun main(args: Array<String>) {
                 runCatching { conn.rollback() }
                 throw e
             }
-            logger.i { "Book notices done: banners=${result.banners} protections=${result.protections}" }
+            logger.i { "Book notices done: banners=${result.banners} protections=${result.protections} partials=${result.partials}" }
         }
     } catch (e: Exception) {
-        logger.e(e) { "Failed to seed book banners/protection; aborting" }
+        logger.e(e) { "Failed to seed book banners/protection/partial marks; aborting" }
         exitProcess(1)
     }
 }
 
-/** Reads and parses both required files from the ForDB archive ([read] is for tests). */
+/** Reads and parses the files from the ForDB archive ([read] and [readOptional] are for tests). */
 internal fun loadBookNoticeRows(
     logger: Logger,
+    readOptional: (String) -> List<String>? = { downloadOptionalForDbFile(it, logger) },
     read: (String) -> List<String> = { downloadRequiredForDbFile(it, logger) },
 ): BookNoticeRows = BookNoticeRows(
     banners = parseBookBanners(forDbText(read(BOOK_BANNERS_FILE))),
     protections = parseBookProtection(forDbText(read(BOOK_PROTECTION_FILE))),
+    partials = readOptional(PARTIAL_BOOKS_FILE)?.let { parsePartialBooks(forDbText(it)) }.orEmpty(),
 )
 
 /** The archive reader splits files into lines; quoted fields may span them, so re-join first. */
@@ -114,6 +125,11 @@ internal fun parseBookProtection(text: String): List<BookNoticeRow<Int>> =
         val level = fields[2].trim().toIntOrNull()
         require(level != null && level >= 1) { "$where has level '${fields[2]}'; expected an integer >= 1" }
         level
+    }
+
+internal fun parsePartialBooks(text: String): List<BookNoticeRow<Unit>> =
+    parseNoticeRows(text, PARTIAL_BOOKS_FILE, PARTIAL_HEADER) { fields, where ->
+        require(fields[1].isNotBlank()) { "$where names no book (a whole source cannot be partial): $fields" }
     }
 
 private val BANNER_ID = Regex("[1-9][0-9]{0,17}")
@@ -145,7 +161,7 @@ private fun <T> parseNoticeRows(
  * every book of the source; a per-book row wins over its source's default.
  * `banner` keeps only the texts some book uses, verbatim: the reader expands `{title}`.
  * [strict] = false (the ForDB gate, run on the last published DB, which lacks new and
- * private books) turns unmatched protection rows into warnings.
+ * private books) turns unmatched protection and partial rows into warnings.
  */
 internal fun applyBookNotices(
     conn: Connection,
@@ -182,10 +198,12 @@ internal fun applyBookNotices(
     if (checkRestoredQuoteTitles) {
         requirePresentTitles(BOOK_BANNERS_FILE, rows.banners)
         requirePresentTitles(BOOK_PROTECTION_FILE, rows.protections)
+        requirePresentTitles(PARTIAL_BOOKS_FILE, rows.partials)
     }
 
     conn.createStatement().use { st ->
         listOf("banner", "book_banner", "book_protection").forEach { st.execute(SCHEMA_7_TABLE_DDL.getValue(it)) }
+        st.execute(BOOK_PARTIAL_DDL)
     }
 
     fun <T> resolve(entries: List<BookNoticeRow<T>>, unmatched: MutableList<String>): Map<Long, Pair<Book, T>> {
@@ -209,6 +227,16 @@ internal fun applyBookNotices(
         "$BOOK_PROTECTION_FILE rows match no book in the DB (source / title after renames): " +
             unmatchedProtection.joinToString()
     }
+    val unmatchedPartials = mutableListOf<String>()
+    val partials = rows.partials.mapNotNull { row ->
+        val matches = bySourceAndTitle[row.sourceName to row.bookName].orEmpty()
+        if (matches.size != 1) unmatchedPartials += "${row.sourceName} / ${row.bookName} (${matches.size} books)"
+        matches.singleOrNull()?.id
+    }
+    check(!strict || unmatchedPartials.isEmpty()) {
+        "$PARTIAL_BOOKS_FILE rows must each name exactly one book in the DB (source / title after renames): " +
+            unmatchedPartials.joinToString()
+    }
     val unmatchedBanners = mutableListOf<String>()
     val banners = resolve(rows.banners, unmatchedBanners)
 
@@ -216,6 +244,7 @@ internal fun applyBookNotices(
         st.execute("DELETE FROM book_banner")
         st.execute("DELETE FROM banner")
         st.execute("DELETE FROM book_protection")
+        st.execute("DELETE FROM book_partial")
     }
     conn.prepareStatement("INSERT INTO banner (id, text) VALUES (?, ?)").use { ps ->
         for (banner in banners.values.map { it.second }.distinct().sortedBy { it.id }) {
@@ -238,16 +267,26 @@ internal fun applyBookNotices(
             ps.executeUpdate()
         }
     }
+    conn.prepareStatement("INSERT INTO book_partial (bookId) VALUES (?)").use { ps ->
+        for (id in partials.sorted()) {
+            ps.setLong(1, id)
+            ps.executeUpdate()
+        }
+    }
 
-    if (unmatchedBanners.isNotEmpty() || unmatchedProtection.isNotEmpty()) {
+    if (unmatchedBanners.isNotEmpty() || unmatchedProtection.isNotEmpty() || unmatchedPartials.isNotEmpty()) {
         logger.w {
-            "Book notices: ${unmatchedBanners.size} banner row(s) and ${unmatchedProtection.size} protection " +
-                "row(s) matched no book: ${(unmatchedBanners + unmatchedProtection).take(20).joinToString()}"
+            "Book notices: ${unmatchedBanners.size} banner row(s), ${unmatchedProtection.size} protection row(s) and " +
+                "${unmatchedPartials.size} partial row(s) matched no book: " +
+                (unmatchedBanners + unmatchedProtection + unmatchedPartials).take(20).joinToString()
         }
         GeneratorReport.write("book-notices-unmatched", logger) {
             putStrings("banners", unmatchedBanners)
             putStrings("protection", unmatchedProtection)
+            putStrings("partial", unmatchedPartials)
         }
     }
-    return BookNoticesResult(banners.size, protections.size, unmatchedBanners, unmatchedProtection)
+    return BookNoticesResult(
+        banners.size, protections.size, partials.size, unmatchedBanners, unmatchedProtection, unmatchedPartials,
+    )
 }

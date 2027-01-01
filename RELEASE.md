@@ -129,6 +129,14 @@ row. One id with two texts fails the build. `{title}` stays in the stored text;
 the app expands it with `book.title`, percent-encoded (UTF-8, space = `%20`, `A-Za-z0-9.-*_` kept)
 inside a `[label](target)` link target and raw elsewhere.
 
+## Partial books
+
+`book_partial` holds one row per book that has only part of its work, from the optional ForDB file
+`partial_books.csv` (`sourceName,bookName`; an archive without it marks no book), also through
+`seedBookNotices`. Unlike protection it has no source default: an empty `bookName`, a repeated row or a
+row that does not name exactly one book fails the build. It is a snapshot table outside the schema
+contract (DELTA_UPDATE_WORKFLOW.md §1.6).
+
 ## Private books
 
 `manual-generate-release.yml` takes three optional inputs, `private_repo` (owner/name),
