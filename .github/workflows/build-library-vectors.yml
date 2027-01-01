@@ -71,7 +71,7 @@ jobs:
     name: Accept only a stored index of a database release
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # actions: the index run's record of what it was for (library-index-target).
+    # actions: the index run's record of what it was for (library-index-target-*).
     permissions:
       contents: read
       actions: read
@@ -88,6 +88,7 @@ jobs:
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
           RUN_URL: ${{ github.event.workflow_run.html_url }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_INDEX_RUN: ${{ inputs.index_run }}
@@ -111,11 +112,25 @@ jobs:
               echo "::notice::The index run $RUN_URL was a dry run ($RUN_CONCLUSION) — nothing to embed."
               echo "proceed=false" >> "$GITHUB_OUTPUT"; exit 0
             fi
-            RECORD="${RUNNER_TEMP:-/tmp}/library-index-target-${RUN_ID:-0}"
-            rm -rf "$RECORD"
+            RECORD=$(mktemp -d "${RUNNER_TEMP:-/tmp}/library-index-target.XXXXXX")
             if [ -n "${RUN_ID:-}" ]; then
-              gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" \
-                --name library-index-target --dir "$RECORD" >/dev/null 2>&1 || true
+              # A successful retry of the index job can reuse an earlier gate. A failed
+              # attempt can only be excused by its own old-engine record. Existing runs
+              # with the unsuffixed name used one record for the whole run.
+              ARTIFACT_ID=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" | jq -r \
+                --argjson attempt "$RUN_ATTEMPT" --arg conclusion "$RUN_CONCLUSION" '
+                [.artifacts[] | select(.expired == false)
+                 | .attempt = (if .name == "library-index-target" then 0
+                               else (.name | capture("^library-index-target-(?<n>[0-9]+)$").n | tonumber)
+                               end)
+                 | select(.attempt == 0 or .attempt == $attempt or
+                          ($conclusion == "success" and .attempt < $attempt))]
+                | max_by(.attempt) | .id // empty' || true)
+              if [ -n "$ARTIFACT_ID" ] &&
+                 gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RECORD/target.zip" &&
+                 unzip -p "$RECORD/target.zip" library-index-target.json > "$RECORD/target.json"; then
+                mv "$RECORD/target.json" "$RECORD/library-index-target.json"
+              fi
             fi
             # Whether that run was refused (red) or a no-op: no index was built, and none is missing.
             if [ -f "$RECORD/library-index-target.json" ] \

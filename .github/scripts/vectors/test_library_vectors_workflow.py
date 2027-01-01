@@ -56,6 +56,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -170,7 +171,7 @@ class Workflow(unittest.TestCase):
         cls.gate = cls.doc["jobs"]["gate"]
         cls.job = cls.doc["jobs"]["vectors"]
 
-    def run_gate(self, provenance="otzaria_search", record=None, releases=(), **env):
+    def run_gate(self, provenance="otzaria_search", record=None, releases=(), records=None, **env):
         """The gate's script with a gh that holds the index run's record, the release's stored provenance (its
         indexFormat, or a whole one; None for none) and the releases named: (exit, log, outputs)."""
         if provenance is not None and not isinstance(provenance, dict):
@@ -178,16 +179,24 @@ class Workflow(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / "releases").write_text("".join(f"{n}={s}\n" for n, s in dict(releases).items()))
-            for name, content in (("record", record), ("provenance", provenance)):
-                if content is not None:
-                    (root / name).write_text(json.dumps(content))
+            if provenance is not None:
+                (root / "provenance").write_text(json.dumps(provenance))
+            if records is None:
+                records = {} if record is None else {1: record}
+            artifacts = [{"id": 999, "name": "unrelated-artifact", "expired": False}]
+            for artifact_id, (attempt, content) in enumerate(records.items(), start=100):
+                name = f"library-index-target-{attempt}" if attempt else "library-index-target"
+                artifacts.append({"id": artifact_id, "name": name, "expired": False})
+                with zipfile.ZipFile(root / f"artifact-{artifact_id}.zip", "w") as archive:
+                    archive.writestr("library-index-target.json", json.dumps(content))
+            (root / "artifacts").write_text(json.dumps({"artifacts": artifacts}))
             (root / "gh").write_text(textwrap.dedent("""\
                 #!/usr/bin/env bash
                 arg() { local wanted=$1; shift; while [ $# -gt 0 ]; do [ "$1" != "$wanted" ] || { echo "$2"; return; }; shift; done; }
                 case "$1 $2" in
+                  'api repos/o/r/actions/runs/77/artifacts?per_page=100') cat "$ROOT/artifacts" ;;
+                  "api repos/o/r/actions/artifacts/"*/zip) id=${2%/zip}; cat "$ROOT/artifact-${id##*/}.zip" ;;
                   "api "*) cat "$PINS" ;;
-                  "run download") [ -f "$ROOT/record" ] || exit 1
-                    dir=$(arg --dir "$@"); mkdir -p "$dir"; cp "$ROOT/record" "$dir/library-index-target.json" ;;
                   "release download") [ "$3" = "$TAG_EXPECTED" ] && [ "$(arg --pattern "$@")" = otzaria-library-index.provenance.json ] || exit 2
                     [ -f "$ROOT/provenance" ] || exit 1; cp "$ROOT/provenance" "$(arg --output "$@")" ;;
                   "release view") state=$(sed -n "s/^$3=//p" "$ROOT/releases")
@@ -197,7 +206,7 @@ class Workflow(unittest.TestCase):
             (root / "gh").chmod(0o755)
             run = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "ROOT": str(root), "PINS": str(PINS), "TAG_EXPECTED": TAG,
                    "GITHUB_OUTPUT": str(root / "out"), "GITHUB_REPOSITORY": "o/r", "GITHUB_SHA": "0" * 40, "RUNNER_TEMP": str(root),
-                   "EVENT": "workflow_run", "RUN_ID": "77", "RUN_URL": "https://example/run/77", "RUN_CONCLUSION": "success",
+                   "EVENT": "workflow_run", "RUN_ID": "77", "RUN_ATTEMPT": "1", "RUN_URL": "https://example/run/77", "RUN_CONCLUSION": "success",
                    "RUN_TITLE": f"library-index {TAG}", "PUBLISH": "true", **env}
             p = subprocess.run(["bash", "-c", run_text(self.gate)], env=run, capture_output=True, text=True)
             return p.returncode, p.stdout + p.stderr, (root / "out").read_text() if (root / "out").exists() else ""
@@ -289,6 +298,23 @@ class Workflow(unittest.TestCase):
         self.assertIn(f"release_tag={TAG}", output)
         self.assertEqual(self.gate["permissions"], {"contents": "read", "actions": "read"})
         self.assertEqual(self.gate["steps"][0]["env"]["RUN_ID"], "${{ github.event.workflow_run.id }}")
+        self.assertEqual(self.gate["steps"][0]["env"]["RUN_ATTEMPT"], "${{ github.event.workflow_run.run_attempt }}")
+
+    @unittest.skipIf(sys.platform == "win32" or not shutil.which("jq"), "needs a Linux bash and jq")
+    def test_the_vectors_read_the_triggering_attempt_and_can_reuse_a_successful_gate(self):
+        released = {"libraryReleaseTag": TAG, "channel": "released", "action": "build"}
+        old_engine = dict(released, action="old-engine")
+        candidate = dict(released, channel="candidate")
+        for records in ({3: candidate, 2: released, 1: old_engine},
+                        {4: candidate, 1: released}, {0: released}):
+            with self.subTest(records=records):
+                code, log, output = self.run_gate(records=records, RUN_ATTEMPT="2", PUBLISH="")
+                self.assertEqual(code, 0, log)
+                self.assertIn("proceed=true", output)
+        code, log, _ = self.run_gate(records={1: old_engine, 3: old_engine}, RUN_ATTEMPT="2",
+                                     RUN_CONCLUSION="failure")
+        self.assertEqual(code, 1)
+        self.assertIn("concluded 'failure'", log)
 
     @unittest.skipIf(sys.platform == "win32" or not shutil.which("jq"), "needs a Linux bash and jq")
     def test_an_application_with_the_old_engine_is_a_no_op_after_the_index_run_and_refused_by_hand(self):
