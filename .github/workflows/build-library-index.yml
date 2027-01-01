@@ -298,6 +298,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: library-index-app-release
+          overwrite: true
           path: |
             ${{ runner.temp }}/app-release/release.json
             ${{ runner.temp }}/app-release/manifest.json
@@ -395,6 +396,7 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: library-index-target
+          overwrite: true
           path: ${{ runner.temp }}/target/library-index-target.json
           retention-days: 30
           if-no-files-found: error
