@@ -1508,13 +1508,18 @@ class DatabaseGenerator(
                 }
             }
             val mergeStats = HearotCompanionMerge.MergeStats()
+            // Seif-katan heRefs need the whole book (a repeated letter is left unaddressed), so
+            // the few books of that layout get a first pass; every other book reads its input once.
+            val lineRefs = if (refTitle.trim() !in SimanSeifKatanRefs.BOOKS) null else input.useLines { rawLines ->
+                SimanSeifKatanRefs.plan(refTitle, rawLines.mapIndexed { index, raw -> if (index == 0) Utf8Bom.strip(raw) else raw })
+            }
             val tocStats = input.useLines { rawLines ->
                 val lines = rawLines.mapIndexed { index, raw ->
                     val line = if (index == 0) Utf8Bom.strip(raw) else raw
                     val notes = plan?.get(index)
                     if (notes == null) line else HearotCompanionMerge.mergeLine(bookTitle, line, index, notes, mergeStats)
                 }
-                processLinesWithTocEntries(bookId, refTitle, categoryId, lines, input.size, input.firstLineHasBom)
+                processLinesWithTocEntries(bookId, refTitle, categoryId, lines, input.size, input.firstLineHasBom, lineRefs)
             }
             repository.updateBookTotalLines(bookId, input.size)
             if (plan != null) {
@@ -1553,6 +1558,7 @@ class DatabaseGenerator(
      *
      * @param bookId The ID of the book in the database
      * @param lines The lines of the book content
+     * @param lineRefs heRefs that replace the line-number default ([SimanSeifKatanRefs])
      */
     private suspend fun processLinesWithTocEntries(
         bookId: Long,
@@ -1561,6 +1567,7 @@ class DatabaseGenerator(
         lines: Sequence<String>,
         totalLines: Int,
         firstLineHadBom: Boolean = false,
+        lineRefs: Map<Int, String>? = null,
     ): BookContentStats {
         logger.d { "Processing lines and TOC entries together for book ID: $bookId" }
 
@@ -1689,7 +1696,7 @@ class DatabaseGenerator(
                         bookId = bookId,
                         lineIndex = lineIndex,
                         content = storedLine,
-                        heRef = buildOtzariaRef(bookTitle, lineIndex),
+                        heRef = lineRefs?.get(lineIndex) ?: buildOtzariaRef(bookTitle, lineIndex),
                         charCount = lineCharCount,
                     )
                 )
