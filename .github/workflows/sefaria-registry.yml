@@ -1,0 +1,66 @@
+name: Sefaria registry
+
+# Keeps sefaria_registry.tsv equal to what the newest published build holds. The registry keeps an
+# approved book approved when Sefaria renames it, and tells the forum post what enters the library
+# and what leaves it. See .github/scripts/record_sefaria_registry.sh and docs/SEFARIA_SELECTION.md.
+
+on:
+  # Whatever the conclusion: a run can publish and then fail. A build must be recorded before the
+  # next one is announced, also when there are several in one week.
+  workflow_run:
+    workflows:
+      - Weekly 5–6/6 · Build, link, validate and publish Seforim DB
+    types: [completed]
+  # Catches up when the run above failed, and after a release was withdrawn.
+  schedule:
+    - cron: '0 11 * * 3'
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit the result; otherwise only show what would change
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sefaria-registry
+  cancel-in-progress: false
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REGISTRY: generator/sefariasqlite/src/jvmMain/resources/sefaria_registry.tsv
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: otzaria
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Record what the newest published build holds
+        run: |
+          bash .github/scripts/record_sefaria_registry.sh
+          git diff --stat -- "$REGISTRY"
+
+      - name: Commit the registry
+        if: github.event_name != 'workflow_dispatch' || inputs.commit
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$REGISTRY"
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+            exit 0
+          fi
+          git commit -m "Sefaria registry: what the newest published build holds"
+          git pull --rebase origin otzaria
+          git push origin HEAD:otzaria
