@@ -395,8 +395,7 @@ jobs:
         if: steps.classify.outputs.proceed == 'true'
         uses: actions/upload-artifact@v6
         with:
-          name: library-index-target
-          overwrite: true
+          name: library-index-target-${{ github.run_attempt }}
           path: ${{ runner.temp }}/target/library-index-target.json
           retention-days: 30
           if-no-files-found: error
@@ -1103,6 +1102,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: library-index-dry-run
+          overwrite: true
           path: ${{ env.WORK }}/parts/*
           compression-level: 0
           retention-days: 7
@@ -1113,6 +1113,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: library-index-dry-run-log
+          overwrite: true
           path: |
             ${{ env.WORK }}/index-build.log
             ${{ env.WORK }}/app-identity.json

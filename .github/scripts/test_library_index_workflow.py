@@ -1255,7 +1255,8 @@ exit 0
     def test_the_gate_records_what_the_run_is_for(self):
         record = next(s for s in steps_of(self.gate) if s.get("name") == "Upload the record of this run")
         self.assertEqual(record["uses"], "actions/upload-artifact@v6")
-        self.assertEqual(record["with"]["name"], "library-index-target")
+        self.assertEqual(record["with"]["name"], "library-index-target-${{ github.run_attempt }}")
+        self.assertFalse(record["with"].get("overwrite", False))
         self.assertEqual(record["with"]["if-no-files-found"], "error")
         run = body(self.gate)
         self.assertIn("libraryReleaseTag: $tag, channel: $channel", run)
@@ -2542,6 +2543,7 @@ esac
                           ("library-index-dry-run-log", "env.CHANNEL == 'dry-run'")])
         # a dry run of the vectors reads the provenance there, without the archive
         self.assertIn("/parts/*.provenance.json", kept[1]["with"]["path"])
+        self.assertTrue(all(step["with"]["overwrite"] for step in kept))
         published = self.step(self.index, "Download and verify the published application binary")
         ci = self.step(self.index, "Download and verify the CI application of a dry run")
         self.assertEqual(published["if"], "env.OTZARIA_APP_RUN_ID == ''")
